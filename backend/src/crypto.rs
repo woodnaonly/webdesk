@@ -1,0 +1,193 @@
+use aes_gcm::{
+    aead::{Aead, KeyInit},
+    Aes256Gcm, Nonce,
+};
+use argon2::{
+    password_hash::{rand_core::OsRng, PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
+    Argon2,
+};
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use chrono::{Duration, Utc};
+use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::error::{AppError, AppResult};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Claims {
+    pub sub: String,
+    pub username: String,
+    pub exp: usize,
+    pub iat: usize,
+}
+
+/// Hash a plaintext password using Argon2id with a cryptographically random salt.
+pub fn hash_password(password: &str) -> AppResult<String> {
+    let salt = SaltString::generate(&mut OsRng);
+    let argon2 = Argon2::default();
+    argon2
+        .hash_password(password.as_bytes(), &salt)
+        .map(|hash| hash.to_string())
+        .map_err(|e| AppError::Internal(format!("password hashing failed: {e}")))
+}
+
+/// Verify a plaintext password against a stored Argon2id PHC hash string.
+pub fn verify_password(password: &str, password_hash: &str) -> AppResult<bool> {
+    let parsed_hash = PasswordHash::new(password_hash)
+        .map_err(|e| AppError::Internal(format!("invalid password hash format: {e}")))?;
+    Ok(Argon2::default()
+        .verify_password(password.as_bytes(), &parsed_hash)
+        .is_ok())
+}
+
+/// Sign an HS256 JWT containing user ID (`sub`), `username`, `iat`, and `exp`.
+pub fn sign_jwt(
+    user_id: &str,
+    username: &str,
+    secret: &str,
+    expires_days: i64,
+) -> AppResult<String> {
+    let now = Utc::now();
+    let exp = now + Duration::days(expires_days.max(1));
+    let claims = Claims {
+        sub: user_id.to_string(),
+        username: username.to_string(),
+        iat: now.timestamp() as usize,
+        exp: exp.timestamp() as usize,
+    };
+
+    encode(
+        &Header::new(Algorithm::HS256),
+        &claims,
+        &EncodingKey::from_secret(secret.as_bytes()),
+    )
+    .map_err(|e| AppError::Internal(format!("JWT sign failed: {e}")))
+}
+
+/// Verify an HS256 JWT and extract its claims.
+pub fn verify_jwt(token: &str, secret: &str) -> AppResult<Claims> {
+    let mut validation = Validation::new(Algorithm::HS256);
+    validation.validate_exp = true;
+    decode::<Claims>(
+        token,
+        &DecodingKey::from_secret(secret.as_bytes()),
+        &validation,
+    )
+    .map(|data| data.claims)
+    .map_err(|_| AppError::Unauthorized("未登录或登录已过期".to_string()))
+}
+
+/// Derive a 32-byte AES-256 key from an arbitrary secret string via SHA-256.
+fn derive_aes_key(encryption_key: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(encryption_key.as_bytes());
+    let digest = hasher.finalize();
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&digest);
+    key
+}
+
+/// Encrypt a secret string using AES-256-GCM with a fresh random 12-byte nonce.
+/// Returns `(ciphertext_base64, nonce_base64)`.
+pub fn encrypt_secret(plaintext: &str, encryption_key: &str) -> AppResult<(String, String)> {
+    let key_bytes = derive_aes_key(encryption_key);
+    let cipher = Aes256Gcm::new_from_slice(&key_bytes)
+        .map_err(|e| AppError::Internal(format!("AES key init failed: {e}")))?;
+
+    let mut nonce_bytes = [0u8; 12];
+    rand::thread_rng().fill_bytes(&mut nonce_bytes);
+    let nonce = Nonce::from_slice(&nonce_bytes);
+
+    let ciphertext = cipher
+        .encrypt(nonce, plaintext.as_bytes())
+        .map_err(|e| AppError::Internal(format!("AES encryption failed: {e}")))?;
+
+    Ok((BASE64.encode(ciphertext), BASE64.encode(nonce_bytes)))
+}
+
+/// Decrypt a Base64-encoded AES-256-GCM ciphertext and 12-byte nonce back into UTF-8 plaintext.
+pub fn decrypt_secret(
+    ciphertext_b64: &str,
+    nonce_b64: &str,
+    encryption_key: &str,
+) -> AppResult<String> {
+    let key_bytes = derive_aes_key(encryption_key);
+    let cipher = Aes256Gcm::new_from_slice(&key_bytes)
+        .map_err(|e| AppError::Internal(format!("AES key init failed: {e}")))?;
+
+    let ciphertext = BASE64
+        .decode(ciphertext_b64)
+        .map_err(|e| AppError::Internal(format!("invalid ciphertext base64: {e}")))?;
+    let nonce_vec = BASE64
+        .decode(nonce_b64)
+        .map_err(|e| AppError::Internal(format!("invalid nonce base64: {e}")))?;
+
+    if nonce_vec.len() != 12 {
+        return Err(AppError::Internal("invalid AES-GCM nonce length".to_string()));
+    }
+    let nonce = Nonce::from_slice(&nonce_vec);
+
+    let plaintext_bytes = cipher
+        .decrypt(nonce, ciphertext.as_ref())
+        .map_err(|e| AppError::Internal(format!("AES decryption failed: {e}")))?;
+
+    String::from_utf8(plaintext_bytes)
+        .map_err(|e| AppError::Internal(format!("decrypted secret is not UTF-8: {e}")))
+}
+
+/// Produce a masked representation of an API key (e.g. `sk-****a1b2`) for safe display.
+pub fn mask_api_key(api_key: &str) -> String {
+    let trimmed = api_key.trim();
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= 6 {
+        return "****".to_string();
+    }
+    let prefix: String = chars.iter().take(3).collect();
+    let suffix: String = chars.iter().skip(chars.len() - 4).collect();
+    format!("{prefix}****{suffix}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_password_hash_and_verify() {
+        let hash = hash_password("Password123!").expect("hash should succeed");
+        assert!(hash.starts_with("$argon2id$"));
+        assert!(verify_password("Password123!", &hash).unwrap());
+        assert!(!verify_password("WrongPassword", &hash).unwrap());
+    }
+
+    #[test]
+    fn test_jwt_sign_and_verify() {
+        let secret = "test-jwt-secret-key";
+        let token = sign_jwt("user-123", "alice", secret, 7).expect("sign should succeed");
+        let claims = verify_jwt(&token, secret).expect("verify should succeed");
+        assert_eq!(claims.sub, "user-123");
+        assert_eq!(claims.username, "alice");
+        assert!(verify_jwt(&token, "wrong-secret").is_err());
+    }
+
+    #[test]
+    fn test_aes_gcm_encrypt_decrypt() {
+        let key = "test-encryption-key";
+        let secret = "sk-proj-1234567890abcdef";
+        let (ct1, nonce1) = encrypt_secret(secret, key).expect("encrypt 1");
+        let (ct2, nonce2) = encrypt_secret(secret, key).expect("encrypt 2");
+        assert_ne!(nonce1, nonce2);
+        assert_ne!(ct1, ct2);
+
+        let dec = decrypt_secret(&ct1, &nonce1, key).expect("decrypt");
+        assert_eq!(dec, secret);
+        assert!(decrypt_secret(&ct1, &nonce1, "wrong-key").is_err());
+    }
+
+    #[test]
+    fn test_mask_api_key() {
+        assert_eq!(mask_api_key("sk-12345678a1b2"), "sk-****a1b2");
+        assert_eq!(mask_api_key("short"), "****");
+    }
+}

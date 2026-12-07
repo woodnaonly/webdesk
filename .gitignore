@@ -1,0 +1,40 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Rust build artifacts
+/backend/target/
+**/target/
+**/*.rs.bk
+
+# Frontend & Extension build artifacts
+/frontend/dist/
+/frontend/dist-ssr/
+/extension/dist/
+*.local
+
+# Runtime data & local SQLite databases
+/backend/data/
+/data/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# Environment files
+.env
+.env.local
+.env.*.local
+
+# Logs
+*.log
+npm-debug.log*
+pnpm-debug.log*
+
+# Editor & OS files
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.DS_Store
+Thumbs.db

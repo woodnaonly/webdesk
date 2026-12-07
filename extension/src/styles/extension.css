@@ -1,0 +1,121 @@
+@import "tailwindcss";
+
+:root {
+  color-scheme: dark;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text",
+    "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto,
+    "Helvetica Neue", Arial, sans-serif;
+}
+
+.ext-popup-body {
+  width: 360px;
+  min-height: 460px;
+  margin: 0;
+  padding: 0;
+  background:
+    radial-gradient(circle at 12% 8%, rgba(56, 189, 248, 0.28), transparent 46%),
+    radial-gradient(circle at 92% 92%, rgba(139, 92, 246, 0.32), transparent 52%),
+    linear-gradient(155deg, #0b1120 0%, #111827 52%, #171530 100%);
+  color: #f8fafc;
+  overflow-x: hidden;
+  -webkit-font-smoothing: antialiased;
+}
+
+.ext-options-body {
+  min-height: 100vh;
+  margin: 0;
+  padding: 0;
+  background:
+    radial-gradient(circle at 18% 12%, rgba(56, 189, 248, 0.2), transparent 40%),
+    radial-gradient(circle at 86% 20%, rgba(139, 92, 246, 0.24), transparent 45%),
+    radial-gradient(circle at 50% 95%, rgba(37, 99, 235, 0.16), transparent 50%),
+    linear-gradient(160deg, #090d1a 0%, #0f172a 55%, #15142b 100%);
+  color: #f8fafc;
+  -webkit-font-smoothing: antialiased;
+}
+
+.ext-glass-panel {
+  background: rgba(255, 255, 255, 0.08);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow:
+    0 12px 32px rgba(0, 0, 0, 0.28),
+    inset 0 1px 0 rgba(255, 255, 255, 0.12);
+}
+
+.ext-glass-card {
+  background: rgba(255, 255, 255, 0.06);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 1px solid rgba(255, 255, 255, 0.11);
+}
+
+.ext-input {
+  background: rgba(15, 23, 42, 0.52);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #f8fafc;
+  transition: border-color 150ms ease, box-shadow 150ms ease, background-color 150ms ease;
+}
+
+.ext-input:focus {
+  outline: none;
+  border-color: rgba(96, 165, 250, 0.85);
+  background: rgba(15, 23, 42, 0.72);
+  box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.24);
+}
+
+.ext-input::placeholder {
+  color: rgba(148, 163, 184, 0.65);
+}
+
+.ext-select {
+  background-color: rgba(15, 23, 42, 0.65);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #f8fafc;
+}
+
+.ext-select:focus {
+  outline: none;
+  border-color: rgba(96, 165, 250, 0.85);
+  box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.24);
+}
+
+.ext-select option {
+  background-color: #111827;
+  color: #f8fafc;
+}
+
+.ext-scrollbar {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(148, 163, 184, 0.35) transparent;
+}
+
+.ext-scrollbar::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+
+.ext-scrollbar::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.ext-scrollbar::-webkit-scrollbar-thumb {
+  background-color: rgba(148, 163, 184, 0.35);
+  border-radius: 9999px;
+}
+
+@keyframes ext-pop-in {
+  0% {
+    opacity: 0;
+    transform: scale(0.95) translateY(6px);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+.animate-ext-pop {
+  animation: ext-pop-in 180ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}

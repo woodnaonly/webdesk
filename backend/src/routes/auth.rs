@@ -1,0 +1,364 @@
+use std::sync::{Arc, OnceLock};
+
+use axum::{
+    extract::State,
+    http::{header::SET_COOKIE, HeaderMap},
+    routing::{get, post, put},
+    Json, Router,
+};
+use chrono::Utc;
+use regex::Regex;
+use uuid::Uuid;
+
+use crate::{
+    crypto,
+    error::{AppError, AppResult},
+    middleware::auth::{build_auth_cookie_header, build_logout_cookie_header, AuthUser},
+    models::{
+        ApiResponse, AppState, AuthResponse, LoginRequest, LogoutResponse, RegisterRequest,
+        UpdatePasswordRequest, UpdateProfileRequest, UpdatedResponse, UserProfile, UserRow,
+    },
+};
+
+pub fn router() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/auth/register", post(register))
+        .route("/auth/login", post(login))
+        .route("/auth/logout", post(logout))
+        .route("/user/me", get(get_me))
+        .route("/user/profile", put(update_profile))
+        .route("/user/password", put(update_password))
+}
+
+fn username_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9_-]{2,32}$").expect("valid username regex"))
+}
+
+fn email_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^[^\s@]+@[^\s@]+\.[^\s@]+$").expect("valid email regex"))
+}
+
+fn validate_username(username: &str) -> AppResult<String> {
+    let trimmed = username.trim();
+    if !username_regex().is_match(trimmed) {
+        return Err(AppError::BadRequest(
+            "用户名需为 2~32 位字母、数字、下划线或连字符".to_string(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_optional_email(email: Option<String>) -> AppResult<Option<String>> {
+    match email {
+        None => Ok(None),
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            if trimmed.len() > 128 || !email_regex().is_match(trimmed) {
+                return Err(AppError::BadRequest("邮箱格式不正确".to_string()));
+            }
+            Ok(Some(trimmed.to_string()))
+        }
+    }
+}
+
+fn validate_password(password: &str) -> AppResult<()> {
+    let char_count = password.chars().count();
+    if !(6..=128).contains(&char_count) {
+        return Err(AppError::BadRequest(
+            "密码长度需在 6~128 位之间".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+async fn register(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<RegisterRequest>,
+) -> AppResult<(HeaderMap, Json<ApiResponse<AuthResponse>>)> {
+    let username = validate_username(&req.username)?;
+    let email = validate_optional_email(req.email)?;
+    validate_password(&req.password)?;
+
+    let nickname = req
+        .nickname
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&username)
+        .to_string();
+
+    if nickname.chars().count() > 64 {
+        return Err(AppError::BadRequest("昵称长度不能超过 64 位".to_string()));
+    }
+
+    let existing_username: Option<String> =
+        sqlx::query_scalar("SELECT id FROM users WHERE username = ?1 LIMIT 1")
+            .bind(&username)
+            .fetch_optional(&state.db)
+            .await?;
+    if existing_username.is_some() {
+        return Err(AppError::Conflict("用户名已被注册".to_string()));
+    }
+
+    if let Some(ref em) = email {
+        let existing_email: Option<String> =
+            sqlx::query_scalar("SELECT id FROM users WHERE email = ?1 LIMIT 1")
+                .bind(em)
+                .fetch_optional(&state.db)
+                .await?;
+        if existing_email.is_some() {
+            return Err(AppError::Conflict("邮箱已被注册".to_string()));
+        }
+    }
+
+    let password_hash = crypto::hash_password(&req.password)?;
+    let id = Uuid::new_v4().to_string();
+    let now = Utc::now().to_rfc3339();
+
+    let insert_res = sqlx::query(
+        r#"
+        INSERT INTO users (id, username, email, password_hash, nickname, avatar, created_at, updated_at)
+        VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7)
+        "#,
+    )
+    .bind(&id)
+    .bind(&username)
+    .bind(&email)
+    .bind(&password_hash)
+    .bind(&nickname)
+    .bind(&now)
+    .bind(&now)
+    .execute(&state.db)
+    .await;
+
+    if let Err(err) = insert_res {
+        if let sqlx::Error::Database(ref db_err) = err {
+            if db_err.message().contains("UNIQUE") {
+                return Err(AppError::Conflict("用户名或邮箱已被注册".to_string()));
+            }
+        }
+        return Err(AppError::Database(err));
+    }
+
+    let token = crypto::sign_jwt(
+        &id,
+        &username,
+        &state.config.jwt_secret,
+        state.config.jwt_expires_days,
+    )?;
+
+    let mut headers = HeaderMap::new();
+    headers.insert(SET_COOKIE, build_auth_cookie_header(&token, &state.config));
+
+    let profile = UserProfile {
+        id,
+        username,
+        email,
+        nickname,
+        avatar: None,
+        created_at: now,
+    };
+
+    Ok((headers, ApiResponse::ok(AuthResponse { token, user: profile })))
+}
+
+async fn login(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<LoginRequest>,
+) -> AppResult<(HeaderMap, Json<ApiResponse<AuthResponse>>)> {
+    let account = req.account.trim();
+    if account.is_empty() || req.password.is_empty() {
+        return Err(AppError::BadRequest("请输入账号和密码".to_string()));
+    }
+
+    let user: Option<UserRow> = sqlx::query_as(
+        r#"
+        SELECT id, username, email, password_hash, nickname, avatar, created_at, updated_at
+        FROM users
+        WHERE username = ?1 OR email = ?1
+        LIMIT 1
+        "#,
+    )
+    .bind(account)
+    .fetch_optional(&state.db)
+    .await?;
+
+    let user = match user {
+        Some(u) => u,
+        None => return Err(AppError::Unauthorized("用户名或密码错误".to_string())),
+    };
+
+    let valid = crypto::verify_password(&req.password, &user.password_hash)?;
+    if !valid {
+        return Err(AppError::Unauthorized("用户名或密码错误".to_string()));
+    }
+
+    let token = crypto::sign_jwt(
+        &user.id,
+        &user.username,
+        &state.config.jwt_secret,
+        state.config.jwt_expires_days,
+    )?;
+
+    let mut headers = HeaderMap::new();
+    headers.insert(SET_COOKIE, build_auth_cookie_header(&token, &state.config));
+
+    Ok((
+        headers,
+        ApiResponse::ok(AuthResponse {
+            token,
+            user: user.into(),
+        }),
+    ))
+}
+
+async fn logout(
+    State(state): State<Arc<AppState>>,
+) -> (HeaderMap, Json<ApiResponse<LogoutResponse>>) {
+    let mut headers = HeaderMap::new();
+    headers.insert(SET_COOKIE, build_logout_cookie_header(&state.config));
+    (headers, ApiResponse::ok(LogoutResponse { logged_out: true }))
+}
+
+async fn get_me(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+) -> AppResult<Json<ApiResponse<UserProfile>>> {
+    let user: Option<UserRow> = sqlx::query_as(
+        r#"
+        SELECT id, username, email, password_hash, nickname, avatar, created_at, updated_at
+        FROM users
+        WHERE id = ?1
+        LIMIT 1
+        "#,
+    )
+    .bind(&auth.user_id)
+    .fetch_optional(&state.db)
+    .await?;
+
+    let user = user.ok_or_else(|| AppError::Unauthorized("用户不存在或登录已过期".to_string()))?;
+    Ok(ApiResponse::ok(user.into()))
+}
+
+async fn update_profile(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Json(req): Json<UpdateProfileRequest>,
+) -> AppResult<Json<ApiResponse<UserProfile>>> {
+    let mut user: UserRow = sqlx::query_as(
+        r#"
+        SELECT id, username, email, password_hash, nickname, avatar, created_at, updated_at
+        FROM users
+        WHERE id = ?1
+        LIMIT 1
+        "#,
+    )
+    .bind(&auth.user_id)
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or_else(|| AppError::Unauthorized("用户不存在或登录已过期".to_string()))?;
+
+    if let Some(nick) = req.nickname {
+        let trimmed = nick.trim();
+        if trimmed.is_empty() || trimmed.chars().count() > 64 {
+            return Err(AppError::BadRequest("昵称长度需在 1~64 位之间".to_string()));
+        }
+        user.nickname = trimmed.to_string();
+    }
+
+    if let Some(email_patch) = req.email {
+        let validated = validate_optional_email(email_patch)?;
+        if let Some(ref em) = validated {
+            let duplicate: Option<String> = sqlx::query_scalar(
+                "SELECT id FROM users WHERE email = ?1 AND id != ?2 LIMIT 1",
+            )
+            .bind(em)
+            .bind(&user.id)
+            .fetch_optional(&state.db)
+            .await?;
+            if duplicate.is_some() {
+                return Err(AppError::Conflict("邮箱已被其他账号使用".to_string()));
+            }
+        }
+        user.email = validated;
+    }
+
+    if let Some(avatar_patch) = req.avatar {
+        user.avatar = match avatar_patch {
+            None => None,
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else if trimmed.len() > 512 {
+                    return Err(AppError::BadRequest("头像链接长度不能超过 512 字符".to_string()));
+                } else {
+                    Some(trimmed.to_string())
+                }
+            }
+        };
+    }
+
+    let now = Utc::now().to_rfc3339();
+    user.updated_at = now.clone();
+
+    sqlx::query(
+        r#"
+        UPDATE users
+        SET nickname = ?1, email = ?2, avatar = ?3, updated_at = ?4
+        WHERE id = ?5
+        "#,
+    )
+    .bind(&user.nickname)
+    .bind(&user.email)
+    .bind(&user.avatar)
+    .bind(&now)
+    .bind(&user.id)
+    .execute(&state.db)
+    .await?;
+
+    Ok(ApiResponse::ok(user.into()))
+}
+
+async fn update_password(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Json(req): Json<UpdatePasswordRequest>,
+) -> AppResult<Json<ApiResponse<UpdatedResponse>>> {
+    validate_password(&req.new_password)?;
+
+    let user: UserRow = sqlx::query_as(
+        r#"
+        SELECT id, username, email, password_hash, nickname, avatar, created_at, updated_at
+        FROM users
+        WHERE id = ?1
+        LIMIT 1
+        "#,
+    )
+    .bind(&auth.user_id)
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or_else(|| AppError::Unauthorized("用户不存在或登录已过期".to_string()))?;
+
+    let valid = crypto::verify_password(&req.current_password, &user.password_hash)?;
+    if !valid {
+        return Err(AppError::BadRequest("当前密码不正确".to_string()));
+    }
+
+    let new_hash = crypto::hash_password(&req.new_password)?;
+    let now = Utc::now().to_rfc3339();
+
+    sqlx::query("UPDATE users SET password_hash = ?1, updated_at = ?2 WHERE id = ?3")
+        .bind(&new_hash)
+        .bind(&now)
+        .bind(&user.id)
+        .execute(&state.db)
+        .await?;
+
+    Ok(ApiResponse::ok(UpdatedResponse { updated: true }))
+}

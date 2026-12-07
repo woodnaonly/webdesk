@@ -1,0 +1,364 @@
+@import "tailwindcss";
+
+/* ============================================================================
+ * WebDesk Cloud Desktop — Global Design Tokens & Glassmorphism Styles
+ * Aligned 1:1 with docs/design-and-presets.md
+ * ============================================================================ */
+
+:root {
+  /* Theme & Accent Colors */
+  --p-c: #1890ff;
+  --p-c-hover: #1677ff;
+  --p-c-accent: #2874f5;
+
+  /* Glassmorphism & Translucent Surfaces (Light) */
+  --alpha-c: rgba(255, 255, 255, 0.5);
+  --ctx-menu-c: rgba(0, 0, 0, 0.4);
+  --glass-modal-bg: rgba(255, 255, 255, 0.62);
+  --glass-folder-bg: rgba(255, 255, 255, 0.3);
+  --glass-dock-bg: rgba(255, 255, 255, 0.4);
+  --glass-search-suggest-bg: rgba(255, 255, 255, 0.68);
+  --glass-dark-popover: rgba(12, 12, 12, 0.72);
+  --glass-widget-bg: rgba(255, 255, 255, 0.22);
+  --glass-widget-border: rgba(255, 255, 255, 0.22);
+
+  /* macOS System Settings Window Surfaces (Light) */
+  --mac-window-content-bg: #eeeeec;
+  --mac-card-bg: #e6e6e3;
+  --mac-card-border: #d9d9d6;
+  --mac-dialog-alt-bg: #eaeae8;
+  --mac-form-bg: #f5f5f6;
+  --mac-sidebar-active: rgba(255, 255, 255, 0.75);
+  --mac-text-primary: #1f2937;
+  --mac-text-secondary: #6b7280;
+  --mac-divider: rgba(0, 0, 0, 0.08);
+
+  /* Modal Baseline Sizes */
+  --icon-dialog-height: 657px;
+  --icon-dialog-width: 1124px;
+
+  /* Runtime Dynamic Wallpaper & Layout Variables (updated by store) */
+  --font-color: 255 255 255;
+  --bg-color: 111 114 185;
+  --bg-filter: 4px;
+  --bg-mask: 0.16;
+  --dots-bottom: 86px;
+
+  color-scheme: light;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text",
+    "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto,
+    "Helvetica Neue", Arial, sans-serif;
+}
+
+/* Dark Theme Token Overrides */
+html.dark,
+[data-theme="dark"] {
+  --alpha-c: rgba(28, 28, 30, 0.65);
+  --glass-modal-bg: rgba(28, 28, 30, 0.76);
+  --glass-folder-bg: rgba(24, 24, 27, 0.45);
+  --glass-dock-bg: rgba(24, 24, 27, 0.55);
+  --glass-search-suggest-bg: rgba(28, 28, 32, 0.78);
+  --glass-widget-bg: rgba(20, 24, 38, 0.48);
+  --glass-widget-border: rgba(255, 255, 255, 0.14);
+
+  --mac-window-content-bg: #1c1c1e;
+  --mac-card-bg: rgba(44, 44, 46, 0.92);
+  --mac-card-border: rgba(255, 255, 255, 0.1);
+  --mac-dialog-alt-bg: #262629;
+  --mac-form-bg: #2c2c2e;
+  --mac-sidebar-active: rgba(255, 255, 255, 0.12);
+  --mac-text-primary: #f3f4f6;
+  --mac-text-secondary: #9ca3af;
+  --mac-divider: rgba(255, 255, 255, 0.1);
+
+  color-scheme: dark;
+}
+
+/* Base Reset */
+html,
+body,
+#root {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* ============================================================================
+ * Wallpaper Blur & Mask Layer
+ * ============================================================================ */
+
+.wallpaper-blur {
+  position: fixed;
+  inset: 0;
+  z-index: -10;
+  background-size: cover;
+  background-position: center;
+  background-repeat: no-repeat;
+  transition: background-image 300ms ease, background 300ms ease;
+}
+
+.wallpaper-blur::after {
+  content: "";
+  position: fixed;
+  inset: 0;
+  background-color: rgba(0, 0, 0, var(--bg-mask));
+  backdrop-filter: blur(var(--bg-filter));
+  -webkit-backdrop-filter: blur(var(--bg-filter));
+  pointer-events: none;
+  transition: backdrop-filter 200ms ease, background-color 200ms ease;
+}
+
+/* ============================================================================
+ * macOS / Frosted Glass Utility Classes
+ * ============================================================================ */
+
+.bg-mac {
+  background-color: var(--mac-card-bg);
+  border: 1px solid var(--mac-card-border);
+  border-radius: 10px;
+}
+
+.mac-window-content {
+  background-color: var(--mac-window-content-bg);
+  color: var(--mac-text-primary);
+}
+
+.mac-sidebar {
+  background-color: var(--glass-modal-bg);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  color: var(--mac-text-primary);
+}
+
+.glass-search {
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  box-shadow: 0 0 10px 3px rgba(0, 0, 0, 0.1);
+}
+
+.glass-suggest {
+  background-color: var(--glass-search-suggest-bg);
+  backdrop-filter: blur(15px);
+  -webkit-backdrop-filter: blur(15px);
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.14);
+}
+
+.glass-folder-tile {
+  background-color: var(--glass-folder-bg);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+  transition: box-shadow 150ms cubic-bezier(0.4, 0, 0.2, 1),
+    transform 150ms cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+.glass-folder-tile:hover {
+  box-shadow: 0 0 15px rgba(0, 0, 0, 0.3);
+}
+
+.glass-folder-modal {
+  background-color: var(--glass-folder-bg);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.32);
+}
+
+.glass-widget {
+  background-color: var(--glass-widget-bg);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border: 1px solid var(--glass-widget-border);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+}
+
+.glass-dock {
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  box-shadow: 0 0 14px 0 rgba(0, 0, 0, 0.25);
+}
+
+.glass-context-menu {
+  background-color: rgba(255, 255, 255, 0.78);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  border: 1px solid rgba(255, 255, 255, 0.35);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.22);
+  color: #1f2937;
+  animation: wd-scale-in 100ms cubic-bezier(0.2, 0, 0, 1) both;
+  transform-origin: 0% 0%;
+}
+
+html.dark .glass-context-menu,
+[data-theme="dark"] .glass-context-menu {
+  background-color: rgba(30, 30, 34, 0.86);
+  border-color: rgba(255, 255, 255, 0.14);
+  color: #f3f4f6;
+}
+
+.glass-modal-shadow {
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.32);
+}
+
+/* Text Readability on Wallpapers */
+.tile-label-shadow {
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.52);
+}
+
+.clock-tabular {
+  font-variant-numeric: tabular-nums;
+  line-height: 1.05;
+  letter-spacing: -0.02em;
+  text-shadow: 0 2px 12px rgba(0, 0, 0, 0.28);
+}
+
+/* macOS Window Traffic Lights */
+.mac-traffic-close {
+  width: 16px;
+  height: 16px;
+  border-radius: 9999px;
+  background-color: #ff5f56;
+  color: transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: color 120ms ease, filter 120ms ease;
+  cursor: pointer;
+}
+
+.mac-traffic-close:hover {
+  color: #4d0000;
+  filter: brightness(0.95);
+}
+
+.mac-traffic-expand {
+  width: 16px;
+  height: 16px;
+  border-radius: 9999px;
+  background-color: #53c12f;
+  color: transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: color 120ms ease, filter 120ms ease;
+  cursor: pointer;
+}
+
+.mac-traffic-expand:hover {
+  color: #0b4a00;
+  filter: brightness(0.95);
+}
+
+/* ============================================================================
+ * Scrollbars
+ * ============================================================================ */
+
+.desktop-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.desktop-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.mac-scrollbar {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(130, 130, 130, 0.45) transparent;
+}
+
+.mac-scrollbar::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+
+.mac-scrollbar::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.mac-scrollbar::-webkit-scrollbar-thumb {
+  background-color: rgba(130, 130, 130, 0.48);
+  border-radius: 9999px;
+}
+
+.mac-scrollbar::-webkit-scrollbar-thumb:hover {
+  background-color: #f1404b;
+}
+
+/* ============================================================================
+ * Keyframe Animations
+ * ============================================================================ */
+
+@keyframes wd-scale-in {
+  0% {
+    opacity: 0;
+    transform: scale(0.92);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes wd-modal-in {
+  0% {
+    opacity: 0;
+    transform: scale(0.96) translateY(8px);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+@keyframes wd-back-in-up {
+  0% {
+    opacity: 0;
+    transform: translateY(24px) scale(0.95);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.animate-modal-in {
+  animation: wd-modal-in 180ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+
+.animate-back-in-up {
+  animation: wd-back-in-up 240ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+
+/* Search suggestion signature hover indent */
+.search-suggest-item {
+  padding-left: 22px;
+  transition: padding-left 200ms cubic-bezier(0.4, 0, 0.2, 1),
+    background-color 150ms ease;
+}
+
+.search-suggest-item:hover,
+.search-suggest-item[data-active="true"] {
+  padding-left: 30px;
+  background-color: rgba(255, 255, 255, 0.35);
+}
+
+html.dark .search-suggest-item:hover,
+html.dark .search-suggest-item[data-active="true"] {
+  background-color: rgba(255, 255, 255, 0.12);
+}
+
+/* Directory Card Hover Lift */
+.nav-card-lift {
+  transition: transform 200ms cubic-bezier(0.4, 0, 0.2, 1),
+    box-shadow 200ms cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+.nav-card-lift:hover {
+  transform: translateY(-3px);
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.08);
+}

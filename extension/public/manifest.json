@@ -1,0 +1,55 @@
+{
+  "manifest_version": 3,
+  "name": "WebDesk 云桌面",
+  "short_name": "WebDesk",
+  "version": "1.0.0",
+  "description": "macOS 毛玻璃风格浏览器云桌面新标签页，支持一键收藏网页、Chrome 书签直读、扩展管理与 Rust 云同步",
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "chrome_url_overrides": {
+    "newtab": "newtab.html"
+  },
+  "action": {
+    "default_title": "WebDesk 云桌面 - 快捷收藏",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png",
+      "48": "icons/icon-48.png"
+    }
+  },
+  "options_page": "options.html",
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "permissions": [
+    "storage",
+    "tabs",
+    "activeTab",
+    "contextMenus",
+    "bookmarks",
+    "management",
+    "notifications"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "http://localhost/*",
+    "https://*/*"
+  ],
+  "commands": {
+    "open-webdesk": {
+      "suggested_key": {
+        "default": "Alt+Shift+W"
+      },
+      "description": "打开 WebDesk 云桌面"
+    }
+  },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'self'"
+  }
+}
