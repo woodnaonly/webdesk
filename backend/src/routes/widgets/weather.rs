@@ -194,14 +194,11 @@ pub(crate) async fn search_weather_cities(
             &state.config,
         );
         let rate_ip = normalize_rate_limit_ip(&client_ip);
-        if !state
-            .check_rate_limit(
-                format!("weather_cities:{rate_ip}"),
-                Duration::from_secs(60),
-                WEATHER_CITY_SEARCH_RATE_LIMIT_PER_MIN,
-            )
-            .await
-        {
+        if !state.widget_rate_limiter.check_and_record(
+            &format!("weather_cities:{rate_ip}"),
+            Duration::from_secs(60),
+            WEATHER_CITY_SEARCH_RATE_LIMIT_PER_MIN,
+        ) {
             return Err(AppError::TooManyRequests(
                 "城市搜索请求过于频繁，请稍后再试".to_string(),
             ));
@@ -261,14 +258,11 @@ pub(crate) async fn get_weather(
 
     match maybe_user.as_ref() {
         Some(user) => {
-            if !state
-                .check_rate_limit(
-                    format!("weather_user:{}", user.user_id),
-                    Duration::from_secs(60),
-                    WEATHER_USER_RATE_LIMIT_PER_MIN,
-                )
-                .await
-            {
+            if !state.widget_rate_limiter.check_and_record(
+                &format!("weather_user:{}", user.user_id),
+                Duration::from_secs(60),
+                WEATHER_USER_RATE_LIMIT_PER_MIN,
+            ) {
                 tracing::warn!(
                     event = "widgets.weather.user_rate_limited",
                     user_id = %user.user_id,
@@ -280,14 +274,11 @@ pub(crate) async fn get_weather(
             }
         }
         None => {
-            if !state
-                .check_rate_limit(
-                    format!("weather_anon:{rate_ip}"),
-                    Duration::from_secs(60),
-                    WEATHER_ANON_RATE_LIMIT_PER_MIN,
-                )
-                .await
-            {
+            if !state.widget_rate_limiter.check_and_record(
+                &format!("weather_anon:{rate_ip}"),
+                Duration::from_secs(60),
+                WEATHER_ANON_RATE_LIMIT_PER_MIN,
+            ) {
                 tracing::warn!(
                     event = "widgets.weather.rate_limited",
                     client_ip = %client_ip,
@@ -305,14 +296,11 @@ pub(crate) async fn get_weather(
             Some(u) => format!("user:{}", u.user_id),
             None => format!("ip:{rate_ip}"),
         };
-        if !state
-            .check_rate_limit(
-                format!("widget_refresh:weather:{refresh_subject}"),
-                Duration::from_secs(60),
-                WEATHER_FORCE_REFRESH_RATE_LIMIT_PER_MIN,
-            )
-            .await
-        {
+        if !state.widget_rate_limiter.check_and_record(
+            &format!("widget_refresh:weather:{refresh_subject}"),
+            Duration::from_secs(60),
+            WEATHER_FORCE_REFRESH_RATE_LIMIT_PER_MIN,
+        ) {
             tracing::warn!(
                 event = "widgets.weather.force_refresh_rate_limited",
                 subject = %refresh_subject,

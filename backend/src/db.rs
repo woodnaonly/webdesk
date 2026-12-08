@@ -494,7 +494,8 @@ pub async fn cleanup_orphan_uploads(
 
     // Also reclaim stale `.tmp-*` staging files (> 1h) from both the sibling temp dir and legacy upload_dir
     let tmp_dir = upload_temp_dir(upload_dir);
-    reclaimed = reclaimed.saturating_add(cleanup_stale_tmp_files(&tmp_dir, ORPHAN_TMP_MAX_AGE).await);
+    reclaimed =
+        reclaimed.saturating_add(cleanup_stale_tmp_files(&tmp_dir, ORPHAN_TMP_MAX_AGE).await);
     reclaimed =
         reclaimed.saturating_add(cleanup_stale_tmp_files(upload_dir, ORPHAN_TMP_MAX_AGE).await);
 
@@ -671,10 +672,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_upload_temp_dir_isolation_and_cleanup_stale_tmp_files() {
-        let root = std::env::temp_dir().join(format!(
-            "webdesk-db-tmp-cleanup-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("webdesk-db-tmp-cleanup-{}", uuid::Uuid::new_v4()));
         let upload_dir = root.join("uploads");
         let tmp_dir = upload_temp_dir(&upload_dir);
 
@@ -691,7 +690,10 @@ mod tests {
         std::fs::write(&keep_normal, b"keep").unwrap();
 
         // With 1-hour threshold, newly created `.tmp-*` is preserved
-        assert_eq!(cleanup_stale_tmp_files(&tmp_dir, ORPHAN_TMP_MAX_AGE).await, 0);
+        assert_eq!(
+            cleanup_stale_tmp_files(&tmp_dir, ORPHAN_TMP_MAX_AGE).await,
+            0
+        );
         assert!(stale_tmp.exists());
 
         // With zero threshold, `.tmp-*` is removed while non-`.tmp-*` file is untouched

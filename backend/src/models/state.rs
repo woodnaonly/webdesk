@@ -11,15 +11,10 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use sqlx::SqlitePool;
 use tokio::sync::{Mutex, OwnedSemaphorePermit, RwLock, Semaphore};
 
-use crate::{
-    config::AppConfig,
-    db,
-    infra::rate_limit,
-    net_guard, seed,
-};
+use crate::{config::AppConfig, db, infra::rate_limit, net_guard, seed};
 
 pub use crate::infra::rate_limit::{
-    AuthRateLimiter, ShareRateLimiter, ShardedRateLimiter, DEFAULT_RATE_LIMIT_SHARDS,
+    AuthRateLimiter, ShardedRateLimiter, ShareRateLimiter, DEFAULT_RATE_LIMIT_SHARDS,
     MAX_LOGIN_FAILURES_PER_WINDOW, MAX_LOGIN_IP_FAILURES_PER_WINDOW,
     MAX_PASSWORD_FAILURES_PER_WINDOW, MAX_RATE_LIMIT_KEYS, MAX_SHARES_PER_WINDOW, SHARE_WINDOW,
 };
@@ -123,8 +118,10 @@ pub struct AppState {
     singleflight_locks: std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>,
     cache_access_seq: AtomicU64,
     pub auth_rate_limiter: Mutex<AuthRateLimiter>,
-    pub share_rate_limiter: Mutex<ShareRateLimiter>,
-    pub proxy_rate_limiter: Mutex<ShareRateLimiter>,
+    pub share_rate_limiter: ShardedRateLimiter,
+    pub proxy_rate_limiter: ShardedRateLimiter,
+    pub search_rate_limiter: ShardedRateLimiter,
+    pub widget_rate_limiter: ShardedRateLimiter,
     pub ai_rate_limiter: ShardedRateLimiter,
     pub upload_rate_limiter: ShardedRateLimiter,
 }
@@ -176,8 +173,10 @@ impl AppState {
             singleflight_locks: std::sync::Mutex::new(HashMap::new()),
             cache_access_seq: AtomicU64::new(1),
             auth_rate_limiter: Mutex::new(AuthRateLimiter::default()),
-            share_rate_limiter: Mutex::new(ShareRateLimiter::default()),
-            proxy_rate_limiter: Mutex::new(ShareRateLimiter::default()),
+            share_rate_limiter: ShardedRateLimiter::default(),
+            proxy_rate_limiter: ShardedRateLimiter::default(),
+            search_rate_limiter: ShardedRateLimiter::default(),
+            widget_rate_limiter: ShardedRateLimiter::default(),
             ai_rate_limiter: ShardedRateLimiter::default(),
             upload_rate_limiter: ShardedRateLimiter::default(),
         }
@@ -325,8 +324,10 @@ impl AppState {
 
     pub async fn prune_expired_rate_limiters(&self) {
         self.auth_rate_limiter.lock().await.prune_expired();
-        self.share_rate_limiter.lock().await.prune_expired();
-        self.proxy_rate_limiter.lock().await.prune_expired();
+        self.share_rate_limiter.prune_expired();
+        self.proxy_rate_limiter.prune_expired();
+        self.search_rate_limiter.prune_expired();
+        self.widget_rate_limiter.prune_expired();
         self.ai_rate_limiter.prune_expired();
         self.upload_rate_limiter.prune_expired();
     }
@@ -360,16 +361,23 @@ impl AppState {
         map.retain(|_, lock| Arc::strong_count(lock) > 1);
     }
 
-    pub async fn check_rate_limit(
-        &self,
-        key: String,
-        window: Duration,
-        max_attempts: usize,
-    ) -> bool {
-        self.proxy_rate_limiter
-            .lock()
-            .await
-            .check_and_record_with_window(key, window, max_attempts)
+    /// Route a rate-limit key to its domain-isolated [`ShardedRateLimiter`],
+    /// eliminating cross-endpoint single-lock contention and capacity eviction interference.
+    pub fn check_rate_limit(&self, key: &str, window: Duration, max_attempts: usize) -> bool {
+        let limiter = if key.starts_with("share:") || key.starts_with("share_get:") {
+            &self.share_rate_limiter
+        } else if key.starts_with("search_") {
+            &self.search_rate_limiter
+        } else if key.starts_with("widget_") || key.starts_with("weather_") {
+            &self.widget_rate_limiter
+        } else if key.starts_with("ai_") {
+            &self.ai_rate_limiter
+        } else if key.starts_with("upload:") {
+            &self.upload_rate_limiter
+        } else {
+            &self.proxy_rate_limiter
+        };
+        limiter.check_and_record(key, window, max_attempts)
     }
 
     pub fn try_acquire_authed_ai_stream(&self) -> Option<AiStreamLease> {
@@ -779,5 +787,34 @@ mod tests {
             1,
             "only the active 1-hour entry should remain after prune_expired"
         );
+    }
+
+    #[tokio::test]
+    async fn test_app_state_sharded_rate_limiters_isolate_domains_and_prune() {
+        let pool = db::init_db("sqlite::memory:").await.unwrap();
+        let state = AppState::new_with_presets(
+            pool,
+            AppConfig::default(),
+            Arc::new(PresetsFile::default()),
+        );
+
+        assert!(state.check_rate_limit("share:1.2.3.4", Duration::from_secs(60), 1));
+        assert!(!state.check_rate_limit("share:1.2.3.4", Duration::from_secs(60), 1));
+        assert!(state.check_rate_limit("search_suggest:1.2.3.4", Duration::from_millis(10), 1));
+        assert!(state.check_rate_limit("weather_anon:1.2.3.4", Duration::from_millis(10), 1));
+        assert!(state.check_rate_limit("fetch_icon:ip:1.2.3.4", Duration::from_millis(10), 1));
+
+        assert_eq!(state.share_rate_limiter.len(), 1);
+        assert_eq!(state.search_rate_limiter.len(), 1);
+        assert_eq!(state.widget_rate_limiter.len(), 1);
+        assert_eq!(state.proxy_rate_limiter.len(), 1);
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        state.prune_expired_rate_limiters().await;
+
+        assert_eq!(state.share_rate_limiter.len(), 1);
+        assert_eq!(state.search_rate_limiter.len(), 0);
+        assert_eq!(state.widget_rate_limiter.len(), 0);
+        assert_eq!(state.proxy_rate_limiter.len(), 0);
     }
 }

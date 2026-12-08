@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     error::{AppError, AppJson, AppResult},
-    models::{ApiResponse, AppState, DesktopConfig},
+    models::{ApiResponse, AppState, DesktopConfig, MAX_SHARES_PER_WINDOW, SHARE_WINDOW},
     utils::{extract_client_ip, normalize_rate_limit_ip},
 };
 
@@ -101,18 +101,19 @@ async fn create_share(
 ) -> AppResult<Json<ApiResponse<CreateShareResponse>>> {
     let client_ip = extract_client_ip(&req_headers, socket_addr(conn), &state.config);
     let rate_ip = normalize_rate_limit_ip(&client_ip);
-    {
-        let mut limiter = state.share_rate_limiter.lock().await;
-        if !limiter.check_and_record(format!("share:{rate_ip}")) {
-            tracing::warn!(
-                event = "share.create.rate_limited",
-                client_ip = %client_ip,
-                "Share creation rate limit exceeded (429)"
-            );
-            return Err(AppError::TooManyRequests(
-                "分享创建过于频繁（每小时最多 10 次），请稍后再试".to_string(),
-            ));
-        }
+    if !state.share_rate_limiter.check_and_record(
+        &format!("share:{rate_ip}"),
+        SHARE_WINDOW,
+        MAX_SHARES_PER_WINDOW,
+    ) {
+        tracing::warn!(
+            event = "share.create.rate_limited",
+            client_ip = %client_ip,
+            "Share creation rate limit exceeded (429)"
+        );
+        return Err(AppError::TooManyRequests(
+            "分享创建过于频繁（每小时最多 10 次），请稍后再试".to_string(),
+        ));
     }
 
     let (ttl_label, ttl_secs) = parse_share_ttl(req.ttl.as_deref())?;
@@ -179,14 +180,11 @@ async fn get_share(
 ) -> AppResult<Json<ApiResponse<GetShareResponse>>> {
     let client_ip = extract_client_ip(&req_headers, socket_addr(conn), &state.config);
     let rate_ip = normalize_rate_limit_ip(&client_ip);
-    if !state
-        .check_rate_limit(
-            format!("share_get:{rate_ip}"),
-            Duration::from_secs(60),
-            SHARE_GET_RATE_LIMIT_PER_MIN,
-        )
-        .await
-    {
+    if !state.share_rate_limiter.check_and_record(
+        &format!("share_get:{rate_ip}"),
+        Duration::from_secs(60),
+        SHARE_GET_RATE_LIMIT_PER_MIN,
+    ) {
         tracing::warn!(
             event = "share.get.rate_limited",
             client_ip = %client_ip,

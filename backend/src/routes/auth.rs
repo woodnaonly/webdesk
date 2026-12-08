@@ -715,7 +715,9 @@ mod tests {
         assert_eq!(h, DUMMY_ARGON2_HASH);
         assert!(h.starts_with("$argon2id$v=19$m=19456,t=2,p=1$"));
         assert!(!crypto::verify_password("Password123!", &h).expect("valid PHC format"));
-        assert!(!crypto::verify_password("webdesk-dummy-timing-guard-2026", &h)
-            .expect("valid PHC format"));
+        assert!(
+            !crypto::verify_password("webdesk-dummy-timing-guard-2026", &h)
+                .expect("valid PHC format")
+        );
     }
 }

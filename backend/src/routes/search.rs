@@ -74,14 +74,11 @@ async fn search_suggest(
         &state.config,
     );
     let rate_ip = normalize_rate_limit_ip(&client_ip);
-    if !state
-        .check_rate_limit(
-            format!("search_suggest:{rate_ip}"),
-            Duration::from_secs(60),
-            SUGGEST_RATE_LIMIT_PER_MIN,
-        )
-        .await
-    {
+    if !state.search_rate_limiter.check_and_record(
+        &format!("search_suggest:{rate_ip}"),
+        Duration::from_secs(60),
+        SUGGEST_RATE_LIMIT_PER_MIN,
+    ) {
         tracing::warn!(
             event = "search.suggest.rate_limited",
             client_ip = %client_ip,
@@ -251,14 +248,11 @@ async fn translate_text(
         &state.config,
     );
     let rate_ip = normalize_rate_limit_ip(&client_ip);
-    if !state
-        .check_rate_limit(
-            format!("search_translate:{rate_ip}"),
-            Duration::from_secs(60),
-            TRANSLATE_RATE_LIMIT_PER_MIN,
-        )
-        .await
-    {
+    if !state.search_rate_limiter.check_and_record(
+        &format!("search_translate:{rate_ip}"),
+        Duration::from_secs(60),
+        TRANSLATE_RATE_LIMIT_PER_MIN,
+    ) {
         tracing::warn!(
             event = "search.translate.rate_limited",
             client_ip = %client_ip,

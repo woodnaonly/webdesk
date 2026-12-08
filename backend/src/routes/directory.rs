@@ -290,9 +290,8 @@ async fn check_directory_proxy_rate_limit(
             format!("ip:{rate_ip}")
         }
     };
-    let mut limiter = state.proxy_rate_limiter.lock().await;
-    if !limiter.check_and_record_with_window(
-        format!("{action}:{subject}"),
+    if !state.proxy_rate_limiter.check_and_record(
+        &format!("{action}:{subject}"),
         Duration::from_secs(60),
         state.config.directory_proxy_rate_limit_per_min,
     ) {

@@ -424,8 +424,7 @@ async fn upload_image(
                     fs::create_dir_all(&temp_dir).await.map_err(|e| {
                         AppError::Internal(format!("create temp upload dir failed: {e}"))
                     })?;
-                    let tmp_path =
-                        temp_dir.join(format!(".tmp-{}.{}", Uuid::new_v4(), img_type.0));
+                    let tmp_path = temp_dir.join(format!(".tmp-{}.{}", Uuid::new_v4(), img_type.0));
                     // Declare RAII guard BEFORE opening file handle so on early return/cancel/drop
                     // the file handle closes first (required on Windows) and the guard unlinks the file.
                     let tmp_guard = TempUploadGuard::new(tmp_path.clone());

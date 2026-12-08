@@ -130,14 +130,11 @@ pub(crate) async fn get_hot_list(
         &state.config,
     );
     let rate_ip = normalize_rate_limit_ip(&client_ip);
-    if !state
-        .check_rate_limit(
-            format!("widget_hot:{rate_ip}"),
-            Duration::from_secs(60),
-            HOT_RATE_LIMIT_PER_MIN,
-        )
-        .await
-    {
+    if !state.widget_rate_limiter.check_and_record(
+        &format!("widget_hot:{rate_ip}"),
+        Duration::from_secs(60),
+        HOT_RATE_LIMIT_PER_MIN,
+    ) {
         tracing::warn!(
             event = "widgets.hot.rate_limited",
             client_ip = %client_ip,
@@ -153,14 +150,11 @@ pub(crate) async fn get_hot_list(
             Some(u) => format!("user:{}", u.user_id),
             None => format!("ip:{rate_ip}"),
         };
-        if !state
-            .check_rate_limit(
-                format!("widget_refresh:hot:{refresh_subject}"),
-                Duration::from_secs(60),
-                HOT_FORCE_REFRESH_RATE_LIMIT_PER_MIN,
-            )
-            .await
-        {
+        if !state.widget_rate_limiter.check_and_record(
+            &format!("widget_refresh:hot:{refresh_subject}"),
+            Duration::from_secs(60),
+            HOT_FORCE_REFRESH_RATE_LIMIT_PER_MIN,
+        ) {
             tracing::warn!(
                 event = "widgets.hot.force_refresh_rate_limited",
                 subject = %refresh_subject,

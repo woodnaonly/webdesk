@@ -394,14 +394,11 @@ pub(crate) async fn get_daily_quote(
         &state.config,
     );
     let rate_ip = normalize_rate_limit_ip(&client_ip);
-    if !state
-        .check_rate_limit(
-            format!("widget_quote:{rate_ip}"),
-            Duration::from_secs(60),
-            QUOTE_RATE_LIMIT_PER_MIN,
-        )
-        .await
-    {
+    if !state.widget_rate_limiter.check_and_record(
+        &format!("widget_quote:{rate_ip}"),
+        Duration::from_secs(60),
+        QUOTE_RATE_LIMIT_PER_MIN,
+    ) {
         tracing::warn!(
             event = "widgets.quote.rate_limited",
             client_ip = %client_ip,
@@ -417,14 +414,11 @@ pub(crate) async fn get_daily_quote(
             Some(u) => format!("user:{}", u.user_id),
             None => format!("ip:{rate_ip}"),
         };
-        if !state
-            .check_rate_limit(
-                format!("widget_refresh:quote:{refresh_subject}"),
-                Duration::from_secs(60),
-                QUOTE_FORCE_REFRESH_RATE_LIMIT_PER_MIN,
-            )
-            .await
-        {
+        if !state.widget_rate_limiter.check_and_record(
+            &format!("widget_refresh:quote:{refresh_subject}"),
+            Duration::from_secs(60),
+            QUOTE_FORCE_REFRESH_RATE_LIMIT_PER_MIN,
+        ) {
             tracing::warn!(
                 event = "widgets.quote.force_refresh_rate_limited",
                 subject = %refresh_subject,
