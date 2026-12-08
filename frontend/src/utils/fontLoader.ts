@@ -88,6 +88,29 @@ const CUSTOM_FONT_LINK_ID = 'webdesk-custom-font-link';
 const CUSTOM_FONT_STYLE_ID = 'webdesk-custom-font-face';
 const WEBFONT_FAMILY_ALIAS = 'WebDeskCustomWebFont';
 
+/**
+ * Strict allowlist of trusted dedicated font stylesheet CDN hosts.
+ * Arbitrary third-party `<link rel="stylesheet">` URLs are rejected to prevent
+ * external CSS injection / UI redressing / data exfiltration via CSS selectors.
+ */
+export const TRUSTED_FONT_STYLESHEET_HOSTS: ReadonlySet<string> = new Set([
+  'fonts.googleapis.com',
+  'fonts.bunny.net',
+  'fonts.loli.net',
+  'fonts.font.im',
+  'use.typekit.net',
+  'fontsapi.zeoseven.com',
+]);
+
+const PACKAGE_FONT_CDN_HOSTS: ReadonlySet<string> = new Set([
+  'cdn.jsdelivr.net',
+  'fastly.jsdelivr.net',
+  'unpkg.com',
+]);
+
+const PACKAGE_FONT_CDN_PATH_RE =
+  /(?:^|\/)(?:@fontsource(?:-variable)?\/|[^/]*(?:font|webfont|wenkai|misans|harmonyos|puhuiti|noto-|source-han|jetbrains-mono|fira-code|inter)[^/]*\/)/i;
+
 const PROBE_BASELINES = ['monospace', 'sans-serif', 'serif'] as const;
 const PROBE_SAMPLE_TEXT = 'mmmmmmmmmmlli0123456789永和九年霞鹜鸿蒙普惠';
 const PROBE_FONT_SIZE = '72px';
@@ -106,10 +129,53 @@ function sanitizeHttpsFontUrl(rawUrl: string | undefined | null): string {
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol !== 'https:') return '';
+    if (parsed.username || parsed.password) return '';
     return parsed.toString();
   } catch {
     return '';
   }
+}
+
+export function isTrustedFontStylesheetUrl(rawUrl: string | undefined | null): boolean {
+  const safeUrl = sanitizeHttpsFontUrl(rawUrl);
+  if (!safeUrl) return false;
+  try {
+    const parsed = new URL(safeUrl);
+    const host = parsed.hostname.toLowerCase();
+    if (TRUSTED_FONT_STYLESHEET_HOSTS.has(host)) {
+      return true;
+    }
+    if (PACKAGE_FONT_CDN_HOSTS.has(host)) {
+      const lowerPath = parsed.pathname.toLowerCase();
+      return lowerPath.endsWith('.css') && PACKAGE_FONT_CDN_PATH_RE.test(lowerPath);
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+export interface CustomFontUrlValidation {
+  ok: boolean;
+  kind: 'empty' | 'direct' | 'stylesheet' | 'rejected';
+  normalizedUrl: string;
+}
+
+export function validateCustomFontUrl(rawUrl: string | undefined | null): CustomFontUrlValidation {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
+    return { ok: true, kind: 'empty', normalizedUrl: '' };
+  }
+  const safeUrl = sanitizeHttpsFontUrl(rawUrl);
+  if (!safeUrl) {
+    return { ok: false, kind: 'rejected', normalizedUrl: '' };
+  }
+  if (detectDirectFontFormat(safeUrl)) {
+    return { ok: true, kind: 'direct', normalizedUrl: safeUrl };
+  }
+  if (isTrustedFontStylesheetUrl(safeUrl)) {
+    return { ok: true, kind: 'stylesheet', normalizedUrl: safeUrl };
+  }
+  return { ok: false, kind: 'rejected', normalizedUrl: '' };
 }
 
 /**
@@ -241,7 +307,7 @@ export function applyCustomFont(
       if (styleEl.textContent !== cssRule) {
         styleEl.textContent = cssRule;
       }
-    } else {
+    } else if (isTrustedFontStylesheetUrl(safeUrl)) {
       cleanupInjectedWebFontNodes(true, false);
       const existingLink = document.getElementById(CUSTOM_FONT_LINK_ID) as HTMLLinkElement | null;
       const linkEl = existingLink ?? document.createElement('link');
@@ -249,11 +315,15 @@ export function applyCustomFont(
         linkEl.id = CUSTOM_FONT_LINK_ID;
         linkEl.rel = 'stylesheet';
         linkEl.crossOrigin = 'anonymous';
+        linkEl.referrerPolicy = 'no-referrer';
         document.head.appendChild(linkEl);
       }
       if (linkEl.href !== safeUrl) {
         linkEl.href = safeUrl;
       }
+    } else {
+      // Untrusted third-party stylesheet URL: refuse injection and clean up any prior nodes
+      cleanupInjectedWebFontNodes(false, false);
     }
   } else {
     cleanupInjectedWebFontNodes(false, false);

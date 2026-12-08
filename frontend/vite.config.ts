@@ -5,6 +5,9 @@ import path from 'node:path';
 
 export default defineConfig({
   plugins: [react(), tailwindcss()],
+  define: {
+    __WEBDESK_IS_EXTENSION__: JSON.stringify(false),
+  },
   resolve: {
     alias: {
       '@': path.resolve(__dirname, './src'),
@@ -23,12 +26,10 @@ export default defineConfig({
             if (
               normalized.includes('/node_modules/react/') ||
               normalized.includes('/node_modules/react-dom/') ||
-              normalized.includes('/node_modules/scheduler/')
+              normalized.includes('/node_modules/scheduler/') ||
+              normalized.includes('/node_modules/zustand/')
             ) {
               return 'vendor-react';
-            }
-            if (normalized.includes('/node_modules/zustand/')) {
-              return 'vendor-state';
             }
             if (normalized.includes('/node_modules/lucide-react/')) {
               return 'vendor-icons';

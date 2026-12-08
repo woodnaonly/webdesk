@@ -1,5 +1,6 @@
 import { WEB_STORAGE_KEYS, buildAccountScopedStorageKey } from '@webdesk/shared';
 import type { AiMessage, DesktopConfig, LocalAiConfig } from '../types/index.ts';
+import { toast } from './toastBus.ts';
 
 export const GUEST_CONFIG_STORAGE_KEY = WEB_STORAGE_KEYS.GUEST_CONFIG;
 export const USER_CONFIG_STORAGE_PREFIX = WEB_STORAGE_KEYS.USER_CONFIG_PREFIX;
@@ -21,6 +22,28 @@ export interface StoredConfigSyncMeta {
 
 const AI_SESSION_ONLY_KEY_SUFFIX = ':session_api_key';
 const inMemorySessionAiKeys = new Map<string, string>();
+let lastAiQuotaNotifyAt = 0;
+
+function isStorageQuotaExceededError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const record = err as { name?: string; code?: number };
+  return (
+    record.name === 'QuotaExceededError' ||
+    record.name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
+    record.code === 22 ||
+    record.code === 1014
+  );
+}
+
+export interface SaveAiSessionsOptions {
+  onQuotaTrimmed?: (keptCount: number, droppedCount: number) => void;
+  onError?: (err: unknown) => void;
+}
+
+export interface SaveAiSessionsResult {
+  savedCount: number;
+  trimmed: boolean;
+}
 
 export type BoundUserId = string | number;
 
@@ -330,14 +353,144 @@ export function saveAccountScopedAiSessions(
   sessions: StoredAiChatSession[],
   boundUserId: BoundUserId | null | undefined,
   storage: StorageLike | null = getDefaultStorage(),
-): void {
-  if (!storage) return;
+  options?: SaveAiSessionsOptions,
+): SaveAiSessionsResult {
+  if (!storage) return { savedCount: 0, trimmed: false };
   const targetKey = getAiSessionsStorageKeyForUser(boundUserId);
+  const capped = sessions.slice(0, 30);
+
   try {
-    storage.setItem(targetKey, JSON.stringify(sessions.slice(0, 30)));
-  } catch {
-    // Ignore quota errors
+    storage.setItem(targetKey, JSON.stringify(capped));
+    return { savedCount: capped.length, trimmed: false };
+  } catch (err) {
+    if (!isStorageQuotaExceededError(err)) {
+      options?.onError?.(err);
+      return { savedCount: 0, trimmed: false };
+    }
+
+    // Progressively drop oldest sessions from the tail to retain as many recent conversations as fit
+    for (let keep = capped.length - 1; keep >= 1; keep -= 1) {
+      const candidate = capped.slice(0, keep);
+      try {
+        storage.setItem(targetKey, JSON.stringify(candidate));
+        const dropped = capped.length - keep;
+        if (options?.onQuotaTrimmed) {
+          options.onQuotaTrimmed(keep, dropped);
+        } else {
+          const now = Date.now();
+          if (now - lastAiQuotaNotifyAt > 5000) {
+            lastAiQuotaNotifyAt = now;
+            toast.warning(
+              `本地存储空间不足，已自动清理 ${dropped} 条较早的 AI 对话记录（保留最近 ${keep} 条）`,
+            );
+          }
+        }
+        return { savedCount: keep, trimmed: true };
+      } catch (retryErr) {
+        if (!isStorageQuotaExceededError(retryErr)) {
+          options?.onError?.(retryErr);
+          return { savedCount: 0, trimmed: false };
+        }
+      }
+    }
+
+    // Even a single session exceeded quota: try trimming older messages inside the latest session
+    if (capped.length > 0) {
+      const latest = capped[0];
+      let keepMsgs = Math.floor(latest.messages.length / 2);
+      while (keepMsgs >= 0) {
+        const shrunk: StoredAiChatSession = {
+          ...latest,
+          messages: keepMsgs > 0 ? latest.messages.slice(-keepMsgs) : [],
+        };
+        try {
+          storage.setItem(targetKey, JSON.stringify([shrunk]));
+          const dropped = Math.max(0, capped.length - 1);
+          if (options?.onQuotaTrimmed) {
+            options.onQuotaTrimmed(1, dropped);
+          } else {
+            const now = Date.now();
+            if (now - lastAiQuotaNotifyAt > 5000) {
+              lastAiQuotaNotifyAt = now;
+              toast.warning('本地存储空间不足，已自动精简较早的 AI 对话历史');
+            }
+          }
+          return { savedCount: 1, trimmed: true };
+        } catch (shrinkErr) {
+          if (!isStorageQuotaExceededError(shrinkErr)) {
+            options?.onError?.(shrinkErr);
+            return { savedCount: 0, trimmed: false };
+          }
+        }
+        if (keepMsgs === 0) break;
+        keepMsgs = keepMsgs === 1 ? 0 : Math.floor(keepMsgs / 2);
+      }
+    }
+
+    if (options?.onError) {
+      options.onError(err);
+    } else {
+      const now = Date.now();
+      if (now - lastAiQuotaNotifyAt > 5000) {
+        lastAiQuotaNotifyAt = now;
+        toast.error('本地存储空间已满，AI 对话记录未能保存，请清理历史对话');
+      }
+    }
+    return { savedCount: 0, trimmed: false };
   }
+}
+
+/**
+ * Remove account-scoped desktop config, sync metadata, and cloud dirty flag for a specific user.
+ * Never removes guest storage keys (`boundUserId === null`).
+ */
+export function clearAccountScopedDesktopData(
+  userId: BoundUserId | null | undefined,
+  storage: StorageLike | null = getDefaultStorage(),
+): void {
+  const normalized = normalizeBoundUserId(userId);
+  if (normalized === null || !storage) return;
+  try {
+    storage.removeItem(getUserConfigStorageKey(normalized));
+    storage.removeItem(getConfigMetaStorageKeyForUser(normalized));
+    storage.removeItem(getUserCloudDirtyStorageKey(normalized));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+/**
+ * Remove account-scoped AI config, AI chat sessions, and ephemeral session API key for a specific user.
+ * Never removes guest AI storage keys (`boundUserId === null`).
+ */
+export function clearAccountScopedAiData(
+  userId: BoundUserId | null | undefined,
+  storage: StorageLike | null = getDefaultStorage(),
+  sessionStorage: StorageLike | null = getDefaultSessionStorage(),
+): void {
+  const normalized = normalizeBoundUserId(userId);
+  if (normalized === null) return;
+  clearAccountScopedSessionAiKey(normalized, sessionStorage);
+  if (!storage) return;
+  try {
+    storage.removeItem(getUserAiConfigStorageKey(normalized));
+    storage.removeItem(getUserAiSessionsStorageKey(normalized));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+/**
+ * Purge all local desktop and AI caches belonging to a specific account (used in extension
+ * `session` privacy mode on logout and on self-service account deletion).
+ */
+export function clearAllAccountScopedData(
+  userId: BoundUserId | null | undefined,
+  storage: StorageLike | null = getDefaultStorage(),
+  sessionStorage: StorageLike | null = getDefaultSessionStorage(),
+): void {
+  clearAccountScopedDesktopData(userId, storage);
+  clearAccountScopedAiData(userId, storage, sessionStorage);
 }
 
 export function readPersistedBoundUserId(
@@ -346,7 +499,7 @@ export function readPersistedBoundUserId(
   if (!storage) return null;
   try {
     const raw = storage.getItem(BOUND_USER_ID_STORAGE_KEY);
-    return raw && raw.trim() ? raw.trim() : null;
+    return raw?.trim() ? raw.trim() : null;
   } catch {
     return null;
   }

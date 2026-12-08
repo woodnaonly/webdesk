@@ -331,7 +331,7 @@ function normalizeCssLexicalTokens(css: string): string {
         continue;
       }
       if (SAFE_SELECTOR_PUNCT_ESCAPE_RE.test(next)) {
-        out += '\\' + next;
+        out += `\\${next}`;
         i += 2;
         continue;
       }

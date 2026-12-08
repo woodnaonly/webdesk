@@ -1,5 +1,11 @@
+import {
+  isItemSize,
+  sanitizeBookmarkFaviconUrl,
+  validateAndNormalizeWebUrl,
+} from '@webdesk/shared';
 import type { DesktopConfig } from '../../../types/index.ts';
 import {
+  clearAccountScopedDesktopData,
   normalizeBoundUserId,
   readAccountScopedConfigMeta,
   saveAccountScopedConfigMeta,
@@ -11,12 +17,12 @@ import {
   isChromeExtension,
   syncExtensionMetadata,
 } from '../../../utils/extensionBridge.ts';
+import { getAuthStorageMode } from '../../../utils/extensionBridge/authAndServer.ts';
 import {
   getFallbackColor,
   getFallbackIconText,
-  getFaviconUrl,
-  normalizeUrl,
 } from '../../../utils/layout.ts';
+import { isSafeColorOrGradient } from '../../../utils/tileStyleSafety.ts';
 import {
   clearPreviewSessionConfig,
   removePreviewQueryFromLocation,
@@ -177,7 +183,14 @@ export function createSyncAndPreviewSlice(
 
     resetAfterLogout: (options) => {
       const prevBound = get().boundUserId;
-      if (prevBound !== null && hasPendingLocalPersistence() && !get().isPreviewMode) {
+      const shouldPurgeAccount =
+        prevBound !== null &&
+        (Boolean(options?.purgeAccountData) ||
+          (isChromeExtension() && getAuthStorageMode() === 'session'));
+
+      if (shouldPurgeAccount) {
+        cancelPendingLocalPersistence();
+      } else if (prevBound !== null && hasPendingLocalPersistence() && !get().isPreviewMode) {
         // Persist outgoing logged-in user's pending keystroke to their isolated user cache before unbinding
         flushLocalPersistence();
       } else {
@@ -190,7 +203,9 @@ export function createSyncAndPreviewSlice(
       refs.lastDeletedSnapshot = null;
       refs.stashedAuthenticatedRemote = null;
       refs.stashedCloudSyncIntent = false;
-      if (!options?.preserveCloudDirty) {
+      if (shouldPurgeAccount) {
+        clearAccountScopedDesktopData(prevBound);
+      } else if (!options?.preserveCloudDirty) {
         clearCloudDirtyFlag(prevBound);
       }
       writePersistedBoundUserId(null);
@@ -369,12 +384,14 @@ export function createSyncAndPreviewSlice(
 
     applyPendingExtensionBookmark: (entry) => {
       if (get().isPreviewMode) return false;
-      const url = normalizeUrl(entry.url);
+      const url = validateAndNormalizeWebUrl(entry.url);
       if (!url) return false;
       const name = entry.title?.trim() || url;
-      const icon = entry.icon?.trim() || getFaviconUrl(url);
+      const icon = sanitizeBookmarkFaviconUrl(entry.icon, url);
       const iconText = getFallbackIconText(name, url);
-      const bgColor = entry.bgColor?.trim() || getFallbackColor(name + url);
+      const rawBg = entry.bgColor?.trim() ?? '';
+      const bgColor = rawBg && isSafeColorOrGradient(rawBg) ? rawBg : getFallbackColor(name + url);
+      const safeSize = isItemSize(entry.size) ? entry.size : '1x1';
 
       if (entry.targetType === 'dock') {
         get().addDockItem({
@@ -385,6 +402,7 @@ export function createSyncAndPreviewSlice(
           iconText,
           bgColor,
         });
+        flushLocalPersistence();
         return true;
       }
 
@@ -407,6 +425,7 @@ export function createSyncAndPreviewSlice(
             },
             folderPageIdx,
           );
+          flushLocalPersistence();
           return true;
         }
       }
@@ -420,7 +439,7 @@ export function createSyncAndPreviewSlice(
         {
           type: 'link',
           name,
-          size: entry.size ?? '1x1',
+          size: safeSize,
           url,
           icon,
           iconText,
@@ -428,6 +447,7 @@ export function createSyncAndPreviewSlice(
         },
         resolvedPageIdx,
       );
+      flushLocalPersistence();
       return true;
     },
 

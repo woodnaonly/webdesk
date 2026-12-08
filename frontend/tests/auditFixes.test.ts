@@ -71,8 +71,12 @@ function installMockWindow(origin = 'https://webdesk.dyos.top') {
       href: origin,
     },
     addEventListener: (type: string, fn: (...args: unknown[]) => void) => {
-      if (!listeners.has(type)) listeners.set(type, new Set());
-      listeners.get(type)!.add(fn);
+      let set = listeners.get(type);
+      if (!set) {
+        set = new Set();
+        listeners.set(type, set);
+      }
+      set.add(fn);
     },
     removeEventListener: (type: string, fn: (...args: unknown[]) => void) => {
       listeners.get(type)?.delete(fn);

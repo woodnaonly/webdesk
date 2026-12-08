@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import { aiApi } from '../api/endpoints.ts';
 import type { AiCloudSettings, AiMessage, LocalAiConfig } from '../types/index.ts';
 import {
+  clearAccountScopedAiData,
   clearAccountScopedSessionAiKey,
   normalizeBoundUserId,
   readAccountScopedAiConfig,
@@ -11,6 +12,8 @@ import {
   saveAccountScopedAiSessions,
   type BoundUserId,
 } from '../utils/accountStorage.ts';
+import { isChromeExtension } from '../utils/extensionBridge.ts';
+import { getAuthStorageMode } from '../utils/extensionBridge/authAndServer.ts';
 import { createId } from '../utils/layout.ts';
 
 const STREAM_PERSIST_INTERVAL_MS = 1500;
@@ -84,7 +87,7 @@ export interface AiStoreState {
   loadCloudSettings: () => Promise<AiCloudSettings | null>;
   syncCloudSettings: (override?: Partial<LocalAiConfig>) => Promise<AiCloudSettings>;
   clearCloudSettings: () => Promise<void>;
-  resetOnLogout: () => void;
+  resetOnLogout: (options?: { purgeAccountData?: boolean }) => void;
 }
 
 const initialBoundUserId = readPersistedBoundUserId();
@@ -145,6 +148,9 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
   },
 
   deleteSession: (id: string) => {
+    if (get().isStreaming && get().activeSessionId === id) {
+      get().stopStreaming();
+    }
     set((state) => {
       const remaining = state.sessions.filter((s) => s.id !== id);
       const nextSessions = remaining.length > 0 ? remaining : [createEmptySession()];
@@ -156,6 +162,9 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
   },
 
   clearActiveSession: () => {
+    if (get().isStreaming) {
+      get().stopStreaming();
+    }
     const activeId = get().activeSessionId;
     set((state) => {
       const sessions = state.sessions.map((s) =>
@@ -224,7 +233,8 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
       ? [{ role: 'system', content: config.systemPrompt.trim() }, ...historyMessages]
       : historyMessages;
 
-    activeAbortController = new AbortController();
+    const currentController = new AbortController();
+    activeAbortController = currentController;
 
     let pendingDelta = '';
     let rafId: number | null = null;
@@ -326,13 +336,17 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
         scheduleDeltaFlush();
       },
       () => {
-        activeAbortController = null;
+        if (activeAbortController === currentController) {
+          activeAbortController = null;
+        }
         if (!isStillSameAccount()) return;
         flushPendingDelta(true);
         set({ isStreaming: false });
       },
       (err) => {
-        activeAbortController = null;
+        if (activeAbortController === currentController) {
+          activeAbortController = null;
+        }
         if (!isStillSameAccount()) return;
         flushPendingDelta(false);
         // Remove empty assistant placeholder if nothing streamed
@@ -360,7 +374,7 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
           };
         });
       },
-      activeAbortController.signal,
+      currentController.signal,
     );
   },
 
@@ -389,7 +403,8 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
 
   syncCloudSettings: async (override) => {
     const targetUser = get().boundUserId;
-    const merged = { ...get().config, ...(override ?? {}) };
+    const prevConfig = get().config;
+    const merged = { ...prevConfig, ...(override ?? {}) };
     const keyToUpload =
       merged.syncEnabled && merged.apiKey.trim() ? merged.apiKey.trim() : undefined;
 
@@ -431,7 +446,9 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
       return saved;
     } catch (err) {
       const msg = err instanceof Error ? err.message : '保存云端 AI 设置失败';
-      set({ isSavingSettings: false, error: msg });
+      if (String(get().boundUserId ?? '') === String(targetUser ?? '')) {
+        set({ config: prevConfig, isSavingSettings: false, error: msg });
+      }
       throw err;
     }
   },
@@ -450,12 +467,14 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : '清除云端 AI 设置失败';
-      set({ isSavingSettings: false, error: msg });
+      if (String(get().boundUserId ?? '') === String(targetUser ?? '')) {
+        set({ isSavingSettings: false, error: msg });
+      }
       throw err;
     }
   },
 
-  resetOnLogout: () => {
+  resetOnLogout: (options) => {
     if (activeAbortController) {
       activeAbortController.abort();
       activeAbortController = null;
@@ -463,14 +482,21 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
 
     const prevState = get();
     if (prevState.boundUserId !== null) {
-      // Wipe unmanaged local plaintext apiKey and disable cloud sync flag for the outgoing account cache on logout
-      clearAccountScopedSessionAiKey(prevState.boundUserId);
-      const scrubbedAccountConfig: LocalAiConfig = {
-        ...prevState.config,
-        syncEnabled: false,
-        apiKey: '',
-      };
-      saveLocalAiConfig(scrubbedAccountConfig, prevState.boundUserId);
+      const shouldPurge =
+        Boolean(options?.purgeAccountData) ||
+        (isChromeExtension() && getAuthStorageMode() === 'session');
+      if (shouldPurge) {
+        clearAccountScopedAiData(prevState.boundUserId);
+      } else {
+        // Wipe unmanaged local plaintext apiKey and disable cloud sync flag for the outgoing account cache on logout
+        clearAccountScopedSessionAiKey(prevState.boundUserId);
+        const scrubbedAccountConfig: LocalAiConfig = {
+          ...prevState.config,
+          syncEnabled: false,
+          apiKey: '',
+        };
+        saveLocalAiConfig(scrubbedAccountConfig, prevState.boundUserId);
+      }
     }
 
     // Switch back to a clean guest namespace: fresh empty session and zero leaked apiKey in memory or guest storage

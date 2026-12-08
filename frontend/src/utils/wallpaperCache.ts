@@ -388,7 +388,7 @@ export function setTinyWallpaperPoster(
 ): void {
   if (typeof window === 'undefined') return;
   try {
-    if (dataUri && dataUri.startsWith('data:image/')) {
+    if (dataUri?.startsWith('data:image/')) {
       const normalizedSource = typeof sourceUrl === 'string' ? sourceUrl.trim() : '';
       const payload: TinyPosterCachePayload = {
         url: normalizedSource,

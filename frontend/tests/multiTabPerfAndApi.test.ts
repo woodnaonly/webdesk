@@ -84,10 +84,12 @@ function installMockWebWindow(origin = 'https://webdesk.dyos.top') {
       href: origin,
     },
     addEventListener: (type: string, fn: (ev: unknown) => void) => {
-      if (!listeners.has(type)) {
-        listeners.set(type, new Set());
+      let set = listeners.get(type);
+      if (!set) {
+        set = new Set();
+        listeners.set(type, set);
       }
-      listeners.get(type)!.add(fn);
+      set.add(fn);
     },
     removeEventListener: (type: string, fn: (ev: unknown) => void) => {
       listeners.get(type)?.delete(fn);
@@ -250,7 +252,8 @@ describe('1. Multi-tab storage synchronization & anti-overwrite loop prevention'
     // 1. Own write loopback guard
     const ownConfig = store.getState().getDesktopConfig();
     saveLocalConfig(ownConfig, 'u-100', false);
-    const ownSerialized = localStorage.getItem(userConfigKey)!;
+    const ownSerialized = localStorage.getItem(userConfigKey);
+    assert.ok(ownSerialized, 'ownSerialized should exist in localStorage');
     assert.equal(
       handleCrossTabStorageEvent({
         key: userConfigKey,
@@ -298,7 +301,9 @@ describe('1. Multi-tab storage synchronization & anti-overwrite loop prevention'
     // Wait past 250ms debounce window to ensure Tab A never overwrites Tab B's '杭州' snapshot
     await new Promise((r) => setTimeout(r, 300));
     assert.equal(localStorage.setCalls.length, 0);
-    const persisted = JSON.parse(localStorage.getItem(userConfigKey)!) as DesktopConfig;
+    const persistedRaw = localStorage.getItem(userConfigKey);
+    assert.ok(persistedRaw, 'persisted user config should exist in localStorage');
+    const persisted = JSON.parse(persistedRaw) as DesktopConfig;
     assert.equal(persisted.widgetData.weatherCity, '杭州');
 
     // 4. Meta-only version bump from Tab B completing cloud sync updates Tab A's configVersion

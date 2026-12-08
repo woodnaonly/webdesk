@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 import { shareApi } from '../api/endpoints.ts';
-import { toast } from '@/components/desktop/ToastContainer';
+import { toast } from '../utils/toastBus.ts';
 import {
   BOUND_USER_ID_STORAGE_KEY,
   CLOUD_DIRTY_STORAGE_KEY,
@@ -44,10 +44,10 @@ import { createItemsAndFoldersSlice } from './desktop/slices/itemsAndFoldersSlic
 import { createPagesSlice } from './desktop/slices/pagesSlice.ts';
 import { createSettingsSlice } from './desktop/slices/settingsSlice.ts';
 import { createSyncAndPreviewSlice } from './desktop/slices/syncAndPreviewSlice.ts';
-import {
-  type DesktopRuntimeRefs,
-  type DesktopStoreState,
-  type PartialUserSettings,
+import type {
+  DesktopRuntimeRefs,
+  DesktopStoreState,
+  PartialUserSettings,
 } from './desktop/slices/types.ts';
 import { createWidgetsSlice } from './desktop/slices/widgetsSlice.ts';
 

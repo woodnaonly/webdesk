@@ -1,3 +1,4 @@
+import { isJwtExpired } from '@webdesk/shared';
 import { create } from 'zustand';
 import {
   ApiError,
@@ -5,7 +6,7 @@ import {
   registerSessionExpiredHandler,
 } from '../api/client.ts';
 import { authApi, configApi } from '../api/endpoints.ts';
-import { toast } from '@/components/desktop/ToastContainer';
+import { toast } from '../utils/toastBus.ts';
 import type {
   DesktopConfig,
   LoginRequest,
@@ -60,12 +61,14 @@ export interface AuthStoreState {
   error: string | null;
   pendingMerge: PendingConfigMerge | null;
   pendingInitialHydration: boolean;
+  pendingAuthRecovery: boolean;
 
   initAuth: () => Promise<void>;
   refreshAuth: () => Promise<void>;
   login: (req: LoginRequest) => Promise<UserProfile>;
   register: (req: RegisterRequest) => Promise<UserProfile>;
   logout: () => Promise<void>;
+  deleteAccount: (currentPassword: string) => Promise<void>;
   updateProfile: (req: UpdateProfileRequest) => Promise<UserProfile>;
   resolveConfigMerge: (strategy: ConfigMergeStrategy) => Promise<void>;
   clearError: () => void;
@@ -220,6 +223,72 @@ async function syncDesktopAfterAuth(
 let extensionStorageSubscribed = false;
 let isSilentAuthCheckInProgress = false;
 let lastSessionExpiredToastAt = 0;
+let inFlightRefreshAuth: Promise<void> | null = null;
+let inFlightInitAuth: Promise<void> | null = null;
+let authRecoveryCleanup: (() => void) | null = null;
+
+function isTransientAuthFailure(err: unknown): boolean {
+  if (isBrowserOffline()) return true;
+  if (err instanceof ApiError) {
+    return (
+      err.status === 0 ||
+      err.status === 408 ||
+      err.status === 429 ||
+      err.status >= 500
+    );
+  }
+  return err instanceof TypeError;
+}
+
+function clearAuthRecoveryListeners(): void {
+  if (authRecoveryCleanup) {
+    authRecoveryCleanup();
+    authRecoveryCleanup = null;
+  }
+}
+
+function registerAuthRecoveryListeners(): void {
+  if (authRecoveryCleanup || typeof window === 'undefined') return;
+
+  const triggerRecovery = () => {
+    if (isBrowserOffline()) return;
+    const state = useAuthStore.getState();
+    if (!state.pendingAuthRecovery || state.isAuthenticated) {
+      clearAuthRecoveryListeners();
+      return;
+    }
+    void state.refreshAuth();
+  };
+
+  const onOnline = () => {
+    triggerRecovery();
+  };
+  const onVisibilityChange = () => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+      triggerRecovery();
+    }
+  };
+
+  const win = window;
+  const doc = typeof document !== 'undefined' ? document : null;
+  win.addEventListener('online', onOnline);
+  doc?.addEventListener('visibilitychange', onVisibilityChange);
+
+  authRecoveryCleanup = () => {
+    win.removeEventListener('online', onOnline);
+    doc?.removeEventListener('visibilitychange', onVisibilityChange);
+  };
+}
+
+export function resetAuthStoreInternalsForTests(): void {
+  clearAuthRecoveryListeners();
+  clearInitialHydrationTracking();
+  inFlightRefreshAuth = null;
+  inFlightInitAuth = null;
+  isSilentAuthCheckInProgress = false;
+  extensionStorageSubscribed = false;
+  lastSessionExpiredToastAt = 0;
+}
 
 export const useAuthStore = create<AuthStoreState>((set, get) => ({
   user: null,
@@ -229,132 +298,213 @@ export const useAuthStore = create<AuthStoreState>((set, get) => ({
   error: null,
   pendingMerge: null,
   pendingInitialHydration: false,
+  pendingAuthRecovery: false,
 
   clearError: () => set({ error: null }),
 
   refreshAuth: async () => {
-    set({ isLoading: true });
-    await hydrateExtensionStorage();
-
-    const inExtension = isChromeExtension();
-    const tokenBeforeCheck = getAuthToken();
-
-    // Only short-circuit in Chrome Extension mode where Bearer token is required;
-    // in regular Web mode, `getAuthToken()` is null after page reload because auth relies on HttpOnly session cookies (`credentials: 'include'`).
-    if (inExtension && !tokenBeforeCheck) {
-      clearInitialHydrationTracking();
-      if (
-        useDesktopStore.getState().boundUserId !== null ||
-        useAiStore.getState().boundUserId !== null
-      ) {
-        useDesktopStore.getState().resetAfterLogout();
-        useAiStore.getState().resetOnLogout();
-      } else {
-        useAiStore.getState().bindAccount(null);
-        syncExtensionMetadata(useDesktopStore.getState().pages, null);
-        useDesktopStore.getState().setCloudSyncEnabled(false);
-      }
-      set({
-        user: null,
-        isAuthenticated: false,
-        isLoading: false,
-        isInitialized: true,
-        pendingMerge: null,
-        pendingInitialHydration: false,
-      });
-      return;
+    if (inFlightRefreshAuth) {
+      return inFlightRefreshAuth;
     }
 
-    const hadPriorSession =
-      Boolean(tokenBeforeCheck) ||
-      get().isAuthenticated ||
-      useDesktopStore.getState().boundUserId !== null ||
-      useAiStore.getState().boundUserId !== null;
+    const task = (async () => {
+      set({ isLoading: true });
+      await hydrateExtensionStorage();
 
-    isSilentAuthCheckInProgress = true;
-    try {
-      const user = await authApi.me();
-      isSilentAuthCheckInProgress = false;
-      useAiStore.getState().bindAccount(user.id);
-      set({
-        user,
-        isAuthenticated: true,
-        isLoading: false,
-        isInitialized: true,
-        error: null,
-      });
-      await syncDesktopAfterAuth(
-        user,
-        (pending) => set({ pendingMerge: pending }),
-        (pendingHydration) => set({ pendingInitialHydration: pendingHydration }),
-      );
-      syncExtensionMetadata(useDesktopStore.getState().pages, user);
-    } catch (err) {
-      isSilentAuthCheckInProgress = false;
-      clearInitialHydrationTracking();
-      if (err instanceof ApiError && err.status === 401) {
-        setAuthToken(null);
-        if (hadPriorSession) {
-          useDesktopStore.getState().resetAfterLogout({ preserveCloudDirty: true });
+      const inExtension = isChromeExtension();
+      const tokenBeforeCheck = getAuthToken();
+
+      // Only short-circuit in Chrome Extension mode where Bearer token is required;
+      // in regular Web mode, `getAuthToken()` is null after page reload because auth relies on HttpOnly session cookies (`credentials: 'include'`).
+      if (inExtension && !tokenBeforeCheck) {
+        clearInitialHydrationTracking();
+        clearAuthRecoveryListeners();
+        if (
+          useDesktopStore.getState().boundUserId !== null ||
+          useAiStore.getState().boundUserId !== null
+        ) {
+          useDesktopStore.getState().resetAfterLogout();
           useAiStore.getState().resetOnLogout();
-          const now = Date.now();
-          if (now - lastSessionExpiredToastAt > 3000) {
-            lastSessionExpiredToastAt = now;
-            toast.info('登录状态已过期，请重新登录');
-          }
         } else {
           useAiStore.getState().bindAccount(null);
           syncExtensionMetadata(useDesktopStore.getState().pages, null);
           useDesktopStore.getState().setCloudSyncEnabled(false);
         }
-      } else {
+        set({
+          user: null,
+          isAuthenticated: false,
+          isLoading: false,
+          isInitialized: true,
+          pendingMerge: null,
+          pendingInitialHydration: false,
+          pendingAuthRecovery: false,
+        });
+        return;
+      }
+
+      const hasValidLocalToken = Boolean(
+        tokenBeforeCheck && !isJwtExpired(tokenBeforeCheck, 0),
+      );
+      const hadPriorSession =
+        Boolean(tokenBeforeCheck) ||
+        get().isAuthenticated ||
+        useDesktopStore.getState().boundUserId !== null ||
+        useAiStore.getState().boundUserId !== null;
+
+      isSilentAuthCheckInProgress = true;
+      try {
+        const user = await authApi.me();
+        isSilentAuthCheckInProgress = false;
+        clearAuthRecoveryListeners();
+        useAiStore.getState().bindAccount(user.id);
+        set({
+          user,
+          isAuthenticated: true,
+          isLoading: false,
+          isInitialized: true,
+          pendingAuthRecovery: false,
+          error: null,
+        });
+        await syncDesktopAfterAuth(
+          user,
+          (pending) => set({ pendingMerge: pending }),
+          (pendingHydration) => set({ pendingInitialHydration: pendingHydration }),
+        );
+        syncExtensionMetadata(useDesktopStore.getState().pages, user);
+      } catch (err) {
+        isSilentAuthCheckInProgress = false;
+        clearInitialHydrationTracking();
+        if (err instanceof ApiError && err.status === 401) {
+          clearAuthRecoveryListeners();
+          setAuthToken(null);
+          if (hadPriorSession) {
+            useDesktopStore.getState().resetAfterLogout({ preserveCloudDirty: true });
+            useAiStore.getState().resetOnLogout();
+            const now = Date.now();
+            if (now - lastSessionExpiredToastAt > 3000) {
+              lastSessionExpiredToastAt = now;
+              toast.info('登录状态已过期，请重新登录');
+            }
+          } else {
+            useAiStore.getState().bindAccount(null);
+            syncExtensionMetadata(useDesktopStore.getState().pages, null);
+            useDesktopStore.getState().setCloudSyncEnabled(false);
+          }
+          set({
+            user: null,
+            isAuthenticated: false,
+            isLoading: false,
+            isInitialized: true,
+            pendingMerge: null,
+            pendingInitialHydration: false,
+            pendingAuthRecovery: false,
+          });
+          return;
+        }
+
+        // Offline / transient network or 5xx cold boot with a valid (unexpired) local token
+        // (or prior Web bound account): preserve META.user and local bound cache, mark offline/error,
+        // and register `online` / `visibilitychange` listeners to auto-retry `refreshAuth()`.
+        if (
+          isTransientAuthFailure(err) &&
+          (hasValidLocalToken || (!inExtension && hadPriorSession))
+        ) {
+          const offline =
+            isBrowserOffline() || (err instanceof ApiError && err.status === 0);
+          const errMsg = offline
+            ? '当前处于离线状态，联网后将自动恢复登录与云同步'
+            : err instanceof Error && err.message
+              ? err.message
+              : '连接服务器失败，网络恢复后将自动重连';
+
+          useDesktopStore.setState({
+            cloudSyncEnabled: false,
+            syncStatus: offline ? 'offline' : 'error',
+            syncError: errMsg,
+          });
+          set({
+            isLoading: false,
+            isInitialized: true,
+            pendingAuthRecovery: true,
+            error: errMsg,
+          });
+          registerAuthRecoveryListeners();
+          return;
+        }
+
+        clearAuthRecoveryListeners();
         syncExtensionMetadata(useDesktopStore.getState().pages, null);
         useDesktopStore.getState().setCloudSyncEnabled(false);
+        set({
+          user: null,
+          isAuthenticated: false,
+          isLoading: false,
+          isInitialized: true,
+          pendingMerge: null,
+          pendingInitialHydration: false,
+          pendingAuthRecovery: false,
+        });
       }
-      set({
-        user: null,
-        isAuthenticated: false,
-        isLoading: false,
-        isInitialized: true,
-        pendingMerge: null,
-        pendingInitialHydration: false,
-      });
-    }
+    })().finally(() => {
+      if (inFlightRefreshAuth === task) {
+        inFlightRefreshAuth = null;
+      }
+    });
+
+    inFlightRefreshAuth = task;
+    return task;
   },
 
   initAuth: async () => {
     if (get().isInitialized) return;
-    if (!extensionStorageSubscribed) {
-      extensionStorageSubscribed = true;
-      subscribeExtensionStorageChanges({
-        onAuthTokenChange: (token) => {
-          if (!token && get().isAuthenticated) {
-            clearInitialHydrationTracking();
-            useDesktopStore.getState().resetAfterLogout();
-            useAiStore.getState().resetOnLogout();
-            syncExtensionMetadata(useDesktopStore.getState().pages, null);
-            set({
-              user: null,
-              isAuthenticated: false,
-              pendingMerge: null,
-              pendingInitialHydration: false,
-            });
-          } else if (token && !get().isAuthenticated) {
-            void get().refreshAuth();
-          }
-        },
-        onServerUrlChange: () => {
-          void get().refreshAuth();
-        },
-      });
+    if (inFlightInitAuth) {
+      return inFlightInitAuth;
     }
-    await get().refreshAuth();
+
+    const task = (async () => {
+      if (get().isInitialized) return;
+      if (!extensionStorageSubscribed) {
+        extensionStorageSubscribed = true;
+        subscribeExtensionStorageChanges({
+          onAuthTokenChange: (token) => {
+            if (!token && (get().isAuthenticated || get().pendingAuthRecovery)) {
+              clearInitialHydrationTracking();
+              clearAuthRecoveryListeners();
+              useDesktopStore.getState().resetAfterLogout();
+              useAiStore.getState().resetOnLogout();
+              syncExtensionMetadata(useDesktopStore.getState().pages, null);
+              set({
+                user: null,
+                isAuthenticated: false,
+                pendingMerge: null,
+                pendingInitialHydration: false,
+                pendingAuthRecovery: false,
+              });
+            } else if (token && !get().isAuthenticated) {
+              void get().refreshAuth();
+            }
+          },
+          onServerUrlChange: () => {
+            void get().refreshAuth();
+          },
+        });
+      }
+      await get().refreshAuth();
+    })().finally(() => {
+      if (inFlightInitAuth === task) {
+        inFlightInitAuth = null;
+      }
+    });
+
+    inFlightInitAuth = task;
+    return task;
   },
 
   login: async (req) => {
     set({ isLoading: true, error: null });
     try {
       const res = await authApi.login(req);
+      clearAuthRecoveryListeners();
       setAuthToken(res.token);
       useAiStore.getState().bindAccount(res.user.id);
       set({
@@ -362,6 +512,7 @@ export const useAuthStore = create<AuthStoreState>((set, get) => ({
         isAuthenticated: true,
         isLoading: false,
         isInitialized: true,
+        pendingAuthRecovery: false,
         error: null,
       });
       await syncDesktopAfterAuth(
@@ -382,6 +533,7 @@ export const useAuthStore = create<AuthStoreState>((set, get) => ({
     set({ isLoading: true, error: null });
     try {
       const res = await authApi.register(req);
+      clearAuthRecoveryListeners();
       setAuthToken(res.token);
       useAiStore.getState().bindAccount(res.user.id);
       set({
@@ -389,6 +541,7 @@ export const useAuthStore = create<AuthStoreState>((set, get) => ({
         isAuthenticated: true,
         isLoading: false,
         isInitialized: true,
+        pendingAuthRecovery: false,
         error: null,
       });
       await syncDesktopAfterAuth(
@@ -412,6 +565,7 @@ export const useAuthStore = create<AuthStoreState>((set, get) => ({
       // Clear client state even if server request fails
     }
     clearInitialHydrationTracking();
+    clearAuthRecoveryListeners();
     const outgoingUserId = get().user?.id ?? useDesktopStore.getState().boundUserId;
     setAuthToken(null);
     clearCloudDirtyFlag(outgoingUserId);
@@ -423,8 +577,37 @@ export const useAuthStore = create<AuthStoreState>((set, get) => ({
       isAuthenticated: false,
       pendingMerge: null,
       pendingInitialHydration: false,
+      pendingAuthRecovery: false,
       error: null,
     });
+  },
+
+  deleteAccount: async (currentPassword) => {
+    set({ isLoading: true, error: null });
+    try {
+      await authApi.deleteAccount(currentPassword);
+      clearInitialHydrationTracking();
+      clearAuthRecoveryListeners();
+      const outgoingUserId = get().user?.id ?? useDesktopStore.getState().boundUserId;
+      setAuthToken(null);
+      clearCloudDirtyFlag(outgoingUserId);
+      useDesktopStore.getState().resetAfterLogout({ purgeAccountData: true });
+      useAiStore.getState().resetOnLogout({ purgeAccountData: true });
+      syncExtensionMetadata(useDesktopStore.getState().pages, null);
+      set({
+        user: null,
+        isAuthenticated: false,
+        isLoading: false,
+        pendingMerge: null,
+        pendingInitialHydration: false,
+        pendingAuthRecovery: false,
+        error: null,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '注销账号失败';
+      set({ isLoading: false, error: msg });
+      throw err;
+    }
   },
 
   updateProfile: async (req) => {
@@ -512,6 +695,7 @@ registerSessionExpiredHandler((message) => {
     useAiStore.getState().boundUserId !== null;
 
   clearInitialHydrationTracking();
+  clearAuthRecoveryListeners();
   setAuthToken(null);
   if (hasBoundSession) {
     useDesktopStore.getState().resetAfterLogout({ preserveCloudDirty: true });
@@ -526,6 +710,7 @@ registerSessionExpiredHandler((message) => {
     isLoading: false,
     pendingMerge: null,
     pendingInitialHydration: false,
+    pendingAuthRecovery: false,
     error: message || '登录状态已失效，请重新登录',
   });
 

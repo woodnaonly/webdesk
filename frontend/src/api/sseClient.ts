@@ -23,7 +23,7 @@ export interface SseStreamOptions {
    * Invoked for each non-empty `data:` payload (excluding `[DONE]`).
    * Return `true` to stop consuming the stream early and cancel the underlying reader.
    */
-  onData: (data: string) => boolean | void;
+  onData: ((data: string) => boolean | undefined) | ((data: string) => void);
   /**
    * Optional handler when the server returns a non-streaming `application/json` response.
    */

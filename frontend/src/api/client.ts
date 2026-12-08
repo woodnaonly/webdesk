@@ -17,6 +17,7 @@ const API_BASE = API_BASE_PATH;
 
 export const DEFAULT_API_TIMEOUT_MS = 15_000;
 export const DEFAULT_UPLOAD_TIMEOUT_MS = 60_000;
+export const DEFAULT_GET_RETRY_DELAY_MS = 200;
 export const SESSION_EXPIRED_LOCK_WINDOW_MS = 1_000;
 
 export type SessionExpiredHandler = (message?: string) => void;
@@ -108,6 +109,12 @@ export interface RequestOptions extends Omit<RequestInit, 'body'> {
   query?: Record<string, string | number | boolean | undefined | null>;
   /** Request timeout in milliseconds (default: 15000ms; pass 0 to disable). */
   timeoutMs?: number;
+  /** Retry once on transient network error (status 0) for idempotent GET requests (default: true). */
+  retryOnNetworkError?: boolean;
+  /** Backoff delay in milliseconds before the single GET retry (default: 200ms). */
+  retryDelayMs?: number;
+  /** Deduplicate concurrent identical in-flight GET requests (default: false). */
+  dedupe?: boolean;
 }
 
 export interface UploadRequestOptions {
@@ -274,10 +281,75 @@ function createMergedAbortControl(
   };
 }
 
+function readJsonWithAbortSignal(response: Response, signal: AbortSignal): Promise<unknown> {
+  if (signal.aborted) {
+    return Promise.reject(createAbortError());
+  }
+  return new Promise<unknown>((resolve, reject) => {
+    const onAbort = () => {
+      reject(createAbortError());
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    response.json().then(
+      (data) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(data);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
+function sleepWithAbortSignal(delayMs: number, signal?: AbortSignal | null): Promise<void> {
+  if (delayMs <= 0) return Promise.resolve();
+  if (signal?.aborted) return Promise.reject(createAbortError());
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(createAbortError());
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, delayMs);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function racePromiseWithAbortSignal<T>(
+  promise: Promise<T>,
+  signal?: AbortSignal | null,
+): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(createAbortError());
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(createAbortError());
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (val) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
+const inFlightGetRequests = new Map<string, Promise<unknown>>();
+
 /**
  * Shared HTTP fetch executor for JSON API calls (`apiRequest`) and multipart uploads (`apiUpload`).
- * Handles URL construction, auth headers, merged AbortSignal + timeout, content-type validation,
- * envelope verification, and idempotent 401 session expiration notification.
+ * Handles URL construction, auth headers, merged AbortSignal + timeout (covering BOTH headers AND
+ * `response.json()` body reading), content-type validation, envelope verification, and idempotent
+ * 401 session expiration notification.
  */
 export async function executeFetch<T>(options: ExecuteFetchOptions): Promise<T> {
   const {
@@ -306,74 +378,83 @@ export async function executeFetch<T>(options: ExecuteFetchOptions): Promise<T> 
   const hadToken = attachAuthHeader(headers);
   const abortControl = createMergedAbortControl(externalSignal, timeoutMs);
 
-  let response: Response;
   try {
-    response = await fetch(url, {
-      ...fetchInit,
-      credentials: fetchInit.credentials ?? (isChromeExtension() ? 'omit' : 'include'),
-      headers,
-      signal: abortControl.signal,
-    });
-  } catch (err) {
-    if (abortControl.didTimeout()) {
-      const sec = Math.max(1, Math.round(timeoutMs / 1000));
-      throw new ApiError(timeoutMessage(sec), 408, 408);
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        ...fetchInit,
+        credentials: fetchInit.credentials ?? (isChromeExtension() ? 'omit' : 'include'),
+        headers,
+        signal: abortControl.signal,
+      });
+    } catch (err) {
+      if (abortControl.didTimeout()) {
+        const sec = Math.max(1, Math.round(timeoutMs / 1000));
+        throw new ApiError(timeoutMessage(sec), 408, 408);
+      }
+      if (abortControl.wasExternallyAborted() || isAbortLikeError(err)) {
+        throw isAbortLikeError(err) ? err : createAbortError();
+      }
+      throw new ApiError(networkErrorMessage, 0, 0);
     }
-    if (abortControl.wasExternallyAborted() || isAbortLikeError(err)) {
-      throw isAbortLikeError(err) ? err : createAbortError();
+
+    if (allowEmptySuccess && (response.status === 204 || response.status === 205)) {
+      return undefined as T;
     }
-    throw new ApiError(networkErrorMessage, 0, 0);
+
+    const contentType = response.headers.get('content-type') ?? '';
+    if (!contentType.includes('application/json')) {
+      if (shouldTriggerSessionExpired(response.status, path, hadToken)) {
+        notifySessionExpired(sessionExpiredFallbackMessage);
+      }
+      if (allowEmptySuccess && response.ok && response.headers.get('content-length') === '0') {
+        return undefined as T;
+      }
+      if (!response.ok) {
+        throw new ApiError(`${failurePrefix} (HTTP ${response.status})`, response.status);
+      }
+      throw new ApiError(nonJsonMessage, response.status);
+    }
+
+    let payload: unknown;
+    try {
+      payload = await readJsonWithAbortSignal(response, abortControl.signal);
+    } catch (err) {
+      if (abortControl.didTimeout()) {
+        const sec = Math.max(1, Math.round(timeoutMs / 1000));
+        throw new ApiError(timeoutMessage(sec), 408, 408);
+      }
+      if (abortControl.wasExternallyAborted() || isAbortLikeError(err)) {
+        throw isAbortLikeError(err) ? err : createAbortError();
+      }
+      if (shouldTriggerSessionExpired(response.status, path, hadToken)) {
+        notifySessionExpired(sessionExpiredFallbackMessage);
+      }
+      throw new ApiError(
+        response.ok ? invalidJsonMessage : `${failurePrefix} (HTTP ${response.status})`,
+        response.status,
+      );
+    }
+
+    if (!response.ok || !isApiSuccessEnvelope<T>(payload)) {
+      const fallback = response.ok
+        ? invalidEnvelopeMessage
+        : `${failurePrefix} (HTTP ${response.status})`;
+      const { message: errMsg, code: errCode } = extractEnvelopeError(
+        payload,
+        fallback,
+        response.status,
+      );
+      if (shouldTriggerSessionExpired(response.status, path, hadToken)) {
+        notifySessionExpired(errMsg);
+      }
+      throw new ApiError(errMsg, response.status, errCode);
+    }
+
+    return payload.data;
   } finally {
     abortControl.cleanup();
   }
-
-  if (allowEmptySuccess && (response.status === 204 || response.status === 205)) {
-    return undefined as T;
-  }
-
-  const contentType = response.headers.get('content-type') ?? '';
-  if (!contentType.includes('application/json')) {
-    if (shouldTriggerSessionExpired(response.status, path, hadToken)) {
-      notifySessionExpired(sessionExpiredFallbackMessage);
-    }
-    if (allowEmptySuccess && response.ok && response.headers.get('content-length') === '0') {
-      return undefined as T;
-    }
-    if (!response.ok) {
-      throw new ApiError(`${failurePrefix} (HTTP ${response.status})`, response.status);
-    }
-    throw new ApiError(nonJsonMessage, response.status);
-  }
-
-  let payload: unknown;
-  try {
-    payload = await response.json();
-  } catch {
-    if (shouldTriggerSessionExpired(response.status, path, hadToken)) {
-      notifySessionExpired(sessionExpiredFallbackMessage);
-    }
-    throw new ApiError(
-      response.ok ? invalidJsonMessage : `${failurePrefix} (HTTP ${response.status})`,
-      response.status,
-    );
-  }
-
-  if (!response.ok || !isApiSuccessEnvelope<T>(payload)) {
-    const fallback = response.ok
-      ? invalidEnvelopeMessage
-      : `${failurePrefix} (HTTP ${response.status})`;
-    const { message: errMsg, code: errCode } = extractEnvelopeError(
-      payload,
-      fallback,
-      response.status,
-    );
-    if (shouldTriggerSessionExpired(response.status, path, hadToken)) {
-      notifySessionExpired(errMsg);
-    }
-    throw new ApiError(errMsg, response.status, errCode);
-  }
-
-  return payload.data;
 }
 
 export async function apiRequest<T>(path: string, options: RequestOptions = {}): Promise<T> {
@@ -383,6 +464,9 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
     headers: customHeaders,
     signal,
     timeoutMs = DEFAULT_API_TIMEOUT_MS,
+    retryOnNetworkError = true,
+    retryDelayMs = DEFAULT_GET_RETRY_DELAY_MS,
+    dedupe = false,
     ...rest
   } = options;
 
@@ -391,18 +475,72 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
     headers.set('Content-Type', 'application/json');
   }
 
-  return executeFetch<T>({
-    path,
-    query,
-    headers,
-    signal,
-    timeoutMs,
-    allowEmptySuccess: true,
-    fetchInit: {
-      ...rest,
-      body: body !== undefined ? JSON.stringify(body) : undefined,
-    },
-  });
+  const method = (rest.method ?? 'GET').toUpperCase();
+  const isIdempotentGet = method === 'GET' && body === undefined;
+  const allowSingleRetry = isIdempotentGet && retryOnNetworkError;
+
+  const runWithRetry = async (attemptSignal?: AbortSignal | null): Promise<T> => {
+    try {
+      return await executeFetch<T>({
+        path,
+        query,
+        headers,
+        signal: attemptSignal,
+        timeoutMs,
+        allowEmptySuccess: true,
+        fetchInit: {
+          ...rest,
+          body: body !== undefined ? JSON.stringify(body) : undefined,
+        },
+      });
+    } catch (err) {
+      const isBrowserOffline =
+        typeof navigator !== 'undefined' && navigator.onLine === false;
+      const canRetry =
+        allowSingleRetry &&
+        !isBrowserOffline &&
+        !attemptSignal?.aborted &&
+        err instanceof ApiError &&
+        err.status === 0;
+      if (!canRetry) {
+        throw err;
+      }
+      await sleepWithAbortSignal(retryDelayMs, attemptSignal);
+      return executeFetch<T>({
+        path,
+        query,
+        headers,
+        signal: attemptSignal,
+        timeoutMs,
+        allowEmptySuccess: true,
+        fetchInit: {
+          ...rest,
+          body: body !== undefined ? JSON.stringify(body) : undefined,
+        },
+      });
+    }
+  };
+
+  if (isIdempotentGet && dedupe) {
+    if (signal?.aborted) {
+      throw createAbortError();
+    }
+    const dedupeKey = `GET:${buildApiUrl(path, query)}:${getAuthToken() ?? ''}`;
+    let shared = inFlightGetRequests.get(dedupeKey) as Promise<T> | undefined;
+    if (!shared) {
+      // Do not bind a single caller's AbortSignal to the shared fetch so aborting one caller
+      // never cancels sibling callers awaiting the same in-flight GET request.
+      shared = runWithRetry(undefined).finally(() => {
+        if (inFlightGetRequests.get(dedupeKey) === shared) {
+          inFlightGetRequests.delete(dedupeKey);
+        }
+      });
+      inFlightGetRequests.set(dedupeKey, shared);
+    }
+    return racePromiseWithAbortSignal(shared, signal);
+  }
+
+  return runWithRetry(signal);
 }
 
 export async function apiUpload<T>(

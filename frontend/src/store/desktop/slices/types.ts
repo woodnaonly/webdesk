@@ -74,7 +74,10 @@ export interface DesktopStoreState {
   // Helpers & Sync
   getDesktopConfig: () => DesktopConfig;
   setBoundUserId: (userId: BoundUserId | null, options?: { hydrateUserCache?: boolean }) => void;
-  resetAfterLogout: (options?: { preserveCloudDirty?: boolean }) => void;
+  resetAfterLogout: (options?: {
+    preserveCloudDirty?: boolean;
+    purgeAccountData?: boolean;
+  }) => void;
   flushLocalPersistence: () => void;
   setCloudSyncEnabled: (enabled: boolean) => void;
   setConfigVersion: (version: number) => void;

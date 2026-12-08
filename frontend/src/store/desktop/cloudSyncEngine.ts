@@ -1,5 +1,5 @@
 import { isApiSuccessEnvelope } from '@webdesk/shared';
-import { ApiError, buildApiUrl } from '../../api/client.ts';
+import { ApiError, buildApiUrl, notifySessionExpired } from '../../api/client.ts';
 import { configApi } from '../../api/endpoints.ts';
 import type {
   DesktopConfig,
@@ -149,13 +149,18 @@ function isTransientSyncError(err: unknown): boolean {
   return err instanceof TypeError;
 }
 
+function isSameBoundUser(a: BoundUserId | null, b: BoundUserId | null): boolean {
+  if (a === null || b === null) return a === b;
+  return String(a) === String(b);
+}
+
 export function computeReconnectBackoffDelayMs(
   attempt: number,
   baseMs = reconnectBaseDelayMs,
   maxMs = reconnectMaxDelayMs,
 ): number {
   const safeAttempt = Math.max(0, Math.min(20, Math.floor(attempt)));
-  return Math.min(maxMs, baseMs * Math.pow(2, safeAttempt));
+  return Math.min(maxMs, baseMs * 2 ** safeAttempt);
 }
 
 export function configureReconnectBackoffForTests(options?: {
@@ -366,11 +371,15 @@ export function scheduleLocalPersistence(): void {
   }, LOCAL_PERSIST_DEBOUNCE_MS);
 }
 
-async function handleVersionConflict(): Promise<void> {
+async function handleVersionConflict(expectedBoundUserId?: BoundUserId | null): Promise<void> {
   if (!storeBridge) return;
   resetReconnectBackoff();
-  const currentBound = storeBridge.getState().boundUserId;
-  setCloudDirtyFlag(currentBound);
+  const conflictBoundUserId =
+    expectedBoundUserId !== undefined ? expectedBoundUserId : storeBridge.getState().boundUserId;
+  if (!isSameBoundUser(storeBridge.getState().boundUserId, conflictBoundUserId)) {
+    return;
+  }
+  setCloudDirtyFlag(conflictBoundUserId);
   storeBridge.setState({
     cloudSyncEnabled: false,
     syncStatus: 'error',
@@ -380,6 +389,9 @@ async function handleVersionConflict(): Promise<void> {
 
   try {
     const latest = await configApi.get();
+    if (!storeBridge || !isSameBoundUser(storeBridge.getState().boundUserId, conflictBoundUserId)) {
+      return;
+    }
     if (configConflictHandler) {
       configConflictHandler({
         remoteConfig: latest.config,
@@ -393,6 +405,14 @@ async function handleVersionConflict(): Promise<void> {
       syncNotifier?.info('检测到云端配置有新版本，已自动同步最新配置');
     }
   } catch {
+    if (!storeBridge || !isSameBoundUser(storeBridge.getState().boundUserId, conflictBoundUserId)) {
+      return;
+    }
+    setPendingInitialHydrationState(true, {
+      status: isBrowserOffline() ? 'offline' : 'error',
+      error: '检测到云端版本冲突，但拉取最新云端配置失败，将在网络恢复后自动重试',
+      scheduleRetry: true,
+    });
     syncNotifier?.error('检测到云端版本冲突，但拉取最新云端配置失败，请稍后重试');
   }
 }
@@ -560,6 +580,7 @@ export async function executeCloudSyncNow(): Promise<void> {
 
       const targetSeq = mutationSeq;
       const snapshotState = storeBridge.getState();
+      const requestBoundUserId = snapshotState.boundUserId;
       const config = snapshotState.getDesktopConfig();
       const expectedVersion =
         snapshotState.configVersion > 0 ? snapshotState.configVersion : undefined;
@@ -572,19 +593,25 @@ export async function executeCloudSyncNow(): Promise<void> {
           expectedVersion,
         });
 
+        if (
+          !storeBridge ||
+          !isSameBoundUser(storeBridge.getState().boundUserId, requestBoundUserId)
+        ) {
+          break;
+        }
+
         resetReconnectBackoff();
         syncedSeq = Math.max(syncedSeq, targetSeq);
         const caughtUp = syncedSeq >= mutationSeq;
-        const boundUser = storeBridge.getState().boundUserId;
 
         if (caughtUp) {
-          saveLocalConfig(config, boundUser, false);
+          saveLocalConfig(config, requestBoundUserId, false);
           saveAccountScopedConfigMeta(
             { configVersion: res.version, lastSyncedAt: res.updatedAt },
-            boundUser,
+            requestBoundUserId,
           );
           clearGuestDirtyFlag();
-          clearCloudDirtyFlag(boundUser);
+          clearCloudDirtyFlag(requestBoundUserId);
           storeBridge.setState({
             configVersion: res.version,
             lastSyncedAt: res.updatedAt,
@@ -596,9 +623,9 @@ export async function executeCloudSyncNow(): Promise<void> {
         } else {
           saveAccountScopedConfigMeta(
             { configVersion: res.version, lastSyncedAt: res.updatedAt },
-            boundUser,
+            requestBoundUserId,
           );
-          setCloudDirtyFlag(boundUser);
+          setCloudDirtyFlag(requestBoundUserId);
           storeBridge.setState({
             configVersion: res.version,
             lastSyncedAt: res.updatedAt,
@@ -608,8 +635,14 @@ export async function executeCloudSyncNow(): Promise<void> {
           });
         }
       } catch (err) {
+        if (
+          !storeBridge ||
+          !isSameBoundUser(storeBridge.getState().boundUserId, requestBoundUserId)
+        ) {
+          break;
+        }
         if (err instanceof ApiError && err.status === 409) {
-          await handleVersionConflict();
+          await handleVersionConflict(requestBoundUserId);
           break;
         }
         const offline = isBrowserOffline();
@@ -740,6 +773,7 @@ export function flushDirtyCloudConfigOnHide(): void {
     return;
   }
 
+  const requestBoundUserId = state.boundUserId;
   const targetSeq = mutationSeq;
   lastKeepaliveFlushSeq = targetSeq;
   lastKeepaliveFlushAt = now;
@@ -759,7 +793,16 @@ export function flushDirtyCloudConfigOnHide(): void {
     body: serialized,
   })
     .then(async (res) => {
-      if (!storeBridge) return;
+      if (
+        !storeBridge ||
+        !isSameBoundUser(storeBridge.getState().boundUserId, requestBoundUserId)
+      ) {
+        return;
+      }
+      if (res.status === 401) {
+        notifySessionExpired('登录已过期，请重新登录');
+        return;
+      }
       if (res.status === 409) {
         storeBridge.setState({
           cloudSyncEnabled: false,
@@ -769,31 +812,51 @@ export function flushDirtyCloudConfigOnHide(): void {
         });
         try {
           const latest = await configApi.get();
+          if (
+            !storeBridge ||
+            !isSameBoundUser(storeBridge.getState().boundUserId, requestBoundUserId)
+          ) {
+            return;
+          }
           configConflictHandler?.({
             remoteConfig: latest.config,
             remoteVersion: latest.version,
             remoteUpdatedAt: latest.updatedAt,
           });
         } catch {
-          // ignore while hidden/unloading
+          if (
+            storeBridge &&
+            isSameBoundUser(storeBridge.getState().boundUserId, requestBoundUserId)
+          ) {
+            setPendingInitialHydrationState(true, {
+              status: isBrowserOffline() ? 'offline' : 'error',
+              error: '检测到云端版本冲突，但拉取最新云端配置失败，将在网络恢复后自动重试',
+              scheduleRetry: true,
+            });
+          }
         }
         return;
       }
       if (!res.ok) return;
 
       const payload: unknown = await res.json();
+      if (
+        !storeBridge ||
+        !isSameBoundUser(storeBridge.getState().boundUserId, requestBoundUserId)
+      ) {
+        return;
+      }
       if (isApiSuccessEnvelope<SaveConfigResponse>(payload) && payload.data) {
         resetReconnectBackoff();
         syncedSeq = Math.max(syncedSeq, targetSeq);
         const caughtUp = syncedSeq >= mutationSeq;
         if (caughtUp) {
-          const activeBound = storeBridge.getState().boundUserId;
           saveAccountScopedConfigMeta(
             { configVersion: payload.data.version, lastSyncedAt: payload.data.updatedAt },
-            activeBound,
+            requestBoundUserId,
           );
           clearGuestDirtyFlag();
-          clearCloudDirtyFlag(activeBound);
+          clearCloudDirtyFlag(requestBoundUserId);
           storeBridge.setState({
             configVersion: payload.data.version,
             lastSyncedAt: payload.data.updatedAt,
@@ -804,7 +867,7 @@ export function flushDirtyCloudConfigOnHide(): void {
         } else {
           saveAccountScopedConfigMeta(
             { configVersion: payload.data.version, lastSyncedAt: payload.data.updatedAt },
-            storeBridge.getState().boundUserId,
+            requestBoundUserId,
           );
           storeBridge.setState({
             configVersion: payload.data.version,
@@ -830,7 +893,7 @@ export interface CrossTabStorageEventLike {
  * Strictly suppresses re-persisting to `localStorage` and never schedules `PUT /config` loops.
  */
 export function handleCrossTabStorageEvent(event: CrossTabStorageEventLike): boolean {
-  if (!storeBridge || !event || !event.key) return false;
+  if (!storeBridge || !event?.key) return false;
   if (
     event.storageArea &&
     typeof window !== 'undefined' &&

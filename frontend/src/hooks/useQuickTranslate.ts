@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { isAbortLikeError } from '@/api/client';
 import { searchApi } from '@/api/endpoints';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import type {
   TranslateEngine,
   TranslateExternalLinks,
   TranslateProvider,
-  TranslateRequest,
   TranslateResponse,
 } from '@/types';
 import { sanitizeHttpUrl } from '@/utils/urlSafety';
@@ -173,49 +173,6 @@ function removeLegacyTranslateEngineKey(): void {
     }
   } catch {
     // Ignore storage access errors in restricted environments
-  }
-}
-
-function createTranslateAbortError(): Error {
-  if (typeof DOMException !== 'undefined') {
-    return new DOMException('Translate request aborted', 'AbortError');
-  }
-  const err = new Error('Translate request aborted');
-  err.name = 'AbortError';
-  return err;
-}
-
-function isAbortError(err: unknown): boolean {
-  return Boolean(
-    err && typeof err === 'object' && (err as { name?: string }).name === 'AbortError',
-  );
-}
-
-async function requestTranslateWithAbort(
-  req: TranslateRequest,
-  signal: AbortSignal,
-): Promise<TranslateResponse> {
-  if (signal.aborted) {
-    throw createTranslateAbortError();
-  }
-
-  const invokeTranslate = searchApi.translate as (
-    payload: TranslateRequest,
-    options?: { signal?: AbortSignal },
-  ) => Promise<TranslateResponse>;
-
-  let onAbort: (() => void) | null = null;
-  const abortPromise = new Promise<never>((_, reject) => {
-    onAbort = () => reject(createTranslateAbortError());
-    signal.addEventListener('abort', onAbort, { once: true });
-  });
-
-  try {
-    return await Promise.race([invokeTranslate(req, { signal }), abortPromise]);
-  } finally {
-    if (onAbort) {
-      signal.removeEventListener('abort', onAbort);
-    }
   }
 }
 
@@ -415,14 +372,14 @@ export function useQuickTranslate(options: UseQuickTranslateOptions = {}) {
       setErrorMsg(null);
 
       try {
-        const res = await requestTranslateWithAbort(
+        const res = await searchApi.translate(
           {
             text: trimmed,
             from: effectiveFrom,
             to: resolvedTo,
             provider: proxyProvider,
           },
-          controller.signal,
+          { signal: controller.signal },
         );
         if (controller.signal.aborted || reqSeqRef.current !== reqId) {
           return null;
@@ -433,7 +390,7 @@ export function useQuickTranslate(options: UseQuickTranslateOptions = {}) {
         }
         return res;
       } catch (err) {
-        if (controller.signal.aborted || isAbortError(err) || reqSeqRef.current !== reqId) {
+        if (controller.signal.aborted || isAbortLikeError(err) || reqSeqRef.current !== reqId) {
           return null;
         }
         setErrorMsg(err instanceof Error && err.message ? err.message : fallbackErrorMessage);

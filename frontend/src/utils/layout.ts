@@ -1,4 +1,9 @@
 export { ITEM_SIZES } from '@webdesk/shared';
+import {
+  deriveFaviconFromUrl,
+  extractWebHostname,
+  validateAndNormalizeWebUrl,
+} from '@webdesk/shared';
 import { pickFallbackColor } from '../data/constants.ts';
 import { sanitizeHttpUrl } from './urlSafety.ts';
 import type { ItemSize } from '../types/index.ts';
@@ -32,7 +37,6 @@ export function parseItemSize(size: ItemSize): ParsedSize {
       return { cols: 2, rows: 2 };
     case '4x2':
       return { cols: 4, rows: 2 };
-    case '1x1':
     default:
       return { cols: 1, rows: 1 };
   }
@@ -110,7 +114,6 @@ export function getFolderPreviewLayout(size: ItemSize): FolderPreviewLayout {
         paddingClass: 'p-4',
         gapClass: 'gap-3',
       };
-    case '1x1':
     default:
       return {
         cols: 3,
@@ -131,19 +134,11 @@ export function createId(prefix = 'item'): string {
 }
 
 export function normalizeUrl(input: string): string {
-  const trimmed = input.trim();
-  if (!trimmed) return '';
-  if (/^https?:\/\//i.test(trimmed)) return trimmed;
-  return `https://${trimmed}`;
+  return validateAndNormalizeWebUrl(input) ?? '';
 }
 
 export function extractDomain(rawUrl: string): string {
-  try {
-    const parsed = new URL(normalizeUrl(rawUrl));
-    return parsed.hostname.replace(/^www\./i, '');
-  } catch {
-    return rawUrl.trim();
-  }
+  return extractWebHostname(rawUrl);
 }
 
 export function getFallbackColor(seed: string): string {
@@ -171,12 +166,7 @@ export function getFallbackIconText(name: string, url?: string): string {
 }
 
 export function getFaviconUrl(rawUrl: string): string {
-  try {
-    const parsed = new URL(normalizeUrl(rawUrl));
-    return `${parsed.origin}/favicon.ico`;
-  } catch {
-    return '';
-  }
+  return deriveFaviconFromUrl(rawUrl);
 }
 
 export function openUrl(url: string, newTab: boolean): void {

@@ -43,8 +43,10 @@ export function useProgressiveList<T>(
   const [mountedLimit, setMountedLimit] = useState<number>(initialCount);
   const observerRef = useRef<IntersectionObserver | null>(null);
   const sentinelNodeRef = useRef<HTMLElement | null>(null);
+  const lastResetKeyRef = useRef<string>(resetKey);
 
   useEffect(() => {
+    lastResetKeyRef.current = resetKey;
     setMountedLimit(initialCount);
   }, [initialCount, resetKey]);
 

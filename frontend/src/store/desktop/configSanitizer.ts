@@ -72,7 +72,7 @@ interface CachedNormalizedPagesEntry {
 const normalizedPagesCache = new WeakMap<readonly DesktopPage[], CachedNormalizedPagesEntry>();
 
 let lastRawCustomCss = '';
-let lastSanitizedCustomCss: string | undefined = undefined;
+let lastSanitizedCustomCss: string | undefined;
 
 export function clampInt(value: unknown, min: number, max: number, fallback: number): number {
   const num = typeof value === 'number' ? value : Number(value);

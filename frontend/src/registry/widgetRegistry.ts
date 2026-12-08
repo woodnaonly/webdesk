@@ -1,38 +1,50 @@
 import {
   getTypedWidgetConfig,
   type DesktopItem,
-  type HotSourceId,
   type ItemSize,
   type WidgetConfigMap,
   type WidgetType,
 } from '@/types';
 import { createId } from '@/utils/layout';
+import {
+  HOT_SOURCE_OPTIONS,
+  SHELL_CONFIG_SCHEMA,
+  WIDGET_CONFIG_SCHEMAS,
+  getDefaultNextMilestoneDate,
+  getWidgetConfigSchema,
+  type ConfigFieldOption,
+  type ConfigFieldSchema,
+  type ConfigFieldType,
+} from './widgetConfigSchemas.ts';
 
-export type ConfigFieldType =
-  | 'text'
-  | 'number'
-  | 'select'
-  | 'boolean'
-  | 'color'
-  | 'multiselect'
-  | 'date';
+export {
+  HOT_SOURCE_OPTIONS,
+  SHELL_CONFIG_SCHEMA,
+  WIDGET_CONFIG_SCHEMAS,
+  getWidgetConfigSchema,
+  type ConfigFieldOption,
+  type ConfigFieldSchema,
+  type ConfigFieldType,
+};
 
-export interface ConfigFieldOption {
-  label: string;
-  value: string | number;
+export interface WidgetConfigSchemaBundle {
+  HOT_SOURCE_OPTIONS: typeof HOT_SOURCE_OPTIONS;
+  SHELL_CONFIG_SCHEMA: typeof SHELL_CONFIG_SCHEMA;
+  WIDGET_CONFIG_SCHEMAS: typeof WIDGET_CONFIG_SCHEMAS;
+  getWidgetConfigSchema: typeof getWidgetConfigSchema;
 }
 
-export interface ConfigFieldSchema {
-  key: string;
-  label: string;
-  type: ConfigFieldType;
-  description?: string;
-  placeholder?: string;
-  defaultValue?: unknown;
-  min?: number;
-  max?: number;
-  step?: number;
-  options?: readonly ConfigFieldOption[];
+/**
+ * Async accessor for widget config schemas (pairs with direct `import('@/registry/widgetConfigSchemas')`
+ * for callers opting into lazy schema loading while keeping synchronous registry exports intact).
+ */
+export async function loadWidgetConfigSchemasAsync(): Promise<WidgetConfigSchemaBundle> {
+  return {
+    HOT_SOURCE_OPTIONS,
+    SHELL_CONFIG_SCHEMA,
+    WIDGET_CONFIG_SCHEMAS,
+    getWidgetConfigSchema,
+  };
 }
 
 export type WidgetCategory = 'productivity' | 'information' | 'lifestyle' | 'ai-tools';
@@ -61,71 +73,16 @@ export interface WidgetRegistryEntry {
   createDesktopItem: (overrides?: Partial<DesktopItem>) => DesktopItem;
 }
 
-export const HOT_SOURCE_OPTIONS: ReadonlyArray<{ label: string; value: HotSourceId }> = [
-  { label: 'GitHub Trending', value: 'github' },
-  { label: 'Hacker News', value: 'hackernews' },
-  { label: 'V2EX 热门', value: 'v2ex' },
-  { label: '哔哩哔哩热榜', value: 'bilibili' },
-  { label: '稀土掘金', value: 'juejin' },
-  { label: '少数派热门', value: 'sspai' },
-  { label: '微博热搜', value: 'weibo' },
-  { label: '知乎热榜', value: 'zhihu' },
-];
-
-export const SHELL_CONFIG_SCHEMA: readonly ConfigFieldSchema[] = [
-  {
-    key: 'glass',
-    label: '毛玻璃背景',
-    type: 'boolean',
-    defaultValue: true,
-    description: '开启半透明高斯模糊背板材质',
-  },
-  {
-    key: 'frameless',
-    label: '无边框纯净模式',
-    type: 'boolean',
-    defaultValue: false,
-    description: '隐藏卡片外边框与阴影，适合时钟和一言悬浮展示',
-  },
-  {
-    key: 'opacity',
-    label: '卡片不透明度',
-    type: 'number',
-    min: 0.1,
-    max: 1,
-    step: 0.05,
-    defaultValue: 0.9,
-  },
-  {
-    key: 'borderRadius',
-    label: '圆角半径 (px)',
-    type: 'number',
-    min: 0,
-    max: 48,
-    step: 2,
-    defaultValue: 18,
-  },
-  {
-    key: 'bgTint',
-    label: '自定义背板色调',
-    type: 'color',
-    defaultValue: '',
-    description: '留空跟随系统明暗主题',
-  },
-];
-
 const ALL_FIVE_SIZES: readonly ItemSize[] = ['1x1', '2x1', '1x2', '2x2', '4x2'];
 
-function getDefaultNextMilestoneDate(): string {
-  const now = new Date();
-  return `${now.getFullYear() + 1}-01-01`;
-}
-
 function makeEntry(
-  spec: Omit<WidgetRegistryEntry, 'createDesktopItem'>,
+  spec: Omit<WidgetRegistryEntry, 'createDesktopItem' | 'configSchema'>,
 ): WidgetRegistryEntry {
   return {
     ...spec,
+    get configSchema() {
+      return WIDGET_CONFIG_SCHEMAS[spec.type];
+    },
     createDesktopItem: (overrides = {}) => {
       const mergedConfig = {
         ...spec.defaultConfig,
@@ -164,22 +121,6 @@ export const WIDGET_REGISTRY: Record<WidgetType, WidgetRegistryEntry> = {
       city: '',
       showForecast: true,
     },
-    configSchema: [
-      {
-        key: 'city',
-        label: '绑定城市',
-        type: 'text',
-        placeholder: '留空使用全局默认城市（如：上海、Tokyo）',
-        defaultValue: '',
-        description: '支持在桌面同时放置多个不同城市的独立天气卡片',
-      },
-      {
-        key: 'showForecast',
-        label: '显示多日预报',
-        type: 'boolean',
-        defaultValue: true,
-      },
-    ],
   }),
 
   todo: makeEntry({
@@ -198,31 +139,6 @@ export const WIDGET_REGISTRY: Record<WidgetType, WidgetRegistryEntry> = {
       hideCompleted: false,
       filterPriority: 'all',
     },
-    configSchema: [
-      {
-        key: 'title',
-        label: '卡片标题',
-        type: 'text',
-        defaultValue: '待办清单',
-      },
-      {
-        key: 'filterPriority',
-        label: '优先级筛选',
-        type: 'select',
-        defaultValue: 'all',
-        options: [
-          { label: '全部任务', value: 'all' },
-          { label: '仅高优先级', value: 'high' },
-          { label: '中/高优先级', value: 'medium' },
-        ],
-      },
-      {
-        key: 'hideCompleted',
-        label: '自动隐藏已完成项',
-        type: 'boolean',
-        defaultValue: false,
-      },
-    ],
   }),
 
   notes: makeEntry({
@@ -240,21 +156,6 @@ export const WIDGET_REGISTRY: Record<WidgetType, WidgetRegistryEntry> = {
       defaultTheme: 'amber',
       pinnedNoteId: '',
     },
-    configSchema: [
-      {
-        key: 'defaultTheme',
-        label: '默认便签配色',
-        type: 'select',
-        defaultValue: 'amber',
-        options: [
-          { label: '暖黄 (Amber)', value: 'amber' },
-          { label: '天蓝 (Sky)', value: 'sky' },
-          { label: '薄荷 (Emerald)', value: 'emerald' },
-          { label: '樱粉 (Rose)', value: 'rose' },
-          { label: '墨灰 (Slate)', value: 'slate' },
-        ],
-      },
-    ],
   }),
 
   pomodoro: makeEntry({
@@ -273,27 +174,6 @@ export const WIDGET_REGISTRY: Record<WidgetType, WidgetRegistryEntry> = {
       muted: false,
       showInTitle: true,
     },
-    configSchema: [
-      {
-        key: 'showDailyCount',
-        label: '显示今日完成番茄数',
-        type: 'boolean',
-        defaultValue: true,
-      },
-      {
-        key: 'showInTitle',
-        label: '在标签页标题显示倒计时',
-        type: 'boolean',
-        defaultValue: true,
-        description: '专注或休息计时运行中，在浏览器标签页标题实时同步剩余时间',
-      },
-      {
-        key: 'muted',
-        label: '到点静音（仅视觉提醒）',
-        type: 'boolean',
-        defaultValue: false,
-      },
-    ],
   }),
 
   translate: makeEntry({
@@ -311,34 +191,6 @@ export const WIDGET_REGISTRY: Record<WidgetType, WidgetRegistryEntry> = {
       provider: 'auto',
       targetLang: 'auto',
     },
-    configSchema: [
-      {
-        key: 'provider',
-        label: '首选翻译引擎',
-        type: 'select',
-        defaultValue: 'auto',
-        options: [
-          { label: '智能自动选择', value: 'auto' },
-          { label: 'Google 翻译', value: 'google' },
-          { label: 'DeepL', value: 'deepl' },
-          { label: '百度翻译', value: 'baidu' },
-          { label: 'MyMemory', value: 'mymemory' },
-        ],
-      },
-      {
-        key: 'targetLang',
-        label: '默认目标语言',
-        type: 'select',
-        defaultValue: 'auto',
-        options: [
-          { label: '中英自动互译', value: 'auto' },
-          { label: '简体中文 (zh)', value: 'zh' },
-          { label: 'English (en)', value: 'en' },
-          { label: '日本語 (ja)', value: 'ja' },
-          { label: '한국어 (ko)', value: 'ko' },
-        ],
-      },
-    ],
   }),
 
   ai: makeEntry({
@@ -356,20 +208,6 @@ export const WIDGET_REGISTRY: Record<WidgetType, WidgetRegistryEntry> = {
       title: 'AI 快捷助手',
       placeholder: '输入问题，回车对话...',
     },
-    configSchema: [
-      {
-        key: 'title',
-        label: '卡片标题',
-        type: 'text',
-        defaultValue: 'AI 快捷助手',
-      },
-      {
-        key: 'placeholder',
-        label: '输入框提示语',
-        type: 'text',
-        defaultValue: '输入问题，回车对话...',
-      },
-    ],
   }),
 
   clock: makeEntry({
@@ -389,45 +227,6 @@ export const WIDGET_REGISTRY: Record<WidgetType, WidgetRegistryEntry> = {
       format24h: true,
       showSeconds: false,
     },
-    configSchema: [
-      {
-        key: 'label',
-        label: '城市 / 时区标签',
-        type: 'text',
-        placeholder: '例如：东京 / 纽约 / UTC',
-        defaultValue: '本地时间',
-      },
-      {
-        key: 'timezone',
-        label: '时区选择',
-        type: 'select',
-        defaultValue: 'local',
-        options: [
-          { label: '跟随本机时区', value: 'local' },
-          { label: 'UTC 标准时间', value: 'UTC' },
-          { label: '北京 / 上海 (UTC+8)', value: 'Asia/Shanghai' },
-          { label: '东京 (UTC+9)', value: 'Asia/Tokyo' },
-          { label: '新加坡 (UTC+8)', value: 'Asia/Singapore' },
-          { label: '伦敦 (Europe/London)', value: 'Europe/London' },
-          { label: '巴黎 / 柏林 (Europe/Paris)', value: 'Europe/Paris' },
-          { label: '纽约 (America/New_York)', value: 'America/New_York' },
-          { label: '洛杉矶 / 硅谷 (America/Los_Angeles)', value: 'America/Los_Angeles' },
-          { label: '悉尼 (Australia/Sydney)', value: 'Australia/Sydney' },
-        ],
-      },
-      {
-        key: 'format24h',
-        label: '24 小时制',
-        type: 'boolean',
-        defaultValue: true,
-      },
-      {
-        key: 'showSeconds',
-        label: '显示秒数',
-        type: 'boolean',
-        defaultValue: false,
-      },
-    ],
   }),
 
   countdown: makeEntry({
@@ -447,33 +246,6 @@ export const WIDGET_REGISTRY: Record<WidgetType, WidgetRegistryEntry> = {
       repeatYearly: false,
       accentColor: '#0ea5e9',
     },
-    configSchema: [
-      {
-        key: 'title',
-        label: '事件名称',
-        type: 'text',
-        placeholder: '例如：考研 / 发版日 / 结婚纪念日',
-        defaultValue: '新年倒计时',
-      },
-      {
-        key: 'targetDate',
-        label: '目标日期',
-        type: 'date',
-        defaultValue: getDefaultNextMilestoneDate(),
-      },
-      {
-        key: 'repeatYearly',
-        label: '每年自动循环（适合生日/节日）',
-        type: 'boolean',
-        defaultValue: false,
-      },
-      {
-        key: 'accentColor',
-        label: '主题强调色',
-        type: 'color',
-        defaultValue: '#0ea5e9',
-      },
-    ],
   }),
 
   hotlist: makeEntry({
@@ -508,31 +280,6 @@ export const WIDGET_REGISTRY: Record<WidgetType, WidgetRegistryEntry> = {
       limit: 12,
       openInIframe: false,
     },
-    configSchema: [
-      {
-        key: 'source',
-        label: '默认主榜单',
-        type: 'select',
-        defaultValue: 'github',
-        options: HOT_SOURCE_OPTIONS,
-      },
-      {
-        key: 'enabledSources',
-        label: '快捷切换数据源',
-        type: 'multiselect',
-        defaultValue: ['github', 'hackernews', 'v2ex', 'juejin', 'sspai'],
-        options: HOT_SOURCE_OPTIONS,
-      },
-      {
-        key: 'limit',
-        label: '展示条数',
-        type: 'number',
-        min: 5,
-        max: 30,
-        step: 1,
-        defaultValue: 12,
-      },
-    ],
   }),
 
   quotes: makeEntry({
@@ -551,37 +298,6 @@ export const WIDGET_REGISTRY: Record<WidgetType, WidgetRegistryEntry> = {
       showAuthor: true,
       autoRefreshMinutes: 30,
     },
-    configSchema: [
-      {
-        key: 'category',
-        label: '语录分类',
-        type: 'select',
-        defaultValue: '',
-        options: [
-          { label: '综合精选', value: '' },
-          { label: '古典诗词', value: 'i' },
-          { label: '文学小说', value: 'd' },
-          { label: '哲学思考', value: 'k' },
-          { label: '影视动画', value: 'a' },
-          { label: '音乐热评', value: 'j' },
-        ],
-      },
-      {
-        key: 'showAuthor',
-        label: '显示出处与作者',
-        type: 'boolean',
-        defaultValue: true,
-      },
-      {
-        key: 'autoRefreshMinutes',
-        label: '自动轮换间隔 (分钟，0 为不自动轮换)',
-        type: 'number',
-        min: 0,
-        max: 240,
-        step: 5,
-        defaultValue: 30,
-      },
-    ],
   }),
 };
 

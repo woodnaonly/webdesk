@@ -46,12 +46,23 @@ import type {
 } from '../types/index.ts';
 import { ApiError, apiRequest, apiUpload } from './client.ts';
 
+export interface ApiCallOptions {
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  dedupe?: boolean;
+}
+
 // ============================================================================
 // Health
 // ============================================================================
 
 export const healthApi = {
-  check: () => apiRequest<HealthData>('/health'),
+  check: (options?: ApiCallOptions) =>
+    apiRequest<HealthData>('/health', {
+      signal: options?.signal,
+      timeoutMs: options?.timeoutMs,
+      dedupe: options?.dedupe,
+    }),
 };
 
 // ============================================================================
@@ -64,11 +75,20 @@ export const authApi = {
   login: (req: LoginRequest) =>
     apiRequest<AuthResponse>('/auth/login', { method: 'POST', body: req }),
   logout: () => apiRequest<{ loggedOut: boolean }>('/auth/logout', { method: 'POST' }),
-  me: () => apiRequest<UserProfile>('/user/me'),
+  me: (options?: ApiCallOptions) =>
+    apiRequest<UserProfile>('/user/me', {
+      signal: options?.signal,
+      timeoutMs: options?.timeoutMs,
+    }),
   updateProfile: (req: UpdateProfileRequest) =>
     apiRequest<UserProfile>('/user/profile', { method: 'PUT', body: req }),
   updatePassword: (req: UpdatePasswordRequest) =>
     apiRequest<{ updated: boolean }>('/user/password', { method: 'PUT', body: req }),
+  deleteAccount: (currentPassword: string) =>
+    apiRequest<{ deleted: boolean }>('/user/me', {
+      method: 'DELETE',
+      body: { currentPassword },
+    }),
 };
 
 // ============================================================================
@@ -76,7 +96,11 @@ export const authApi = {
 // ============================================================================
 
 export const configApi = {
-  get: () => apiRequest<UserConfigResponse>('/config'),
+  get: (options?: ApiCallOptions) =>
+    apiRequest<UserConfigResponse>('/config', {
+      signal: options?.signal,
+      timeoutMs: options?.timeoutMs,
+    }),
   save: (req: SaveConfigRequest) =>
     apiRequest<SaveConfigResponse>('/config', { method: 'PUT', body: req }),
   resetSettings: () =>
@@ -90,7 +114,11 @@ export const configApi = {
 // ============================================================================
 
 export const backupApi = {
-  list: () => apiRequest<BackupListResponse>('/backups'),
+  list: (options?: ApiCallOptions) =>
+    apiRequest<BackupListResponse>('/backups', {
+      signal: options?.signal,
+      timeoutMs: options?.timeoutMs,
+    }),
   create: (req: CreateBackupRequest = {}) =>
     apiRequest<BackupRecord>('/backups', { method: 'POST', body: req }),
   restore: (id: string) =>
@@ -101,7 +129,11 @@ export const backupApi = {
     apiRequest<{ deleted: boolean; id: string }>(`/backups/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     }),
-  latestTime: () => apiRequest<LatestBackupTimeResponse>('/backups/latest-time'),
+  latestTime: (options?: ApiCallOptions) =>
+    apiRequest<LatestBackupTimeResponse>('/backups/latest-time', {
+      signal: options?.signal,
+      timeoutMs: options?.timeoutMs,
+    }),
 };
 
 // ============================================================================
@@ -117,8 +149,13 @@ export interface DirectoryLinksQuery {
 }
 
 export const directoryApi = {
-  getCategories: () => apiRequest<DirectoryCategoriesResponse>('/directory/categories'),
-  getLinks: (query: DirectoryLinksQuery = {}) =>
+  getCategories: (options?: ApiCallOptions) =>
+    apiRequest<DirectoryCategoriesResponse>('/directory/categories', {
+      signal: options?.signal,
+      timeoutMs: options?.timeoutMs,
+      dedupe: options?.dedupe ?? true,
+    }),
+  getLinks: (query: DirectoryLinksQuery = {}, options?: ApiCallOptions) =>
     apiRequest<DirectoryLinksResponse>('/directory/links', {
       query: {
         category: query.category,
@@ -127,12 +164,28 @@ export const directoryApi = {
         page: query.page,
         limit: query.limit,
       },
+      signal: options?.signal,
+      timeoutMs: options?.timeoutMs,
+      dedupe: options?.dedupe,
     }),
-  getPresets: () => apiRequest<DirectoryPresetsResponse>('/directory/presets'),
-  fetchIcon: (url: string) =>
-    apiRequest<FetchIconResponse>('/directory/fetch-icon', { query: { url } }),
-  checkEmbed: (url: string) =>
-    apiRequest<CheckEmbedResponse>('/directory/check-embed', { query: { url } }),
+  getPresets: (options?: ApiCallOptions) =>
+    apiRequest<DirectoryPresetsResponse>('/directory/presets', {
+      signal: options?.signal,
+      timeoutMs: options?.timeoutMs,
+      dedupe: options?.dedupe ?? true,
+    }),
+  fetchIcon: (url: string, options?: ApiCallOptions) =>
+    apiRequest<FetchIconResponse>('/directory/fetch-icon', {
+      query: { url },
+      signal: options?.signal,
+      timeoutMs: options?.timeoutMs,
+    }),
+  checkEmbed: (url: string, options?: ApiCallOptions) =>
+    apiRequest<CheckEmbedResponse>('/directory/check-embed', {
+      query: { url },
+      signal: options?.signal,
+      timeoutMs: options?.timeoutMs,
+    }),
 };
 
 // ============================================================================
@@ -140,14 +193,25 @@ export const directoryApi = {
 // ============================================================================
 
 export const searchApi = {
-  getEngines: () => apiRequest<SearchEnginesResponse>('/search/engines'),
-  suggest: (q: string, engine = 'baidu', options?: { signal?: AbortSignal }) =>
+  getEngines: (options?: ApiCallOptions) =>
+    apiRequest<SearchEnginesResponse>('/search/engines', {
+      signal: options?.signal,
+      timeoutMs: options?.timeoutMs,
+      dedupe: options?.dedupe ?? true,
+    }),
+  suggest: (q: string, engine = 'baidu', options?: ApiCallOptions) =>
     apiRequest<SearchSuggestResponse>('/search/suggest', {
       query: { q, engine },
       signal: options?.signal,
+      timeoutMs: options?.timeoutMs,
     }),
-  translate: (req: TranslateRequest) =>
-    apiRequest<TranslateResponse>('/search/translate', { method: 'POST', body: req }),
+  translate: (req: TranslateRequest, options?: ApiCallOptions) =>
+    apiRequest<TranslateResponse>('/search/translate', {
+      method: 'POST',
+      body: req,
+      signal: options?.signal,
+      timeoutMs: options?.timeoutMs,
+    }),
 };
 
 // ============================================================================
@@ -155,10 +219,24 @@ export const searchApi = {
 // ============================================================================
 
 export const wallpaperApi = {
-  getCategories: () => apiRequest<WallpaperCategoriesResponse>('/wallpapers/categories'),
-  getList: (category = 'curated') =>
-    apiRequest<WallpaperListResponse>('/wallpapers/list', { query: { category } }),
-  getFavorites: () => apiRequest<WallpaperFavoritesResponse>('/wallpapers/favorites'),
+  getCategories: (options?: ApiCallOptions) =>
+    apiRequest<WallpaperCategoriesResponse>('/wallpapers/categories', {
+      signal: options?.signal,
+      timeoutMs: options?.timeoutMs,
+      dedupe: options?.dedupe ?? true,
+    }),
+  getList: (category = 'curated', options?: ApiCallOptions) =>
+    apiRequest<WallpaperListResponse>('/wallpapers/list', {
+      query: { category },
+      signal: options?.signal,
+      timeoutMs: options?.timeoutMs,
+      dedupe: options?.dedupe,
+    }),
+  getFavorites: (options?: ApiCallOptions) =>
+    apiRequest<WallpaperFavoritesResponse>('/wallpapers/favorites', {
+      signal: options?.signal,
+      timeoutMs: options?.timeoutMs,
+    }),
   addFavorite: (req: AddWallpaperFavoriteRequest) =>
     apiRequest<WallpaperFavorite>('/wallpapers/favorites', { method: 'POST', body: req }),
   removeFavorite: (id: string) =>
@@ -183,12 +261,13 @@ export const uploadApi = {
     formData.append('purpose', purpose);
     return apiUpload<UploadResponse>('/upload', formData, options);
   },
-  listUploads: (options?: { signal?: AbortSignal }) =>
+  listUploads: (options?: ApiCallOptions) =>
     apiRequest<UploadListResponse>('/uploads', {
       signal: options?.signal,
+      timeoutMs: options?.timeoutMs,
     }),
   deleteUpload: (id: string) =>
-    apiRequest<{ deleted?: boolean; id?: string } | void>(
+    apiRequest<{ deleted?: boolean; id?: string } | undefined>(
       `/upload/${encodeURIComponent(id)}`,
       { method: 'DELETE' },
     ),
@@ -201,6 +280,7 @@ export const uploadApi = {
 export const widgetApi = {
   getWeather: (
     params: { city?: string; lat?: number; lon?: number; refresh?: boolean } = {},
+    options?: ApiCallOptions,
   ) =>
     apiRequest<WeatherResponse>('/widgets/weather', {
       query: {
@@ -209,24 +289,32 @@ export const widgetApi = {
         lon: params.lon,
         refresh: params.refresh ? 'true' : undefined,
       },
+      signal: options?.signal,
+      timeoutMs: options?.timeoutMs,
     }),
-  searchWeatherCities: (q: string) =>
+  searchWeatherCities: (q: string, options?: ApiCallOptions) =>
     apiRequest<WeatherCitiesResponse>('/widgets/weather/cities', {
       query: { q },
+      signal: options?.signal,
+      timeoutMs: options?.timeoutMs,
     }),
-  hot: (source: HotSourceId, refresh?: boolean) =>
+  hot: (source: HotSourceId, refresh?: boolean, options?: ApiCallOptions) =>
     apiRequest<HotListResponse>('/widgets/hot', {
       query: {
         source,
         refresh: refresh ? 'true' : undefined,
       },
+      signal: options?.signal,
+      timeoutMs: options?.timeoutMs,
     }),
-  quote: (category?: string, refresh?: boolean) =>
+  quote: (category?: string, refresh?: boolean, options?: ApiCallOptions) =>
     apiRequest<QuoteResponse>('/widgets/quote', {
       query: {
         category,
         refresh: refresh ? 'true' : undefined,
       },
+      signal: options?.signal,
+      timeoutMs: options?.timeoutMs,
     }),
 };
 
@@ -242,8 +330,11 @@ export const shareApi = {
       method: 'POST',
       body: payload,
     }),
-  get: (code: string) =>
-    apiRequest<GetShareResponse>(`/share/${encodeURIComponent(code.trim())}`),
+  get: (code: string, options?: ApiCallOptions) =>
+    apiRequest<GetShareResponse>(`/share/${encodeURIComponent(code.trim())}`, {
+      signal: options?.signal,
+      timeoutMs: options?.timeoutMs,
+    }),
 };
 
 // ============================================================================
@@ -317,7 +408,11 @@ export const aiApi = {
     });
   },
 
-  getSettings: () => apiRequest<AiCloudSettings>('/ai/settings'),
+  getSettings: (options?: ApiCallOptions) =>
+    apiRequest<AiCloudSettings>('/ai/settings', {
+      signal: options?.signal,
+      timeoutMs: options?.timeoutMs,
+    }),
   saveSettings: (req: UpdateAiSettingsRequest) =>
     apiRequest<AiCloudSettings>('/ai/settings', { method: 'PUT', body: req }),
   deleteSettings: () => apiRequest<{ deleted: boolean }>('/ai/settings', { method: 'DELETE' }),

@@ -58,10 +58,12 @@ function createListenerTracker(): ListenerTracker {
     activeByType,
     addEventListener(type, fn) {
       added.push({ type, fn });
-      if (!activeByType.has(type)) {
-        activeByType.set(type, new Set());
+      let set = activeByType.get(type);
+      if (!set) {
+        set = new Set();
+        activeByType.set(type, set);
       }
-      activeByType.get(type)!.add(fn);
+      set.add(fn);
     },
     removeEventListener(type, fn) {
       removed.push({ type, fn });

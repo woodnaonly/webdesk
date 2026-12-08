@@ -361,7 +361,9 @@ export function useSearchKeyboardNav<THit extends SearchHitBase>({
 
   const rowIndexByKey = useMemo(() => {
     const map = new Map<string, number>();
-    navigableRows.forEach((r, idx) => map.set(r.key, idx));
+    navigableRows.forEach((r, idx) => {
+      map.set(r.key, idx);
+    });
     return map;
   }, [navigableRows]);
 
