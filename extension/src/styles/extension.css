@@ -120,3 +120,112 @@
 .animate-ext-pop {
   animation: ext-pop-in 180ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
 }
+
+@media (prefers-color-scheme: light) {
+  :root {
+    color-scheme: light;
+  }
+
+  .ext-popup-body {
+    background:
+      radial-gradient(circle at 12% 8%, rgba(56, 189, 248, 0.22), transparent 46%),
+      radial-gradient(circle at 92% 92%, rgba(139, 92, 246, 0.18), transparent 52%),
+      linear-gradient(155deg, #f1f5f9 0%, #e2e8f0 52%, #eef2ff 100%);
+    color: #0f172a;
+  }
+
+  .ext-options-body {
+    background:
+      radial-gradient(circle at 18% 12%, rgba(56, 189, 248, 0.18), transparent 40%),
+      radial-gradient(circle at 86% 20%, rgba(139, 92, 246, 0.16), transparent 45%),
+      radial-gradient(circle at 50% 95%, rgba(37, 99, 235, 0.12), transparent 50%),
+      linear-gradient(160deg, #f8fafc 0%, #eef2ff 55%, #f1f5f9 100%);
+    color: #0f172a;
+  }
+
+  .ext-glass-panel {
+    background: rgba(255, 255, 255, 0.78);
+    border: 1px solid rgba(15, 23, 42, 0.12);
+    box-shadow:
+      0 12px 32px rgba(15, 23, 42, 0.1),
+      inset 0 1px 0 rgba(255, 255, 255, 0.85);
+  }
+
+  .ext-glass-card {
+    background: rgba(255, 255, 255, 0.68);
+    border: 1px solid rgba(15, 23, 42, 0.1);
+  }
+
+  .ext-input {
+    background: rgba(255, 255, 255, 0.9);
+    border: 1px solid rgba(15, 23, 42, 0.16);
+    color: #0f172a;
+  }
+
+  .ext-input:focus {
+    border-color: rgba(37, 99, 235, 0.8);
+    background: #ffffff;
+    box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.2);
+  }
+
+  .ext-input::placeholder {
+    color: rgba(100, 116, 139, 0.75);
+  }
+
+  .ext-select {
+    background-color: rgba(255, 255, 255, 0.92);
+    border: 1px solid rgba(15, 23, 42, 0.16);
+    color: #0f172a;
+  }
+
+  .ext-select option {
+    background-color: #ffffff;
+    color: #0f172a;
+  }
+
+  .ext-scrollbar {
+    scrollbar-color: rgba(100, 116, 139, 0.4) transparent;
+  }
+
+  .ext-scrollbar::-webkit-scrollbar-thumb {
+    background-color: rgba(100, 116, 139, 0.4);
+  }
+
+  .ext-glass-panel h1,
+  .ext-glass-panel h2,
+  .ext-glass-card .text-white,
+  .ext-glass-panel header .text-white {
+    color: #0f172a;
+  }
+
+  .ext-popup-body .text-slate-100,
+  .ext-options-body .text-slate-100 {
+    color: #0f172a;
+  }
+
+  .ext-glass-panel .text-slate-200 {
+    color: #1e293b;
+  }
+
+  .ext-glass-panel .text-slate-300,
+  .ext-glass-panel .text-slate-300\/85,
+  .ext-glass-panel .text-slate-300\/90 {
+    color: #334155;
+  }
+
+  .ext-glass-panel .text-slate-400 {
+    color: #475569;
+  }
+
+  .ext-glass-panel .border-white\/10,
+  .ext-glass-panel .border-white\/12,
+  .ext-glass-panel .border-white\/14 {
+    border-color: rgba(15, 23, 42, 0.12);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-ext-pop {
+    animation: none;
+  }
+}

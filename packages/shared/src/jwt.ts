@@ -38,7 +38,7 @@ function decodeBase64UrlToUtf8(segment: string): string | null {
       return null;
     }
 
-    const triple = (c1 << 18) | (c2 << 12) | ((c3 > 0 ? c3 : 0) << 6) | (c4 > 0 ? c4 : 0);
+    const triple = (c1 << 18) | (c2 << 12) | (Math.max(c3, 0) << 6) | Math.max(c4, 0);
     bytes.push((triple >>> 16) & 0xff);
     if (padded[i + 2] !== '=') {
       bytes.push((triple >>> 8) & 0xff);

@@ -9,7 +9,9 @@
     "generate:icons": "node scripts/generate-icons.mjs",
     "typecheck": "tsc --noEmit",
     "test": "node --experimental-strip-types --test \"tests/**/*.test.ts\"",
+    "audit": "node scripts/verify-manifest.mjs --verify-dist",
     "build": "node scripts/generate-icons.mjs && tsc --noEmit && vite build",
+    "pack": "pnpm run build && pnpm run audit && node scripts/pack-extension.mjs",
     "build:watch": "node scripts/generate-icons.mjs && vite build --watch"
   },
   "dependencies": {

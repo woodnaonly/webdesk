@@ -66,7 +66,7 @@ function encodePng(width, height, rgba) {
 // ============================================================================
 
 function clamp(v, min, max) {
-  return v < min ? min : v > max ? max : v;
+  return Math.max(min, Math.min(max, v));
 }
 
 function lerp(a, b, t) {
@@ -85,7 +85,7 @@ function smoothstep(edge0, edge1, x) {
 function sdSquircle(x, y, halfSize, power = 4.5) {
   const nx = Math.abs(x) / halfSize;
   const ny = Math.abs(y) / halfSize;
-  const norm = Math.pow(Math.pow(nx, power) + Math.pow(ny, power), 1 / power);
+  const norm = (nx ** power + ny ** power) ** (1 / power);
   return (norm - 1) * halfSize;
 }
 

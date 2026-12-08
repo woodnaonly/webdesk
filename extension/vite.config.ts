@@ -10,6 +10,9 @@ const __dirname = path.dirname(__filename);
 export default defineConfig({
   base: './',
   publicDir: 'public',
+  define: {
+    __WEBDESK_IS_EXTENSION__: JSON.stringify(true),
+  },
   plugins: [react(), tailwindcss()],
   resolve: {
     alias: {
@@ -51,6 +54,9 @@ export default defineConfig({
           if (normalized.includes('/node_modules/')) {
             if (/\/node_modules\/(react|react-dom|scheduler)\//.test(normalized)) {
               return 'vendor-react';
+            }
+            if (normalized.includes('/node_modules/lucide-react/')) {
+              return 'vendor-icons';
             }
             if (normalized.includes('/node_modules/@dnd-kit/')) {
               return 'vendor-dnd';

@@ -3,8 +3,11 @@ import { createServiceWorkerController } from './handlers.ts';
 
 const controller = createServiceWorkerController();
 
-// Self-heal stale `'✓'` / `'!'` transient feedback badge if a previous SW instance suspended before clearing it
-void healStaleActionFeedbackBadge();
+// Self-heal stale `'✓'` / `'!'` transient feedback badge if a previous SW instance suspended before
+// clearing it, while respecting active timers and fresh session timestamps during cold wakeups.
+void healStaleActionFeedbackBadge({
+  hasActiveFeedbackTimer: () => controller.hasActiveFeedbackTimer(),
+});
 
 chrome.runtime.onInstalled.addListener(() => {
   void controller.handleLifecycleInit();

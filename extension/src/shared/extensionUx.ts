@@ -1,20 +1,43 @@
 /**
  * Zero-DOM Chrome MV3 Extension UX Helpers:
  * 1. `openOrFocusWebDeskTab()` & `hasActiveWebDeskNewTab()` — prevent duplicate New Tab stacking;
- * 2. `syncPendingQueueActionBadge()` — show unconsumed pending bookmark count when no New Tab is open;
+ * 2. `syncPendingQueueActionBadge()` & `healStaleActionFeedbackBadge()` — unified badge sync &
+ *    timestamp-guarded self-heal powered by `@webdesk/shared`;
  * 3. `getCachedPopupServerHealth()` / `setCachedPopupServerHealth()` — 45s `chrome.storage.session`
  *    (with in-memory fallback) health check cache for instant Popup opening on offline/slow networks;
  * 4. `buildContextMenuDefinitions()` / `parseContextMenuClickTarget()` — dynamic single-level vs
  *    multi-page + Dock two-level context menu builder.
  */
 import {
-  countPendingBookmarksInStorage,
+  PENDING_BADGE_BG_COLOR,
+  callChromeSafe,
+  chromeStorageSessionGetDetailed,
+  chromeStorageSessionRemoveAsync,
+  chromeStorageSessionSetAsync,
+  clearActionFeedbackBadgeTimestamp,
   decodeJwtExp,
   decodeJwtPayload,
+  formatPendingBadgeText,
+  getChromeGlobal,
+  healStalePendingFeedbackBadge,
+  isChromeStorageSessionAvailable,
   isJwtExpired,
+  isTransientFeedbackBadgeText,
+  recordActionFeedbackBadgeTimestamp,
+  syncPendingBookmarksBadge,
+  type ChromeApiLike,
+  type ChromeTabLike,
+  type HealActionFeedbackBadgeOptions,
 } from '@webdesk/shared';
 
-export { decodeJwtPayload };
+export {
+  PENDING_BADGE_BG_COLOR,
+  clearActionFeedbackBadgeTimestamp,
+  decodeJwtPayload,
+  formatPendingBadgeText,
+  isTransientFeedbackBadgeText,
+  recordActionFeedbackBadgeTimestamp,
+};
 
 export const MENU_ID_ADD_PAGE = 'webdesk-add-page';
 export const MENU_ID_ADD_LINK = 'webdesk-add-link';
@@ -31,91 +54,11 @@ export const CONTEXT_MENU_SIGNATURE_SESSION_KEY = 'webdesk_ctx_menu_sig_v1';
 const MAX_CACHED_HEALTH_ORIGINS = 6;
 const MAX_CONTEXT_MENU_PAGES = 20;
 
-export const PENDING_BADGE_BG_COLOR = '#3B82F6';
-const TRANSIENT_FEEDBACK_BADGE_TEXTS = new Set(['✓', '!']);
-
-interface MinimalExtensionContext {
-  contextType?: string;
-  documentUrl?: string;
-  tabId?: number;
-  windowId?: number;
+function getUxChrome(): ChromeApiLike | null {
+  return getChromeGlobal<ChromeApiLike>();
 }
 
-interface MinimalTab {
-  id?: number;
-  windowId?: number;
-  url?: string;
-  pendingUrl?: string;
-  active?: boolean;
-}
-
-interface MinimalSessionStorageArea {
-  get: (
-    keys?: string | string[] | null,
-    callback?: (items: Record<string, unknown>) => void,
-  ) => Promise<Record<string, unknown>> | void;
-  set: (items: Record<string, unknown>, callback?: () => void) => Promise<void> | void;
-  remove?: (keys: string | string[], callback?: () => void) => Promise<void> | void;
-}
-
-interface MinimalUxChrome {
-  runtime?: {
-    id?: string;
-    lastError?: { message?: string };
-    getURL?: (path: string) => string;
-    getContexts?: (filter: {
-      contextTypes?: string[];
-      documentUrls?: string[];
-    }) => Promise<MinimalExtensionContext[]>;
-  };
-  tabs?: {
-    query?: (
-      queryInfo: { currentWindow?: boolean; active?: boolean; url?: string | string[] },
-      callback?: (tabs: MinimalTab[]) => void,
-    ) => Promise<MinimalTab[]> | void;
-    update?: (
-      tabId: number,
-      updateProperties: { active?: boolean },
-      callback?: (tab?: MinimalTab) => void,
-    ) => Promise<MinimalTab | undefined> | void;
-    create?: (
-      createProperties: { url?: string; active?: boolean },
-      callback?: (tab?: MinimalTab) => void,
-    ) => Promise<MinimalTab | undefined> | void;
-  };
-  windows?: {
-    update?: (
-      windowId: number,
-      updateInfo: { focused?: boolean },
-      callback?: (win?: unknown) => void,
-    ) => Promise<unknown> | void;
-  };
-  action?: {
-    getBadgeText?: (
-      details: { tabId?: number },
-      callback?: (result: string) => void,
-    ) => Promise<string> | void;
-    setBadgeText?: (
-      details: { text: string },
-      callback?: () => void,
-    ) => Promise<void> | void;
-    setBadgeBackgroundColor?: (
-      details: { color: string },
-      callback?: () => void,
-    ) => Promise<void> | void;
-  };
-  storage?: {
-    session?: MinimalSessionStorageArea;
-  };
-}
-
-function getUxChrome(): MinimalUxChrome | null {
-  if (typeof globalThis === 'undefined') return null;
-  const candidate = (globalThis as unknown as { chrome?: MinimalUxChrome }).chrome;
-  return candidate ?? null;
-}
-
-function getExtensionNewTabUrl(api: MinimalUxChrome | null): string {
+function getExtensionNewTabUrl(api: ChromeApiLike | null): string {
   if (typeof api?.runtime?.getURL === 'function') {
     return api.runtime.getURL('newtab.html');
   }
@@ -150,152 +93,68 @@ function isMatchingNewTabUrl(rawUrl: string | undefined, extensionNewTabUrl: str
 }
 
 function queryTabsSafe(
-  api: MinimalUxChrome,
+  api: ChromeApiLike,
   queryInfo: { currentWindow?: boolean; active?: boolean; url?: string | string[] },
-): Promise<MinimalTab[]> {
+): Promise<ChromeTabLike[]> {
   const queryFn = api.tabs?.query;
   if (typeof queryFn !== 'function') return Promise.resolve([]);
 
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = (tabs?: MinimalTab[]) => {
-      if (!settled) {
-        settled = true;
-        resolve(Array.isArray(tabs) ? tabs : []);
-      }
-    };
-
-    try {
-      const maybePromise = queryFn.call(api.tabs, queryInfo, (tabs) => {
-        if (api.runtime?.lastError) {
-          finish([]);
-        } else {
-          finish(tabs);
-        }
-      });
-      if (maybePromise && typeof (maybePromise as Promise<MinimalTab[]>).then === 'function') {
-        (maybePromise as Promise<MinimalTab[]>).then(
-          (tabs) => {
-            if (api.runtime?.lastError) {
-              finish([]);
-            } else {
-              finish(tabs);
-            }
-          },
-          () => finish([]),
-        );
-      }
-    } catch {
-      finish([]);
-    }
-  });
+  return callChromeSafe<ChromeTabLike[]>(
+    (cb) => queryFn.call(api.tabs, queryInfo, cb),
+    [],
+  ).then((tabs) => (Array.isArray(tabs) ? tabs : []));
 }
 
-function updateTabActiveSafe(api: MinimalUxChrome, tabId: number): Promise<boolean> {
+function updateTabActiveSafe(api: ChromeApiLike, tabId: number): Promise<boolean> {
   const updateFn = api.tabs?.update;
   if (typeof updateFn !== 'function') return Promise.resolve(false);
 
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = (ok: boolean) => {
-      if (!settled) {
-        settled = true;
-        resolve(ok);
+  return callChromeSafe<boolean>(
+    (cb) => {
+      const maybePromise = updateFn.call(api.tabs, tabId, { active: true }, () => cb(true));
+      if (maybePromise && typeof (maybePromise as Promise<unknown>).then === 'function') {
+        return (maybePromise as Promise<unknown>).then(() => true);
       }
-    };
-
-    try {
-      const maybePromise = updateFn.call(api.tabs, tabId, { active: true }, (tab) => {
-        if (api.runtime?.lastError) {
-          finish(false);
-        } else {
-          finish(Boolean(tab) || true);
-        }
-      });
-      if (
-        maybePromise &&
-        typeof (maybePromise as Promise<MinimalTab | undefined>).then === 'function'
-      ) {
-        (maybePromise as Promise<MinimalTab | undefined>).then(
-          () => {
-            if (api.runtime?.lastError) {
-              finish(false);
-            } else {
-              finish(true);
-            }
-          },
-          () => finish(false),
-        );
-      }
-    } catch {
-      finish(false);
-    }
-  });
+      return undefined;
+    },
+    false,
+  );
 }
 
-function focusWindowBestEffort(api: MinimalUxChrome, windowId?: number): Promise<void> {
+function focusWindowBestEffort(api: ChromeApiLike, windowId?: number): Promise<void> {
   const updateWin = api.windows?.update;
   if (typeof windowId !== 'number' || windowId < 0 || typeof updateWin !== 'function') {
     return Promise.resolve();
   }
 
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = () => {
-      if (!settled) {
-        settled = true;
-        resolve();
-      }
-    };
-
-    try {
-      const maybePromise = updateWin.call(api.windows, windowId, { focused: true }, () => {
-        void api.runtime?.lastError;
-        finish();
-      });
+  return callChromeSafe<void>(
+    (cb) => {
+      const maybePromise = updateWin.call(api.windows, windowId, { focused: true }, () =>
+        cb(undefined),
+      );
       if (maybePromise && typeof (maybePromise as Promise<unknown>).then === 'function') {
-        (maybePromise as Promise<unknown>).then(finish, finish);
+        return (maybePromise as Promise<unknown>).then(() => undefined);
       }
-    } catch {
-      finish();
-    }
-  });
+      return undefined;
+    },
+    undefined,
+  );
 }
 
-function createNewTabSafe(api: MinimalUxChrome): Promise<boolean> {
+function createNewTabSafe(api: ChromeApiLike): Promise<boolean> {
   const createFn = api.tabs?.create;
   if (typeof createFn !== 'function') return Promise.resolve(false);
 
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = (ok: boolean) => {
-      if (!settled) {
-        settled = true;
-        resolve(ok);
+  return callChromeSafe<boolean>(
+    (cb) => {
+      const maybePromise = createFn.call(api.tabs, {}, () => cb(true));
+      if (maybePromise && typeof (maybePromise as Promise<unknown>).then === 'function') {
+        return (maybePromise as Promise<unknown>).then(() => true);
       }
-    };
-
-    try {
-      const maybePromise = createFn.call(api.tabs, {}, () => {
-        if (api.runtime?.lastError) {
-          finish(false);
-        } else {
-          finish(true);
-        }
-      });
-      if (
-        maybePromise &&
-        typeof (maybePromise as Promise<MinimalTab | undefined>).then === 'function'
-      ) {
-        (maybePromise as Promise<MinimalTab | undefined>).then(
-          () => finish(!api.runtime?.lastError),
-          () => finish(false),
-        );
-      }
-    } catch {
-      finish(false);
-    }
-  });
+      return undefined;
+    },
+    false,
+  );
 }
 
 // ============================================================================
@@ -414,54 +273,17 @@ export async function openOrFocusWebDeskTab(): Promise<{
 // 2. Pending Queue Action Badge Feedback
 // ============================================================================
 
-export function formatPendingBadgeText(pendingCount: number): string {
-  if (!Number.isFinite(pendingCount) || pendingCount <= 0) return '';
-  return pendingCount > 99 ? '99+' : String(Math.floor(pendingCount));
-}
-
-function setActionBadgeSafe(text: string, bgColor?: string): void {
-  const api = getUxChrome();
-  if (!api?.action?.setBadgeText) return;
-
-  try {
-    if (bgColor && api.action.setBadgeBackgroundColor) {
-      api.action.setBadgeBackgroundColor({ color: bgColor }, () => {
-        void api.runtime?.lastError;
-      });
-    }
-    api.action.setBadgeText({ text }, () => {
-      void api.runtime?.lastError;
-    });
-  } catch {
-    // Ignore badge API errors
-  }
-}
-
 /**
  * Synchronize the browser toolbar extension badge with unconsumed `webdesk_pending_add:*` queue state:
  * - Clears badge (`""`) when queue is empty OR when an active `newtab.html` tab is open to consume live;
  * - Displays pending bookmark count (e.g. `"1"`, `"3"`, `"99+"`) when items are queued with no open New Tab.
  */
-export async function syncPendingQueueActionBadge(): Promise<{
+export function syncPendingQueueActionBadge(): Promise<{
   pendingCount: number;
   hasActiveTab: boolean;
   badgeText: string;
 }> {
-  const pendingCount = await countPendingBookmarksInStorage();
-  if (pendingCount <= 0) {
-    setActionBadgeSafe('');
-    return { pendingCount: 0, hasActiveTab: false, badgeText: '' };
-  }
-
-  const hasActiveTab = await hasActiveWebDeskNewTab();
-  if (hasActiveTab) {
-    setActionBadgeSafe('');
-    return { pendingCount, hasActiveTab: true, badgeText: '' };
-  }
-
-  const badgeText = formatPendingBadgeText(pendingCount);
-  setActionBadgeSafe(badgeText, PENDING_BADGE_BG_COLOR);
-  return { pendingCount, hasActiveTab: false, badgeText };
+  return syncPendingBookmarksBadge(hasActiveWebDeskNewTab);
 }
 
 // ============================================================================
@@ -482,82 +304,19 @@ function normalizeHealthServerKey(serverUrl: string): string {
   return serverUrl.trim().replace(/\/+$/, '').toLowerCase();
 }
 
-function readSessionHealthMap(api: MinimalUxChrome | null): Promise<CachedHealthMap | null> {
-  const sessionArea = api?.storage?.session;
-  if (!sessionArea?.get) return Promise.resolve(null);
-
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = (map: CachedHealthMap | null) => {
-      if (!settled) {
-        settled = true;
-        resolve(map);
-      }
-    };
-
-    try {
-      const maybePromise = sessionArea.get(POPUP_HEALTH_CACHE_KEY, (items) => {
-        if (api?.runtime?.lastError) {
-          finish(null);
-          return;
-        }
-        const raw = items?.[POPUP_HEALTH_CACHE_KEY];
-        finish(raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as CachedHealthMap) : {});
-      });
-      if (
-        maybePromise &&
-        typeof (maybePromise as Promise<Record<string, unknown>>).then === 'function'
-      ) {
-        (maybePromise as Promise<Record<string, unknown>>).then(
-          (items) => {
-            if (api?.runtime?.lastError) {
-              finish(null);
-              return;
-            }
-            const raw = items?.[POPUP_HEALTH_CACHE_KEY];
-            finish(
-              raw && typeof raw === 'object' && !Array.isArray(raw)
-                ? (raw as CachedHealthMap)
-                : {},
-            );
-          },
-          () => finish(null),
-        );
-      }
-    } catch {
-      finish(null);
-    }
-  });
+async function readSessionHealthMap(): Promise<CachedHealthMap | null> {
+  if (!isChromeStorageSessionAvailable()) return null;
+  const res = await chromeStorageSessionGetDetailed(POPUP_HEALTH_CACHE_KEY);
+  if (res.hasError) return null;
+  const raw = res.data[POPUP_HEALTH_CACHE_KEY];
+  return raw && typeof raw === 'object' && !Array.isArray(raw)
+    ? (raw as CachedHealthMap)
+    : {};
 }
 
-function writeSessionHealthMap(
-  api: MinimalUxChrome | null,
-  nextMap: CachedHealthMap,
-): Promise<void> {
-  const sessionArea = api?.storage?.session;
-  if (!sessionArea?.set) return Promise.resolve();
-
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = () => {
-      if (!settled) {
-        settled = true;
-        resolve();
-      }
-    };
-
-    try {
-      const maybePromise = sessionArea.set({ [POPUP_HEALTH_CACHE_KEY]: nextMap }, () => {
-        void api?.runtime?.lastError;
-        finish();
-      });
-      if (maybePromise && typeof (maybePromise as Promise<void>).then === 'function') {
-        (maybePromise as Promise<void>).then(finish, finish);
-      }
-    } catch {
-      finish();
-    }
-  });
+async function writeSessionHealthMap(nextMap: CachedHealthMap): Promise<void> {
+  if (!isChromeStorageSessionAvailable()) return;
+  await chromeStorageSessionSetAsync({ [POPUP_HEALTH_CACHE_KEY]: nextMap }).catch(() => {});
 }
 
 export async function getCachedPopupServerHealth<T>(
@@ -568,8 +327,7 @@ export async function getCachedPopupServerHealth<T>(
   const key = normalizeHealthServerKey(serverUrl);
   if (!key) return null;
 
-  const api = getUxChrome();
-  const sessionMap = await readSessionHealthMap(api);
+  const sessionMap = await readSessionHealthMap();
   const candidate = sessionMap?.[key] ?? memoryHealthCache.get(key);
 
   if (
@@ -612,36 +370,19 @@ export async function setCachedPopupServerHealth<T>(
     memoryHealthCache.delete(oldestKey);
   }
 
-  const api = getUxChrome();
-  const existingMap = (await readSessionHealthMap(api)) ?? {};
+  const existingMap = (await readSessionHealthMap()) ?? {};
   const mergedEntries = Object.entries({ ...existingMap, [key]: entry })
     .filter(([, item]) => item && typeof item.cachedAt === 'number')
     .sort((a, b) => b[1].cachedAt - a[1].cachedAt)
     .slice(0, MAX_CACHED_HEALTH_ORIGINS);
 
-  await writeSessionHealthMap(api, Object.fromEntries(mergedEntries));
+  await writeSessionHealthMap(Object.fromEntries(mergedEntries));
 }
 
 export async function clearCachedPopupServerHealth(): Promise<void> {
   memoryHealthCache.clear();
-  const api = getUxChrome();
-  const sessionArea = api?.storage?.session;
-  if (sessionArea?.remove) {
-    await new Promise<void>((resolve) => {
-      try {
-        const maybePromise = sessionArea.remove!(POPUP_HEALTH_CACHE_KEY, () => {
-          void api?.runtime?.lastError;
-          resolve();
-        });
-        if (maybePromise && typeof (maybePromise as Promise<void>).then === 'function') {
-          (maybePromise as Promise<void>).then(() => resolve(), () => resolve());
-        }
-      } catch {
-        resolve();
-      }
-    });
-  } else {
-    await writeSessionHealthMap(api, {});
+  if (isChromeStorageSessionAvailable()) {
+    await chromeStorageSessionRemoveAsync(POPUP_HEALTH_CACHE_KEY).catch(() => {});
   }
 }
 
@@ -826,129 +567,34 @@ export function createExtensionBookmarkId(): string {
   return `ext-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-export function getPersistedContextMenuSignature(): Promise<string | null> {
-  const api = getUxChrome();
-  const sessionArea = api?.storage?.session;
-  if (!sessionArea?.get) return Promise.resolve(null);
-
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = (sig: string | null) => {
-      if (!settled) {
-        settled = true;
-        resolve(sig);
-      }
-    };
-
-    const extract = (items?: Record<string, unknown>) => {
-      if (api?.runtime?.lastError) {
-        finish(null);
-        return;
-      }
-      const raw = items?.[CONTEXT_MENU_SIGNATURE_SESSION_KEY];
-      finish(typeof raw === 'string' && raw.length > 0 ? raw : null);
-    };
-
-    try {
-      const maybePromise = sessionArea.get(CONTEXT_MENU_SIGNATURE_SESSION_KEY, extract);
-      if (
-        maybePromise &&
-        typeof (maybePromise as Promise<Record<string, unknown>>).then === 'function'
-      ) {
-        (maybePromise as Promise<Record<string, unknown>>).then(extract, () => finish(null));
-      }
-    } catch {
-      finish(null);
-    }
-  });
+export async function getPersistedContextMenuSignature(): Promise<string | null> {
+  if (!isChromeStorageSessionAvailable()) return null;
+  const res = await chromeStorageSessionGetDetailed(CONTEXT_MENU_SIGNATURE_SESSION_KEY);
+  if (res.hasError) return null;
+  const raw = res.data[CONTEXT_MENU_SIGNATURE_SESSION_KEY];
+  return typeof raw === 'string' && raw.length > 0 ? raw : null;
 }
 
-export function setPersistedContextMenuSignature(signature: string): Promise<void> {
-  const api = getUxChrome();
-  const sessionArea = api?.storage?.session;
-  if (!sessionArea?.set) return Promise.resolve();
-
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = () => {
-      if (!settled) {
-        settled = true;
-        resolve();
-      }
-    };
-
-    try {
-      const maybePromise = sessionArea.set(
-        { [CONTEXT_MENU_SIGNATURE_SESSION_KEY]: signature },
-        () => {
-          void api?.runtime?.lastError;
-          finish();
-        },
-      );
-      if (maybePromise && typeof (maybePromise as Promise<void>).then === 'function') {
-        (maybePromise as Promise<void>).then(finish, finish);
-      }
-    } catch {
-      finish();
-    }
-  });
-}
-
-export function isTransientFeedbackBadgeText(text: string | null | undefined): boolean {
-  return typeof text === 'string' && TRANSIENT_FEEDBACK_BADGE_TEXTS.has(text);
-}
-
-function getActionBadgeTextSafe(api: MinimalUxChrome | null): Promise<string | null> {
-  const getFn = api?.action?.getBadgeText;
-  if (typeof getFn !== 'function') return Promise.resolve(null);
-
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = (text: string | null) => {
-      if (!settled) {
-        settled = true;
-        resolve(text);
-      }
-    };
-
-    try {
-      const maybePromise = getFn.call(api?.action, {}, (text) => {
-        if (api?.runtime?.lastError) {
-          finish(null);
-        } else {
-          finish(typeof text === 'string' ? text : '');
-        }
-      });
-      if (maybePromise && typeof (maybePromise as Promise<string>).then === 'function') {
-        (maybePromise as Promise<string>).then(
-          (text) => {
-            if (api?.runtime?.lastError) {
-              finish(null);
-            } else {
-              finish(typeof text === 'string' ? text : '');
-            }
-          },
-          () => finish(null),
-        );
-      }
-    } catch {
-      finish(null);
-    }
-  });
+export async function setPersistedContextMenuSignature(signature: string): Promise<void> {
+  if (!isChromeStorageSessionAvailable()) return;
+  await chromeStorageSessionSetAsync({
+    [CONTEXT_MENU_SIGNATURE_SESSION_KEY]: signature,
+  }).catch(() => {});
 }
 
 /**
  * Self-heal stale `'✓'` or `'!'` temporary action feedback badges left behind if the
  * MV3 Service Worker was suspended before the 2.5s clear timer fired.
+ * Respects `hasActiveFeedbackTimer` and `chrome.storage.session[webdesk_feedback_badge_ts]`
+ * so cold-wakeup healing never clobbers a fresh context-menu feedback badge.
  */
-export async function healStaleActionFeedbackBadge(): Promise<boolean> {
-  const api = getUxChrome();
-  const currentBadge = await getActionBadgeTextSafe(api);
-  if (!isTransientFeedbackBadgeText(currentBadge)) {
-    return false;
-  }
-  await syncPendingQueueActionBadge();
-  return true;
+export function healStaleActionFeedbackBadge(
+  options: Omit<HealActionFeedbackBadgeOptions, 'getPendingCount' | 'hasActiveTab'> = {},
+): Promise<boolean> {
+  return healStalePendingFeedbackBadge({
+    ...options,
+    hasActiveTab: hasActiveWebDeskNewTab,
+  });
 }
 
 // ============================================================================

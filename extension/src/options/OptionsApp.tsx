@@ -24,6 +24,7 @@ import {
 import {
   DEFAULT_OFFICIAL_SERVER_URL,
   EXTENSION_STORAGE_KEYS,
+  getChromeGlobal,
   normalizeExtensionAuthStorageMode,
   type ExtensionAuthStorageMode,
 } from '@webdesk/shared';
@@ -34,19 +35,23 @@ import {
   isNonLoopbackHttpServerUrl,
   normalizeServerBaseUrl,
   requestServerHostPermission,
-  resolveHostPermissionTarget,
   revokeRemoteSessionBestEffort,
   switchServerEndpointWithCleanup,
   type ExtensionMetadata,
 } from '@/utils/extensionBridge';
 import {
   clearExtensionAuthTokenEverywhere,
+  clearLocalAccountPrivacyCaches,
   isSessionAuthStorageSupported,
   readExtensionAuthTokenAndMode,
   setAuthStorageMode,
 } from '@/utils/extensionBridge/authAndServer';
 import { testServerConnection, type ServerConnectionTestResult } from '@/api/client';
 import { inspectAuthTokenState, openOrFocusWebDeskTab } from '../shared/extensionUx.ts';
+import {
+  isOptionsServerInputDirty,
+  validateOptionsServerUrlInput,
+} from '../shared/formValidation.ts';
 
 const PRESET_SERVERS = [
   { label: '线上 webdesk.dyos.top', url: DEFAULT_OFFICIAL_SERVER_URL },
@@ -55,10 +60,8 @@ const PRESET_SERVERS = [
 ];
 
 function getChromeSafe(): typeof chrome | null {
-  if (typeof chrome !== 'undefined' && chrome?.runtime?.id) {
-    return chrome;
-  }
-  return null;
+  const api = getChromeGlobal<typeof chrome>();
+  return api?.runtime?.id ? api : null;
 }
 
 export default function OptionsApp() {
@@ -85,22 +88,23 @@ export default function OptionsApp() {
   const extensionId = chromeApi?.runtime?.id ?? '';
   const manifestVersion = chromeApi?.runtime?.getManifest?.().version ?? '1.0.0';
 
-  const normalizedDraftUrl =
-    normalizeServerBaseUrl(serverInput) || DEFAULT_OFFICIAL_SERVER_URL;
-  const requiresInsecureHttpConfirm = isNonLoopbackHttpServerUrl(normalizedDraftUrl);
+  const draftValidation = validateOptionsServerUrlInput(serverInput);
+  const requiresInsecureHttpConfirm = draftValidation.ok
+    ? draftValidation.requiresInsecureHttpConfirm
+    : false;
 
   const runConnectionTest = useCallback(async (targetUrl: string) => {
-    const clean = normalizeServerBaseUrl(targetUrl) || DEFAULT_OFFICIAL_SERVER_URL;
-    const resolved = resolveHostPermissionTarget(clean);
-    if (!resolved.ok) {
+    const validated = validateOptionsServerUrlInput(targetUrl);
+    if (!validated.ok) {
       setTestResult({
         ok: false,
         latencyMs: 0,
-        error: resolved.error || '服务器地址格式无效',
+        error: validated.error,
       });
       return;
     }
 
+    const clean = validated.url;
     if (!isDefaultPermittedServer(clean)) {
       const hasPerm = await hasExtensionHostPermission(clean);
       if (!hasPerm) {
@@ -119,7 +123,18 @@ export default function OptionsApp() {
   }, []);
 
   const handleInteractiveTest = async () => {
-    const clean = normalizeServerBaseUrl(serverInput) || DEFAULT_OFFICIAL_SERVER_URL;
+    setSaveError(null);
+    const validated = validateOptionsServerUrlInput(serverInput);
+    if (!validated.ok) {
+      setTestResult({
+        ok: false,
+        latencyMs: 0,
+        error: validated.error,
+      });
+      return;
+    }
+
+    const clean = validated.url;
     // CRITICAL: Request host permission synchronously inside click handler before any `await`
     const permissionPromise = !isDefaultPermittedServer(clean)
       ? requestServerHostPermission(clean)
@@ -253,20 +268,18 @@ export default function OptionsApp() {
 
   const handleSaveServer = async (e?: React.FormEvent) => {
     e?.preventDefault();
-    const normalized = normalizeServerBaseUrl(serverInput) || DEFAULT_OFFICIAL_SERVER_URL;
     setSaveNotice(null);
     setSaveError(null);
 
-    const resolvedTarget = resolveHostPermissionTarget(normalized);
-    if (!resolvedTarget.ok) {
-      setSaveError(
-        resolvedTarget.error ||
-          `请输入有效的服务器地址（例如 ${DEFAULT_OFFICIAL_SERVER_URL}）`,
-      );
+    const validated = validateOptionsServerUrlInput(serverInput);
+    if (!validated.ok) {
+      setSaveError(validated.error);
       return;
     }
 
-    if (isNonLoopbackHttpServerUrl(normalized) && !insecureHttpConfirmed) {
+    const normalized = validated.url;
+
+    if (validated.requiresInsecureHttpConfirm && !insecureHttpConfirmed) {
       setSaveError('非本机回环的明文 HTTP 地址存在凭证泄露风险，请先勾选下方安全风险确认项后再保存。');
       return;
     }
@@ -364,6 +377,9 @@ export default function OptionsApp() {
       }
     } finally {
       await clearExtensionAuthTokenEverywhere();
+      clearLocalAccountPrivacyCaches({
+        clearUserScopedCaches: authStorageModeRef.current === 'session',
+      });
       const clearedMeta = await clearExtensionStoredMetadataUser(meta);
       setMeta(clearedMeta);
       setAuthToken(null);
@@ -420,7 +436,7 @@ export default function OptionsApp() {
   const totalPages = meta?.pages?.length ?? 0;
   const totalFolders =
     meta?.pages?.reduce((sum, p) => sum + (p.folders?.length ?? 0), 0) ?? 0;
-  const isDirty = normalizeServerBaseUrl(serverInput) !== normalizeServerBaseUrl(savedServerUrl);
+  const isDirty = isOptionsServerInputDirty(serverInput, savedServerUrl);
   const authState = inspectAuthTokenState(authToken);
   const sessionStorageSupported = isSessionAuthStorageSupported();
 

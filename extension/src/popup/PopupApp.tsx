@@ -21,8 +21,8 @@ import {
   ICON_FALLBACK_COLORS,
   QUOTA_LIMITS,
   enqueuePendingBookmark,
+  getChromeGlobal,
   pickFallbackColor,
-  type ItemSize,
   type PendingExtensionBookmark,
 } from '@webdesk/shared';
 import {
@@ -54,8 +54,14 @@ import {
   validateCustomFaviconUrl,
 } from '../shared/urlUtils.ts';
 
-type TargetType = 'page' | 'folder' | 'dock';
-type SelectableSize = Extract<ItemSize, '1x1' | '2x1' | '2x2'>;
+import {
+  validatePopupBookmarkForm,
+  type PopupSelectableSize,
+  type PopupTargetType,
+} from '../shared/formValidation.ts';
+
+type TargetType = PopupTargetType;
+type SelectableSize = PopupSelectableSize;
 
 const SIZE_OPTIONS: { value: SelectableSize; label: string; desc: string }[] = [
   { value: '1x1', label: '1×1', desc: '标准' },
@@ -68,10 +74,8 @@ const DEFAULT_FALLBACK_PAGES: ExtensionMetaPage[] = [
 ];
 
 function getChromeSafe(): typeof chrome | null {
-  if (typeof chrome !== 'undefined' && chrome?.runtime?.id) {
-    return chrome;
-  }
-  return null;
+  const api = getChromeGlobal<typeof chrome>();
+  return api?.runtime?.id ? api : null;
 }
 
 /**
@@ -290,42 +294,35 @@ export default function PopupApp() {
     e.preventDefault();
     setErrorMsg(null);
 
-    const normalized = validateAndNormalizeWebUrl(url);
-    if (!normalized) {
-      setErrorMsg('请输入有效的网页地址（如 https://github.com 或 http://localhost:3000）');
-      return;
-    }
-
-    if (targetType === 'folder' && !selectedFolderId) {
-      setErrorMsg('当前页面暂无文件夹，请切换页面或改选「桌面页面」');
-      return;
-    }
-
-    if (isFaviconManuallyEdited && !customIconValidation.ok) {
-      setErrorMsg(customIconValidation.error);
-      return;
-    }
-
-    const finalTitle = title.trim() || extractWebHostname(normalized);
-    const safeIcon = sanitizePopupFavicon(
-      isFaviconManuallyEdited
-        ? customIconValidation.ok
-          ? customIconValidation.sanitized
-          : ''
-        : favicon || deriveFaviconFromUrl(normalized),
-      normalized,
+    const validated = validatePopupBookmarkForm(
+      {
+        title,
+        url,
+        favicon,
+        isFaviconManuallyEdited,
+        bgColor,
+        size,
+        targetType,
+        targetPageId: currentPage?.id,
+        targetFolderId: selectedFolderId,
+      },
+      sanitizePopupFavicon,
     );
+    if (!validated.ok) {
+      setErrorMsg(validated.error);
+      return;
+    }
 
     const entry: PendingExtensionBookmark = {
       id: createExtensionBookmarkId(),
-      title: finalTitle,
-      url: normalized,
-      icon: safeIcon || undefined,
+      title: validated.finalTitle,
+      url: validated.normalizedUrl,
+      icon: validated.safeIcon || undefined,
       bgColor,
-      size: targetType === 'page' ? size : '1x1',
-      targetType,
-      targetPageId: targetType === 'page' || targetType === 'folder' ? currentPage?.id : undefined,
-      targetFolderId: targetType === 'folder' ? selectedFolderId : undefined,
+      size: validated.finalSize,
+      targetType: validated.targetType,
+      targetPageId: validated.targetPageId,
+      targetFolderId: validated.targetFolderId,
       createdAt: Date.now(),
     };
 
@@ -350,7 +347,7 @@ export default function PopupApp() {
             : currentPage?.name ?? '桌面主页';
 
       setAddedInfo({
-        title: finalTitle,
+        title: validated.finalTitle,
         targetLabel,
         liveSynced,
         authState,

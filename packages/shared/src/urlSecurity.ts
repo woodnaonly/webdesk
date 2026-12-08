@@ -100,7 +100,7 @@ function normalizeIpv6LiteralHostname(rawHostname: string): string | null {
   }
 
   const parsed = parseWhatwgUrl(`http://${bracketed}/`);
-  if (!parsed || !parsed.hostname.startsWith('[') || !parsed.hostname.endsWith(']')) {
+  if (!parsed?.hostname.startsWith('[') || !parsed.hostname.endsWith(']')) {
     return null;
   }
   return parsed.hostname;
@@ -219,7 +219,7 @@ export function isNonLoopbackHttpUrl(rawUrl: string): boolean {
   const trimmed = rawUrl.trim();
   if (!trimmed) return false;
   const parsed = parseWhatwgUrl(trimmed);
-  if (!parsed || parsed.protocol !== 'http:') {
+  if (parsed?.protocol !== 'http:') {
     return false;
   }
   return !isLoopbackHostname(parsed.hostname);

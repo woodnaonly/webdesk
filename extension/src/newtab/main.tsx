@@ -10,6 +10,10 @@ import {
 const HYDRATION_BOOT_TIMEOUT_MS = 250;
 
 async function bootstrapNewTab() {
+  // Start evaluating the App chunk graph in parallel with chrome.storage hydration
+  // to eliminate the first-paint serial waterfall.
+  const appModulePromise = import('@/App');
+
   // hydrateExtensionStorage() caches its in-flight singleton Promise, so even if the 250ms
   // first-paint guard resolves early on slow storage I/O, useAuthStore.refreshAuth() joins
   // the exact same hydration Promise without issuing a duplicate chrome.storage.local.get.
@@ -33,9 +37,12 @@ async function bootstrapNewTab() {
     }
   });
 
-  const { default: App } = await import('@/App');
+  const { default: App } = await appModulePromise;
 
-  createRoot(document.getElementById('root')!).render(
+  const rootEl = document.getElementById('root');
+  if (!rootEl) return;
+
+  createRoot(rootEl).render(
     <StrictMode>
       <App />
     </StrictMode>,

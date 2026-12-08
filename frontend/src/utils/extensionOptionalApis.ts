@@ -5,6 +5,7 @@
  * Extracted out of `extensionBridge.ts` so these ~300+ lines are code-split exclusively
  * into `BookmarksModal` and `ExtensionManagerModal` rather than bloating the Web entry bundle.
  */
+import { callChromeCallbackOrPromise, getChromeGlobal } from '@webdesk/shared';
 import type { DesktopItem } from '../types/index.ts';
 import { chromePermissionsCall, isChromeExtension } from './extensionBridge.ts';
 import {
@@ -68,7 +69,7 @@ interface OptionalChromeApis {
     create?: (
       createProperties: { url?: string; active?: boolean },
       callback?: (tab: unknown) => void,
-    ) => Promise<unknown> | void;
+    ) => Promise<unknown> | undefined;
   };
   permissions?: {
     contains?: unknown;
@@ -77,29 +78,27 @@ interface OptionalChromeApis {
   bookmarks?: {
     getTree: (
       callback?: (results: ChromeBookmarkTreeNode[]) => void,
-    ) => Promise<ChromeBookmarkTreeNode[]> | void;
+    ) => Promise<ChromeBookmarkTreeNode[]> | undefined;
   };
   management?: {
     getAll: (
       callback?: (result: ChromeManagementExtensionInfo[]) => void,
-    ) => Promise<ChromeManagementExtensionInfo[]> | void;
+    ) => Promise<ChromeManagementExtensionInfo[]> | undefined;
     setEnabled: (
       id: string,
       enabled: boolean,
       callback?: () => void,
-    ) => Promise<void> | void;
+    ) => Promise<void> | undefined;
     uninstall: (
       id: string,
       options?: { showConfirmDialog?: boolean },
       callback?: () => void,
-    ) => Promise<void> | void;
+    ) => Promise<void> | undefined;
   };
 }
 
 function getOptionalChromeApis(): OptionalChromeApis | null {
-  if (typeof globalThis === 'undefined') return null;
-  const candidate = (globalThis as unknown as { chrome?: OptionalChromeApis }).chrome;
-  return candidate ?? null;
+  return getChromeGlobal<OptionalChromeApis>();
 }
 
 // ============================================================================
@@ -185,26 +184,11 @@ export async function readChromeBookmarks(): Promise<DesktopItem[]> {
     throw new Error('当前非 Chrome 扩展环境，无法直接读取浏览器书签，请改用 HTML 书签导入');
   }
 
-  const tree = await new Promise<ChromeBookmarkTreeNode[]>((resolve, reject) => {
-    try {
-      const maybePromise = bookmarksApi.getTree((results) => {
-        const lastErr = api?.runtime?.lastError?.message;
-        if (lastErr) {
-          reject(new Error(lastErr));
-        } else {
-          resolve(results ?? []);
-        }
-      });
-      if (
-        maybePromise &&
-        typeof (maybePromise as Promise<ChromeBookmarkTreeNode[]>).then === 'function'
-      ) {
-        (maybePromise as Promise<ChromeBookmarkTreeNode[]>).then(resolve, reject);
-      }
-    } catch (err) {
-      reject(err instanceof Error ? err : new Error('读取 Chrome 书签失败'));
-    }
-  });
+  const tree =
+    (await callChromeCallbackOrPromise<ChromeBookmarkTreeNode[]>(
+      (cb) => bookmarksApi.getTree(cb),
+      '读取 Chrome 书签失败',
+    )) ?? [];
 
   const result: DesktopItem[] = [];
   const rootChildren = tree.flatMap((root) => root.children ?? []);
@@ -291,31 +275,15 @@ export function openExtensionOptionsUrl(rawUrl: string): void {
   };
 
   const api = getOptionalChromeApis();
-  if (isChromeExtension() && typeof api?.tabs?.create === 'function') {
-    try {
-      let fallbackTriggered = false;
-      const runFallbackOnce = () => {
-        if (!fallbackTriggered) {
-          fallbackTriggered = true;
-          fallbackWindowOpen();
-        }
-      };
-
-      const maybePromise = api.tabs.create({ url: trimmed }, () => {
-        if (api?.runtime?.lastError) {
-          runFallbackOnce();
-        }
-      });
-      if (maybePromise && typeof (maybePromise as Promise<unknown>).then === 'function') {
-        (maybePromise as Promise<unknown>).catch(() => {
-          runFallbackOnce();
-        });
-      }
-      return;
-    } catch {
+  const createTab = api?.tabs?.create;
+  if (isChromeExtension() && typeof createTab === 'function') {
+    void callChromeCallbackOrPromise<unknown>(
+      (cb) => createTab.call(api?.tabs, { url: trimmed }, cb),
+      '打开扩展设置页失败',
+    ).catch(() => {
       fallbackWindowOpen();
-      return;
-    }
+    });
+    return;
   }
 
   fallbackWindowOpen();
@@ -330,26 +298,11 @@ export async function listChromeExtensions(): Promise<ChromeExtensionInfo[]> {
 
   const selfId = api?.runtime?.id ?? '';
 
-  const rawList = await new Promise<ChromeManagementExtensionInfo[]>((resolve, reject) => {
-    try {
-      const maybePromise = management.getAll((items) => {
-        const lastErr = api?.runtime?.lastError?.message;
-        if (lastErr) {
-          reject(new Error(lastErr));
-        } else {
-          resolve(items ?? []);
-        }
-      });
-      if (
-        maybePromise &&
-        typeof (maybePromise as Promise<ChromeManagementExtensionInfo[]>).then === 'function'
-      ) {
-        (maybePromise as Promise<ChromeManagementExtensionInfo[]>).then(resolve, reject);
-      }
-    } catch (err) {
-      reject(err instanceof Error ? err : new Error('获取扩展列表失败'));
-    }
-  });
+  const rawList =
+    (await callChromeCallbackOrPromise<ChromeManagementExtensionInfo[]>(
+      (cb) => management.getAll(cb),
+      '获取扩展列表失败',
+    )) ?? [];
 
   return rawList
     .filter((ext) => !ext.type || ext.type === 'extension')
@@ -384,23 +337,10 @@ export async function setChromeExtensionEnabled(id: string, enabled: boolean): P
     throw new Error('仅在 Chrome 扩展环境中支持管理其他扩展');
   }
 
-  await new Promise<void>((resolve, reject) => {
-    try {
-      const maybePromise = management.setEnabled(id, enabled, () => {
-        const lastErr = api?.runtime?.lastError?.message;
-        if (lastErr) {
-          reject(new Error(lastErr));
-        } else {
-          resolve();
-        }
-      });
-      if (maybePromise && typeof (maybePromise as Promise<void>).then === 'function') {
-        (maybePromise as Promise<void>).then(resolve, reject);
-      }
-    } catch (err) {
-      reject(err instanceof Error ? err : new Error('切换扩展状态失败'));
-    }
-  });
+  await callChromeCallbackOrPromise<void>(
+    (cb) => management.setEnabled(id, enabled, () => cb(undefined)),
+    '切换扩展状态失败',
+  );
 }
 
 export async function uninstallChromeExtension(id: string): Promise<void> {
@@ -410,21 +350,8 @@ export async function uninstallChromeExtension(id: string): Promise<void> {
     throw new Error('仅在 Chrome 扩展环境中支持卸载扩展');
   }
 
-  await new Promise<void>((resolve, reject) => {
-    try {
-      const maybePromise = management.uninstall(id, { showConfirmDialog: true }, () => {
-        const lastErr = api?.runtime?.lastError?.message;
-        if (lastErr) {
-          reject(new Error(lastErr));
-        } else {
-          resolve();
-        }
-      });
-      if (maybePromise && typeof (maybePromise as Promise<void>).then === 'function') {
-        (maybePromise as Promise<void>).then(resolve, reject);
-      }
-    } catch (err) {
-      reject(err instanceof Error ? err : new Error('卸载扩展失败'));
-    }
-  });
+  await callChromeCallbackOrPromise<void>(
+    (cb) => management.uninstall(id, { showConfirmDialog: true }, () => cb(undefined)),
+    '卸载扩展失败',
+  );
 }

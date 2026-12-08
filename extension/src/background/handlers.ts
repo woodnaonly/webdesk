@@ -7,11 +7,15 @@
  * - storage.onChanged pending-queue badge synchronization & feedback timer cancellation
  */
 import {
+  ACTION_FEEDBACK_BADGE_DURATION_MS,
   EXTENSION_STORAGE_KEYS,
   QUOTA_LIMITS,
   chromeStorageLocalGet,
+  clearActionFeedbackBadgeTimestamp,
   enqueuePendingBookmark,
   pickFallbackColor,
+  recordActionFeedbackBadgeTimestamp,
+  setActionBadgeSafe,
   type PendingExtensionBookmark,
 } from '@webdesk/shared';
 import {
@@ -34,7 +38,7 @@ import {
 } from '../shared/urlUtils.ts';
 
 export const COMMAND_OPEN_WEBDESK = 'open-webdesk';
-export const ACTION_FEEDBACK_BADGE_DURATION_MS = 2500;
+export { ACTION_FEEDBACK_BADGE_DURATION_MS };
 
 export interface SwContextMenuClickInfo {
   menuItemId: string | number;
@@ -56,6 +60,8 @@ export interface SwStorageChange {
 
 export interface ServiceWorkerControllerDeps {
   setBadgeFeedback?: (text: string, color: string) => void;
+  recordFeedbackTimestamp?: (tsMs: number) => Promise<void> | void;
+  clearFeedbackTimestamp?: () => Promise<void> | void;
   removeAllContextMenus?: () => Promise<void>;
   createContextMenuItem?: (def: ContextMenuItemDefinition) => Promise<void>;
   hasContextMenusCreate?: () => boolean;
@@ -91,17 +97,7 @@ export interface StorageChangedOutcome {
 }
 
 function defaultSetBadgeFeedback(text: string, color: string): void {
-  try {
-    if (typeof chrome === 'undefined' || !chrome.action?.setBadgeText) return;
-    chrome.action.setBadgeBackgroundColor?.({ color }, () => {
-      void chrome.runtime?.lastError;
-    });
-    chrome.action.setBadgeText({ text }, () => {
-      void chrome.runtime?.lastError;
-    });
-  } catch {
-    // Ignore action badge errors
-  }
+  setActionBadgeSafe(text, color);
 }
 
 function defaultCreateContextMenuItem(def: ContextMenuItemDefinition): Promise<void> {
@@ -150,6 +146,10 @@ function defaultRemoveAllContextMenus(): Promise<void> {
 
 export function createServiceWorkerController(deps: ServiceWorkerControllerDeps = {}) {
   const setBadgeFeedback = deps.setBadgeFeedback ?? defaultSetBadgeFeedback;
+  const recordFeedbackTimestamp =
+    deps.recordFeedbackTimestamp ?? recordActionFeedbackBadgeTimestamp;
+  const clearFeedbackTimestamp =
+    deps.clearFeedbackTimestamp ?? clearActionFeedbackBadgeTimestamp;
   const removeAllContextMenus = deps.removeAllContextMenus ?? defaultRemoveAllContextMenus;
   const createContextMenuItem = deps.createContextMenuItem ?? defaultCreateContextMenuItem;
   const hasContextMenusCreate =
@@ -187,11 +187,13 @@ export function createServiceWorkerController(deps: ServiceWorkerControllerDeps 
   function notifyActionFeedback(ok: boolean): void {
     try {
       setBadgeFeedback(ok ? '✓' : '!', ok ? '#10B981' : '#EF4444');
+      void Promise.resolve(recordFeedbackTimestamp(now())).catch(() => {});
       if (badgeClearTimer !== null) {
         cancelTimeout(badgeClearTimer);
       }
       badgeClearTimer = scheduleTimeout(() => {
         badgeClearTimer = null;
+        void Promise.resolve(clearFeedbackTimestamp()).catch(() => {});
         void syncPendingBadge();
       }, ACTION_FEEDBACK_BADGE_DURATION_MS);
     } catch {
@@ -287,6 +289,7 @@ export function createServiceWorkerController(deps: ServiceWorkerControllerDeps 
         cancelTimeout(badgeClearTimer);
         badgeClearTimer = null;
         clearedFeedbackTimer = true;
+        void Promise.resolve(clearFeedbackTimestamp()).catch(() => {});
       }
       if (badgeClearTimer === null) {
         await syncPendingBadge();

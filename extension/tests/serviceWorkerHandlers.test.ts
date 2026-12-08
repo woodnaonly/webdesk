@@ -1,6 +1,7 @@
-import { describe, it } from 'node:test';
+import { afterEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  ACTION_FEEDBACK_BADGE_STALE_MS,
   EXTENSION_STORAGE_KEYS,
   buildPendingBookmarkKey,
   type PendingExtensionBookmark,
@@ -10,6 +11,7 @@ import {
   MENU_ID_ADD_LINK_DOCK,
   MENU_ID_ADD_PAGE,
   MENU_ID_ADD_PAGE_ROOT,
+  healStaleActionFeedbackBadge,
   type ContextMenuItemDefinition,
 } from '../src/shared/extensionUx.ts';
 import {
@@ -369,4 +371,130 @@ describe('Extension MV3 Service Worker Event Handlers', () => {
 
     controller.dispose();
   });
+
+  it('prevents SW cold-wakeup healStaleActionFeedbackBadge from clobbering fresh ✓/! feedback via session timestamp & active timer', async () => {
+    const globalRec = globalThis as unknown as Record<string, unknown>;
+    const originalChrome = globalRec.chrome;
+    const timers = createFakeTimerHarness();
+    const sessionStore = new Map<string, unknown>();
+    const localStore = new Map<string, unknown>();
+    const badge = { text: '', color: '' };
+    let currentNow = 1_760_000_000_000;
+
+    globalRec.chrome = {
+      runtime: { id: 'sw-race-test-ext' },
+      action: {
+        getBadgeText: (_details: unknown, cb: (text: string) => void) => {
+          cb(badge.text);
+          return Promise.resolve(badge.text);
+        },
+        setBadgeText: (details: { text: string }, cb: () => void) => {
+          badge.text = details.text;
+          cb();
+          return Promise.resolve();
+        },
+        setBadgeBackgroundColor: (details: { color: string }, cb: () => void) => {
+          badge.color = details.color;
+          cb();
+          return Promise.resolve();
+        },
+      },
+      storage: {
+        local: {
+          get: (_keys: unknown, cb: (items: Record<string, unknown>) => void) => {
+            cb(Object.fromEntries(localStore.entries()));
+          },
+          set: (items: Record<string, unknown>, cb: () => void) => {
+            for (const [k, v] of Object.entries(items)) localStore.set(k, v);
+            cb();
+          },
+          remove: (keys: string | string[], cb: () => void) => {
+            const list = Array.isArray(keys) ? keys : [keys];
+            for (const k of list) localStore.delete(k);
+            cb();
+          },
+        },
+        session: {
+          get: (keys: string[] | null, cb: (items: Record<string, unknown>) => void) => {
+            const out: Record<string, unknown> = {};
+            const list = keys === null ? Array.from(sessionStore.keys()) : keys;
+            for (const k of list) {
+              if (sessionStore.has(k)) out[k] = sessionStore.get(k);
+            }
+            cb(out);
+          },
+          set: (items: Record<string, unknown>, cb: () => void) => {
+            for (const [k, v] of Object.entries(items)) sessionStore.set(k, v);
+            cb();
+          },
+          remove: (keys: string | string[], cb: () => void) => {
+            const list = Array.isArray(keys) ? keys : [keys];
+            for (const k of list) sessionStore.delete(k);
+            cb();
+          },
+        },
+      },
+    };
+
+    try {
+      const controller = createServiceWorkerController({
+        enqueueBookmark: async (entry) => {
+          localStore.set(buildPendingBookmarkKey(entry.id), entry);
+        },
+        now: () => currentNow,
+        scheduleTimeout: timers.scheduleTimeout,
+        cancelTimeout: timers.cancelTimeout,
+      });
+
+      // Right-click fires on cold wakeup -> writes '✓' + records session timestamp
+      const outcome = await controller.handleContextMenuClick(
+        {
+          menuItemId: MENU_ID_ADD_PAGE,
+          pageUrl: 'https://github.com/webdesk/app',
+        },
+        { title: 'WebDesk' },
+      );
+      assert.equal(outcome.ok, true);
+      assert.equal(badge.text, '✓');
+      assert.equal(sessionStore.get(EXTENSION_STORAGE_KEYS.FEEDBACK_BADGE_TS), currentNow);
+
+      // 1. Concurrent top-level heal on same SW wakeup (active timer = true) -> MUST NOT clobber '✓'
+      const healDuringActive = await healStaleActionFeedbackBadge({
+        hasActiveFeedbackTimer: () => controller.hasActiveFeedbackTimer(),
+        now: () => currentNow + 50,
+      });
+      assert.equal(healDuringActive, false);
+      assert.equal(badge.text, '✓');
+
+      // 2. Another fresh wakeup without in-memory timer while still within stale window -> MUST NOT clobber '✓'
+      const healWhileFresh = await healStaleActionFeedbackBadge({
+        hasActiveFeedbackTimer: () => false,
+        now: () => currentNow + 1500,
+      });
+      assert.equal(healWhileFresh, false);
+      assert.equal(badge.text, '✓');
+
+      // 3. After SW was suspended past stale threshold -> heals '✓' to pending count '1' and clears timestamp
+      currentNow += ACTION_FEEDBACK_BADGE_STALE_MS + 100;
+      const healAfterExpiry = await healStaleActionFeedbackBadge({
+        hasActiveFeedbackTimer: () => false,
+        now: () => currentNow,
+      });
+      assert.equal(healAfterExpiry, true);
+      assert.equal(badge.text, '1');
+      assert.equal(sessionStore.has(EXTENSION_STORAGE_KEYS.FEEDBACK_BADGE_TS), false);
+
+      controller.dispose();
+    } finally {
+      if (originalChrome === undefined) {
+        delete globalRec.chrome;
+      } else {
+        globalRec.chrome = originalChrome;
+      }
+    }
+  });
+});
+
+afterEach(() => {
+  // Keep test suite isolated
 });

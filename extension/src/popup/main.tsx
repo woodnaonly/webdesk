@@ -3,8 +3,11 @@ import { createRoot } from 'react-dom/client';
 import '../styles/extension.css';
 import PopupApp from './PopupApp';
 
-createRoot(document.getElementById('root')!).render(
-  <StrictMode>
-    <PopupApp />
-  </StrictMode>,
-);
+const rootEl = document.getElementById('root');
+if (rootEl) {
+  createRoot(rootEl).render(
+    <StrictMode>
+      <PopupApp />
+    </StrictMode>,
+  );
+}

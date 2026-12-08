@@ -1,17 +1,23 @@
 /**
  * WebDesk Chrome MV3 New Tab Early Preload Script (strictly external for `script-src 'self'`).
- * Starts reading lightweight boot keys from `chrome.storage.local` in `<head>` in parallel
- * with module graph evaluation; pending bookmark items (`webdesk_pending_add:*`) are drained
- * asynchronously under a cross-tab Web Lock by `consumePendingExtensionAdds`.
+ * Starts reading lightweight boot keys from `chrome.storage.local` / `chrome.storage.session`
+ * in `<head>` in parallel with module graph evaluation; pending bookmark items
+ * (`webdesk_pending_add:*`) are drained asynchronously under a cross-tab Web Lock by
+ * `consumePendingExtensionAdds`.
  */
 (function () {
   var PRELOAD_LOCAL_KEYS = [
     'webdesk_server_url',
     'webdesk_auth_token',
     'webdesk_auth_storage_mode',
-    'webdesk_potato_detect_v1',
   ];
   var PRELOAD_SESSION_KEYS = ['webdesk_auth_token'];
+  var BOUND_USER_ID_KEY = 'webdesk_bound_user_id_v1';
+  var SESSION_PRIVACY_PREFIXES = [
+    'webdesk_user_config_v1:',
+    'webdesk_ai_sessions_v1:',
+    'webdesk_ai_config_v1:',
+  ];
 
   function normalizeServerBaseUrl(rawUrl) {
     if (typeof rawUrl !== 'string') return '';
@@ -33,15 +39,38 @@
     return parsed.origin + pathname;
   }
 
-  function applyPotatoIfNeeded(rawValue) {
-    if (!rawValue) return;
+  function clearBoundUserAndSessionCaches(clearUserScopedCaches) {
     try {
-      var parsed = typeof rawValue === 'string' ? JSON.parse(rawValue) : rawValue;
-      if (parsed && parsed.isSoftware === true) {
-        document.documentElement.classList.add('potato');
+      var ls = window.localStorage;
+      if (!ls) return;
+      var boundUserId = typeof ls.getItem === 'function' ? ls.getItem(BOUND_USER_ID_KEY) : null;
+      ls.removeItem(BOUND_USER_ID_KEY);
+      if (!clearUserScopedCaches) return;
+
+      var keysToDelete = [];
+      if (typeof ls.length === 'number' && typeof ls.key === 'function') {
+        for (var i = 0; i < ls.length; i += 1) {
+          var key = ls.key(i);
+          if (typeof key !== 'string') continue;
+          for (var p = 0; p < SESSION_PRIVACY_PREFIXES.length; p += 1) {
+            if (key.indexOf(SESSION_PRIVACY_PREFIXES[p]) === 0) {
+              keysToDelete.push(key);
+              break;
+            }
+          }
+        }
+      } else if (typeof boundUserId === 'string' && boundUserId.trim()) {
+        var cleanId = boundUserId.trim();
+        for (var j = 0; j < SESSION_PRIVACY_PREFIXES.length; j += 1) {
+          keysToDelete.push(SESSION_PRIVACY_PREFIXES[j] + cleanId);
+        }
+      }
+
+      for (var d = 0; d < keysToDelete.length; d += 1) {
+        ls.removeItem(keysToDelete[d]);
       }
     } catch (_err) {
-      // Ignore malformed potato cache
+      // Ignore storage quota or security errors
     }
   }
 
@@ -56,9 +85,6 @@
       // Never write plaintext JWT into localStorage; keep it solely in __WEBDESK_PRELOAD__ memory
       // for extensionBridge hydration and actively remove any legacy plaintext entry.
       window.localStorage.removeItem('webdesk_auth_token');
-      if (items.webdesk_potato_detect_v1) {
-        applyPotatoIfNeeded(items.webdesk_potato_detect_v1);
-      }
     } catch (_err) {
       // Ignore storage quota or security errors
     }
@@ -170,6 +196,7 @@
         safeData.webdesk_auth_storage_mode === 'session' ? 'session' : 'local';
       safeData.webdesk_auth_storage_mode = storageMode;
 
+      var hasActiveToken = false;
       if (storageMode === 'session') {
         if (
           sessionResult.ok &&
@@ -177,9 +204,24 @@
           sessionResult.data.webdesk_auth_token.trim()
         ) {
           safeData.webdesk_auth_token = sessionResult.data.webdesk_auth_token.trim();
+          hasActiveToken = true;
         } else {
           delete safeData.webdesk_auth_token;
+          hasActiveToken = false;
         }
+      } else if (
+        typeof safeData.webdesk_auth_token === 'string' &&
+        safeData.webdesk_auth_token.trim()
+      ) {
+        safeData.webdesk_auth_token = safeData.webdesk_auth_token.trim();
+        hasActiveToken = true;
+      } else {
+        delete safeData.webdesk_auth_token;
+        hasActiveToken = false;
+      }
+
+      if (!hasActiveToken) {
+        clearBoundUserAndSessionCaches(storageMode === 'session');
       }
 
       Object.defineProperty(safeData, '__preloadSessionResolved', {
@@ -195,14 +237,9 @@
     });
   }
 
-  // Apply cached potato class synchronously before first paint if previously detected,
-  // and purge any historical plaintext JWT from localStorage immediately.
+  // Purge any historical plaintext JWT from localStorage immediately.
   try {
     window.localStorage.removeItem('webdesk_auth_token');
-    var rawPotato = window.localStorage.getItem('webdesk_potato_detect_v1');
-    if (rawPotato) {
-      applyPotatoIfNeeded(rawPotato);
-    }
   } catch (_err) {
     // Ignore
   }

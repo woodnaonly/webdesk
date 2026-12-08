@@ -3,6 +3,7 @@ import {
   DEFAULT_OFFICIAL_SERVER_URL,
   EXTENSION_STORAGE_KEYS,
   UPLOADS_BASE_PATH,
+  WEB_STORAGE_KEYS,
   chromeStorageLocalGet,
   chromeStorageLocalGetDetailed,
   chromeStorageLocalRemoveAsync,
@@ -49,6 +50,60 @@ function purgePlaintextLocalStorageToken(): void {
     window.localStorage.removeItem(EXTENSION_STORAGE_KEYS.AUTH_TOKEN);
   } catch {
     // Ignore storage errors
+  }
+}
+
+const SESSION_PRIVACY_LOCAL_PREFIXES: readonly string[] = [
+  WEB_STORAGE_KEYS.USER_CONFIG_PREFIX,
+  WEB_STORAGE_KEYS.AI_SESSIONS_USER_PREFIX,
+  WEB_STORAGE_KEYS.AI_CONFIG_USER_PREFIX,
+];
+
+/**
+ * Synchronously clear `window.localStorage['webdesk_bound_user_id_v1']` so logged-out sessions
+ * never flash a previous user's cached desktop, and optionally sweep all account-scoped local
+ * caches (`webdesk_user_config_v1:*`, `webdesk_ai_sessions_v1:*`, `webdesk_ai_config_v1:*`)
+ * in `'session'` privacy mode (public/shared computers).
+ */
+export function clearLocalAccountPrivacyCaches(options?: {
+  clearUserScopedCaches?: boolean;
+}): void {
+  if (typeof window === 'undefined' || !window.localStorage) {
+    return;
+  }
+  try {
+    const ls = window.localStorage;
+    const boundUserId =
+      typeof ls.getItem === 'function' ? ls.getItem(WEB_STORAGE_KEYS.BOUND_USER_ID) : null;
+    ls.removeItem(WEB_STORAGE_KEYS.BOUND_USER_ID);
+
+    if (!options?.clearUserScopedCaches) {
+      return;
+    }
+
+    const keysToDelete: string[] = [];
+    if (typeof ls.length === 'number' && typeof ls.key === 'function') {
+      for (let i = 0; i < ls.length; i += 1) {
+        const key = ls.key(i);
+        if (
+          typeof key === 'string' &&
+          SESSION_PRIVACY_LOCAL_PREFIXES.some((prefix) => key.startsWith(prefix))
+        ) {
+          keysToDelete.push(key);
+        }
+      }
+    } else if (typeof boundUserId === 'string' && boundUserId.trim()) {
+      const cleanId = boundUserId.trim();
+      for (const prefix of SESSION_PRIVACY_LOCAL_PREFIXES) {
+        keysToDelete.push(`${prefix}${cleanId}`);
+      }
+    }
+
+    for (const key of keysToDelete) {
+      ls.removeItem(key);
+    }
+  } catch {
+    // Ignore storage access errors
   }
 }
 
@@ -600,6 +655,12 @@ export function hydrateExtensionStorage(): Promise<{
         inMemoryAuthToken = extractCleanToken(data[EXTENSION_STORAGE_KEYS.AUTH_TOKEN]);
       }
 
+      if (!readFailed && !inMemoryAuthToken) {
+        clearLocalAccountPrivacyCaches({
+          clearUserScopedCaches: resolvedMode === 'session',
+        });
+      }
+
       return { serverUrl: getServerBaseUrl(), token: inMemoryAuthToken };
     } finally {
       // Purge sensitive references from __WEBDESK_PRELOAD__ only AFTER hydration completes
@@ -699,6 +760,32 @@ export function subscribeExtensionStorageChanges(handlers: {
         }
       }
       handlers.onServerUrlChange?.(normalized);
+    }
+
+    if (areaName === 'local' && EXTENSION_STORAGE_KEYS.META in changes) {
+      const nextMeta = changes[EXTENSION_STORAGE_KEYS.META]?.newValue;
+      if (nextMeta && typeof nextMeta === 'object' && !Array.isArray(nextMeta)) {
+        const rawUser = (nextMeta as Record<string, unknown>).user;
+        if (
+          rawUser &&
+          typeof rawUser === 'object' &&
+          !Array.isArray(rawUser) &&
+          typeof (rawUser as Record<string, unknown>).id === 'string' &&
+          typeof (rawUser as Record<string, unknown>).username === 'string'
+        ) {
+          const u = rawUser as Record<string, unknown>;
+          setLastMirroredUser({
+            id: u.id as string,
+            username: u.username as string,
+            nickname: typeof u.nickname === 'string' ? u.nickname : (u.username as string),
+            avatar: typeof u.avatar === 'string' ? u.avatar : null,
+          });
+        } else {
+          setLastMirroredUser(null);
+        }
+      } else {
+        setLastMirroredUser(null);
+      }
     }
 
     if (EXTENSION_STORAGE_KEYS.AUTH_TOKEN in changes) {

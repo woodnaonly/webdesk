@@ -9,18 +9,17 @@ import {
   EXTENSION_STORAGE_KEYS,
   ICON_FALLBACK_COLORS,
   QUOTA_LIMITS,
+  WEB_STORAGE_KEYS,
   buildPendingBookmarkKey,
+  enqueuePendingBookmark,
   isIpv6LiteralHost,
   pickFallbackColor,
+  type PendingExtensionBookmark,
 } from '@webdesk/shared';
 import {
   ICON_FALLBACK_COLORS as FE_FALLBACK_COLORS,
   pickFallbackColor as pickFeFallbackColor,
 } from '../../frontend/src/data/constants.ts';
-import {
-  enqueuePendingBookmarkZeroDom,
-  type PendingExtensionBookmark,
-} from '../src/shared/pendingQueue.ts';
 import {
   CONTEXT_MENU_SIGNATURE_SESSION_KEY,
   MENU_ID_ADD_LINK,
@@ -83,13 +82,20 @@ import {
 } from '../../frontend/src/utils/extensionBridge.ts';
 import {
   clearExtensionAuthTokenEverywhere,
+  clearLocalAccountPrivacyCaches,
   getAuthStorageMode,
   readExtensionAuthTokenAndMode,
   setAuthStorageMode,
 } from '../../frontend/src/utils/extensionBridge/authAndServer.ts';
+import {
+  flushExtensionMetadataWrites,
+  syncExtensionMetadata,
+} from '../../frontend/src/utils/extensionBridge/metadataAndPending.ts';
 import { openExtensionOptionsUrl } from '../../frontend/src/utils/extensionOptionalApis.ts';
 
 interface MemoryWindowStorage {
+  readonly length: number;
+  key: (index: number) => string | null;
   getItem: (key: string) => string | null;
   setItem: (key: string, value: string) => void;
   removeItem: (key: string) => void;
@@ -99,6 +105,13 @@ interface MemoryWindowStorage {
 function createMemoryLocalStorage(): MemoryWindowStorage {
   const store = new Map<string, string>();
   return {
+    get length() {
+      return store.size;
+    },
+    key: (index) => {
+      const keys = Array.from(store.keys());
+      return index >= 0 && index < keys.length ? keys[index] : null;
+    },
     getItem: (key) => store.get(key) ?? null,
     setItem: (key, value) => {
       store.set(key, String(value));
@@ -599,7 +612,7 @@ describe('Extension MV3 Core Reliability, Security Filtering & Protocol Parity',
       );
 
       await assert.rejects(
-        () => enqueuePendingBookmarkZeroDom(sampleEntry),
+        () => enqueuePendingBookmark(sampleEntry),
         /QUOTA_BYTES quota exceeded/,
         'Zero-DOM service-worker queue must reject on runtime.lastError',
       );
@@ -625,7 +638,7 @@ describe('Extension MV3 Core Reliability, Security Filtering & Protocol Parity',
         'Web Locks wrapper must NEVER swallow storage write rejections',
       );
       await assert.rejects(
-        () => enqueuePendingBookmarkZeroDom(sampleEntry),
+        () => enqueuePendingBookmark(sampleEntry),
         /QUOTA_BYTES quota exceeded/,
         'Zero-DOM Web Locks wrapper must NEVER swallow storage write rejections',
       );
@@ -668,7 +681,7 @@ describe('Extension MV3 Core Reliability, Security Filtering & Protocol Parity',
         targetType: 'dock',
         createdAt: 2000,
       };
-      await enqueuePendingBookmarkZeroDom(entry2, QUOTA_LIMITS.MAX_PENDING_BOOKMARKS);
+      await enqueuePendingBookmark(entry2, QUOTA_LIMITS.MAX_PENDING_BOOKMARKS);
 
       assert.equal(mock.getKeysCalls, 2);
       assert.deepEqual(mock.getCalls, [[buildPendingBookmarkKey('fast-1')]]);
@@ -1086,14 +1099,14 @@ describe('Extension MV3 Core Reliability, Security Filtering & Protocol Parity',
       assert.equal(formatPendingBadgeText(128), '99+');
 
       // Enqueue 2 bookmarks while no New Tab is open -> badge shows '2'
-      await enqueuePendingBookmarkZeroDom({
+      await enqueuePendingBookmark({
         id: 'q1',
         title: 'One',
         url: 'https://one.example.com',
         targetType: 'page',
         createdAt: 1000,
       });
-      await enqueuePendingBookmarkZeroDom({
+      await enqueuePendingBookmark({
         id: 'q2',
         title: 'Two',
         url: 'https://two.example.com',
@@ -1272,7 +1285,7 @@ describe('Extension MV3 Core Reliability, Security Filtering & Protocol Parity',
       assert.equal(mock.badgeState.text, '');
 
       // Stale "!" with 1 pending bookmark -> healed to "1"
-      await enqueuePendingBookmarkZeroDom({
+      await enqueuePendingBookmark({
         id: 'heal-1',
         title: 'WebDesk',
         url: 'https://webdesk.dyos.top',
@@ -1572,7 +1585,7 @@ describe('Extension MV3 Core Reliability, Security Filtering & Protocol Parity',
       const mock = installMockChrome({ enableGetKeys: true });
 
       mock.badgeState.text = '✓';
-      await enqueuePendingBookmarkZeroDom({
+      await enqueuePendingBookmark({
         id: 'heal-after-consume-1',
         title: 'Example',
         url: 'https://example.com',
@@ -1589,6 +1602,217 @@ describe('Extension MV3 Core Reliability, Security Filtering & Protocol Parity',
 
       assert.deepEqual(consumed, ['heal-after-consume-1']);
       assert.equal(mock.badgeState.text, '');
+    });
+
+    it('clears bound user id and user-scoped caches in preload.js on session/local logout and removes dead potato logic', async () => {
+      const preloadCode = fs.readFileSync(preloadScriptPath, 'utf8');
+      assert.equal(
+        preloadCode.includes('webdesk_potato_detect_v1'),
+        false,
+        'preload.js must no longer contain dead webdesk_potato_detect_v1 logic',
+      );
+
+      const runWithLocalStorage = async (
+        localInitial: Record<string, unknown>,
+        sessionInitial: Record<string, unknown>,
+        initialWindowLs: Record<string, string>,
+      ) => {
+        const ls = createMemoryLocalStorage();
+        for (const [k, v] of Object.entries(initialWindowLs)) {
+          ls.setItem(k, v);
+        }
+        const sandboxChrome = {
+          runtime: { id: EXT_ID },
+          storage: {
+            local: {
+              get: (keys: string[], cb: (items: Record<string, unknown>) => void) => {
+                const out: Record<string, unknown> = {};
+                for (const k of keys) {
+                  if (k in localInitial) out[k] = localInitial[k];
+                }
+                cb(out);
+              },
+            },
+            session: {
+              get: (keys: string[], cb: (items: Record<string, unknown>) => void) => {
+                const out: Record<string, unknown> = {};
+                for (const k of keys) {
+                  if (k in sessionInitial) out[k] = sessionInitial[k];
+                }
+                cb(out);
+              },
+            },
+          },
+        };
+        const sandbox: Record<string, unknown> = {
+          URL,
+          Promise,
+          Object,
+          chrome: sandboxChrome,
+          window: { localStorage: ls },
+        };
+        sandbox.globalThis = sandbox;
+        vm.runInNewContext(preloadCode, sandbox);
+        await (sandbox.__WEBDESK_PRELOAD__ as Promise<Record<string, unknown>>);
+        return ls;
+      };
+
+      // Session mode without session token -> clears bound user id AND all user-scoped config/AI caches
+      const lsSessionExpired = await runWithLocalStorage(
+        {
+          [EXTENSION_STORAGE_KEYS.AUTH_STORAGE_MODE]: 'session',
+          [EXTENSION_STORAGE_KEYS.SERVER_URL]: DEFAULT_OFFICIAL_SERVER_URL,
+        },
+        {},
+        {
+          [WEB_STORAGE_KEYS.BOUND_USER_ID]: 'u42',
+          [`${WEB_STORAGE_KEYS.USER_CONFIG_PREFIX}u42`]: '{"pages":[]}',
+          [`${WEB_STORAGE_KEYS.AI_SESSIONS_USER_PREFIX}u42`]: '[{"id":"s1"}]',
+          [`${WEB_STORAGE_KEYS.AI_CONFIG_USER_PREFIX}u42`]: '{"apiKey":"sk-secret"}',
+          [WEB_STORAGE_KEYS.GUEST_CONFIG]: '{"pages":["guest"]}',
+        },
+      );
+      assert.equal(lsSessionExpired.getItem(WEB_STORAGE_KEYS.BOUND_USER_ID), null);
+      assert.equal(lsSessionExpired.getItem(`${WEB_STORAGE_KEYS.USER_CONFIG_PREFIX}u42`), null);
+      assert.equal(lsSessionExpired.getItem(`${WEB_STORAGE_KEYS.AI_SESSIONS_USER_PREFIX}u42`), null);
+      assert.equal(lsSessionExpired.getItem(`${WEB_STORAGE_KEYS.AI_CONFIG_USER_PREFIX}u42`), null);
+      assert.equal(lsSessionExpired.getItem(WEB_STORAGE_KEYS.GUEST_CONFIG), '{"pages":["guest"]}');
+
+      // Local mode without local token -> clears bound user id while preserving guest config
+      const lsLocalLoggedOut = await runWithLocalStorage(
+        { [EXTENSION_STORAGE_KEYS.AUTH_STORAGE_MODE]: 'local' },
+        {},
+        {
+          [WEB_STORAGE_KEYS.BOUND_USER_ID]: 'u42',
+          [WEB_STORAGE_KEYS.GUEST_CONFIG]: '{"pages":["guest"]}',
+        },
+      );
+      assert.equal(lsLocalLoggedOut.getItem(WEB_STORAGE_KEYS.BOUND_USER_ID), null);
+      assert.equal(lsLocalLoggedOut.getItem(WEB_STORAGE_KEYS.GUEST_CONFIG), '{"pages":["guest"]}');
+
+      // Session mode WITH live session token -> preserves bound user id and caches
+      const lsSessionActive = await runWithLocalStorage(
+        { [EXTENSION_STORAGE_KEYS.AUTH_STORAGE_MODE]: 'session' },
+        { [EXTENSION_STORAGE_KEYS.AUTH_TOKEN]: 'live-session-jwt' },
+        {
+          [WEB_STORAGE_KEYS.BOUND_USER_ID]: 'u42',
+          [`${WEB_STORAGE_KEYS.USER_CONFIG_PREFIX}u42`]: '{"pages":[]}',
+        },
+      );
+      assert.equal(lsSessionActive.getItem(WEB_STORAGE_KEYS.BOUND_USER_ID), 'u42');
+      assert.equal(lsSessionActive.getItem(`${WEB_STORAGE_KEYS.USER_CONFIG_PREFIX}u42`), '{"pages":[]}');
+
+      // OptionsApp handleClearAuth helper: clearLocalAccountPrivacyCaches
+      const { localStorage } = installMockWindow();
+      localStorage.setItem(WEB_STORAGE_KEYS.BOUND_USER_ID, 'u99');
+      localStorage.setItem(`${WEB_STORAGE_KEYS.USER_CONFIG_PREFIX}u99`, '{"pages":[]}');
+      localStorage.setItem(`${WEB_STORAGE_KEYS.AI_SESSIONS_USER_PREFIX}u99`, '[]');
+      localStorage.setItem(`${WEB_STORAGE_KEYS.AI_CONFIG_USER_PREFIX}u99`, '{}');
+      clearLocalAccountPrivacyCaches({ clearUserScopedCaches: true });
+      assert.equal(localStorage.getItem(WEB_STORAGE_KEYS.BOUND_USER_ID), null);
+      assert.equal(localStorage.getItem(`${WEB_STORAGE_KEYS.USER_CONFIG_PREFIX}u99`), null);
+      assert.equal(localStorage.getItem(`${WEB_STORAGE_KEYS.AI_SESSIONS_USER_PREFIX}u99`), null);
+      assert.equal(localStorage.getItem(`${WEB_STORAGE_KEYS.AI_CONFIG_USER_PREFIX}u99`), null);
+    });
+
+    it('awaits async onAdd and onBeforeCommit before deleting pending keys, preserves remaining badge count, and prevents cross-tab META user clobbering', async () => {
+      installMockWindow();
+      const mock = installMockChrome({ enableGetKeys: true, enableSessionStorage: true });
+
+      // 1. Async onAdd + onBeforeCommit: key must remain in storage until async commit succeeds
+      await enqueuePendingBookmark({
+        id: 'async-1',
+        title: 'Async Bookmark',
+        url: 'https://async.example.com',
+        targetType: 'page',
+        createdAt: 1000,
+      });
+
+      const keyAsync1 = buildPendingBookmarkKey('async-1');
+      let keyPresentDuringOnAdd = false;
+      let keyPresentDuringBeforeCommit = false;
+      let commitAllowed = false;
+
+      const unsub1 = consumePendingExtensionAdds(
+        async () => {
+          await new Promise((r) => setTimeout(r, 15));
+          keyPresentDuringOnAdd = mock.localStore.has(keyAsync1);
+          return true;
+        },
+        {
+          onBeforeCommit: async () => {
+            await new Promise((r) => setTimeout(r, 10));
+            keyPresentDuringBeforeCommit = mock.localStore.has(keyAsync1);
+            return commitAllowed;
+          },
+        },
+      );
+      await new Promise((r) => setTimeout(r, 60));
+      unsub1();
+
+      assert.equal(keyPresentDuringOnAdd, true);
+      assert.equal(keyPresentDuringBeforeCommit, true);
+      // Because onBeforeCommit returned false, key must NOT have been deleted!
+      assert.equal(mock.localStore.has(keyAsync1), true);
+
+      // Re-run with commitAllowed = true -> now deleted after async onAdd & onBeforeCommit
+      commitAllowed = true;
+      const unsub2 = consumePendingExtensionAdds(
+        async () => {
+          await new Promise((r) => setTimeout(r, 10));
+          return true;
+        },
+        {
+          onBeforeCommit: async () => true,
+        },
+      );
+      await new Promise((r) => setTimeout(r, 50));
+      unsub2();
+      assert.equal(mock.localStore.has(keyAsync1), false);
+
+      // 2. Unified badge self-heal: when remaining > 0 and badge is stale '✓', heals to '1' (NOT '')
+      await enqueuePendingBookmark({
+        id: 'stay-1',
+        title: 'Deferred',
+        url: 'https://stay.example.com',
+        targetType: 'page',
+        createdAt: 2000,
+      });
+      mock.badgeState.text = '✓';
+      const unsub3 = consumePendingExtensionAdds(() => false);
+      await new Promise((r) => setTimeout(r, 40));
+      unsub3();
+      assert.equal(mock.localStore.has(buildPendingBookmarkKey('stay-1')), true);
+      assert.equal(mock.badgeState.text, '1');
+
+      // 3. Cross-tab webdesk_meta protection: stale logged-out Tab A calling syncExtensionMetadata(pages)
+      //    must NOT overwrite Tab B's newly logged-in user with null!
+      mock.localStore.set(EXTENSION_STORAGE_KEYS.META, {
+        pages: [{ id: 'p-old', name: '旧页面', folders: [] }],
+        user: { id: 'u-alice', username: 'alice', nickname: 'Alice', avatar: null },
+        updatedAt: 5000,
+      });
+
+      syncExtensionMetadata([
+        { id: 'p-new', name: '新页面', items: [] },
+      ]);
+      await flushExtensionMetadataWrites();
+
+      const mergedMeta = mock.localStore.get(EXTENSION_STORAGE_KEYS.META) as {
+        pages: Array<{ id: string; name: string }>;
+        user: { id: string; username: string } | null;
+      };
+      assert.equal(mergedMeta.pages[0]?.id, 'p-new');
+      assert.equal(mergedMeta.user?.id, 'u-alice');
+      assert.equal(mergedMeta.user?.username, 'alice');
+
+      // Explicit logout `syncExtensionMetadata(pages, null)` DOES clear user
+      syncExtensionMetadata([{ id: 'p-new', name: '新页面', items: [] }], null);
+      await flushExtensionMetadataWrites();
+      const clearedMeta = mock.localStore.get(EXTENSION_STORAGE_KEYS.META) as {
+        user: unknown;
+      };
+      assert.equal(clearedMeta.user, null);
     });
   });
 });

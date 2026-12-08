@@ -1,26 +1,38 @@
 import assert from 'node:assert/strict';
 import { afterEach, describe, it } from 'node:test';
 import {
+  ACTION_FEEDBACK_BADGE_STALE_MS,
   API_SUCCESS_CODE,
   BACKUP_SOURCES,
+  DEFAULT_OFFICIAL_SERVER_URL,
   DIRECTORY_FALLBACK_COLORS,
   EXTENSION_STORAGE_KEYS,
   ICON_FALLBACK_COLORS,
+  PENDING_BADGE_BG_COLOR,
   QUOTA_LIMITS,
   buildPendingBookmarkKey,
+  callChromeCallbackOrPromise,
+  callChromeSafe,
+  chromePermissionsCall,
+  chromeStorageLocalGetByPrefix,
   chromeStorageLocalGetByPrefixDetailed,
   chromeStorageSessionGet,
   chromeStorageSessionRemoveAsync,
   chromeStorageSessionSetAsync,
+  countPendingBookmarksInStorage,
   decodeJwtExp,
   decodeJwtPayload,
   deriveFaviconFromUrl,
   enqueuePendingBookmark,
   extractWebHostname,
+  formatPendingBadgeText,
+  getActionFeedbackBadgeTimestamp,
+  healStalePendingFeedbackBadge,
   isApiErrorEnvelope,
   isApiSuccessEnvelope,
   isBackupSource,
   isChromeStorageSessionAvailable,
+  isDefaultPermittedServer,
   isIpv6LiteralHost,
   isJwtExpired,
   isLoopbackHostname,
@@ -29,8 +41,13 @@ import {
   normalizeExtensionAuthStorageMode,
   normalizeServerBaseUrl,
   pickFallbackColor,
+  recordActionFeedbackBadgeTimestamp,
+  resolveHostPermissionTarget,
   sanitizeBookmarkFaviconUrl,
+  syncActionBadgeForCount,
   validateAndNormalizeWebUrl,
+  validateServerUrlInput,
+  withPendingQueueLock,
   type ApiEnvelope,
   type ExtensionMetadata,
   type PendingExtensionBookmark,
@@ -395,5 +412,351 @@ describe('@webdesk/shared P2: contracts, JWT preflight & palettes', () => {
     await chromeStorageSessionRemoveAsync(EXTENSION_STORAGE_KEYS.AUTH_TOKEN);
     const read2 = await chromeStorageSessionGet([EXTENSION_STORAGE_KEYS.AUTH_TOKEN]);
     assert.equal(read2[EXTENSION_STORAGE_KEYS.AUTH_TOKEN], undefined);
+  });
+});
+
+describe('@webdesk/shared P3: lock ordering, dedup counting, getByPrefix fallback, no-TextDecoder JWT & chromeApi', () => {
+  it('serializes concurrent withPendingQueueLock tasks in strict FIFO order and recovers from thrown errors', async () => {
+    const order: string[] = [];
+
+    const p1 = withPendingQueueLock(async () => {
+      order.push('t1:start');
+      await new Promise((r) => setTimeout(r, 25));
+      order.push('t1:end');
+    });
+    const p2 = withPendingQueueLock(async () => {
+      order.push('t2:start');
+      throw new Error('t2 boom');
+    });
+    const p3 = withPendingQueueLock(async () => {
+      order.push('t3:start');
+      await new Promise((r) => setTimeout(r, 5));
+      order.push('t3:end');
+    });
+
+    await p1;
+    await assert.rejects(() => p2, /t2 boom/);
+    await p3;
+
+    assert.deepEqual(order, ['t1:start', 't1:end', 't2:start', 't3:start', 't3:end']);
+  });
+
+  it('deduplicates bookmark IDs across standalone keys and legacy array while skipping malformed entries in countPendingBookmarksInStorage', async () => {
+    const store = new Map<string, unknown>([
+      [
+        buildPendingBookmarkKey('dup-1'),
+        {
+          id: 'dup-1',
+          title: 'GitHub',
+          url: 'https://github.com',
+          targetType: 'page',
+          createdAt: 100,
+        },
+      ],
+      [
+        buildPendingBookmarkKey('solo-2'),
+        {
+          id: 'solo-2',
+          title: 'MDN',
+          url: 'https://developer.mozilla.org',
+          targetType: 'dock',
+          createdAt: 200,
+        },
+      ],
+      [buildPendingBookmarkKey('bad-3'), { id: 'bad-3', url: 'https://broken.example' }],
+      [
+        EXTENSION_STORAGE_KEYS.PENDING_ADDS,
+        [
+          {
+            id: 'dup-1',
+            title: 'GitHub Legacy Copy',
+            url: 'https://github.com',
+            targetType: 'page',
+            createdAt: 100,
+          },
+          {
+            id: 'legacy-3',
+            title: 'Rust',
+            url: 'https://www.rust-lang.org',
+            targetType: 'page',
+            createdAt: 300,
+          },
+          { id: '', title: 'Malformed', url: 'https://x.com', targetType: 'page', createdAt: 400 },
+        ],
+      ],
+    ]);
+
+    (globalThis as unknown as { chrome: unknown }).chrome = {
+      runtime: { id: 'test-ext' },
+      storage: {
+        local: {
+          get: (keys: string[] | null, cb: (items: Record<string, unknown>) => void) => {
+            const out: Record<string, unknown> = {};
+            const list = keys === null ? Array.from(store.keys()) : keys;
+            for (const k of list) {
+              if (store.has(k)) out[k] = store.get(k);
+            }
+            cb(out);
+          },
+          set: (_items: Record<string, unknown>, cb: () => void) => cb(),
+          remove: (_keys: string | string[], cb: () => void) => cb(),
+        },
+      },
+    };
+
+    const count = await countPendingBookmarksInStorage();
+    assert.equal(count, 3);
+  });
+
+  it('falls back to chrome.storage.local.get(null) in chromeStorageLocalGetByPrefix when getKeys is missing or fails', async () => {
+    const getArgs: Array<string[] | null> = [];
+    const data: Record<string, unknown> = {
+      'webdesk_pending_add:a': { id: 'a' },
+      unrelated: 'kept-by-full-scan',
+    };
+
+    // Case 1: getKeys unavailable (Chromium < 130)
+    (globalThis as unknown as { chrome: unknown }).chrome = {
+      runtime: { id: 'test-ext' },
+      storage: {
+        local: {
+          get: (keys: string[] | null, cb: (items: Record<string, unknown>) => void) => {
+            getArgs.push(keys);
+            cb(data);
+          },
+          set: (_items: Record<string, unknown>, cb: () => void) => cb(),
+          remove: (_keys: string | string[], cb: () => void) => cb(),
+        },
+      },
+    };
+
+    const fallback1 = await chromeStorageLocalGetByPrefix(['webdesk_pending_add:']);
+    assert.deepEqual(getArgs, [null]);
+    assert.equal(fallback1['webdesk_pending_add:a'] !== undefined, true);
+
+    // Case 2: getKeys throws / rejects -> seamlessly falls back to get(null)
+    const getArgs2: Array<string[] | null> = [];
+    (globalThis as unknown as { chrome: unknown }).chrome = {
+      runtime: { id: 'test-ext' },
+      storage: {
+        local: {
+          getKeys: () => Promise.reject(new Error('getKeys unsupported')),
+          get: (keys: string[] | null, cb: (items: Record<string, unknown>) => void) => {
+            getArgs2.push(keys);
+            cb(data);
+          },
+          set: (_items: Record<string, unknown>, cb: () => void) => cb(),
+          remove: (_keys: string | string[], cb: () => void) => cb(),
+        },
+      },
+    };
+
+    const fallback2 = await chromeStorageLocalGetByPrefix(['webdesk_pending_add:']);
+    assert.deepEqual(getArgs2, [null]);
+    assert.deepEqual(fallback2['webdesk_pending_add:a'], { id: 'a' });
+  });
+
+  it('decodes multi-byte UTF-8 JWT payloads (ASCII, 2-byte, 3-byte CJK, 4-byte emoji) when globalThis.TextDecoder is absent', () => {
+    const originalTextDecoder = (globalThis as unknown as { TextDecoder?: unknown }).TextDecoder;
+    try {
+      Object.defineProperty(globalThis, 'TextDecoder', {
+        value: undefined,
+        configurable: true,
+        writable: true,
+      });
+
+      const token = makeFakeJwt({
+        sub: 'u-utf8',
+        latin: 'café',
+        cjk: '云桌面测试',
+        emoji: '🚀✨',
+        exp: 2_000_000_000,
+      });
+
+      const claims = decodeJwtPayload(token);
+      assert.equal(claims?.sub, 'u-utf8');
+      assert.equal(claims?.latin, 'café');
+      assert.equal(claims?.cjk, '云桌面测试');
+      assert.equal(claims?.emoji, '🚀✨');
+      assert.equal(decodeJwtExp(token), 2_000_000_000);
+
+      // Invalid UTF-8 continuation byte must fail closed -> null
+      const badUtf8Payload = Buffer.from([0xe4, 0x20, 0x80]).toString('base64url');
+      assert.equal(decodeJwtPayload(`eyJhbGciOiJIUzI1NiJ9.${badUtf8Payload}.sig`), null);
+    } finally {
+      Object.defineProperty(globalThis, 'TextDecoder', {
+        value: originalTextDecoder,
+        configurable: true,
+        writable: true,
+      });
+    }
+  });
+
+  it('guards Chrome dual-mode callback/Promise calls with settled flag, validates server URLs, and heals stale badges by timestamp', async () => {
+    // 1. Dual-mode settled guard: callback resolves first, trailing Promise rejection is ignored
+    const dualRes = await callChromeCallbackOrPromise<string>((cb) => {
+      cb('from-callback');
+      return Promise.reject(new Error('late-rejection-must-be-ignored'));
+    });
+    assert.equal(dualRes, 'from-callback');
+
+    const safeErr = await callChromeSafe<string>(() => {
+      throw new Error('sync boom');
+    }, 'fallback-val');
+    assert.equal(safeErr, 'fallback-val');
+
+    // 2. Host permission target & server URL validation
+    assert.equal(isDefaultPermittedServer(DEFAULT_OFFICIAL_SERVER_URL), true);
+    assert.equal(isDefaultPermittedServer('http://localhost:3000'), false);
+    assert.equal(resolveHostPermissionTarget('http://[::1]:3000').isIpv6Literal, true);
+
+    const emptyExt = validateServerUrlInput('   ', {
+      emptyFallbackUrl: DEFAULT_OFFICIAL_SERVER_URL,
+      checkExtensionHostPermission: true,
+    });
+    assert.equal(emptyExt.ok, true);
+    if (emptyExt.ok) {
+      assert.equal(emptyExt.url, DEFAULT_OFFICIAL_SERVER_URL);
+      assert.equal(emptyExt.usedDefaultFallback, true);
+    }
+
+    const ftpBad = validateServerUrlInput('ftp://bad.example.com', {
+      emptyFallbackUrl: DEFAULT_OFFICIAL_SERVER_URL,
+      checkExtensionHostPermission: true,
+    });
+    assert.equal(ftpBad.ok, false);
+
+    const missingScheme = validateServerUrlInput('webdesk.dyos.top', {
+      emptyFallbackUrl: DEFAULT_OFFICIAL_SERVER_URL,
+      checkExtensionHostPermission: true,
+    });
+    assert.equal(missingScheme.ok, false);
+
+    const ipv6Ext = validateServerUrlInput('http://[::1]:3000', {
+      emptyFallbackUrl: DEFAULT_OFFICIAL_SERVER_URL,
+      checkExtensionHostPermission: true,
+    });
+    assert.equal(ipv6Ext.ok, false);
+    if (!ipv6Ext.ok) {
+      assert.equal(ipv6Ext.isIpv6Literal, true);
+    }
+
+    const lanHttp = validateServerUrlInput('http://192.168.1.5:3000/api/v1/', {
+      emptyFallbackUrl: DEFAULT_OFFICIAL_SERVER_URL,
+      checkExtensionHostPermission: true,
+    });
+    assert.equal(lanHttp.ok, true);
+    if (lanHttp.ok) {
+      assert.equal(lanHttp.url, 'http://192.168.1.5:3000');
+      assert.equal(lanHttp.requiresInsecureHttpConfirm, true);
+      assert.equal(lanHttp.usedDefaultFallback, false);
+    }
+
+    // 3. Permissions + Badge sync & timestamp-guarded self-heal
+    const sessionMap = new Map<string, unknown>();
+    const localMap = new Map<string, unknown>([
+      [
+        buildPendingBookmarkKey('p1'),
+        {
+          id: 'p1',
+          title: 'Pending',
+          url: 'https://example.com',
+          targetType: 'page',
+          createdAt: 1000,
+        },
+      ],
+    ]);
+    const badge = { text: '', color: '' };
+
+    (globalThis as unknown as { chrome: unknown }).chrome = {
+      runtime: { id: 'test-ext' },
+      permissions: {
+        contains: (_req: unknown, cb: (ok: boolean) => void) => {
+          cb(true);
+          return Promise.resolve(true);
+        },
+      },
+      action: {
+        getBadgeText: (_details: unknown, cb: (text: string) => void) => {
+          cb(badge.text);
+          return Promise.resolve(badge.text);
+        },
+        setBadgeText: (details: { text: string }, cb: () => void) => {
+          badge.text = details.text;
+          cb();
+          return Promise.resolve();
+        },
+        setBadgeBackgroundColor: (details: { color: string }, cb: () => void) => {
+          badge.color = details.color;
+          cb();
+          return Promise.resolve();
+        },
+      },
+      storage: {
+        local: {
+          get: (_keys: unknown, cb: (items: Record<string, unknown>) => void) => {
+            cb(Object.fromEntries(localMap.entries()));
+          },
+          set: (_items: Record<string, unknown>, cb: () => void) => cb(),
+          remove: (_keys: string | string[], cb: () => void) => cb(),
+        },
+        session: {
+          get: (keys: string[] | null, cb: (items: Record<string, unknown>) => void) => {
+            const out: Record<string, unknown> = {};
+            const list = keys === null ? Array.from(sessionMap.keys()) : keys;
+            for (const k of list) {
+              if (sessionMap.has(k)) out[k] = sessionMap.get(k);
+            }
+            cb(out);
+          },
+          set: (items: Record<string, unknown>, cb: () => void) => {
+            for (const [k, v] of Object.entries(items)) sessionMap.set(k, v);
+            cb();
+          },
+          remove: (keys: string | string[], cb: () => void) => {
+            const list = Array.isArray(keys) ? keys : [keys];
+            for (const k of list) sessionMap.delete(k);
+            cb();
+          },
+        },
+      },
+    };
+
+    assert.equal(await chromePermissionsCall('contains', { origins: ['https://example.com/*'] }), true);
+    assert.equal(formatPendingBadgeText(120), '99+');
+
+    const syncRes = syncActionBadgeForCount(2, false);
+    assert.equal(syncRes.badgeText, '2');
+    assert.equal(badge.text, '2');
+    assert.equal(badge.color, PENDING_BADGE_BG_COLOR);
+
+    // Fresh feedback timestamp protects '✓' from premature healing
+    badge.text = '✓';
+    const t0 = 1_750_000_000_000;
+    await recordActionFeedbackBadgeTimestamp(t0);
+    assert.equal(await getActionFeedbackBadgeTimestamp(), t0);
+
+    const freshHeal = await healStalePendingFeedbackBadge({
+      now: () => t0 + 1000,
+    });
+    assert.equal(freshHeal, false);
+    assert.equal(badge.text, '✓');
+
+    // Active timer also blocks healing even if timestamp is expired
+    const timerHeal = await healStalePendingFeedbackBadge({
+      now: () => t0 + ACTION_FEEDBACK_BADGE_STALE_MS + 5000,
+      hasActiveFeedbackTimer: () => true,
+    });
+    assert.equal(timerHeal, false);
+    assert.equal(badge.text, '✓');
+
+    // Once expired and no active timer, heals '✓' to remaining pending count '1' (never clears!)
+    const expiredHeal = await healStalePendingFeedbackBadge({
+      now: () => t0 + ACTION_FEEDBACK_BADGE_STALE_MS + 100,
+      hasActiveFeedbackTimer: () => false,
+    });
+    assert.equal(expiredHeal, true);
+    assert.equal(badge.text, '1');
+    assert.equal(await getActionFeedbackBadgeTimestamp(), null);
   });
 });

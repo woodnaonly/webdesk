@@ -1,18 +1,51 @@
 /**
- * Zero-DOM MV3 Pending Bookmark Queue & Dual-Mode `chrome.storage.local` Primitives.
+ * Zero-DOM MV3 Pending Bookmark Queue & Cross-Context Web Lock Primitives.
  *
  * Shared across `extension/src/background/service-worker.ts`, `extension/src/popup/PopupApp.tsx`,
- * and `frontend/src/utils/extensionBridge.ts` to eliminate dual maintenance while strictly
- * avoiding any `window` / `document` references.
+ * and `frontend/src/utils/extensionBridge` to eliminate dual maintenance while strictly
+ * avoiding any `window` / `document` references or circular imports.
  */
 
+import {
+  chromeStorageLocalGet,
+  chromeStorageLocalGetByPrefix,
+  chromeStorageLocalGetByPrefixDetailed,
+  chromeStorageLocalGetDetailed,
+  chromeStorageLocalRemoveAsync,
+  chromeStorageLocalSetAsync,
+  chromeStorageSessionGet,
+  chromeStorageSessionGetDetailed,
+  chromeStorageSessionRemoveAsync,
+  chromeStorageSessionSetAsync,
+  healStaleActionFeedbackBadgeCore,
+  isChromeStorageSessionAvailable,
+  syncActionBadgeForCount,
+  type ActionBadgeSyncResult,
+  type ChromeStorageReadOutcome,
+  type HealActionFeedbackBadgeOptions,
+} from './chromeApi.ts';
 import {
   EXTENSION_STORAGE_KEYS,
   QUOTA_LIMITS,
   buildPendingBookmarkKey,
   isItemSize,
   type ItemSize,
-} from './index.ts';
+} from './constants.ts';
+
+export {
+  chromeStorageLocalGet,
+  chromeStorageLocalGetByPrefix,
+  chromeStorageLocalGetByPrefixDetailed,
+  chromeStorageLocalGetDetailed,
+  chromeStorageLocalRemoveAsync,
+  chromeStorageLocalSetAsync,
+  chromeStorageSessionGet,
+  chromeStorageSessionGetDetailed,
+  chromeStorageSessionRemoveAsync,
+  chromeStorageSessionSetAsync,
+  isChromeStorageSessionAvailable,
+  type ChromeStorageReadOutcome,
+};
 
 const PENDING_QUEUE_LOCK_NAME = 'webdesk_pending_consumer';
 
@@ -32,32 +65,6 @@ export interface PendingExtensionBookmark {
   createdAt: number;
 }
 
-export interface ChromeStorageReadOutcome {
-  data: Record<string, unknown>;
-  hasError: boolean;
-}
-
-interface MinimalStorageArea {
-  get: (
-    keys?: string | string[] | Record<string, unknown> | null,
-    callback?: (items: Record<string, unknown>) => void,
-  ) => Promise<Record<string, unknown>> | void;
-  getKeys?: (callback?: (keys: string[]) => void) => Promise<string[]> | void;
-  set: (items: Record<string, unknown>, callback?: () => void) => Promise<void> | void;
-  remove: (keys: string | string[], callback?: () => void) => Promise<void> | void;
-}
-
-interface MinimalChromeGlobal {
-  runtime?: {
-    id?: string;
-    lastError?: { message?: string };
-  };
-  storage?: {
-    local?: MinimalStorageArea;
-    session?: MinimalStorageArea;
-  };
-}
-
 interface MinimalNavigatorWithLocks {
   locks?: {
     request?: (
@@ -65,294 +72,6 @@ interface MinimalNavigatorWithLocks {
       callback: () => Promise<void>,
     ) => Promise<unknown>;
   };
-}
-
-function getChromeGlobal(): MinimalChromeGlobal | null {
-  if (typeof globalThis === 'undefined') return null;
-  const candidate = (globalThis as unknown as { chrome?: MinimalChromeGlobal }).chrome;
-  return candidate ?? null;
-}
-
-function chromeStorageAreaGetDetailed(
-  areaName: 'local' | 'session',
-  keys: string[] | null = null,
-): Promise<ChromeStorageReadOutcome> {
-  const api = getChromeGlobal();
-  const area = api?.storage?.[areaName];
-  if (!area) return Promise.resolve({ data: {}, hasError: false });
-
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = (items?: Record<string, unknown>, hasError = false) => {
-      if (!settled) {
-        settled = true;
-        resolve({
-          data: !hasError && items && typeof items === 'object' ? items : {},
-          hasError,
-        });
-      }
-    };
-
-    try {
-      const maybePromise = area.get(keys, (items) => {
-        if (api?.runtime?.lastError) {
-          finish({}, true);
-        } else {
-          finish(items, false);
-        }
-      });
-      if (
-        maybePromise &&
-        typeof (maybePromise as Promise<Record<string, unknown>>).then === 'function'
-      ) {
-        (maybePromise as Promise<Record<string, unknown>>).then(
-          (items) => {
-            if (api?.runtime?.lastError) {
-              finish({}, true);
-            } else {
-              finish(items, false);
-            }
-          },
-          () => finish({}, true),
-        );
-      }
-    } catch {
-      finish({}, true);
-    }
-  });
-}
-
-function chromeStorageAreaSetAsync(
-  areaName: 'local' | 'session',
-  items: Record<string, unknown>,
-): Promise<void> {
-  const api = getChromeGlobal();
-  const area = api?.storage?.[areaName];
-  if (!area) return Promise.resolve();
-
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    const finishResolve = () => {
-      if (!settled) {
-        settled = true;
-        resolve();
-      }
-    };
-    const finishReject = (err: unknown) => {
-      if (!settled) {
-        settled = true;
-        reject(
-          err instanceof Error
-            ? err
-            : new Error(typeof err === 'string' && err ? err : 'Storage write failed'),
-        );
-      }
-    };
-
-    try {
-      const maybePromise = area.set(items, () => {
-        const lastErr = api?.runtime?.lastError;
-        if (lastErr) {
-          finishReject(new Error(lastErr.message || 'Storage write failed'));
-        } else {
-          finishResolve();
-        }
-      });
-      if (maybePromise && typeof (maybePromise as Promise<void>).then === 'function') {
-        (maybePromise as Promise<void>).then(() => {
-          const lastErr = api?.runtime?.lastError;
-          if (lastErr) {
-            finishReject(new Error(lastErr.message || 'Storage write failed'));
-          } else {
-            finishResolve();
-          }
-        }, finishReject);
-      }
-    } catch (err) {
-      finishReject(err);
-    }
-  });
-}
-
-function chromeStorageAreaRemoveAsync(
-  areaName: 'local' | 'session',
-  keys: string | string[],
-): Promise<void> {
-  const api = getChromeGlobal();
-  const area = api?.storage?.[areaName];
-  if (!area) return Promise.resolve();
-
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    const finishResolve = () => {
-      if (!settled) {
-        settled = true;
-        resolve();
-      }
-    };
-    const finishReject = (err: unknown) => {
-      if (!settled) {
-        settled = true;
-        reject(
-          err instanceof Error
-            ? err
-            : new Error(typeof err === 'string' && err ? err : 'Storage remove failed'),
-        );
-      }
-    };
-
-    try {
-      const maybePromise = area.remove(keys, () => {
-        const lastErr = api?.runtime?.lastError;
-        if (lastErr) {
-          finishReject(new Error(lastErr.message || 'Storage remove failed'));
-        } else {
-          finishResolve();
-        }
-      });
-      if (maybePromise && typeof (maybePromise as Promise<void>).then === 'function') {
-        (maybePromise as Promise<void>).then(() => {
-          const lastErr = api?.runtime?.lastError;
-          if (lastErr) {
-            finishReject(new Error(lastErr.message || 'Storage remove failed'));
-          } else {
-            finishResolve();
-          }
-        }, finishReject);
-      }
-    } catch (err) {
-      finishReject(err);
-    }
-  });
-}
-
-export function isChromeStorageSessionAvailable(): boolean {
-  const session = getChromeGlobal()?.storage?.session;
-  return Boolean(
-    session &&
-      typeof session.get === 'function' &&
-      typeof session.set === 'function' &&
-      typeof session.remove === 'function',
-  );
-}
-
-/**
- * Dual-mode (callback + Promise) `chrome.storage.local.get` wrapper that distinguishes
- * storage read failures (`runtime.lastError` / Promise rejection) from empty keys.
- */
-export function chromeStorageLocalGetDetailed(
-  keys: string[] | null = null,
-): Promise<ChromeStorageReadOutcome> {
-  return chromeStorageAreaGetDetailed('local', keys);
-}
-
-export function chromeStorageLocalGet(
-  keys: string[] | null = null,
-): Promise<Record<string, unknown>> {
-  return chromeStorageLocalGetDetailed(keys).then((res) => res.data);
-}
-
-export function chromeStorageSessionGetDetailed(
-  keys: string[] | null = null,
-): Promise<ChromeStorageReadOutcome> {
-  return chromeStorageAreaGetDetailed('session', keys);
-}
-
-export function chromeStorageSessionGet(
-  keys: string[] | null = null,
-): Promise<Record<string, unknown>> {
-  return chromeStorageSessionGetDetailed(keys).then((res) => res.data);
-}
-
-/**
- * Scan `chrome.storage.local` keys using Chromium 130+ `getKeys()` when available,
- * deserializing only matching prefix/extra keys and seamlessly falling back to `get(null)`.
- * Preserves `hasError` when `chrome.runtime.lastError` or a storage rejection occurs so
- * callers (such as capacity-bounded queue writers) never mistake transient read failures for empty storage.
- */
-export async function chromeStorageLocalGetByPrefixDetailed(
-  prefixes: readonly string[],
-  extraKeys: readonly string[] = [],
-): Promise<ChromeStorageReadOutcome> {
-  const api = getChromeGlobal();
-  const local = api?.storage?.local;
-  if (!local) return { data: {}, hasError: false };
-
-  if (typeof local.getKeys === 'function') {
-    const allKeys = await new Promise<string[] | null>((resolve) => {
-      let settled = false;
-      const finish = (keys: string[] | null) => {
-        if (!settled) {
-          settled = true;
-          resolve(keys);
-        }
-      };
-
-      try {
-        const maybePromise = local.getKeys!((keys) => {
-          if (api?.runtime?.lastError) {
-            finish(null);
-          } else {
-            finish(Array.isArray(keys) ? keys : null);
-          }
-        });
-        if (maybePromise && typeof (maybePromise as Promise<string[]>).then === 'function') {
-          (maybePromise as Promise<string[]>).then(
-            (keys) => {
-              if (api?.runtime?.lastError) {
-                finish(null);
-              } else {
-                finish(Array.isArray(keys) ? keys : null);
-              }
-            },
-            () => finish(null),
-          );
-        }
-      } catch {
-        finish(null);
-      }
-    });
-
-    if (allKeys !== null) {
-      const extraSet = new Set(extraKeys);
-      const matchingKeys = allKeys.filter(
-        (key) => extraSet.has(key) || prefixes.some((prefix) => key.startsWith(prefix)),
-      );
-      if (matchingKeys.length === 0) {
-        return { data: {}, hasError: false };
-      }
-      return chromeStorageLocalGetDetailed(matchingKeys);
-    }
-  }
-
-  return chromeStorageLocalGetDetailed(null);
-}
-
-/**
- * Convenience wrapper over `chromeStorageLocalGetByPrefixDetailed` returning only `data`.
- */
-export async function chromeStorageLocalGetByPrefix(
-  prefixes: readonly string[],
-  extraKeys: readonly string[] = [],
-): Promise<Record<string, unknown>> {
-  const outcome = await chromeStorageLocalGetByPrefixDetailed(prefixes, extraKeys);
-  return outcome.data;
-}
-
-export function chromeStorageLocalSetAsync(items: Record<string, unknown>): Promise<void> {
-  return chromeStorageAreaSetAsync('local', items);
-}
-
-export function chromeStorageLocalRemoveAsync(keys: string | string[]): Promise<void> {
-  return chromeStorageAreaRemoveAsync('local', keys);
-}
-
-export function chromeStorageSessionSetAsync(items: Record<string, unknown>): Promise<void> {
-  return chromeStorageAreaSetAsync('session', items);
-}
-
-export function chromeStorageSessionRemoveAsync(keys: string | string[]): Promise<void> {
-  return chromeStorageAreaRemoveAsync('session', keys);
 }
 
 let fallbackQueueLockChain: Promise<void> = Promise.resolve();
@@ -513,4 +232,31 @@ export async function countPendingBookmarksInStorage(): Promise<number> {
   }
 
   return uniqueIds.size;
+}
+
+/**
+ * Convenience wrapper over `syncActionBadgeForCount` backed by `countPendingBookmarksInStorage`.
+ */
+export async function syncPendingBookmarksBadge(
+  hasActiveTab: boolean | (() => Promise<boolean>) = false,
+): Promise<ActionBadgeSyncResult> {
+  const pendingCount = await countPendingBookmarksInStorage();
+  if (pendingCount <= 0) {
+    return syncActionBadgeForCount(0, false);
+  }
+  const activeTab =
+    typeof hasActiveTab === 'function' ? await hasActiveTab() : Boolean(hasActiveTab);
+  return syncActionBadgeForCount(pendingCount, activeTab);
+}
+
+/**
+ * Convenience wrapper over `healStaleActionFeedbackBadgeCore` backed by `countPendingBookmarksInStorage`.
+ */
+export function healStalePendingFeedbackBadge(
+  options: Omit<HealActionFeedbackBadgeOptions, 'getPendingCount'> = {},
+): Promise<boolean> {
+  return healStaleActionFeedbackBadgeCore({
+    ...options,
+    getPendingCount: countPendingBookmarksInStorage,
+  });
 }

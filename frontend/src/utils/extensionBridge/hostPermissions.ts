@@ -1,111 +1,11 @@
-import { DEFAULT_OFFICIAL_SERVER_URL, isIpv6LiteralHost } from '@webdesk/shared';
 import {
-  DEFAULT_PERMITTED_HOSTS,
-  IPV6_HOST_PERMISSION_ERROR_MESSAGE,
-  getChromeApi,
-  isChromeExtension,
-  type ChromePermissionsRequest,
-  type HostPermissionTargetResolution,
-} from './chromeRuntime.ts';
+  chromePermissionsCall,
+  isDefaultPermittedServer,
+  resolveHostPermissionTarget,
+} from '@webdesk/shared';
+import { getChromeApi, isChromeExtension } from './chromeRuntime.ts';
 
-export function chromePermissionsCall(
-  method: 'contains' | 'request' | 'remove',
-  req: ChromePermissionsRequest,
-): Promise<boolean> {
-  const api = getChromeApi();
-  const fn = api?.permissions?.[method];
-  if (!fn) return Promise.resolve(false);
-
-  return new Promise<boolean>((resolve) => {
-    let settled = false;
-    const finish = (val: boolean) => {
-      if (!settled) {
-        settled = true;
-        resolve(val);
-      }
-    };
-
-    try {
-      const maybePromise = fn.call(api.permissions, req, (result) => {
-        const lastErr = api?.runtime?.lastError?.message;
-        if (lastErr) {
-          finish(false);
-        } else {
-          finish(Boolean(result));
-        }
-      });
-      if (maybePromise && typeof (maybePromise as Promise<boolean>).then === 'function') {
-        (maybePromise as Promise<boolean>).then(
-          (res) => finish(Boolean(res)),
-          () => finish(false),
-        );
-      }
-    } catch {
-      finish(false);
-    }
-  });
-}
-
-/**
- * Resolve a server URL into its Chromium MV3 `<scheme>://<hostname>/*` match pattern.
- * - Only `https://webdesk.dyos.top/*` is treated as `builtinAllowed: true`.
- * - `http://localhost:3000` -> `{ ok: true, builtinAllowed: false, pattern: "http://localhost/*" }`.
- * - `http://127.0.0.1:3000` -> `{ ok: true, builtinAllowed: false, pattern: "http://127.0.0.1/*" }`.
- * - IPv6 literal hosts (`http://[::1]:3000`) -> `{ ok: false, builtinAllowed: false, isIpv6Literal: true, error }`
- *   because Chromium Match Patterns do not support bracketed IPv6 host literals.
- */
-export function resolveHostPermissionTarget(serverUrl: string): HostPermissionTargetResolution {
-  const trimmed = serverUrl.trim();
-  if (!trimmed) {
-    return { ok: true, builtinAllowed: true };
-  }
-
-  let parsed: URL;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    return {
-      ok: false,
-      builtinAllowed: false,
-      error: `请输入有效的服务器地址（例如 ${DEFAULT_OFFICIAL_SERVER_URL}）`,
-    };
-  }
-
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    return {
-      ok: false,
-      builtinAllowed: false,
-      error: '服务器地址仅支持 http:// 或 https:// 协议',
-    };
-  }
-
-  if (isIpv6LiteralHost(parsed.hostname)) {
-    return {
-      ok: false,
-      builtinAllowed: false,
-      isIpv6Literal: true,
-      error: IPV6_HOST_PERMISSION_ERROR_MESSAGE,
-    };
-  }
-
-  // Chrome MV3 match patterns use `<scheme>://<hostname>/*` without port numbers
-  const pattern = `${parsed.protocol}//${parsed.hostname}/*`;
-
-  if (DEFAULT_PERMITTED_HOSTS.has(pattern.toLowerCase())) {
-    return { ok: true, builtinAllowed: true, pattern };
-  }
-
-  return { ok: true, builtinAllowed: false, pattern };
-}
-
-/**
- * Return `true` only when `serverUrl` is covered by the extension's resident `host_permissions`
- * (`https://webdesk.dyos.top/*`), requiring no dynamic `chrome.permissions.request`.
- */
-export function isDefaultPermittedServer(serverUrl: string): boolean {
-  const resolved = resolveHostPermissionTarget(serverUrl);
-  return resolved.ok && resolved.builtinAllowed;
-}
+export { chromePermissionsCall, isDefaultPermittedServer, resolveHostPermissionTarget };
 
 /**
  * Pure read-only check for optional host permissions (`chrome.permissions.contains`).
