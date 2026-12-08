@@ -13,10 +13,10 @@
 ```text
 webdesk/
 ├── .github/
-│   ├── dependabot.yml          # Cargo / pnpm / GitHub Actions 定期依赖安全更新配置
+│   ├── dependabot.yml          # Cargo / npm workspace / Docker / GitHub Actions 定期依赖安全更新配置
 │   └── workflows/
-│       ├── ci.yml              # GitHub Actions 全栈质量门禁（Presets + Rustfmt + Clippy + Lint + Typecheck + Test + Build + CWS 审计 + Docker 双模式 HEALTHCHECK 冒烟验证）
-│       └── release.yml         # Tag 发布工作流（v*.*.* 自动推送 GHCR 多架构镜像并上传 Chrome MV3 扩展 ZIP 至 GitHub Release）
+│       ├── ci.yml              # GitHub Actions 全栈质量门禁（Presets + 跨语言常量 + Rustfmt/Clippy/Audit + Lint/Biome + Typecheck + Test + Build + CWS 审计 + Docker 双模式 HEALTHCHECK 冒烟验证）
+│       └── release.yml         # Tag 发布工作流（v*.*.* 自动推送 GHCR 多架构镜像并安全保护 latest 标签，上传 Chrome MV3 扩展 ZIP 至 GitHub Release）
 ├── docs/
 │   ├── api-contract.md         # 前后端统一接口契约、安全机制与 SQLite 表结构
 │   ├── design-and-presets.md   # 视觉设计令牌、右键菜单规范与预置数据说明
@@ -26,9 +26,10 @@ webdesk/
 │   └── shared/                 # @webdesk/shared 跨端共享 API 响应信封契约、存储键名、枚举与配额/限流常量
 ├── scripts/
 │   ├── dev-all.mjs             # Node 22 原生并行拉起后端与前端开发服务（统一前缀日志与优雅信号转发）
-│   ├── lint-check.mjs          # Node 22 零外部依赖静态编码（UTF-8 无 BOM / LF）、跨包版本一致性与安全审计脚本
+│   ├── lint-check.mjs          # Node 22 零外部依赖静态编码（UTF-8 无 BOM / LF）、pnpm catalog 一致性与安全审计脚本
+│   ├── check-shared-constants.mjs # 静态校验 packages/shared 与 backend/src 关键跨语言常量一致性脚本
 │   ├── backup-sqlite.mjs       # Node 22 原生 node:sqlite 在线一致性热备份、uploads 归档与按天数自动清理脚本
-│   ├── restore-sqlite.mjs      # Node 22 零依赖备份包校验（backup-meta.json + PRAGMA integrity_check）与安全恢复引导脚本
+│   ├── restore-sqlite.mjs      # Node 22 零依赖流式解压校验（backup-meta.json + PRAGMA integrity_check）与安全权限基线（0755/0644）恢复脚本
 │   ├── sync-boot-presets.mjs   # 从 docs/presets.json 同步/校验前端首屏冷启动预设（--check）脚本
 │   └── tests/scripts.test.mjs  # 工程脚本自动化单元测试（node:test）
 ├── backend/                    # Rust (Axum + SQLx + SQLite) 后端服务
@@ -56,10 +57,12 @@ webdesk/
 │   └── tests/                  # 扩展纯逻辑与消息协议单元测试套件
 ├── .gitattributes              # 跨平台统一 LF 行尾与二进制资源声明（避免 Windows CRLF 破坏脚本与 lint）
 ├── .env.example                # Docker Compose 生产部署环境变量模板
+├── biome.json                  # Biome 轻量静态分析与 React Hooks 规则配置
+├── rust-toolchain.toml         # 锁定 Rust 工具链版本（与 Dockerfile / CI / Release 保持严格一致）
 ├── Dockerfile                  # 三阶段全栈容器构建（多级依赖缓存 + Debian Slim 非 root 运行）
 ├── docker-entrypoint.sh        # 容器启动宿主机卷权限自动初始化与 setpriv 降权入口脚本
 ├── docker-compose.yml          # 单容器全栈公网一键编排（含 init 与日志轮转）
-├── pnpm-workspace.yaml         # pnpm Monorepo 工作区定义
+├── pnpm-workspace.yaml         # pnpm Monorepo 工作区与统一 catalog 依赖版本目录
 └── package.json                # 根目录统一开发、类型检查、审计、构建与测试脚本
 ```
 
@@ -84,9 +87,11 @@ webdesk/
 | `pnpm dev:extension` | 启动浏览器扩展开发监听构建（`extension build:watch`，实时产出 `extension/dist`） |
 | `pnpm sync:presets` | 从 `docs/presets.json` 同步生成前端首屏冷启动预设 `frontend/src/data/bootPresets.ts` |
 | `pnpm check:presets` | 校验 `frontend/src/data/bootPresets.ts` 与唯一真源 `docs/presets.json` 是否严格一致 |
-| `pnpm check` | **全栈一键总门禁**：顺序执行 `check:presets` → `fmt:backend` → `lint` → `typecheck` → `test` → `build` → `audit:extension` |
-| `pnpm lint` | 一键执行前端/扩展/脚本静态编码与依赖审计（`lint:web`）及后端 Clippy 零警告门禁（`lint:backend`） |
-| `pnpm lint:web` | 执行零外部依赖静态检查（UTF-8 无 BOM、`.sh` LF 行尾、跨包与 `Cargo.toml` 版本一致性及危险调用审计） |
+| `pnpm check:constants` | 静态比对 `packages/shared/src/index.ts` 与 `backend/src/` 的关键跨语言共享常量是否严格一致 |
+| `pnpm check` | **全栈一键总门禁**：顺序执行 `check:presets` → `check:constants` → `fmt:backend` → `lint` → `typecheck` → `test` → `build` → `audit:extension` |
+| `pnpm lint` | 一键执行静态编码与依赖审计（`lint:web`）、Biome 检查（`lint:biome`）及后端 Clippy 零警告门禁（`lint:backend`） |
+| `pnpm lint:web` | 执行零外部依赖静态检查（UTF-8 无 BOM、`.sh` LF 行尾、pnpm `catalog:` 与 `Cargo.toml` 版本一致性及危险调用审计） |
+| `pnpm lint:biome` | 运行 Biome 静态 lint 门禁（含 React Hooks、安全规则与推荐正确性检查） |
 | `pnpm typecheck` | 一键执行 `@webdesk/shared`、前端（含 `tests/**/*.ts`）与扩展全量 TypeScript 类型检查 |
 | `pnpm typecheck:shared` | 单独执行 `packages/shared` 共享契约包类型检查 |
 | `pnpm typecheck:frontend` | 单独执行前端工程与单元测试类型检查（`tsc -b --noEmit`） |
@@ -99,11 +104,12 @@ webdesk/
 | `pnpm audit:extension` | 审计构建产物 `extension/dist/manifest.json` 及全部声明静态资源的物理完整性（`--verify-dist`） |
 | `pnpm zip:extension` | 将已构建的 `extension/dist` 直接归档为商店提审 ZIP（跳过重复编译，适合 CI/构建后使用） |
 | `pnpm pack:extension` | 构建扩展、通过 `audit:extension` 审计并打包商店提审归档至 `extension/release/webdesk-extension-v<version>.zip` |
+| `pnpm test:shared` | 运行 `@webdesk/shared` 跨端共享契约、JWT、URL 安全与队列单元测试（`node --experimental-strip-types --test`） |
 | `pnpm test:scripts` | 运行根目录运维与工程脚本单元测试（`node --test scripts/tests/scripts.test.mjs`） |
 | `pnpm test:frontend` | 运行前端核心纯函数单元测试（`node --experimental-strip-types --test`） |
 | `pnpm test:extension` | 运行浏览器扩展逻辑与消息协议单元测试（`node --experimental-strip-types --test`） |
 | `pnpm test:backend` | 运行后端全量单元测试与 API 集成测试 |
-| `pnpm test` | 一键运行脚本、前端、扩展与后端全量自动化测试 |
+| `pnpm test` | 一键运行共享包、脚本、前端、扩展与后端全量自动化测试 |
 | `pnpm fmt:backend` | 检查 Rust 代码格式（`cargo fmt --all -- --check`） |
 | `pnpm lint:backend` | 运行 `cargo clippy --all-targets -- -D warnings` 零警告门禁 |
 | `node scripts/backup-sqlite.mjs` | 执行 SQLite WAL 零停机在线一致性热备份、`uploads/` `.tar.gz` 归档及旧备份自动清理（需宿主机 Node.js >= 22，默认保留 `--keep-days=14`，支持 `--keep-standalone-db` / `--help`） |
@@ -140,7 +146,7 @@ pnpm audit:extension
 pnpm pack:extension
 ```
 
-构建完成后，完整的未压缩 Manifest V3 扩展产物位于 `extension/dist/`，商店提审 ZIP 包生成于 `extension/release/webdesk-extension-v1.0.0.zip`。
+构建完成后，完整的未压缩 Manifest V3 扩展产物位于 `extension/dist/`，商店提审 ZIP 包生成于 `extension/release/webdesk-extension-v<version>.zip`。
 
 ### 2. 在浏览器中加载已解压的扩展
 
@@ -201,11 +207,13 @@ docker compose up -d --build
 | `WEBDESK_ENV` | `production` | 推荐 | 设为 `production` 时强制开启生产密钥安全校验 |
 | `DEV_MODE` | `false` | 否 | **生产环境必须保持 `false`**。仅设为 `true` 时才放行任意 `localhost` 端口与任意开发态扩展 ID |
 | `COOKIE_SECURE` | `true`（Compose） | 推荐 | HTTPS 公网部署下设为 `true`，为 `webdesk_token` Cookie 附加 `Secure` 属性；**本机或内网纯 HTTP 测试时需设为 `false`** |
-| `CORS_ORIGINS` | `http://localhost:3000` | 推荐 | 严格白名单跨域来源（英文逗号分隔，禁止 `*`），生产环境请配置实际主站 HTTPS 域名 |
+| `CORS_ORIGINS` | `http://localhost:3000,http://127.0.0.1:3000` | 推荐 | 严格白名单跨域来源（英文逗号分隔，禁止 `*`），生产环境请配置实际主站 HTTPS 域名 |
 | `ALLOWED_EXTENSION_IDS` | `gcjapfhfjkajhphodmbapdfgafoodajg` | 否 | 允许访问后端的 `chrome-extension://` / `moz-extension://` 扩展 ID 白名单（逗号分隔） |
 | `TRUST_PROXY_HEADERS` | `false` | 否 | 位于受控 Nginx / Caddy 反代后时设为 `true`；**必须同时开启 `TRUST_PROXY_HEADERS=true` 且直连 TCP 来源命中 `TRUSTED_PROXIES`** 才会解析 `X-Forwarded-For` / `X-Real-IP` |
 | `TRUSTED_PROXIES` | `127.0.0.1/32,::1/128` | 否 | 受信任反向代理白名单（逗号分隔，同时支持裸 IP 与 IPv4/IPv6 CIDR 如 `127.0.0.1/32,::1/128,172.16.0.0/12`） |
 | `MAX_UPLOAD_QUOTA_MB` | `100` | 否 | 单登录用户累计上传文件存储配额上限（单位 MB，默认 `100`；支持通过 `GET /api/v1/uploads` 查询用量并用 `DELETE /api/v1/upload/{id}` 释放配额） |
+| `ARGON2_MAX_CONCURRENCY` | `6` | 否 | Argon2id 密码哈希/校验并发信号量上限（合法范围 `1..=64`，默认 `6`），防止突发登录/注册流量打满 CPU 与内存 |
+| `AI_REQUIRE_AUTH_FOR_PROXY` | `true`（生产/Compose；开发默认 `false`） | 推荐 | 开启后 `POST /api/v1/ai/chat` 强制校验已登录会话（未登录返回 HTTP `401`），防止公网匿名滥用 AI 代理额度与并发连接 |
 | `AI_CHAT_RATE_LIMIT_PER_MIN` | `30` | 否 | 单客户端 IP 每分钟调用 `POST /api/v1/ai/chat` 对话代理接口的滑动窗口请求上限 |
 | `AI_MAX_CONCURRENT_STREAMS` | `32` | 否 | 全局同时活跃的 `POST /api/v1/ai/chat` 流式连接数上限（超限立即返回 HTTP `429`） |
 | `DIRECTORY_PROXY_RATE_LIMIT_PER_MIN` | `60` | 否 | 单客户端 IP 每分钟调用 `/api/v1/directory/fetch-icon` 与 `check-embed` 接口的滑动窗口请求上限 |

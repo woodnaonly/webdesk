@@ -15,15 +15,16 @@ concurrency:
 
 jobs:
   backend:
-    name: Backend Gate (Rustfmt, Clippy & Cargo Test)
+    name: Backend Gate (Rustfmt, Clippy, Audit & Cargo Test)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install stable Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install pinned Rust toolchain (aligned with rust-toolchain.toml & Dockerfile)
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.99.0
           components: rustfmt, clippy
 
       - name: Cache Cargo registry and build artifacts
@@ -43,8 +44,15 @@ jobs:
         working-directory: backend
         run: cargo test --locked
 
+      - name: Run Cargo dependency security audit (advisory check)
+        continue-on-error: true
+        uses: rustsec/audit-check@v2.0.0
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          cargo-lock-path: backend/Cargo.lock
+
   frontend-and-extension:
-    name: Frontend & MV3 Extension Gate
+    name: Frontend, Shared & MV3 Extension Gate
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -65,14 +73,24 @@ jobs:
       - name: Verify boot presets parity with docs/presets.json
         run: pnpm check:presets
 
+      - name: Verify cross-language shared constants parity (TypeScript <-> Rust)
+        run: pnpm check:constants
+
       - name: Run web static lint & dependency parity check
         run: pnpm lint:web
+
+      - name: Run Biome lint gate
+        run: pnpm lint:biome
+
+      - name: Audit production npm dependencies (advisory check)
+        continue-on-error: true
+        run: pnpm audit --prod --audit-level=high --registry=https://registry.npmjs.org
 
       - name: Run TypeScript typecheck (shared, app, tests & extension)
         run: pnpm typecheck
 
-      - name: Run scripts, frontend & extension unit tests
-        run: pnpm test:scripts && pnpm test:frontend && pnpm test:extension
+      - name: Run shared, scripts, frontend & extension unit tests
+        run: pnpm test:shared && pnpm test:scripts && pnpm test:frontend && pnpm test:extension
 
       - name: Build frontend & MV3 extension
         run: pnpm build

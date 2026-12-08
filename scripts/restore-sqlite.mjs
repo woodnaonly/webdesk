@@ -3,9 +3,11 @@
  * Zero-dependency cross-platform backup verifier and guided restore utility for WebDesk SQLite + uploads.
  *
  * Verifies `.tar.gz` full backup archives (or standalone `.db` snapshots) created by
- * `scripts/backup-sqlite.mjs`: validates `backup-meta.json` and runs `PRAGMA integrity_check`
- * via Node.js >= 22 built-in `node:sqlite`, then guides safe offline restoration (reminding the
- * operator to stop the WebDesk container and remove stale `-wal` / `-shm` sidecar files).
+ * `scripts/backup-sqlite.mjs` using streaming gunzip + streaming TAR extraction into a temporary
+ * staging directory (keeping only entry metadata in memory to prevent OOM on large archives),
+ * validates `backup-meta.json` and runs `PRAGMA integrity_check` via Node.js >= 22 built-in
+ * `node:sqlite`, then guides or applies safe offline restoration with explicit POSIX permission
+ * baselines (`0755` directories, `0644` files) compatible with non-DAC_OVERRIDE containers.
  */
 
 import fs from 'node:fs';
@@ -16,6 +18,12 @@ import { fileURLToPath } from 'node:url';
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(scriptDir, '..');
+
+export const SAFE_DIR_MODE = 0o755;
+export const SAFE_FILE_MODE = 0o644;
+
+const MAX_PAX_HEADER_BYTES = 1024 * 1024; // 1 MiB safety cap for PAX metadata blocks
+const MAX_META_JSON_BYTES = 1024 * 1024; // 1 MiB safety cap for backup-meta.json
 
 function printHelp() {
   console.log(`WebDesk SQLite Backup Verifier & Guided Restore Utility (Node.js >= 22, zero dependencies)
@@ -93,6 +101,48 @@ export function parseCliArgs(argv) {
   return opts;
 }
 
+function applySafeMode(targetPath, mode) {
+  try {
+    fs.chmodSync(targetPath, mode);
+  } catch (err) {
+    // Ignore unsupported chmod platforms (e.g. restrictive virtual mounts), but never hide real EACCES on POSIX
+    if (err && (err.code === 'ENOSYS' || err.code === 'ENOTSUP')) {
+      return;
+    }
+    if (process.platform !== 'win32') {
+      throw err;
+    }
+  }
+}
+
+export function ensureSafeDir(dirPath, stopAtDir = null) {
+  const resolvedTarget = path.resolve(dirPath);
+  const stopBoundary = stopAtDir ? path.resolve(stopAtDir) : null;
+
+  const toEnsure = [];
+  let cursor = resolvedTarget;
+  while (true) {
+    if (!fs.existsSync(cursor)) {
+      toEnsure.push(cursor);
+    } else {
+      // Also enforce safe baseline on the requested leaf directory (and subdirectories inside stopBoundary)
+      if (cursor === resolvedTarget || (stopBoundary && cursor.startsWith(stopBoundary + path.sep))) {
+        toEnsure.push(cursor);
+      }
+      break;
+    }
+    const parent = path.dirname(cursor);
+    if (parent === cursor) break;
+    if (stopBoundary && cursor === stopBoundary) break;
+    cursor = parent;
+  }
+
+  fs.mkdirSync(resolvedTarget, { recursive: true, mode: SAFE_DIR_MODE });
+  for (let i = toEnsure.length - 1; i >= 0; i -= 1) {
+    applySafeMode(toEnsure[i], SAFE_DIR_MODE);
+  }
+}
+
 function readNullTerminatedAscii(buf, start, length) {
   const slice = buf.subarray(start, start + length);
   const zeroIdx = slice.indexOf(0);
@@ -112,17 +162,15 @@ function parseOctalField(buf, start, length) {
 
 function parsePaxRecords(payloadBuf) {
   const records = {};
-  const text = payloadBuf.toString('utf8');
-  let offset = 0;
-  while (offset < text.length) {
-    const spaceIdx = text.indexOf(' ', offset);
+  let byteOffset = 0;
+  while (byteOffset < payloadBuf.length) {
+    const spaceIdx = payloadBuf.indexOf(0x20, byteOffset);
     if (spaceIdx === -1) break;
-    const recLen = Number.parseInt(text.slice(offset, spaceIdx), 10);
-    if (!Number.isFinite(recLen) || recLen <= 0) break;
-    const recordBytes = Buffer.from(text, 'utf8');
-    // Parse by UTF-8 byte offsets per POSIX PAX specification
-    let byteOffset = Buffer.byteLength(text.slice(0, offset), 'utf8');
-    const recStr = recordBytes.subarray(byteOffset, byteOffset + recLen).toString('utf8');
+    const recLen = Number.parseInt(payloadBuf.subarray(byteOffset, spaceIdx).toString('ascii'), 10);
+    if (!Number.isFinite(recLen) || recLen <= 0 || byteOffset + recLen > payloadBuf.length) {
+      break;
+    }
+    const recStr = payloadBuf.subarray(byteOffset, byteOffset + recLen).toString('utf8');
     const firstSpace = recStr.indexOf(' ');
     const eqIdx = recStr.indexOf('=', firstSpace + 1);
     if (firstSpace !== -1 && eqIdx !== -1) {
@@ -131,7 +179,6 @@ function parsePaxRecords(payloadBuf) {
       records[key] = val;
     }
     byteOffset += recLen;
-    offset = recordBytes.subarray(0, byteOffset).toString('utf8').length;
   }
   return records;
 }
@@ -150,61 +197,241 @@ function sanitizeArchivePath(rawPath) {
   return normalized;
 }
 
-export function parseTarBuffer(tarBuffer) {
-  const entries = [];
-  let offset = 0;
-  let pendingPax = null;
+function isAllZeroBlock(buf, length = buf.length) {
+  for (let i = 0; i < length; i += 1) {
+    if (buf[i] !== 0) return false;
+  }
+  return true;
+}
 
-  while (offset + 512 <= tarBuffer.length) {
-    const header = tarBuffer.subarray(offset, offset + 512);
-    let isZeroBlock = true;
-    for (let i = 0; i < 512; i += 1) {
-      if (header[i] !== 0) {
-        isZeroBlock = false;
-        break;
+async function writeFullBuffer(fileHandle, buf) {
+  let written = 0;
+  while (written < buf.length) {
+    const res = await fileHandle.write(buf, written, buf.length - written);
+    if (res.bytesWritten <= 0) {
+      throw new Error('Short write while extracting backup archive entry');
+    }
+    written += res.bytesWritten;
+  }
+}
+
+/**
+ * Streams a `.tar.gz` archive through `fs.createReadStream().pipe(zlib.createGunzip())`
+ * and extracts regular files directly into `stagingDir` without buffering file payloads in RAM.
+ * Returns metadata-only descriptors (`{ path, size, stagingPath }`).
+ */
+export async function extractTarGzStream(archivePath, stagingDir) {
+  const stagingRoot = path.resolve(stagingDir);
+  ensureSafeDir(stagingRoot);
+
+  const readStream = fs.createReadStream(archivePath, { highWaterMark: 64 * 1024 });
+  const gunzip = zlib.createGunzip();
+  readStream.on('error', (err) => {
+    gunzip.destroy(err);
+  });
+  readStream.pipe(gunzip);
+
+  const entries = [];
+  const seenPaths = new Set();
+
+  const headerBuf = Buffer.alloc(512);
+  let headerFilled = 0;
+  let state = 'HEADER'; // 'HEADER' | 'FILE_DATA' | 'PAX_DATA' | 'SKIP' | 'DONE'
+  let remaining = 0;
+  let pendingPadding = 0;
+  let pendingPax = null;
+  let paxChunks = [];
+  let activeFileHandle = null;
+  let activeFilePath = null;
+  let activeEntryName = '';
+
+  try {
+    for await (const chunk of gunzip) {
+      let pos = 0;
+      while (pos < chunk.length) {
+        if (state === 'DONE') {
+          // Consume any remaining zero padding so zlib finishes CRC32/ISIZE verification cleanly
+          pos = chunk.length;
+          break;
+        }
+
+        if (state === 'HEADER') {
+          const take = Math.min(512 - headerFilled, chunk.length - pos);
+          chunk.copy(headerBuf, headerFilled, pos, pos + take);
+          headerFilled += take;
+          pos += take;
+
+          if (headerFilled < 512) {
+            continue;
+          }
+          headerFilled = 0;
+
+          if (isAllZeroBlock(headerBuf, 512)) {
+            state = 'DONE';
+            continue;
+          }
+
+          const headerName = readNullTerminatedAscii(headerBuf, 0, 100);
+          const prefix = readNullTerminatedAscii(headerBuf, 345, 155);
+          const typeflag = String.fromCharCode(headerBuf[156]);
+          const headerSize = parseOctalField(headerBuf, 124, 12);
+
+          const effectiveSize =
+            pendingPax && pendingPax.size !== undefined ? Number(pendingPax.size) : headerSize;
+          if (!Number.isSafeInteger(effectiveSize) || effectiveSize < 0) {
+            throw new Error(`Invalid TAR entry size for "${headerName}": ${effectiveSize}`);
+          }
+          const padding = (512 - (effectiveSize % 512)) % 512;
+
+          if (typeflag === 'x') {
+            if (effectiveSize > MAX_PAX_HEADER_BYTES) {
+              throw new Error(`PAX header exceeds safety limit (${effectiveSize} bytes)`);
+            }
+            paxChunks = [];
+            if (effectiveSize === 0) {
+              pendingPax = {};
+              state = 'HEADER';
+            } else {
+              activeEntryName = headerName;
+              remaining = effectiveSize;
+              pendingPadding = padding;
+              state = 'PAX_DATA';
+            }
+            continue;
+          }
+
+          const fullRawName = pendingPax?.path
+            ? pendingPax.path
+            : prefix
+              ? `${prefix}/${headerName}`
+              : headerName;
+          pendingPax = null;
+
+          if (typeflag === '1' || typeflag === '2') {
+            throw new Error(`Unsafe archive link entry rejected: "${fullRawName}"`);
+          }
+
+          if (typeflag === '0' || typeflag === '\0') {
+            const safePath = sanitizeArchivePath(fullRawName);
+            if (seenPaths.has(safePath)) {
+              throw new Error(`Duplicate archive entry rejected: "${safePath}"`);
+            }
+            seenPaths.add(safePath);
+
+            const destPath = path.resolve(stagingRoot, safePath);
+            if (!destPath.startsWith(stagingRoot + path.sep)) {
+              throw new Error(`Refusing to extract outside staging directory: "${safePath}"`);
+            }
+
+            ensureSafeDir(path.dirname(destPath), stagingRoot);
+            activeFileHandle = await fs.promises.open(destPath, 'w', SAFE_FILE_MODE);
+            activeFilePath = destPath;
+            activeEntryName = safePath;
+            entries.push({ path: safePath, size: effectiveSize, stagingPath: destPath });
+
+            if (effectiveSize === 0) {
+              await activeFileHandle.close();
+              activeFileHandle = null;
+              applySafeMode(destPath, SAFE_FILE_MODE);
+              activeFilePath = null;
+              state = 'HEADER';
+            } else {
+              remaining = effectiveSize;
+              pendingPadding = padding;
+              state = 'FILE_DATA';
+            }
+            continue;
+          }
+
+          // Skip directory entries ('5') or non-regular metadata blocks safely
+          const skipBytes = effectiveSize + padding;
+          if (skipBytes > 0) {
+            activeEntryName = fullRawName;
+            remaining = skipBytes;
+            state = 'SKIP';
+          } else {
+            state = 'HEADER';
+          }
+          continue;
+        }
+
+        if (state === 'FILE_DATA') {
+          const take = Math.min(remaining, chunk.length - pos);
+          const slice = chunk.subarray(pos, pos + take);
+          await writeFullBuffer(activeFileHandle, slice);
+          pos += take;
+          remaining -= take;
+
+          if (remaining === 0) {
+            await activeFileHandle.close();
+            activeFileHandle = null;
+            applySafeMode(activeFilePath, SAFE_FILE_MODE);
+            activeFilePath = null;
+            if (pendingPadding > 0) {
+              remaining = pendingPadding;
+              pendingPadding = 0;
+              state = 'SKIP';
+            } else {
+              state = 'HEADER';
+            }
+          }
+          continue;
+        }
+
+        if (state === 'PAX_DATA') {
+          const take = Math.min(remaining, chunk.length - pos);
+          paxChunks.push(Buffer.from(chunk.subarray(pos, pos + take)));
+          pos += take;
+          remaining -= take;
+
+          if (remaining === 0) {
+            pendingPax = parsePaxRecords(Buffer.concat(paxChunks));
+            paxChunks = [];
+            if (pendingPadding > 0) {
+              remaining = pendingPadding;
+              pendingPadding = 0;
+              state = 'SKIP';
+            } else {
+              state = 'HEADER';
+            }
+          }
+          continue;
+        }
+
+        if (state === 'SKIP') {
+          const take = Math.min(remaining, chunk.length - pos);
+          pos += take;
+          remaining -= take;
+          if (remaining === 0) {
+            state = 'HEADER';
+          }
+        }
       }
     }
-    if (isZeroBlock) {
-      break;
+
+    if (
+      state === 'FILE_DATA' ||
+      state === 'PAX_DATA' ||
+      state === 'SKIP' ||
+      (state === 'HEADER' && headerFilled > 0 && !isAllZeroBlock(headerBuf, headerFilled))
+    ) {
+      throw new Error(`Truncated TAR archive entry: "${activeEntryName || '<unknown>'}"`);
     }
 
-    const headerName = readNullTerminatedAscii(header, 0, 100);
-    const prefix = readNullTerminatedAscii(header, 345, 155);
-    const typeflag = String.fromCharCode(header[156]);
-    const headerSize = parseOctalField(header, 124, 12);
-
-    const dataStart = offset + 512;
-    const effectiveSize =
-      pendingPax && pendingPax.size !== undefined ? Number(pendingPax.size) : headerSize;
-    const dataEnd = dataStart + effectiveSize;
-    if (dataEnd > tarBuffer.length) {
-      throw new Error(`Truncated TAR archive entry: "${headerName}"`);
-    }
-
-    const content = tarBuffer.subarray(dataStart, dataEnd);
-    const paddedSize = Math.ceil(effectiveSize / 512) * 512;
-    offset = dataStart + paddedSize;
-
-    if (typeflag === 'x') {
-      pendingPax = parsePaxRecords(content);
-      continue;
-    }
-
-    const fullRawName =
-      pendingPax && pendingPax.path
-        ? pendingPax.path
-        : prefix
-          ? `${prefix}/${headerName}`
-          : headerName;
-    pendingPax = null;
-
-    if (typeflag === '0' || typeflag === '\0') {
-      const safePath = sanitizeArchivePath(fullRawName);
-      entries.push({ path: safePath, content: Buffer.from(content) });
+    return entries;
+  } catch (err) {
+    readStream.destroy();
+    gunzip.destroy();
+    throw err;
+  } finally {
+    if (activeFileHandle) {
+      try {
+        await activeFileHandle.close();
+      } catch {
+        // ignore close errors during unwind
+      }
     }
   }
-
-  return entries;
 }
 
 export async function runSqliteIntegrityCheck(dbPath) {
@@ -223,7 +450,9 @@ export async function runSqliteIntegrityCheck(dbPath) {
   }
 }
 
-export async function verifyBackupArchive(archivePath) {
+export async function verifyBackupArchive(archivePath, options = {}) {
+  const { keepStagingDir = false } = options;
+
   if (!fs.existsSync(archivePath)) {
     throw new Error(`Backup file not found: "${archivePath}"`);
   }
@@ -246,75 +475,107 @@ export async function verifyBackupArchive(archivePath) {
       meta: null,
       integrity,
       entries: null,
+      stagingDir: null,
     };
   }
 
-  const gzBuf = fs.readFileSync(archivePath);
-  const tarBuf = zlib.gunzipSync(gzBuf);
-  const entries = parseTarBuffer(tarBuf);
-  const entryMap = new Map(entries.map((entry) => [entry.path, entry.content]));
+  const stagingDir = fs.mkdtempSync(path.join(os.tmpdir(), 'webdesk-restore-stage-'));
+  let preserveStaging = false;
 
-  const metaBuf = entryMap.get('backup-meta.json');
-  if (!metaBuf) {
-    throw new Error('Archive is missing required "backup-meta.json" metadata file.');
-  }
-
-  let meta;
   try {
-    meta = JSON.parse(metaBuf.toString('utf8'));
-  } catch (err) {
-    throw new Error(`Invalid JSON in backup-meta.json: ${err instanceof Error ? err.message : String(err)}`);
-  }
+    const stagedEntries = await extractTarGzStream(archivePath, stagingDir);
+    const entryMap = new Map(stagedEntries.map((entry) => [entry.path, entry]));
 
-  if (
-    !meta ||
-    typeof meta !== 'object' ||
-    typeof meta.databaseFile !== 'string' ||
-    typeof meta.databaseBytes !== 'number' ||
-    typeof meta.uploadFilesCount !== 'number'
-  ) {
-    throw new Error('backup-meta.json is missing required fields (databaseFile, databaseBytes, uploadFilesCount).');
-  }
+    const metaEntry = entryMap.get('backup-meta.json');
+    if (!metaEntry) {
+      throw new Error('Archive is missing required "backup-meta.json" metadata file.');
+    }
+    if (metaEntry.size > MAX_META_JSON_BYTES) {
+      throw new Error(`backup-meta.json exceeds safety limit (${metaEntry.size} bytes).`);
+    }
 
-  const dbBuf = entryMap.get(meta.databaseFile);
-  if (!dbBuf) {
-    throw new Error(`Archive is missing database file declared in backup-meta.json: "${meta.databaseFile}"`);
-  }
-  if (dbBuf.length !== meta.databaseBytes) {
-    throw new Error(
-      `Database size mismatch: backup-meta.json expects ${meta.databaseBytes} bytes, archive contains ${dbBuf.length} bytes.`,
-    );
-  }
+    let meta;
+    try {
+      meta = JSON.parse(fs.readFileSync(metaEntry.stagingPath, 'utf8'));
+    } catch (err) {
+      throw new Error(
+        `Invalid JSON in backup-meta.json: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
 
-  const uploadEntries = entries.filter((entry) => entry.path.startsWith('uploads/'));
-  if (uploadEntries.length !== meta.uploadFilesCount) {
-    throw new Error(
-      `Upload files count mismatch: backup-meta.json expects ${meta.uploadFilesCount}, archive contains ${uploadEntries.length}.`,
-    );
-  }
+    if (
+      !meta ||
+      typeof meta !== 'object' ||
+      typeof meta.databaseFile !== 'string' ||
+      typeof meta.databaseBytes !== 'number' ||
+      typeof meta.uploadFilesCount !== 'number'
+    ) {
+      throw new Error(
+        'backup-meta.json is missing required fields (databaseFile, databaseBytes, uploadFilesCount).',
+      );
+    }
 
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'webdesk-restore-verify-'));
-  const tmpDbPath = path.join(tmpDir, 'webdesk.db');
-  try {
-    fs.writeFileSync(tmpDbPath, dbBuf);
-    const integrity = await runSqliteIntegrityCheck(tmpDbPath);
+    const dbEntry = entryMap.get(meta.databaseFile);
+    if (!dbEntry) {
+      throw new Error(
+        `Archive is missing database file declared in backup-meta.json: "${meta.databaseFile}"`,
+      );
+    }
+    if (dbEntry.size !== meta.databaseBytes) {
+      throw new Error(
+        `Database size mismatch: backup-meta.json expects ${meta.databaseBytes} bytes, archive contains ${dbEntry.size} bytes.`,
+      );
+    }
+
+    const uploadEntries = stagedEntries.filter((entry) => entry.path.startsWith('uploads/'));
+    if (uploadEntries.length !== meta.uploadFilesCount) {
+      throw new Error(
+        `Upload files count mismatch: backup-meta.json expects ${meta.uploadFilesCount}, archive contains ${uploadEntries.length}.`,
+      );
+    }
+
+    const integrity = await runSqliteIntegrityCheck(dbEntry.stagingPath);
     if (!integrity.ok) {
       throw new Error(`SQLite PRAGMA integrity_check failed: ${integrity.messages.join('; ')}`);
     }
+
+    const metadataOnlyEntries = stagedEntries.map(({ path: entryPath, size, stagingPath }) =>
+      keepStagingDir ? { path: entryPath, size, stagingPath } : { path: entryPath, size },
+    );
+
+    preserveStaging = keepStagingDir;
     return {
       kind: 'tar.gz',
-      databaseBytes: dbBuf.length,
+      databaseBytes: dbEntry.size,
       uploadFilesCount: uploadEntries.length,
       meta,
       integrity,
-      entries,
+      entries: metadataOnlyEntries,
+      stagingDir: keepStagingDir ? stagingDir : null,
     };
   } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    if (!preserveStaging) {
+      fs.rmSync(stagingDir, { recursive: true, force: true });
+    }
   }
 }
 
-function applyRestore(verified, archivePath, targetDir, force) {
+function copyFileAtomicallyWithSafeMode(srcPath, destPath) {
+  const tempPath = `${destPath}.restore-tmp-${process.pid}`;
+  try {
+    fs.copyFileSync(srcPath, tempPath);
+    applySafeMode(tempPath, SAFE_FILE_MODE);
+    fs.renameSync(tempPath, destPath);
+    applySafeMode(destPath, SAFE_FILE_MODE);
+  } catch (err) {
+    if (fs.existsSync(tempPath)) {
+      fs.rmSync(tempPath, { force: true });
+    }
+    throw err;
+  }
+}
+
+export async function applyRestore(verified, archivePath, targetDir, force) {
   const targetDbPath = path.join(targetDir, 'webdesk.db');
   const walPath = `${targetDbPath}-wal`;
   const shmPath = `${targetDbPath}-shm`;
@@ -325,7 +586,7 @@ function applyRestore(verified, archivePath, targetDir, force) {
     );
   }
 
-  fs.mkdirSync(targetDir, { recursive: true });
+  ensureSafeDir(targetDir);
 
   // Clean stale WAL / SHM sidecar files so SQLite opens the restored snapshot cleanly
   for (const sidecar of [walPath, shmPath, `${targetDbPath}-journal`]) {
@@ -335,35 +596,57 @@ function applyRestore(verified, archivePath, targetDir, force) {
     }
   }
 
-  const tempDbTarget = `${targetDbPath}.restore-tmp-${process.pid}`;
   if (verified.kind === 'db') {
-    fs.copyFileSync(archivePath, tempDbTarget);
-    fs.renameSync(tempDbTarget, targetDbPath);
+    copyFileAtomicallyWithSafeMode(archivePath, targetDbPath);
     console.log(`[restore-sqlite] Restored SQLite database to: ${targetDbPath}`);
-    return;
+    return { restoredUploads: 0 };
   }
 
-  const dbEntry = verified.entries.find((e) => e.path === verified.meta.databaseFile);
-  fs.writeFileSync(tempDbTarget, dbEntry.content);
-  fs.renameSync(tempDbTarget, targetDbPath);
-  console.log(`[restore-sqlite] Restored SQLite database to: ${targetDbPath}`);
+  let effectiveVerified = verified;
+  let ownedStagingDir = verified.stagingDir ?? null;
 
-  const uploadsTarget = path.join(targetDir, 'uploads');
-  fs.mkdirSync(uploadsTarget, { recursive: true });
-  let restoredUploads = 0;
-  for (const entry of verified.entries) {
-    if (!entry.path.startsWith('uploads/')) continue;
-    const relUploadPath = entry.path.slice('uploads/'.length);
-    if (!relUploadPath) continue;
-    const destPath = path.resolve(uploadsTarget, relUploadPath);
-    if (!destPath.startsWith(path.resolve(uploadsTarget) + path.sep)) {
-      throw new Error(`Refusing to write outside uploads directory: "${entry.path}"`);
+  try {
+    if (!ownedStagingDir) {
+      effectiveVerified = await verifyBackupArchive(archivePath, { keepStagingDir: true });
+      ownedStagingDir = effectiveVerified.stagingDir;
     }
-    fs.mkdirSync(path.dirname(destPath), { recursive: true });
-    fs.writeFileSync(destPath, entry.content);
-    restoredUploads += 1;
+
+    const dbEntry = effectiveVerified.entries.find(
+      (e) => e.path === effectiveVerified.meta.databaseFile,
+    );
+    if (!dbEntry?.stagingPath) {
+      throw new Error('Staged database entry is unavailable for restore.');
+    }
+
+    copyFileAtomicallyWithSafeMode(dbEntry.stagingPath, targetDbPath);
+    console.log(`[restore-sqlite] Restored SQLite database to: ${targetDbPath}`);
+
+    const uploadsTarget = path.join(targetDir, 'uploads');
+    const resolvedUploadsTarget = path.resolve(uploadsTarget);
+    ensureSafeDir(resolvedUploadsTarget, path.resolve(targetDir));
+
+    let restoredUploads = 0;
+    for (const entry of effectiveVerified.entries) {
+      if (!entry.path.startsWith('uploads/')) continue;
+      const relUploadPath = entry.path.slice('uploads/'.length);
+      if (!relUploadPath) continue;
+      const destPath = path.resolve(resolvedUploadsTarget, relUploadPath);
+      if (!destPath.startsWith(resolvedUploadsTarget + path.sep)) {
+        throw new Error(`Refusing to write outside uploads directory: "${entry.path}"`);
+      }
+      ensureSafeDir(path.dirname(destPath), resolvedUploadsTarget);
+      copyFileAtomicallyWithSafeMode(entry.stagingPath, destPath);
+      restoredUploads += 1;
+    }
+    console.log(
+      `[restore-sqlite] Restored ${restoredUploads} upload file(s) into: ${uploadsTarget} (dir=0755, file=0644)`,
+    );
+    return { restoredUploads };
+  } finally {
+    if (ownedStagingDir && fs.existsSync(ownedStagingDir)) {
+      fs.rmSync(ownedStagingDir, { recursive: true, force: true });
+    }
   }
-  console.log(`[restore-sqlite] Restored ${restoredUploads} upload file(s) into: ${uploadsTarget}`);
 }
 
 async function main() {
@@ -381,38 +664,46 @@ async function main() {
     return;
   }
 
-  const verified = await verifyBackupArchive(opts.archivePath);
-  console.log(`[restore-sqlite] OK — Backup verification passed (${verified.kind}):`);
-  console.log(`  Archive          : ${opts.archivePath}`);
-  if (verified.meta) {
-    console.log(`  Created At       : ${verified.meta.createdAt ?? 'unknown'}`);
-  }
-  console.log(`  Database Bytes   : ${verified.databaseBytes}`);
-  console.log(`  Upload Files     : ${verified.uploadFilesCount}`);
-  console.log(`  PRAGMA integrity : ok`);
+  const verified = await verifyBackupArchive(opts.archivePath, { keepStagingDir: opts.apply });
+  try {
+    console.log(`[restore-sqlite] OK — Backup verification passed (${verified.kind}):`);
+    console.log(`  Archive          : ${opts.archivePath}`);
+    if (verified.meta) {
+      console.log(`  Created At       : ${verified.meta.createdAt ?? 'unknown'}`);
+    }
+    console.log(`  Database Bytes   : ${verified.databaseBytes}`);
+    console.log(`  Upload Files     : ${verified.uploadFilesCount}`);
+    console.log(`  PRAGMA integrity : ok`);
 
-  if (!opts.apply) {
-    const targetDb = path.join(opts.targetDir, 'webdesk.db');
+    if (!opts.apply) {
+      const targetDb = path.join(opts.targetDir, 'webdesk.db');
+      console.log('');
+      console.log('[restore-sqlite] Guided Restore Steps (read-only verification completed):');
+      console.log('  1. Stop WebDesk before touching live database files:');
+      console.log('       docker compose stop webdesk');
+      console.log('  2. Remove stale SQLite WAL sidecar files if present:');
+      console.log(`       rm -f "${targetDb}-wal" "${targetDb}-shm"`);
+      console.log('  3. Apply the verified backup:');
+      console.log(
+        `       node scripts/restore-sqlite.mjs --archive="${opts.archivePath}" --target-dir="${opts.targetDir}" --apply --force`,
+      );
+      console.log(
+        '  4. Restart WebDesk (docker-entrypoint.sh will auto-fix 1000:1000 ownership on startup):',
+      );
+      console.log('       docker compose start webdesk');
+      return;
+    }
+
+    await applyRestore(verified, opts.archivePath, opts.targetDir, opts.force);
     console.log('');
-    console.log('[restore-sqlite] Guided Restore Steps (read-only verification completed):');
-    console.log('  1. Stop WebDesk before touching live database files:');
-    console.log('       docker compose stop webdesk');
-    console.log('  2. Remove stale SQLite WAL sidecar files if present:');
-    console.log(`       rm -f "${targetDb}-wal" "${targetDb}-shm"`);
-    console.log('  3. Apply the verified backup:');
     console.log(
-      `       node scripts/restore-sqlite.mjs --archive="${opts.archivePath}" --target-dir="${opts.targetDir}" --apply --force`,
+      '[restore-sqlite] Restore completed. Remember to start the container (`docker compose start webdesk`) and verify `/api/v1/health`.',
     );
-    console.log('  4. Restart WebDesk (docker-entrypoint.sh will auto-fix 1000:1000 ownership on startup):');
-    console.log('       docker compose start webdesk');
-    return;
+  } finally {
+    if (verified.stagingDir && fs.existsSync(verified.stagingDir)) {
+      fs.rmSync(verified.stagingDir, { recursive: true, force: true });
+    }
   }
-
-  applyRestore(verified, opts.archivePath, opts.targetDir, opts.force);
-  console.log('');
-  console.log(
-    '[restore-sqlite] Restore completed. Remember to start the container (`docker compose start webdesk`) and verify `/api/v1/health`.',
-  );
 }
 
 const isDirectExecution =

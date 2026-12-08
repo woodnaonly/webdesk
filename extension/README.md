@@ -78,7 +78,7 @@ pnpm pack:extension
 
 构建完成后：
 - 未压缩开发加载目录：`extension/dist`
-- Chrome Web Store 提审 ZIP 包：`extension/release/webdesk-extension-v1.0.0.zip`
+- Chrome Web Store 提审 ZIP 包：`extension/release/webdesk-extension-v<version>.zip`
 
 ---
 

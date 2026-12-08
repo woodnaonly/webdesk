@@ -6,11 +6,12 @@ const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(scriptDir, '..');
 
 const SOURCE_DIRS = ['frontend/src', 'extension/src', 'packages/shared/src'];
-const TEST_AUDIT_DIRS = ['frontend/tests', 'extension/tests'];
+const TEST_AUDIT_DIRS = ['frontend/tests', 'extension/tests', 'packages/shared/tests'];
 const SCRIPT_AUDIT_DIRS = ['scripts', 'extension/scripts'];
 const UTF8_DIRS = [
   'frontend/tests',
   'extension/tests',
+  'packages/shared/tests',
   'extension/scripts',
   'scripts',
   'backend/src',
@@ -20,6 +21,8 @@ const UTF8_DIRS = [
 const EXTRA_UTF8_TARGETS = [
   'package.json',
   'pnpm-workspace.yaml',
+  'biome.json',
+  'rust-toolchain.toml',
   'frontend/package.json',
   'frontend/tsconfig.json',
   'frontend/tsconfig.app.json',
@@ -35,6 +38,7 @@ const EXTRA_UTF8_TARGETS = [
   'packages/shared/package.json',
   'packages/shared/tsconfig.json',
   'backend/Cargo.toml',
+  '.github/dependabot.yml',
   '.github/workflows/ci.yml',
   '.github/workflows/release.yml',
   'Dockerfile',
@@ -744,8 +748,29 @@ function parseCargoPackageVersion(cargoTomlText) {
   return null;
 }
 
+export function parseWorkspaceCatalog(workspaceYamlText) {
+  const catalog = new Map();
+  let inCatalog = false;
+  for (const rawLine of workspaceYamlText.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    if (!rawLine.startsWith(' ') && !rawLine.startsWith('\t')) {
+      inCatalog = /^catalog\s*:\s*$/.test(trimmed);
+      continue;
+    }
+    if (!inCatalog) continue;
+    const match = trimmed.match(/^['"]?([^'":\s]+)['"]?\s*:\s*['"]?([^'"#]+?)['"]?\s*(?:#.*)?$/);
+    if (match) {
+      catalog.set(match[1], match[2].trim());
+    }
+  }
+  return catalog;
+}
+
 function checkWorkspaceDependencyParity() {
   const rootPkg = JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), 'utf8'));
+  const workspaceYamlPath = path.join(rootDir, 'pnpm-workspace.yaml');
+  const workspaceCatalog = parseWorkspaceCatalog(fs.readFileSync(workspaceYamlPath, 'utf8'));
   const fePkgPath = path.join(rootDir, 'frontend/package.json');
   const extPkgPath = path.join(rootDir, 'extension/package.json');
   const sharedPkgPath = path.join(rootDir, 'packages/shared/package.json');
@@ -788,26 +813,42 @@ function checkWorkspaceDependencyParity() {
   ];
 
   const allDepNames = new Set();
-  for (const [, deps] of workspacePackages) {
-    for (const depName of Object.keys(deps)) {
+  for (const [label, deps] of workspacePackages) {
+    for (const [depName, spec] of Object.entries(deps)) {
       allDepNames.add(depName);
+      if (spec === 'catalog:' && !workspaceCatalog.has(depName)) {
+        errors.push(
+          `Undefined pnpm catalog dependency "${depName}" referenced in ${label} (missing from pnpm-workspace.yaml catalog:)`,
+        );
+      }
     }
   }
 
   let sharedCount = 0;
   for (const depName of allDepNames) {
     const occurrences = workspacePackages
-      .filter(([, deps]) => Object.prototype.hasOwnProperty.call(deps, depName))
+      .filter(([, deps]) => Object.hasOwn(deps, depName))
       .map(([label, deps]) => [label, deps[depName]]);
 
     if (occurrences.length >= 2) {
       sharedCount += 1;
-      const [baseLabel, baseVersion] = occurrences[0];
-      for (let i = 1; i < occurrences.length; i += 1) {
-        const [otherLabel, otherVersion] = occurrences[i];
-        if (baseVersion !== otherVersion) {
+      const isInternalWorkspaceRef = occurrences.every(([, spec]) =>
+        String(spec).startsWith('workspace:'),
+      );
+      if (isInternalWorkspaceRef) {
+        continue;
+      }
+
+      if (!workspaceCatalog.has(depName)) {
+        errors.push(
+          `Shared dependency "${depName}" (used by ${occurrences.map(([l]) => l).join(', ')}) must be defined under pnpm-workspace.yaml catalog:`,
+        );
+      }
+
+      for (const [label, versionSpec] of occurrences) {
+        if (versionSpec !== 'catalog:') {
           errors.push(
-            `Dependency version drift for "${depName}": ${baseLabel} (${baseVersion}) !== ${otherLabel} (${otherVersion})`,
+            `Shared dependency "${depName}" in ${label} must use "catalog:" (found "${versionSpec}")`,
           );
         }
       }

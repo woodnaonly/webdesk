@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-ARG RUST_VERSION=1.99
+ARG RUST_VERSION=1.99.0
 
 # ==============================================================================
 # Stage 1: Build Frontend SPA (Node 22 + pnpm 10 workspace frozen lockfile)

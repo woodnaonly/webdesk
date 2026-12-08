@@ -56,12 +56,14 @@ services:
       # 【调试提示】本机 http://localhost:3000 或内网纯 HTTP（无 HTTPS）首次测试 Compose 时，
       # 必须在 .env 中设置 COOKIE_SECURE=false，否则浏览器不会携带带 Secure 属性的登录 Cookie！
       COOKIE_SECURE: "${COOKIE_SECURE:-true}"
-      CORS_ORIGINS: "${CORS_ORIGINS:-http://localhost:3000}"
+      CORS_ORIGINS: "${CORS_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}"
       ALLOWED_EXTENSION_IDS: "${ALLOWED_EXTENSION_IDS:-gcjapfhfjkajhphodmbapdfgafoodajg}"
       # 仅当 TRUST_PROXY_HEADERS=true 且直连 TCP 来源命中 TRUSTED_PROXIES（支持裸 IP 与 CIDR）时才解析 X-Forwarded-For / X-Real-IP
       TRUST_PROXY_HEADERS: "${TRUST_PROXY_HEADERS:-false}"
       TRUSTED_PROXIES: "${TRUSTED_PROXIES:-127.0.0.1/32,::1/128}"
       MAX_UPLOAD_QUOTA_MB: "${MAX_UPLOAD_QUOTA_MB:-100}"
+      ARGON2_MAX_CONCURRENCY: "${ARGON2_MAX_CONCURRENCY:-6}"
+      AI_REQUIRE_AUTH_FOR_PROXY: "${AI_REQUIRE_AUTH_FOR_PROXY:-true}"
       AI_CHAT_RATE_LIMIT_PER_MIN: "${AI_CHAT_RATE_LIMIT_PER_MIN:-30}"
       AI_MAX_CONCURRENT_STREAMS: "${AI_MAX_CONCURRENT_STREAMS:-32}"
       DIRECTORY_PROXY_RATE_LIMIT_PER_MIN: "${DIRECTORY_PROXY_RATE_LIMIT_PER_MIN:-60}"

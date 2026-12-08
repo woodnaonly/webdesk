@@ -90,6 +90,8 @@ JWT 使用 **HS256** 签名，Payload 结构包含与 `users.token_version` 绑�
 | `TRUST_PROXY_HEADERS` | `false` | 是否信任反向代理转发头（`X-Forwarded-For` / `X-Real-IP`）；**必须同时满足 `TRUST_PROXY_HEADERS=true` 且直连 TCP 来源命中 `TRUSTED_PROXIES`** 时才会解析代理头用于客户端 IP 限流 |
 | `TRUSTED_PROXIES` | `127.0.0.1/32,::1/128` | 受信任的反向代理 IP 或 CIDR 网段白名单（英文逗号分隔，同时支持裸 IP 如 `127.0.0.1,::1` 与 IPv4/IPv6 CIDR 如 `127.0.0.1/32,::1/128,172.16.0.0/12`，配合 `TRUST_PROXY_HEADERS=true` 防止伪造 `X-Forwarded-For` 绕过限流） |
 | `MAX_UPLOAD_QUOTA_MB` | `100` | 单用户累计上传文件（壁纸/图标/头像）存储配额上限（单位 MB，默认 100MB；超出返回 HTTP `413`，可通过 `GET /api/v1/uploads` 查询用量并用 `DELETE /api/v1/upload/{id}` 删除旧文件释放配额） |
+| `ARGON2_MAX_CONCURRENCY` | `6` | Argon2id 密码哈希与校验全局并发信号量上限（合法范围 `1..=64`，默认 `6`），避免高并发登录/注册请求导致 CPU 与内存抖动 |
+| `AI_REQUIRE_AUTH_FOR_PROXY` | 生产/严格模式 `true`（开发模式 `false`） | 是否要求携带有效登录凭证才能调用 `POST /api/v1/ai/chat` 代理接口；开启后未登录请求直接返回 HTTP `401`，防止公网匿名滥用代理并发与带宽 |
 | `AI_CHAT_RATE_LIMIT_PER_MIN` | `30` | 单客户端 IP 每分钟调用 `POST /api/v1/ai/chat` 对话代理接口的滑动窗口请求上限（超限返回 HTTP `429`） |
 | `AI_MAX_CONCURRENT_STREAMS` | `32` | `POST /api/v1/ai/chat` 全局最大并发流式连接数上限（超出立即无阻塞返回 HTTP `429`，防止慢速流式连接耗尽服务端资源） |
 | `DIRECTORY_PROXY_RATE_LIMIT_PER_MIN` | `60` | 单客户端 IP 每分钟调用 `/api/v1/directory/fetch-icon` 与 `/api/v1/directory/check-embed` 站点探测接口的滑动窗口请求上限（超限返回 HTTP `429`） |
@@ -886,8 +888,9 @@ export interface DesktopConfig {
 
 ### 3.9 AI 快捷对话代理与加密云端 Key 同步（AI Assistant）
 
-#### 1) 对话代理 `POST /api/v1/ai/chat`（公开；当 `useCloudKey: true` 时需登录）
+#### 1) 对话代理 `POST /api/v1/ai/chat`（受 `AI_REQUIRE_AUTH_FOR_PROXY` 控制，生产/严格模式默认需登录；当 `useCloudKey: true` 时始终需登录）
 - 解决浏览器直连第三方 OpenAI 兼容接口的 CORS 问题；后端**绝不在日志或数据库中记录明文 `apiKey`**。
+- 认证策略：当 `AI_REQUIRE_AUTH_FOR_PROXY=true`（生产/严格模式默认开启）时，所有调用均须携带有效登录凭证（未登录返回 HTTP `401`）；仅在显式关闭该开关（如本地开发默认 `false`）时允许匿名携带自定义 `apiKey` 调用。
 - 限流与并发保护：按客户端 IP 实行滑动窗口请求频率限制（由 `AI_CHAT_RATE_LIMIT_PER_MIN` 控制，默认每分钟 **30 次**），并通过全局并发信号量限制同时活跃的 AI 请求/流上限（由 `AI_MAX_CONCURRENT_STREAMS` 控制，默认 **32**；任一超限均返回 HTTP `429`）。
 - 请求体：
 ```json
