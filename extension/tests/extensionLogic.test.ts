@@ -1070,7 +1070,9 @@ describe('Extension MV3 Core Reliability, Security Filtering & Protocol Parity',
 
       // Open New Tab consumes pending items -> badge clears to ''
       const consumed: string[] = [];
-      const unsub = consumePendingExtensionAdds((entry) => consumed.push(entry.id));
+      const unsub = consumePendingExtensionAdds((entry) => {
+        consumed.push(entry.id);
+      });
       await new Promise((r) => setTimeout(r, 25));
       unsub();
       assert.deepEqual(consumed, ['q1', 'q2']);

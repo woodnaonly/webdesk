@@ -7,10 +7,20 @@ import {
   chromeStorageLocalSetAsync,
   isLoopbackHostname,
   isNonLoopbackHttpUrl,
+  type ExtensionMetaFolder,
+  type ExtensionMetaPage,
+  type ExtensionMetaUser,
+  type ExtensionMetadata,
   type PendingExtensionBookmark,
 } from '@webdesk/shared';
 
-export type { PendingExtensionBookmark };
+export type {
+  ExtensionMetaFolder,
+  ExtensionMetaPage,
+  ExtensionMetaUser,
+  ExtensionMetadata,
+  PendingExtensionBookmark,
+};
 
 export const DEFAULT_EXT_SERVER_URL = DEFAULT_OFFICIAL_SERVER_URL;
 
@@ -34,29 +44,6 @@ export function getPendingBookmarkStorageKey(id: string): string {
   return buildPendingBookmarkKey(id);
 }
 
-export interface ExtensionMetaFolder {
-  id: string;
-  name: string;
-}
-
-export interface ExtensionMetaPage {
-  id: string;
-  name: string;
-  folders: ExtensionMetaFolder[];
-}
-
-export interface ExtensionMetaUser {
-  id: string;
-  username: string;
-  nickname: string;
-  avatar: string | null;
-}
-
-export interface ExtensionMetadata {
-  pages: ExtensionMetaPage[];
-  user: ExtensionMetaUser | null;
-  updatedAt: number;
-}
 
 export interface HostPermissionTargetResolution {
   ok: boolean;

@@ -7,7 +7,13 @@
  * 4. `buildContextMenuDefinitions()` / `parseContextMenuClickTarget()` — dynamic single-level vs
  *    multi-page + Dock two-level context menu builder.
  */
-import { countPendingBookmarksInStorage } from '@webdesk/shared';
+import {
+  countPendingBookmarksInStorage,
+  decodeJwtExp,
+  decodeJwtPayload,
+} from '@webdesk/shared';
+
+export { decodeJwtPayload };
 
 export const MENU_ID_ADD_PAGE = 'webdesk-add-page';
 export const MENU_ID_ADD_LINK = 'webdesk-add-link';
@@ -950,59 +956,9 @@ export async function healStaleActionFeedbackBadge(): Promise<boolean> {
 
 export type AuthTokenState = 'none' | 'valid' | 'expired';
 
-function decodeBase64UrlToUtf8(segment: string): string | null {
-  if (!segment || !/^[A-Za-z0-9_-]+$/.test(segment)) {
-    return null;
-  }
-  const normalized = segment.replace(/-/g, '+').replace(/_/g, '/');
-  const padLen = (4 - (normalized.length % 4)) % 4;
-  const padded = normalized + '='.repeat(padLen);
-
-  try {
-    if (typeof atob === 'function') {
-      const binary = atob(padded);
-      const bytes = new Uint8Array(binary.length);
-      for (let i = 0; i < binary.length; i += 1) {
-        bytes[i] = binary.charCodeAt(i);
-      }
-      if (typeof TextDecoder === 'function') {
-        return new TextDecoder('utf-8').decode(bytes);
-      }
-      return binary;
-    }
-  } catch {
-    return null;
-  }
-  return null;
-}
-
-export function decodeJwtPayload(token: string): Record<string, unknown> | null {
-  if (typeof token !== 'string') return null;
-  const trimmed = token.trim();
-  const parts = trimmed.split('.');
-  if (parts.length !== 3) return null;
-
-  const decodedJson = decodeBase64UrlToUtf8(parts[1]);
-  if (!decodedJson) return null;
-
-  try {
-    const parsed: unknown = JSON.parse(decodedJson);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return null;
-    }
-    return parsed as Record<string, unknown>;
-  } catch {
-    return null;
-  }
-}
-
 export function getJwtExpiryMs(token: string): number | null {
-  const payload = decodeJwtPayload(token);
-  if (!payload) return null;
-  const exp = payload.exp;
-  if (typeof exp !== 'number' || !Number.isFinite(exp)) {
-    return null;
-  }
+  const exp = decodeJwtExp(token);
+  if (exp === null) return null;
   return exp * 1000;
 }
 

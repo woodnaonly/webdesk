@@ -27,7 +27,7 @@ use webdesk_backend::{
     },
     routes::{
         share::{parse_share_ttl, MAX_SHARE_CONFIG_BYTES},
-        upload::UPLOAD_BODY_LIMIT_BYTES,
+        upload::{MAX_SVG_UPLOAD_BYTES, UPLOAD_BODY_LIMIT_BYTES},
         widgets::hotlist::resolve_hot_source,
     },
 };
@@ -341,6 +341,11 @@ fn shared_enumerations_match_rust_validators_widget_registry_and_presets_json() 
     let system_actions = parse_ts_string_array(&shared_ts, "SYSTEM_ACTIONS");
     let hotlist_sources = parse_ts_string_array(&shared_ts, "HOTLIST_SOURCES");
     let share_ttls = parse_ts_string_array(&shared_ts, "SHARE_TTLS");
+    let backup_sources = parse_ts_string_array(&shared_ts, "BACKUP_SOURCES");
+    assert_eq!(
+        backup_sources,
+        vec!["manual", "auto", "pre-restore", "pre-reset"]
+    );
 
     assert_eq!(
         item_types,
@@ -618,6 +623,12 @@ fn shared_quota_limits_and_rate_limit_defaults_match_rust_backend() {
         quotas.get("MAX_SINGLE_UPLOAD_BYTES").copied(),
         Some(rust_max_upload_bytes),
         "QUOTA_LIMITS.MAX_SINGLE_UPLOAD_BYTES drifted from Rust MAX_UPLOAD_BYTES"
+    );
+
+    assert_eq!(
+        quotas.get("MAX_SVG_UPLOAD_BYTES").copied(),
+        Some(MAX_SVG_UPLOAD_BYTES as u64),
+        "QUOTA_LIMITS.MAX_SVG_UPLOAD_BYTES drifted from Rust MAX_SVG_UPLOAD_BYTES"
     );
 
     assert_eq!(

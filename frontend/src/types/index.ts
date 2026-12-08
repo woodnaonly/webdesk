@@ -38,6 +38,7 @@ import type {
   ApiErrorCode,
   ApiErrorResponse,
   ApiResponse,
+  BackupSource,
   HotlistSource,
   ItemSize,
   ItemType,
@@ -543,7 +544,7 @@ export interface ResetConfigResponse {
   updatedAt: string;
 }
 
-export type BackupSource = 'manual' | 'auto' | 'pre-restore' | 'pre-reset';
+export type { BackupSource };
 
 export interface BackupRecord {
   id: string;
