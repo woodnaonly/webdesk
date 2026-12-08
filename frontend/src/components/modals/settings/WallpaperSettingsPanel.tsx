@@ -21,11 +21,11 @@ const THEME_OPTIONS: ReadonlyArray<{
 ];
 
 export const WallpaperSettingsPanel: React.FC = () => {
-  const settings = useDesktopStore((s) => s.settings);
+  const wp = useDesktopStore((s) => s.settings.wallpaper);
+  const theme = useDesktopStore((s) => s.settings.layout.theme);
   const updateSettings = useDesktopStore((s) => s.updateSettings);
   const openModal = useModalStore((s) => s.openModal);
 
-  const wp = settings.wallpaper;
   const resolvedWpThumb = useIdbAssetUrl(resolveAssetUrl(wp.thumbnail || wp.value), true);
   const safeWpThumbCss = escapeCssUrl(resolvedWpThumb);
   const previewBg: React.CSSProperties =
@@ -80,7 +80,7 @@ export const WallpaperSettingsPanel: React.FC = () => {
         <div className="p-3.5 grid grid-cols-2 sm:grid-cols-4 gap-2.5">
           {THEME_OPTIONS.map((t) => {
             const Icon = t.icon;
-            const active = settings.layout.theme === t.id;
+            const active = theme === t.id;
             return (
               <button
                 key={t.id}
@@ -98,7 +98,7 @@ export const WallpaperSettingsPanel: React.FC = () => {
             );
           })}
         </div>
-        {settings.layout.theme === 'sunset' && (
+        {theme === 'sunset' && (
           <div className="px-4 py-2.5 text-[11px] text-[var(--mac-text-secondary)]">
             日出日落模式已开启：白天自动采用通透浅色外观，日落后自动切换深色护眼主题。
           </div>

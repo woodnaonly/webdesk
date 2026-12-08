@@ -941,33 +941,98 @@ export function handleCrossTabStorageEvent(event: CrossTabStorageEventLike): boo
   return false;
 }
 
+interface BoundLifecycleTargets {
+  win: Pick<Window, 'addEventListener' | 'removeEventListener'>;
+  doc: Pick<Document, 'addEventListener' | 'removeEventListener'> | null;
+  onOffline: () => void;
+  onOnline: () => void;
+  onPageHide: () => void;
+  onStorage: (event: StorageEvent) => void;
+  onVisibilityChange: () => void;
+}
+
+let boundLifecycleTargets: BoundLifecycleTargets | null = null;
+
 export function bindGlobalLifecycleListeners(): void {
-  if (lifecycleListenersBound || typeof window === 'undefined') return;
+  if (typeof window === 'undefined') return;
+  if (lifecycleListenersBound) {
+    if (boundLifecycleTargets && boundLifecycleTargets.win === window) {
+      return;
+    }
+    unbindGlobalLifecycleListeners();
+  }
   lifecycleListenersBound = true;
-  window.addEventListener('offline', () => {
+
+  const onOffline = () => {
     handleNetworkOffline();
-  });
-  window.addEventListener('online', () => {
+  };
+  const onOnline = () => {
     handleNetworkOnline();
-  });
-  window.addEventListener('pagehide', () => {
+  };
+  const onPageHide = () => {
     flushDirtyCloudConfigOnHide();
-  });
-  window.addEventListener('storage', (event: StorageEvent) => {
+  };
+  const onStorage = (event: StorageEvent) => {
     handleCrossTabStorageEvent(event);
-  });
-  if (typeof document !== 'undefined') {
-    document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'hidden') {
-        flushDirtyCloudConfigOnHide();
-      } else if (document.visibilityState === 'visible') {
-        handleDocumentVisible();
-      }
-    });
+  };
+  const onVisibilityChange = () => {
+    if (typeof document === 'undefined') return;
+    if (document.visibilityState === 'hidden') {
+      flushDirtyCloudConfigOnHide();
+    } else if (document.visibilityState === 'visible') {
+      handleDocumentVisible();
+    }
+  };
+
+  const win = window;
+  const doc = typeof document !== 'undefined' ? document : null;
+
+  win.addEventListener('offline', onOffline);
+  win.addEventListener('online', onOnline);
+  win.addEventListener('pagehide', onPageHide);
+  win.addEventListener('storage', onStorage);
+  if (doc) {
+    doc.addEventListener('visibilitychange', onVisibilityChange);
+  }
+
+  boundLifecycleTargets = {
+    win,
+    doc,
+    onOffline,
+    onOnline,
+    onPageHide,
+    onStorage,
+    onVisibilityChange,
+  };
+}
+
+export function unbindGlobalLifecycleListeners(): void {
+  if (!lifecycleListenersBound) return;
+  lifecycleListenersBound = false;
+
+  if (boundLifecycleTargets) {
+    const { win, doc, onOffline, onOnline, onPageHide, onStorage, onVisibilityChange } =
+      boundLifecycleTargets;
+    win.removeEventListener('offline', onOffline);
+    win.removeEventListener('online', onOnline);
+    win.removeEventListener('pagehide', onPageHide);
+    win.removeEventListener('storage', onStorage);
+    if (doc) {
+      doc.removeEventListener('visibilitychange', onVisibilityChange);
+    }
+    boundLifecycleTargets = null;
   }
 }
 
 export function connectCloudSyncEngine(bridge: CloudSyncStoreBridge): void {
   storeBridge = bridge;
   bindGlobalLifecycleListeners();
+}
+
+export function disconnectCloudSyncEngine(): void {
+  unbindGlobalLifecycleListeners();
+  cancelPendingLocalPersistence();
+  cancelCloudSyncDebounce();
+  cancelCloudSyncReconnect();
+  storeBridge = null;
 }

@@ -4,6 +4,7 @@ import { ClockWidget } from '@/components/desktop/ClockWidget';
 import { DesktopDndCoordinator } from '@/components/desktop/DesktopDndCoordinator';
 import { DesktopGrid } from '@/components/desktop/DesktopGrid';
 import { DockBar } from '@/components/desktop/DockBar';
+import { DomEffectsSync } from '@/components/desktop/DomEffectsSync';
 import { PageDots } from '@/components/desktop/PageDots';
 import { SearchBar } from '@/components/desktop/SearchBar';
 import { ToastContainer, toast } from '@/components/desktop/ToastContainer';
@@ -12,18 +13,10 @@ import { WallpaperLayer } from '@/components/desktop/WallpaperLayer';
 import { isEditableElement } from '@/components/desktop/desktopHelpers';
 import { ModalHost } from '@/components/modals/ModalHost';
 import { ToolsHost } from '@/components/tools/ToolsHost';
-import { fetchSharedWeather } from '@/components/widgets/weatherCache';
 import { useAuthStore } from '@/store/useAuthStore';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
-import { applyCustomCssToDom } from '@/utils/cssSafety';
 import { consumePendingExtensionAdds } from '@/utils/extensionBridge';
-import { applyCustomFont } from '@/utils/fontLoader';
-import { applyPotatoMode } from '@/utils/potatoMode';
-import {
-  applyDomThemeTokens,
-  subscribeSystemColorScheme,
-} from '@/utils/themeTokens';
 
 const PreviewBanner = lazyWithRetry(() =>
   import('@/components/desktop/PreviewBanner').then((m) => ({ default: m.PreviewBanner })),
@@ -40,18 +33,7 @@ const RescueModal = lazyWithRetry(() =>
 
 function AppContent() {
   const layoutMode = useDesktopStore((s) => s.settings.layout.mode);
-  const theme = useDesktopStore((s) => s.settings.layout.theme);
-  const potatoMode = useDesktopStore((s) => s.settings.layout.potatoMode);
-  const customFontFamily = useDesktopStore((s) => s.settings.layout.customFontFamily);
-  const customFontUrl = useDesktopStore((s) => s.settings.layout.customFontUrl);
-  const customCss = useDesktopStore((s) => s.settings.layout.customCss);
-  const wallpaper = useDesktopStore((s) => s.settings.wallpaper);
-  const dock = useDesktopStore((s) => s.settings.dock);
-  const weatherCity = useDesktopStore((s) => s.widgetData.weatherCity);
-  const weatherCoords = useDesktopStore((s) => s.widgetData.weatherCoords);
-  const currentPage = useDesktopStore((s) => s.currentPage);
   const isPreviewMode = useDesktopStore((s) => s.isPreviewMode);
-  const previewCustomCssApproved = useDesktopStore((s) => s.previewCustomCssApproved);
 
   const openFolderId = useModalStore((s) => s.openFolderId);
   const hasContextMenu = useModalStore((s) => s.contextMenu !== null);
@@ -80,72 +62,6 @@ function AppContent() {
       return true;
     });
   }, [isPreviewMode]);
-
-  // Keep DOM CSS variables & light/dark/auto/sunset theme tokens synchronized
-  useEffect(() => {
-    const applyTokens = () => {
-      applyDomThemeTokens({
-        wallpaper,
-        dock,
-        layout: { theme },
-      });
-    };
-
-    applyTokens();
-
-    if (theme === 'auto') {
-      return subscribeSystemColorScheme(applyTokens);
-    }
-
-    if (theme === 'sunset') {
-      // Warm sunrise/sunset cache asynchronously via shared weather deduplicator
-      let cancelled = false;
-      void fetchSharedWeather(weatherCity || '北京', weatherCoords)
-        .then(() => {
-          if (!cancelled) applyTokens();
-        })
-        .catch(() => {
-          // Offline: seasonal fallback already applied
-        });
-
-      const intervalId = window.setInterval(applyTokens, 60_000);
-      const onVisibility = () => {
-        if (!document.hidden) applyTokens();
-      };
-      document.addEventListener('visibilitychange', onVisibility);
-
-      return () => {
-        cancelled = true;
-        window.clearInterval(intervalId);
-        document.removeEventListener('visibilitychange', onVisibility);
-      };
-    }
-  }, [
-    theme,
-    wallpaper.blur,
-    wallpaper.maskOpacity,
-    dock.visible,
-    dock.autoHide,
-    dock.iconSize,
-    weatherCity,
-    weatherCoords,
-  ]);
-
-  // Synchronize low-spec .potato software rasterizer degradation
-  useEffect(() => {
-    applyPotatoMode(potatoMode ?? 'auto');
-  }, [potatoMode]);
-
-  // Synchronize custom local / HTTPS WebFont
-  useEffect(() => {
-    applyCustomFont(customFontFamily, customFontUrl);
-  }, [customFontFamily, customFontUrl]);
-
-  // Synchronize sanitized custom CSS (blocked by default in ?preview= sandbox until user approves!)
-  useEffect(() => {
-    const allowCustomCss = !isPreviewMode || previewCustomCssApproved;
-    applyCustomCssToDom(customCss, allowCustomCss);
-  }, [customCss, isPreviewMode, previewCustomCssApproved]);
 
   // Global keyboard shortcuts: Ctrl/Cmd+Shift+?, /, Ctrl+K, Escape, Home, ArrowLeft/ArrowRight
   useEffect(() => {
@@ -246,7 +162,7 @@ function AppContent() {
     e.preventDefault();
     openContextMenu(e.clientX, e.clientY, {
       type: 'desktop',
-      pageIndex: currentPage,
+      pageIndex: useDesktopStore.getState().currentPage,
     });
   };
 
@@ -316,6 +232,7 @@ function AppContent() {
 export default function App() {
   return (
     <AppErrorBoundary>
+      <DomEffectsSync />
       <AppContent />
     </AppErrorBoundary>
   );

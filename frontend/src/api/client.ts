@@ -4,7 +4,7 @@ import {
   isApiErrorEnvelope,
   isApiSuccessEnvelope,
 } from '@webdesk/shared';
-import type { ApiErrorResponse, HealthData } from '../types/index.ts';
+import type { HealthData } from '../types/index.ts';
 import {
   getAuthToken,
   getServerBaseUrl,
@@ -17,19 +17,29 @@ const API_BASE = API_BASE_PATH;
 
 export const DEFAULT_API_TIMEOUT_MS = 15_000;
 export const DEFAULT_UPLOAD_TIMEOUT_MS = 60_000;
+export const SESSION_EXPIRED_LOCK_WINDOW_MS = 1_000;
 
 export type SessionExpiredHandler = (message?: string) => void;
 export type SessionAuthStatusGetter = () => boolean;
 
 let sessionExpiredHandler: SessionExpiredHandler | null = null;
 let sessionAuthStatusGetter: SessionAuthStatusGetter = () => false;
+let sessionExpiredLockUntil = 0;
+let sessionWasLoggedOutAfterExpiry = false;
+
+export function resetSessionExpiredLockForTests(): void {
+  sessionExpiredLockUntil = 0;
+  sessionWasLoggedOutAfterExpiry = false;
+}
 
 export function registerSessionExpiredHandler(handler: SessionExpiredHandler | null): void {
   sessionExpiredHandler = handler;
+  resetSessionExpiredLockForTests();
 }
 
 export function registerSessionAuthStatusGetter(getter: SessionAuthStatusGetter | null): void {
   sessionAuthStatusGetter = getter ?? (() => false);
+  resetSessionExpiredLockForTests();
 }
 
 export function isSessionAuthenticated(): boolean {
@@ -56,9 +66,29 @@ export function shouldTriggerSessionExpired(
   );
 }
 
+/**
+ * Notify the application that the current auth session expired.
+ * Uses a short-window idempotent lock to prevent concurrent 401 responses from
+ * triggering duplicate session resets, while still allowing a fresh expiry if
+ * the user genuinely re-authenticates (`false -> true`) within the window.
+ */
 export function notifySessionExpired(message?: string): void {
+  const now = Date.now();
+  const reAuthenticatedAfterExpiry =
+    sessionWasLoggedOutAfterExpiry && (Boolean(getAuthToken()) || isSessionAuthenticated());
+
+  if (now < sessionExpiredLockUntil && !reAuthenticatedAfterExpiry) {
+    setAuthToken(null);
+    return;
+  }
+
+  sessionExpiredLockUntil = now + SESSION_EXPIRED_LOCK_WINDOW_MS;
+  sessionWasLoggedOutAfterExpiry = false;
+
   setAuthToken(null);
   sessionExpiredHandler?.(message);
+
+  sessionWasLoggedOutAfterExpiry = !getAuthToken() && !isSessionAuthenticated();
 }
 
 export class ApiError extends Error {
@@ -86,11 +116,32 @@ export interface UploadRequestOptions {
   timeoutMs?: number;
 }
 
+export interface ExecuteFetchOptions {
+  path: string;
+  query?: Record<string, string | number | boolean | undefined | null>;
+  fetchInit: Omit<RequestInit, 'signal' | 'headers'>;
+  headers?: HeadersInit;
+  signal?: AbortSignal | null;
+  timeoutMs: number;
+  allowEmptySuccess?: boolean;
+  timeoutMessage?: (seconds: number) => string;
+  networkErrorMessage?: string;
+  failurePrefix?: string;
+  nonJsonMessage?: string;
+  invalidJsonMessage?: string;
+  invalidEnvelopeMessage?: string;
+  sessionExpiredFallbackMessage?: string;
+}
+
 export interface ServerConnectionTestResult {
   ok: boolean;
   latencyMs: number;
   version?: string;
   error?: string;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
 }
 
 export function buildApiUrl(
@@ -120,7 +171,7 @@ export function buildApiUrl(
   return qs ? `${fullPath}?${qs}` : fullPath;
 }
 
-function attachAuthHeader(headers: Headers): boolean {
+export function attachAuthHeader(headers: Headers): boolean {
   if (headers.has('Authorization')) {
     return true;
   }
@@ -143,19 +194,21 @@ function extractEnvelopeError(
       code: payload.code,
     };
   }
-  if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
-    const rec = payload as Partial<ApiErrorResponse>;
-    const message =
-      typeof rec.message === 'string' && rec.message.trim() ? rec.message : fallbackMessage;
+  if (isPlainRecord(payload)) {
+    const rawMsg = payload.message;
+    const rawCode = payload.code;
+    const message = typeof rawMsg === 'string' && rawMsg.trim() ? rawMsg : fallbackMessage;
     const code =
-      typeof rec.code === 'number' && rec.code !== API_SUCCESS_CODE ? rec.code : httpStatus;
+      typeof rawCode === 'number' && rawCode !== API_SUCCESS_CODE ? rawCode : httpStatus;
     return { message, code };
   }
   return { message: fallbackMessage, code: httpStatus };
 }
 
-function isAbortLikeError(err: unknown): boolean {
-  return Boolean(err && typeof err === 'object' && (err as { name?: string }).name === 'AbortError');
+export function isAbortLikeError(err: unknown): boolean {
+  return Boolean(
+    err && typeof err === 'object' && 'name' in err && err.name === 'AbortError',
+  );
 }
 
 function createAbortError(): Error {
@@ -221,67 +274,75 @@ function createMergedAbortControl(
   };
 }
 
-export async function apiRequest<T>(path: string, options: RequestOptions = {}): Promise<T> {
+/**
+ * Shared HTTP fetch executor for JSON API calls (`apiRequest`) and multipart uploads (`apiUpload`).
+ * Handles URL construction, auth headers, merged AbortSignal + timeout, content-type validation,
+ * envelope verification, and idempotent 401 session expiration notification.
+ */
+export async function executeFetch<T>(options: ExecuteFetchOptions): Promise<T> {
   const {
-    body,
+    path,
     query,
+    fetchInit,
     headers: customHeaders,
     signal: externalSignal,
-    timeoutMs = DEFAULT_API_TIMEOUT_MS,
-    ...rest
+    timeoutMs,
+    allowEmptySuccess = false,
+    timeoutMessage = (sec) => `请求超时（${sec}秒），请稍后重试`,
+    networkErrorMessage = '网络连接失败，请检查后端服务是否启动',
+    failurePrefix = '请求失败',
+    nonJsonMessage = '服务器返回了非 JSON 响应',
+    invalidJsonMessage = '服务器返回了无效的 JSON 响应',
+    invalidEnvelopeMessage = '服务器返回了非法的响应信封结构',
+    sessionExpiredFallbackMessage = '登录已过期，请重新登录',
   } = options;
-  const url = buildApiUrl(path, query);
 
   if (externalSignal?.aborted) {
     throw createAbortError();
   }
 
+  const url = buildApiUrl(path, query);
   const headers = new Headers(customHeaders);
-  if (body !== undefined && !headers.has('Content-Type')) {
-    headers.set('Content-Type', 'application/json');
-  }
   const hadToken = attachAuthHeader(headers);
   const abortControl = createMergedAbortControl(externalSignal, timeoutMs);
 
   let response: Response;
   try {
     response = await fetch(url, {
-      ...rest,
-      credentials: rest.credentials ?? (isChromeExtension() ? 'omit' : 'include'),
+      ...fetchInit,
+      credentials: fetchInit.credentials ?? (isChromeExtension() ? 'omit' : 'include'),
       headers,
-      body: body !== undefined ? JSON.stringify(body) : undefined,
       signal: abortControl.signal,
     });
   } catch (err) {
     if (abortControl.didTimeout()) {
       const sec = Math.max(1, Math.round(timeoutMs / 1000));
-      throw new ApiError(`请求超时（${sec}秒），请稍后重试`, 408, 408);
+      throw new ApiError(timeoutMessage(sec), 408, 408);
     }
     if (abortControl.wasExternallyAborted() || isAbortLikeError(err)) {
       throw isAbortLikeError(err) ? err : createAbortError();
     }
-    throw new ApiError('网络连接失败，请检查后端服务是否启动', 0, 0);
+    throw new ApiError(networkErrorMessage, 0, 0);
   } finally {
     abortControl.cleanup();
   }
 
-  // Safely support HTTP 204 No Content (and empty 205 Reset Content) responses
-  if (response.status === 204 || response.status === 205) {
+  if (allowEmptySuccess && (response.status === 204 || response.status === 205)) {
     return undefined as T;
   }
 
   const contentType = response.headers.get('content-type') ?? '';
   if (!contentType.includes('application/json')) {
     if (shouldTriggerSessionExpired(response.status, path, hadToken)) {
-      notifySessionExpired('登录已过期，请重新登录');
+      notifySessionExpired(sessionExpiredFallbackMessage);
     }
-    if (response.ok && response.headers.get('content-length') === '0') {
+    if (allowEmptySuccess && response.ok && response.headers.get('content-length') === '0') {
       return undefined as T;
     }
     if (!response.ok) {
-      throw new ApiError(`请求失败 (HTTP ${response.status})`, response.status);
+      throw new ApiError(`${failurePrefix} (HTTP ${response.status})`, response.status);
     }
-    throw new ApiError('服务器返回了非 JSON 响应', response.status);
+    throw new ApiError(nonJsonMessage, response.status);
   }
 
   let payload: unknown;
@@ -289,18 +350,18 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
     payload = await response.json();
   } catch {
     if (shouldTriggerSessionExpired(response.status, path, hadToken)) {
-      notifySessionExpired('登录已过期，请重新登录');
+      notifySessionExpired(sessionExpiredFallbackMessage);
     }
     throw new ApiError(
-      response.ok ? '服务器返回了无效的 JSON 响应' : `请求失败 (HTTP ${response.status})`,
+      response.ok ? invalidJsonMessage : `${failurePrefix} (HTTP ${response.status})`,
       response.status,
     );
   }
 
   if (!response.ok || !isApiSuccessEnvelope<T>(payload)) {
     const fallback = response.ok
-      ? '服务器返回了非法的响应信封结构'
-      : `请求失败 (HTTP ${response.status})`;
+      ? invalidEnvelopeMessage
+      : `${failurePrefix} (HTTP ${response.status})`;
     const { message: errMsg, code: errCode } = extractEnvelopeError(
       payload,
       fallback,
@@ -315,69 +376,59 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
   return payload.data;
 }
 
+export async function apiRequest<T>(path: string, options: RequestOptions = {}): Promise<T> {
+  const {
+    body,
+    query,
+    headers: customHeaders,
+    signal,
+    timeoutMs = DEFAULT_API_TIMEOUT_MS,
+    ...rest
+  } = options;
+
+  const headers = new Headers(customHeaders);
+  if (body !== undefined && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+
+  return executeFetch<T>({
+    path,
+    query,
+    headers,
+    signal,
+    timeoutMs,
+    allowEmptySuccess: true,
+    fetchInit: {
+      ...rest,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    },
+  });
+}
+
 export async function apiUpload<T>(
   path: string,
   formData: FormData,
   options: UploadRequestOptions = {},
 ): Promise<T> {
-  const { signal: externalSignal, timeoutMs = DEFAULT_UPLOAD_TIMEOUT_MS } = options;
-  if (externalSignal?.aborted) {
-    throw createAbortError();
-  }
+  const { signal, timeoutMs = DEFAULT_UPLOAD_TIMEOUT_MS } = options;
 
-  const url = buildApiUrl(path);
-  const headers = new Headers();
-  const hadToken = attachAuthHeader(headers);
-  const abortControl = createMergedAbortControl(externalSignal, timeoutMs);
-
-  let response: Response;
-  try {
-    response = await fetch(url, {
+  return executeFetch<T>({
+    path,
+    signal,
+    timeoutMs,
+    allowEmptySuccess: false,
+    fetchInit: {
       method: 'POST',
-      credentials: isChromeExtension() ? 'omit' : 'include',
-      headers,
       body: formData,
-      signal: abortControl.signal,
-    });
-  } catch (err) {
-    if (abortControl.didTimeout()) {
-      const sec = Math.max(1, Math.round(timeoutMs / 1000));
-      throw new ApiError(`文件上传超时（${sec}秒），请稍后重试`, 408, 408);
-    }
-    if (abortControl.wasExternallyAborted() || isAbortLikeError(err)) {
-      throw isAbortLikeError(err) ? err : createAbortError();
-    }
-    throw new ApiError('文件上传失败，请检查网络连接', 0, 0);
-  } finally {
-    abortControl.cleanup();
-  }
-
-  let payload: unknown;
-  try {
-    payload = await response.json();
-  } catch {
-    if (shouldTriggerSessionExpired(response.status, path, hadToken)) {
-      notifySessionExpired('登录已过期，请重新登录后再上传');
-    }
-    throw new ApiError(`文件上传失败 (HTTP ${response.status})`, response.status);
-  }
-
-  if (!response.ok || !isApiSuccessEnvelope<T>(payload)) {
-    const fallback = response.ok
-      ? '服务器返回了非法的上传响应结构'
-      : `文件上传失败 (HTTP ${response.status})`;
-    const { message: errMsg, code: errCode } = extractEnvelopeError(
-      payload,
-      fallback,
-      response.status,
-    );
-    if (shouldTriggerSessionExpired(response.status, path, hadToken)) {
-      notifySessionExpired(errMsg);
-    }
-    throw new ApiError(errMsg, response.status, errCode);
-  }
-
-  return payload.data;
+    },
+    timeoutMessage: (sec) => `文件上传超时（${sec}秒），请稍后重试`,
+    networkErrorMessage: '文件上传失败，请检查网络连接',
+    failurePrefix: '文件上传失败',
+    nonJsonMessage: '服务器返回了非 JSON 上传响应',
+    invalidJsonMessage: '服务器返回了无效的上传 JSON 响应',
+    invalidEnvelopeMessage: '服务器返回了非法的上传响应结构',
+    sessionExpiredFallbackMessage: '登录已过期，请重新登录后再上传',
+  });
 }
 
 /**
@@ -438,11 +489,13 @@ export async function testServerConnection(baseUrl: string): Promise<ServerConne
       1,
       Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt),
     );
-    const isTimeout = (err as { name?: string })?.name === 'AbortError';
+    const isTimeout = isAbortLikeError(err);
     return {
       ok: false,
       latencyMs,
-      error: isTimeout ? '连接超时（5秒），请检查服务器地址或网络' : '无法连接到服务器，请确认后端已启动且地址正确',
+      error: isTimeout
+        ? '连接超时（5秒），请检查服务器地址或网络'
+        : '无法连接到服务器，请确认后端已启动且地址正确',
     };
   } finally {
     clearTimeout(timer);

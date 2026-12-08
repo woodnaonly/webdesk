@@ -26,9 +26,9 @@ const POTATO_OPTIONS: ReadonlyArray<{ id: PotatoModePref; label: string; desc: s
 ];
 
 export const IconSettingsPanel: React.FC = () => {
-  const settings = useDesktopStore((s) => s.settings);
+  const icon = useDesktopStore((s) => s.settings.icon);
+  const showAdvanced = useDesktopStore((s) => Boolean(s.settings.layout.showAdvancedSettings));
   const updateSettings = useDesktopStore((s) => s.updateSettings);
-  const showAdvanced = Boolean(settings.layout.showAdvancedSettings);
 
   const shapePresets = [
     { label: '方形', radius: 10 },
@@ -47,8 +47,8 @@ export const IconSettingsPanel: React.FC = () => {
             {shapePresets.map((p) => {
               const active =
                 p.radius === 36
-                  ? settings.icon.borderRadius >= 30
-                  : Math.abs(settings.icon.borderRadius - p.radius) <= 2;
+                  ? icon.borderRadius >= 30
+                  : Math.abs(icon.borderRadius - p.radius) <= 2;
               return (
                 <button
                   key={p.label}
@@ -76,7 +76,7 @@ export const IconSettingsPanel: React.FC = () => {
         </div>
         <SliderRow
           label="图标大小"
-          value={settings.icon.size}
+          value={icon.size}
           min={48}
           max={96}
           unit="px"
@@ -84,7 +84,7 @@ export const IconSettingsPanel: React.FC = () => {
         />
         <SliderRow
           label="图标圆角"
-          value={settings.icon.borderRadius}
+          value={icon.borderRadius}
           min={4}
           max={40}
           unit="px"
@@ -92,7 +92,7 @@ export const IconSettingsPanel: React.FC = () => {
         />
         <SliderRow
           label="图标不透明度"
-          value={settings.icon.opacity}
+          value={icon.opacity}
           min={0.2}
           max={1}
           step={0.05}
@@ -104,7 +104,7 @@ export const IconSettingsPanel: React.FC = () => {
       <CardGroup title="网格间距与宽度">
         <SliderRow
           label="列间距（水平）"
-          value={settings.icon.gapX}
+          value={icon.gapX}
           min={12}
           max={48}
           unit="px"
@@ -112,7 +112,7 @@ export const IconSettingsPanel: React.FC = () => {
         />
         <SliderRow
           label="行间距（垂直）"
-          value={settings.icon.gapY}
+          value={icon.gapY}
           min={12}
           max={48}
           unit="px"
@@ -121,7 +121,7 @@ export const IconSettingsPanel: React.FC = () => {
         {showAdvanced && (
           <SliderRow
             label="图标区最大宽度"
-            value={settings.icon.maxWidth}
+            value={icon.maxWidth}
             min={960}
             max={1600}
             step={10}
@@ -137,16 +137,16 @@ export const IconSettingsPanel: React.FC = () => {
           desc="在桌面 1×1 图标与文件夹下方显示名称，关闭时悬停显示气泡"
         >
           <MacSwitch
-            checked={settings.icon.showName}
+            checked={icon.showName}
             onChange={(val) => updateSettings({ icon: { showName: val } })}
             ariaLabel="显示图标名称"
           />
         </Row>
-        {settings.icon.showName && (
+        {icon.showName && (
           <>
             <SliderRow
               label="名称字号"
-              value={settings.icon.nameFontSize}
+              value={icon.nameFontSize}
               min={11}
               max={16}
               unit="px"
@@ -157,7 +157,7 @@ export const IconSettingsPanel: React.FC = () => {
                 名称颜色
               </span>
               <MacColorPicker
-                value={settings.icon.nameColor}
+                value={icon.nameColor}
                 swatches={TEXT_COLOR_SWATCHES}
                 onChange={(color) => updateSettings({ icon: { nameColor: color } })}
               />
@@ -170,20 +170,20 @@ export const IconSettingsPanel: React.FC = () => {
 };
 
 export const LayoutSettingsPanel: React.FC = () => {
-  const settings = useDesktopStore((s) => s.settings);
+  const layout = useDesktopStore((s) => s.settings.layout);
   const updateSettings = useDesktopStore((s) => s.updateSettings);
   const setRescueModalOpen = useModalStore((s) => s.setRescueModalOpen);
 
-  const showAdvanced = Boolean(settings.layout.showAdvancedSettings);
+  const showAdvanced = Boolean(layout.showAdvancedSettings);
   const [detectedFonts, setDetectedFonts] = useState<DetectedFontOption[]>([]);
   const [isSoftwareGpu, setIsSoftwareGpu] = useState(false);
-  const [cssDraft, setCssDraft] = useState<string>(() => settings.layout.customCss ?? '');
+  const [cssDraft, setCssDraft] = useState<string>(() => layout.customCss ?? '');
   const [cssSavedHint, setCssSavedHint] = useState<string | null>(null);
 
   useEffect(() => {
-    setCssDraft(settings.layout.customCss ?? '');
+    setCssDraft(layout.customCss ?? '');
     setCssSavedHint(null);
-  }, [settings.layout.customCss]);
+  }, [layout.customCss]);
 
   useEffect(() => {
     if (!showAdvanced) return;
@@ -233,9 +233,9 @@ export const LayoutSettingsPanel: React.FC = () => {
       );
     }
 
-    const currentPotato = settings.layout.potatoMode ?? 'auto';
-    const currentFontFamily = settings.layout.customFontFamily ?? '';
-    const currentFontUrl = settings.layout.customFontUrl ?? '';
+    const currentPotato = layout.potatoMode ?? 'auto';
+    const currentFontFamily = layout.customFontFamily ?? '';
+    const currentFontUrl = layout.customFontUrl ?? '';
     const isHttpsFontUrlValid =
       !currentFontUrl.trim() || /^https:\/\/\S+/i.test(currentFontUrl.trim());
 
@@ -511,7 +511,7 @@ export const LayoutSettingsPanel: React.FC = () => {
             type="button"
             onClick={() => updateSettings({ layout: { mode: 'widget' } })}
             className={`text-left rounded-xl p-3 border-2 transition-all cursor-pointer ${
-              settings.layout.mode === 'widget'
+              layout.mode === 'widget'
                 ? 'border-[#1890ff] bg-[#1890ff]/8'
                 : 'border-[var(--mac-card-border)] bg-white/50 dark:bg-white/5 hover:border-[#1890ff]/40'
             }`}
@@ -534,7 +534,7 @@ export const LayoutSettingsPanel: React.FC = () => {
                   完整展示多页图标、文件夹与桌面小组件
                 </div>
               </div>
-              {settings.layout.mode === 'widget' && (
+              {layout.mode === 'widget' && (
                 <CheckCircle2 className="w-5 h-5 text-[#1890ff] shrink-0" />
               )}
             </div>
@@ -544,7 +544,7 @@ export const LayoutSettingsPanel: React.FC = () => {
             type="button"
             onClick={() => updateSettings({ layout: { mode: 'minimal' } })}
             className={`text-left rounded-xl p-3 border-2 transition-all cursor-pointer ${
-              settings.layout.mode === 'minimal'
+              layout.mode === 'minimal'
                 ? 'border-[#1890ff] bg-[#1890ff]/8'
                 : 'border-[var(--mac-card-border)] bg-white/50 dark:bg-white/5 hover:border-[#1890ff]/40'
             }`}
@@ -560,7 +560,7 @@ export const LayoutSettingsPanel: React.FC = () => {
                   隐藏图标网格，只保留居中的时间与搜索栏
                 </div>
               </div>
-              {settings.layout.mode === 'minimal' && (
+              {layout.mode === 'minimal' && (
                 <CheckCircle2 className="w-5 h-5 text-[#1890ff] shrink-0" />
               )}
             </div>
@@ -571,13 +571,13 @@ export const LayoutSettingsPanel: React.FC = () => {
       <CardGroup title="分页与渐进式复杂度">
         <Row label="鼠标滚轮切换桌面分页" desc="在桌面空白区域滚动鼠标滚轮快速翻页">
           <MacSwitch
-            checked={settings.layout.scrollSwitchPage}
+            checked={layout.scrollSwitchPage}
             onChange={(val) => updateSettings({ layout: { scrollSwitchPage: val } })}
           />
         </Row>
         <Row label="显示底部分页指示器" desc="在 Dock 上方展示多页切换与管理圆点">
           <MacSwitch
-            checked={settings.layout.showPageIndicator}
+            checked={layout.showPageIndicator}
             onChange={(val) => updateSettings({ layout: { showPageIndicator: val } })}
           />
         </Row>

@@ -27,6 +27,12 @@ export default defineConfig({
             ) {
               return 'vendor-react';
             }
+            if (normalized.includes('/node_modules/zustand/')) {
+              return 'vendor-state';
+            }
+            if (normalized.includes('/node_modules/lucide-react/')) {
+              return 'vendor-icons';
+            }
             if (normalized.includes('/node_modules/@dnd-kit/')) {
               return 'vendor-dnd';
             }
