@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import type React from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ExternalLink,
   RefreshCw,
@@ -93,7 +94,7 @@ export const IframeModal: React.FC<IframeModalProps> = ({ target, onClose }) => 
 
   // Safety timeout so progress bar never hangs indefinitely on slow sub-resources
   useEffect(() => {
-    if (checkState.status !== 'allowed' || !iframeLoading) return;
+    if (checkState.status !== 'allowed' || !iframeLoading || reloadKey < 0) return;
     const timer = window.setTimeout(() => {
       setIframeLoading(false);
     }, 8000);

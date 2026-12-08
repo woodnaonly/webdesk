@@ -1,4 +1,5 @@
-import React, { useState } from 'react';
+import type React from 'react';
+import { useState } from 'react';
 import { useDroppable } from '@dnd-kit/core';
 import { Pin, Plus } from 'lucide-react';
 import { useDesktopStore } from '@/store/useDesktopStore';

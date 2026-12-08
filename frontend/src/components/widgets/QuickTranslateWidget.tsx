@@ -1,4 +1,5 @@
-import React, { useRef, useState } from 'react';
+import type React from 'react';
+import { useRef, useState } from 'react';
 import {
   ArrowLeftRight,
   Check,
@@ -16,6 +17,7 @@ import {
 } from '@/hooks/useQuickTranslate';
 import type { DesktopItem, TranslateProvider } from '@/types';
 import { ActionPopover } from './ActionPopover';
+import { stopPointer } from './widgetShared';
 
 export interface QuickTranslateWidgetProps {
   item: DesktopItem;
@@ -40,10 +42,6 @@ const PROVIDERS: ReadonlyArray<{ id: TranslateProvider; label: string }> = [
   { id: 'baidu', label: '百度' },
   { id: 'mymemory', label: 'MyMemory' },
 ];
-
-const stopPointer = (e: React.PointerEvent) => {
-  e.stopPropagation();
-};
 
 export const QuickTranslateWidget: React.FC<QuickTranslateWidgetProps> = ({ item }) => {
   const configTargetLang =

@@ -1,4 +1,5 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import type React from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   Cloud,
@@ -14,6 +15,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { useModalStackLayer } from '@/components/modals/modalStack';
 import { useFocusTrap } from '@/components/modals/useFocusTrap';
 import { useAiStore } from '@/store/useAiStore';
 import { useAuthStore } from '@/store/useAuthStore';
@@ -61,15 +63,24 @@ export const AiChatModal: React.FC<AiChatModalProps> = ({ onClose }) => {
   const [settingsOpen, setSettingsOpen] = useState(false);
 
   const dialogRef = useRef<HTMLDivElement>(null);
+  const messagesContainerRef = useRef<HTMLDivElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const shouldAutoScrollRef = useRef(true);
 
-  useFocusTrap(dialogRef, true);
+  const isTopModal = useModalStackLayer(true);
+  useFocusTrap(dialogRef, isTopModal);
 
   const activeSession = useMemo(
     () => sessions.find((s) => s.id === activeSessionId) ?? sessions[0],
     [sessions, activeSessionId],
   );
+  const activeSessionKey = activeSession?.id ?? '';
+  const activeMessagesCount = activeSession?.messages.length ?? 0;
+  const lastMessageContent =
+    activeMessagesCount > 0
+      ? (activeSession?.messages[activeMessagesCount - 1]?.content ?? '')
+      : '';
 
   useEffect(() => {
     if (isAuthenticated && !cloudSettings) {
@@ -78,6 +89,7 @@ export const AiChatModal: React.FC<AiChatModalProps> = ({ onClose }) => {
   }, [isAuthenticated, cloudSettings, loadCloudSettings]);
 
   useEffect(() => {
+    if (!isTopModal) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !e.defaultPrevented) {
         e.preventDefault();
@@ -91,16 +103,34 @@ export const AiChatModal: React.FC<AiChatModalProps> = ({ onClose }) => {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onClose, settingsOpen]);
+  }, [isTopModal, onClose, settingsOpen]);
 
+  const handleMessagesScroll = useCallback(() => {
+    const el = messagesContainerRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    shouldAutoScrollRef.current = distanceFromBottom <= 80;
+  }, []);
+
+  // Reset auto-scroll when switching session
   useEffect(() => {
+    if (!activeSessionKey) return;
+    shouldAutoScrollRef.current = true;
+    messagesEndRef.current?.scrollIntoView({ behavior: 'auto' });
+  }, [activeSessionKey]);
+
+  // Only auto-scroll during streaming / new messages when user is near the bottom
+  useEffect(() => {
+    if (!shouldAutoScrollRef.current) return;
+    if (activeMessagesCount === 0 && !lastMessageContent) return;
     messagesEndRef.current?.scrollIntoView({ behavior: isStreaming ? 'auto' : 'smooth' });
-  }, [activeSession?.messages, isStreaming]);
+  }, [activeMessagesCount, lastMessageContent, isStreaming]);
 
   const handleSend = async (overrideText?: string) => {
     const text = (overrideText ?? inputText).trim();
     if (!text || isStreaming) return;
     if (!overrideText) setInputText('');
+    shouldAutoScrollRef.current = true;
     await sendMessage(text);
   };
 
@@ -123,11 +153,15 @@ export const AiChatModal: React.FC<AiChatModalProps> = ({ onClose }) => {
       aria-modal="true"
       aria-label="AI 助手"
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 backdrop-blur-[3px] p-4 outline-none"
-      onClick={onClose}
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) {
+          onClose();
+        }
+      }}
     >
       <div
         className="w-[1040px] h-[660px] max-w-[95vw] max-h-[88vh] rounded-2xl overflow-hidden glass-modal-shadow animate-modal-in border border-white/25 dark:border-white/12 flex"
-        onClick={(e) => e.stopPropagation()}
+        onMouseDown={(e) => e.stopPropagation()}
       >
         {/* Left Sidebar: Multi-session List */}
         <aside className="w-[232px] shrink-0 mac-sidebar border-r border-[var(--mac-divider)] flex flex-col">
@@ -183,11 +217,22 @@ export const AiChatModal: React.FC<AiChatModalProps> = ({ onClose }) => {
               return (
                 <div
                   key={session.id}
+                  role="button"
+                  tabIndex={0}
+                  aria-pressed={isActive}
                   onClick={() => {
                     selectSession(session.id);
                     setSettingsOpen(false);
                   }}
-                  className={`group flex items-center gap-2 px-2.5 py-2 rounded-xl cursor-pointer transition ${
+                  onKeyDown={(e) => {
+                    if (e.target !== e.currentTarget) return;
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      selectSession(session.id);
+                      setSettingsOpen(false);
+                    }
+                  }}
+                  className={`group flex items-center gap-2 px-2.5 py-2 rounded-xl cursor-pointer transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1890ff] ${
                     isActive
                       ? 'bg-[var(--mac-sidebar-active)] font-medium shadow-2xs'
                       : 'hover:bg-black/5 dark:hover:bg-white/8 text-[var(--mac-text-secondary)]'
@@ -208,8 +253,9 @@ export const AiChatModal: React.FC<AiChatModalProps> = ({ onClose }) => {
                       e.stopPropagation();
                       deleteSession(session.id);
                     }}
-                    className="opacity-0 group-hover:opacity-100 p-1 rounded hover:bg-rose-500/15 hover:text-rose-500 transition cursor-pointer shrink-0"
+                    className="opacity-0 group-hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 p-1 rounded hover:bg-rose-500/15 hover:text-rose-500 transition cursor-pointer shrink-0"
                     title="删除对话"
+                    aria-label={`删除对话 ${session.title || '新对话'}`}
                   >
                     <Trash2 className="w-3 h-3" />
                   </button>
@@ -319,7 +365,11 @@ export const AiChatModal: React.FC<AiChatModalProps> = ({ onClose }) => {
           ) : (
             <>
               {/* Chat Messages Area */}
-              <div className="flex-1 overflow-y-auto mac-scrollbar p-4 space-y-4 select-text">
+              <div
+                ref={messagesContainerRef}
+                onScroll={handleMessagesScroll}
+                className="flex-1 overflow-y-auto mac-scrollbar p-4 space-y-4 select-text"
+              >
                 {!hasValidKey && (
                   <div className="max-w-[680px] mx-auto rounded-xl bg-amber-500/12 border border-amber-500/25 px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs">
                     <span className="text-amber-700 dark:text-amber-300">

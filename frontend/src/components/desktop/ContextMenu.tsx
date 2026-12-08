@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import type React from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useModalStore, type ContextMenuState } from '@/store/useModalStore';
 import {
   ClockContextMenu,
@@ -11,7 +12,8 @@ import { TileItemContextMenu } from './context-menu/TileItemMenu';
 export const ContextMenu: React.FC = () => {
   const contextMenu = useModalStore((s) => s.contextMenu);
   if (!contextMenu) return null;
-  return <ContextMenuOpen contextMenu={contextMenu} />;
+  const menuKey = `${contextMenu.x}:${contextMenu.y}:${contextMenu.target.type}`;
+  return <ContextMenuOpen key={menuKey} contextMenu={contextMenu} />;
 };
 
 const ContextMenuOpen: React.FC<{ contextMenu: ContextMenuState }> = ({ contextMenu }) => {
@@ -23,17 +25,8 @@ const ContextMenuOpen: React.FC<{ contextMenu: ContextMenuState }> = ({ contextM
     top: contextMenu.y,
   });
   const [inlineEditing, setInlineEditing] = useState(false);
-  const [layoutTick, setLayoutTick] = useState(0);
 
-  useEffect(() => {
-    setInlineEditing(false);
-  }, [contextMenu]);
-
-  const notifyLayoutChange = useCallback(() => {
-    setLayoutTick((prev) => prev + 1);
-  }, []);
-
-  useLayoutEffect(() => {
+  const recomputePosition = useCallback(() => {
     const margin = 12;
     const width = menuRef.current?.offsetWidth ?? 228;
     const height = menuRef.current?.offsetHeight ?? 280;
@@ -43,7 +36,20 @@ const ContextMenuOpen: React.FC<{ contextMenu: ContextMenuState }> = ({ contextM
       left: Math.max(margin, Math.min(contextMenu.x, maxLeft)),
       top: Math.max(margin, Math.min(contextMenu.y, maxTop)),
     });
-  }, [contextMenu, inlineEditing, layoutTick]);
+  }, [contextMenu.x, contextMenu.y]);
+
+  const notifyLayoutChange = useCallback(() => {
+    window.requestAnimationFrame(recomputePosition);
+  }, [recomputePosition]);
+
+  useLayoutEffect(() => {
+    recomputePosition();
+    const el = menuRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(recomputePosition);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [recomputePosition]);
 
   useEffect(() => {
     const onPointerDown = (e: PointerEvent) => {
@@ -80,7 +86,7 @@ const ContextMenuOpen: React.FC<{ contextMenu: ContextMenuState }> = ({ contextM
         }
       }
     };
-  }, [contextMenu, inlineEditing]);
+  }, [inlineEditing]);
 
   const handleMenuKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) {

@@ -1,4 +1,4 @@
-import React from 'react';
+import type React from 'react';
 import { Check, Download, Heart, Loader2, RefreshCw } from 'lucide-react';
 import { MacSwitch } from '@/components/modals/ModalShell';
 import { useIdbAssetUrl } from '@/hooks/useIdbAssetUrl';

@@ -1,4 +1,4 @@
-import React from 'react';
+import type React from 'react';
 import { RotateCcw, Check } from 'lucide-react';
 import type { ConfigFieldSchema } from '@/registry/widgetRegistry';
 import { MacColorPicker, MacSlider, MacSwitch } from './ModalShell';

@@ -1,4 +1,5 @@
-import React, { Suspense, useEffect } from 'react';
+import type React from 'react';
+import { Suspense, useEffect } from 'react';
 import { SlidersHorizontal, User } from 'lucide-react';
 import { lazyWithRetry } from '@/components/ErrorBoundary';
 import { useAuthStore } from '@/store/useAuthStore';

@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import type React from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Globe,
   Heart,
@@ -87,6 +88,26 @@ export const WallpaperModal: React.FC<WallpaperModalProps> = ({ open, onClose })
   const [favLoading, setFavLoading] = useState(false);
   const [notice, setNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
+  const bingReqSeqRef = useRef(0);
+  const curatedReqSeqRef = useRef(0);
+  const favReqSeqRef = useRef(0);
+
+  useEffect(() => {
+    if (!open) {
+      bingReqSeqRef.current += 1;
+      curatedReqSeqRef.current += 1;
+      favReqSeqRef.current += 1;
+    }
+  }, [open]);
+
+  useEffect(() => {
+    return () => {
+      bingReqSeqRef.current += 1;
+      curatedReqSeqRef.current += 1;
+      favReqSeqRef.current += 1;
+    };
+  }, []);
+
   useEffect(() => {
     if (!open) return;
     let cancelled = false;
@@ -101,27 +122,34 @@ export const WallpaperModal: React.FC<WallpaperModalProps> = ({ open, onClose })
   }, [open]);
 
   const loadBing = useCallback(async () => {
+    const seq = ++bingReqSeqRef.current;
     setBingLoading(true);
     try {
       const [res, loadedPresets] = await Promise.all([
         wallpaperApi.getList('bing').catch(() => ({ items: [] as WallpaperItem[] })),
         loadWallpaperGalleryAsync(),
       ]);
+      if (seq !== bingReqSeqRef.current) return;
       if (res.items && res.items.length > 0) {
         setBingList(res.items);
       } else {
         setBingList(loadedPresets.curatedWallpapers.slice(0, 6));
       }
     } catch {
+      if (seq !== bingReqSeqRef.current) return;
       setBingList(galleryPresets.curatedWallpapers.slice(0, 6));
     } finally {
-      setBingLoading(false);
+      if (seq === bingReqSeqRef.current) {
+        setBingLoading(false);
+      }
     }
   }, [galleryPresets.curatedWallpapers]);
 
   const loadCurated = useCallback(async (subCat: string) => {
+    const seq = ++curatedReqSeqRef.current;
     setCuratedLoading(true);
     const loadedPresets = await loadWallpaperGalleryAsync();
+    if (seq !== curatedReqSeqRef.current) return;
     const localFiltered =
       subCat === 'all'
         ? loadedPresets.curatedWallpapers
@@ -130,6 +158,7 @@ export const WallpaperModal: React.FC<WallpaperModalProps> = ({ open, onClose })
     try {
       const apiCat = subCat === 'all' ? 'curated' : subCat;
       const res = await wallpaperApi.getList(apiCat);
+      if (seq !== curatedReqSeqRef.current) return;
       if (res.items && res.items.length > 0) {
         if (subCat === 'all') {
           const seen = new Set(res.items.map((x) => x.url));
@@ -142,25 +171,33 @@ export const WallpaperModal: React.FC<WallpaperModalProps> = ({ open, onClose })
         setCuratedList(localFiltered);
       }
     } catch {
+      if (seq !== curatedReqSeqRef.current) return;
       setCuratedList(localFiltered);
     } finally {
-      setCuratedLoading(false);
+      if (seq === curatedReqSeqRef.current) {
+        setCuratedLoading(false);
+      }
     }
   }, []);
 
   const loadFavorites = useCallback(async () => {
+    const seq = ++favReqSeqRef.current;
     if (!isAuthenticated) {
       setCloudFavorites([]);
+      setFavLoading(false);
       return;
     }
     setFavLoading(true);
     try {
       const res = await wallpaperApi.getFavorites();
+      if (seq !== favReqSeqRef.current) return;
       setCloudFavorites(res.items ?? []);
     } catch {
       // Keep local favorites
     } finally {
-      setFavLoading(false);
+      if (seq === favReqSeqRef.current) {
+        setFavLoading(false);
+      }
     }
   }, [isAuthenticated]);
 
@@ -232,10 +269,11 @@ export const WallpaperModal: React.FC<WallpaperModalProps> = ({ open, onClose })
 
   const handleToggleFavorite = async (item: FavoriteWallpaperEntry) => {
     const alreadyFav = isFavorited(item.url);
+    const hadLocalFav = favoriteWallpapers.includes(item.url);
 
-    if (alreadyFav && favoriteWallpapers.includes(item.url)) {
+    if (alreadyFav && hadLocalFav) {
       toggleFavoriteWallpaper(item.url);
-    } else if (!alreadyFav && !favoriteWallpapers.includes(item.url)) {
+    } else if (!alreadyFav && !hadLocalFav) {
       toggleFavoriteWallpaper(item.url);
     }
 
@@ -251,8 +289,22 @@ export const WallpaperModal: React.FC<WallpaperModalProps> = ({ open, onClose })
             targets = (remote.items ?? []).filter((f) => f.url === item.url);
           }
           await Promise.all(targets.map((f) => wallpaperApi.removeFavorite(f.id)));
-        } catch {
-          // Keep local un-favorite intent
+        } catch (err) {
+          // Roll back optimistic removal across cloud and local store
+          setCloudFavorites(prevCloud);
+          const currentlyLocalFav = useDesktopStore
+            .getState()
+            .favoriteWallpapers.includes(item.url);
+          if (hadLocalFav && !currentlyLocalFav) {
+            toggleFavoriteWallpaper(item.url);
+          }
+          setNotice({
+            type: 'err',
+            text:
+              err instanceof Error && err.message
+                ? `取消云端收藏失败：${err.message}`
+                : '取消云端收藏失败，已恢复原状态',
+          });
         }
       } else {
         try {
@@ -264,8 +316,21 @@ export const WallpaperModal: React.FC<WallpaperModalProps> = ({ open, onClose })
             title: item.title,
           });
           setCloudFavorites((prev) => [created, ...prev.filter((f) => f.url !== created.url)]);
-        } catch {
-          // Local favorite state still persists
+        } catch (err) {
+          // Roll back optimistic addition in local store
+          const currentlyLocalFav = useDesktopStore
+            .getState()
+            .favoriteWallpapers.includes(item.url);
+          if (!hadLocalFav && currentlyLocalFav) {
+            toggleFavoriteWallpaper(item.url);
+          }
+          setNotice({
+            type: 'err',
+            text:
+              err instanceof Error && err.message
+                ? `云端收藏同步失败：${err.message}`
+                : '云端收藏同步失败，已撤销本次收藏',
+          });
         }
       }
     }

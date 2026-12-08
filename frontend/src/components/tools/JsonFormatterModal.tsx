@@ -1,4 +1,5 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import type React from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   Braces,
@@ -18,6 +19,7 @@ import {
   X,
   Zap,
 } from 'lucide-react';
+import { useModalStackLayer } from '@/components/modals/modalStack';
 import { useFocusTrap } from '@/components/modals/useFocusTrap';
 import { downloadTextFile } from '@/utils/bookmarks';
 
@@ -198,7 +200,7 @@ const JsonTreeNode: React.FC<JsonTreeNodeProps> = ({
               e.stopPropagation();
               onCopyValue(JSON.stringify(value, null, 2));
             }}
-            className="opacity-0 group-hover:opacity-100 ml-auto text-[10px] px-1.5 rounded bg-black/8 dark:bg-white/12 text-[var(--mac-text-secondary)] hover:text-[var(--p-c)] transition cursor-pointer"
+            className="opacity-0 group-hover:opacity-100 focus-visible:opacity-100 ml-auto text-[10px] px-1.5 rounded bg-black/8 dark:bg-white/12 text-[var(--mac-text-secondary)] hover:text-[var(--p-c)] transition cursor-pointer"
           >
             复制
           </button>
@@ -256,7 +258,7 @@ const JsonTreeNode: React.FC<JsonTreeNodeProps> = ({
       <button
         type="button"
         onClick={() => onCopyValue(typeof value === 'string' ? value : String(value))}
-        className="opacity-0 group-hover:opacity-100 ml-1 text-[10px] px-1.5 rounded bg-black/8 dark:bg-white/12 text-[var(--mac-text-secondary)] hover:text-[var(--p-c)] transition cursor-pointer shrink-0"
+        className="opacity-0 group-hover:opacity-100 focus-visible:opacity-100 ml-1 text-[10px] px-1.5 rounded bg-black/8 dark:bg-white/12 text-[var(--mac-text-secondary)] hover:text-[var(--p-c)] transition cursor-pointer shrink-0"
       >
         复制
       </button>
@@ -325,7 +327,7 @@ const HighlightedJsonCode: React.FC<{ code: string }> = ({ code }) => {
             {part.text}
           </span>
         ) : (
-          <React.Fragment key={idx}>{part.text}</React.Fragment>
+          <Fragment key={idx}>{part.text}</Fragment>
         ),
       )}
     </pre>
@@ -334,7 +336,10 @@ const HighlightedJsonCode: React.FC<{ code: string }> = ({ code }) => {
 
 export const JsonFormatterModal: React.FC<JsonFormatterModalProps> = ({ onClose }) => {
   const dialogRef = useRef<HTMLDivElement>(null);
-  useFocusTrap(dialogRef, true);
+  const tipTimerRef = useRef<number | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+  const isTopModal = useModalStackLayer(true);
+  useFocusTrap(dialogRef, isTopModal);
 
   const [input, setInput] = useState(SAMPLE_JSON);
   const [indent, setIndent] = useState<2 | 4>(2);
@@ -345,6 +350,14 @@ export const JsonFormatterModal: React.FC<JsonFormatterModalProps> = ({ onClose 
   const [expandAllSignal, setExpandAllSignal] = useState(0);
 
   useEffect(() => {
+    return () => {
+      if (tipTimerRef.current !== null) window.clearTimeout(tipTimerRef.current);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isTopModal) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !e.defaultPrevented) {
         e.preventDefault();
@@ -354,7 +367,7 @@ export const JsonFormatterModal: React.FC<JsonFormatterModalProps> = ({ onClose 
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onClose]);
+  }, [isTopModal, onClose]);
 
   const parsed = useMemo(() => parseJsonWithDetails(input), [input]);
   const isLargeTree = (parsed.nodeCount ?? 0) > LARGE_JSON_TREE_NODE_THRESHOLD;
@@ -370,7 +383,11 @@ export const JsonFormatterModal: React.FC<JsonFormatterModalProps> = ({ onClose 
 
   const flashTip = (msg: string) => {
     setStatusTip(msg);
-    window.setTimeout(() => setStatusTip(null), 2000);
+    if (tipTimerRef.current !== null) window.clearTimeout(tipTimerRef.current);
+    tipTimerRef.current = window.setTimeout(() => {
+      tipTimerRef.current = null;
+      setStatusTip(null);
+    }, 2000);
   };
 
   const handleFormat = () => {
@@ -422,7 +439,11 @@ export const JsonFormatterModal: React.FC<JsonFormatterModalProps> = ({ onClose 
       await navigator.clipboard.writeText(target);
       setCopied(true);
       flashTip('已复制到剪贴板');
-      window.setTimeout(() => setCopied(false), 1600);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopied(false);
+      }, 1600);
     } catch {
       flashTip('复制失败，请手动选中复制');
     }
@@ -443,11 +464,15 @@ export const JsonFormatterModal: React.FC<JsonFormatterModalProps> = ({ onClose 
       aria-modal="true"
       aria-label="JSON 格式化与校验工具"
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 backdrop-blur-[3px] p-4 outline-none"
-      onClick={onClose}
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) {
+          onClose();
+        }
+      }}
     >
       <div
         className="w-[1000px] h-[640px] max-w-[95vw] max-h-[88vh] rounded-2xl overflow-hidden glass-modal-shadow animate-modal-in border border-white/25 dark:border-white/12 flex flex-col mac-window-content"
-        onClick={(e) => e.stopPropagation()}
+        onMouseDown={(e) => e.stopPropagation()}
       >
         {/* Titlebar */}
         <div className="h-12 px-4 flex items-center justify-between border-b border-[var(--mac-divider)] mac-sidebar shrink-0">

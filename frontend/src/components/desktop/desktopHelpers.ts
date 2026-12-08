@@ -26,8 +26,7 @@ export function openFolderUrlsInBackground(
   children: readonly DesktopItem[] | undefined,
 ): void {
   const urls = (children ?? [])
-    .filter((c) => c.type === 'link' && Boolean(c.url))
-    .map((c) => sanitizeHttpUrl(normalizeUrl(c.url!)))
+    .flatMap((c) => (c.type === 'link' && c.url ? [sanitizeHttpUrl(normalizeUrl(c.url))] : []))
     .filter((u): u is string => Boolean(u));
 
   if (urls.length === 0) {

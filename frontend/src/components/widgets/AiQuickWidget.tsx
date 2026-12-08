@@ -1,18 +1,16 @@
-import React, { useState } from 'react';
+import type React from 'react';
+import { useState } from 'react';
 import { Send, Sparkles } from 'lucide-react';
 import { useAiStore } from '@/store/useAiStore';
 import { useModalStore } from '@/store/useModalStore';
 import type { DesktopItem } from '@/types';
+import { stopPointer } from './widgetShared';
 
 export interface AiQuickWidgetProps {
   item: DesktopItem;
   width: number;
   height: number;
 }
-
-const stopPointer = (e: React.PointerEvent) => {
-  e.stopPropagation();
-};
 
 export const AiQuickWidget: React.FC<AiQuickWidgetProps> = ({ item }) => {
   const openModal = useModalStore((s) => s.openModal);

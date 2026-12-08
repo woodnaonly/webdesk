@@ -1,4 +1,5 @@
-import React, { useState } from 'react';
+import type React from 'react';
+import { useState } from 'react';
 import { Loader2, Mail } from 'lucide-react';
 import { validateRegisterInput } from './authValidation';
 

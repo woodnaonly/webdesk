@@ -1,7 +1,7 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type React from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   BarChart3,
-  Flame,
   Pause,
   Play,
   RotateCcw,
@@ -23,26 +23,28 @@ import {
   type PomodoroMode,
   type PomodoroRuntimeState,
 } from '@/utils/pomodoroSync';
-import {
-  PomodoroProgressRing,
-  PomodoroStatsPopover,
-} from './pomodoro/PomodoroStatsPopover';
+import { handleRoleButtonKeyDown, stopPointer } from './widgetShared';
+import { PomodoroCompactView } from './pomodoro/PomodoroCompactViews';
 import {
   MODE_META,
   computeHistoryStats,
   formatSeconds,
   playCompletionChime,
 } from './pomodoro/pomodoroHelpers';
+import {
+  PomodoroProgressRing,
+  PomodoroStatsPopover,
+} from './pomodoro/PomodoroStatsPopover';
+import {
+  claimPomodoroDocumentTitle,
+  releasePomodoroDocumentTitle,
+} from './pomodoro/pomodoroTitleCoordinator';
 
 export interface PomodoroWidgetProps {
   item: DesktopItem;
   width: number;
   height: number;
 }
-
-const stopPointer = (e: React.PointerEvent) => {
-  e.stopPropagation();
-};
 
 export const PomodoroWidget: React.FC<PomodoroWidgetProps> = ({ item, width }) => {
   const pomodoro = useDesktopStore((s) => s.widgetData.pomodoro);
@@ -51,6 +53,7 @@ export const PomodoroWidget: React.FC<PomodoroWidgetProps> = ({ item, width }) =
   const updateItem = useDesktopStore((s) => s.updateItem);
   const isPageVisible = usePageVisibility();
 
+  const instanceId = useId();
   const configShowDailyCount = item.config?.showDailyCount !== false;
   const configMuted = Boolean(item.config?.muted);
   const configShowTitle = item.config?.showInTitle !== false && item.config?.showTitle !== false;
@@ -65,9 +68,6 @@ export const PomodoroWidget: React.FC<PomodoroWidgetProps> = ({ item, width }) =
   const [popoverOpen, setPopoverOpen] = useState(false);
 
   const cardRef = useRef<HTMLDivElement | null>(null);
-  const baseDocTitleRef = useRef<string>(
-    typeof document !== 'undefined' ? document.title || 'WebDesk' : 'WebDesk',
-  );
   const mutedRef = useRef(configMuted);
   mutedRef.current = configMuted;
 
@@ -142,26 +142,21 @@ export const PomodoroWidget: React.FC<PomodoroWidgetProps> = ({ item, width }) =
     return () => window.clearInterval(intervalId);
   }, [runtime, isPageVisible]);
 
-  // Optional browser tab title sync when running
+  // Coordinated browser tab title sync across multiple Pomodoro widget instances
   useEffect(() => {
-    if (typeof document === 'undefined') return;
     if (runtime.isRunning && configShowTitle) {
       const label = MODE_META[runtime.mode].shortLabel;
-      document.title = `${formatSeconds(secondsLeft)} · ${label} | WebDesk`;
-    } else if (document.title.includes(' | WebDesk')) {
-      document.title = baseDocTitleRef.current.includes(' | WebDesk')
-        ? 'WebDesk'
-        : baseDocTitleRef.current;
+      claimPomodoroDocumentTitle(instanceId, `${formatSeconds(secondsLeft)} · ${label}`);
+    } else {
+      releasePomodoroDocumentTitle(instanceId);
     }
-  }, [runtime.isRunning, runtime.mode, secondsLeft, configShowTitle]);
+  }, [instanceId, runtime.isRunning, runtime.mode, secondsLeft, configShowTitle]);
 
   useEffect(() => {
     return () => {
-      if (typeof document !== 'undefined' && document.title.includes(' | WebDesk')) {
-        document.title = 'WebDesk';
-      }
+      releasePomodoroDocumentTitle(instanceId);
     };
-  }, []);
+  }, [instanceId]);
 
   const mode = runtime.mode;
   const isRunning = runtime.isRunning;
@@ -247,7 +242,7 @@ export const PomodoroWidget: React.FC<PomodoroWidgetProps> = ({ item, width }) =
     </PomodoroProgressRing>
   );
 
-  const renderStatsPopover = () => (
+  const statsPopover = (
     <PomodoroStatsPopover
       open={popoverOpen}
       anchorEl={cardRef.current}
@@ -269,190 +264,27 @@ export const PomodoroWidget: React.FC<PomodoroWidgetProps> = ({ item, width }) =
     />
   );
 
-  // 1x1: Compact ring + quick play/pause + top-right stats popover trigger
-  if (item.size === '1x1') {
+  // Compact sizes (1x1, 2x1, 1x2)
+  if (item.size === '1x1' || item.size === '2x1' || item.size === '1x2') {
     return (
       <>
-        <div
-          ref={cardRef}
-          onPointerDown={stopPointer}
-          onClick={toggleRun}
-          onDoubleClick={(e) => {
-            e.stopPropagation();
-            setPopoverOpen(true);
-          }}
-          className={`relative w-full h-full flex items-center justify-center bg-gradient-to-br ${meta.gradient} text-white hover:brightness-110 transition cursor-pointer p-1`}
-          title={`番茄钟（${meta.shortLabel}）：单击开始/暂停，点击右上角查看专注统计`}
-        >
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              setPopoverOpen(true);
-            }}
-            className="absolute top-1 right-1 p-0.5 rounded bg-black/25 hover:bg-black/45 text-white/80 hover:text-white transition cursor-pointer z-10"
-            title="展开专注统计与设置"
-          >
-            <BarChart3 className="w-2.5 h-2.5" />
-          </button>
-          {renderRing(
-            52,
-            3.5,
-            <>
-              <span className="text-[11px] font-bold tabular-nums leading-none">
-                {formatSeconds(clampedDisplaySec)}
-              </span>
-              <span className="text-[8px] text-white/75 mt-0.5 leading-none">
-                {isRunning ? '暂停' : meta.shortLabel}
-              </span>
-            </>,
-          )}
-        </div>
-        {renderStatsPopover()}
-      </>
-    );
-  }
-
-  // 2x1: Sleek horizontal focus bar + ActionPopover stats trigger
-  if (item.size === '2x1') {
-    const showRing = width >= 190;
-    const progressPct = Math.round(Math.max(0, Math.min(1, progress)) * 100);
-    return (
-      <>
-        <div
-          ref={cardRef}
-          className={`relative w-full h-full flex items-center justify-between gap-1.5 px-2.5 py-1.5 bg-gradient-to-br ${meta.gradient} text-white select-none overflow-hidden`}
-        >
-          <div
-            onPointerDown={stopPointer}
-            onClick={() => setPopoverOpen(true)}
-            className="flex items-center gap-2 min-w-0 flex-1 cursor-pointer"
-            title="点击展开今日 / 近7天 / 本月专注统计"
-          >
-            {showRing &&
-              renderRing(
-                34,
-                3,
-                <Flame
-                  className={`w-3.5 h-3.5 ${isRunning ? 'text-rose-300 animate-pulse' : 'text-white/80'}`}
-                />,
-              )}
-            <div className="min-w-0 flex flex-col justify-center">
-              <div className="flex items-center gap-1 whitespace-nowrap leading-none mb-0.5">
-                {!showRing && (
-                  <Flame
-                    className={`w-3 h-3 shrink-0 ${
-                      isRunning ? 'text-rose-300 animate-pulse' : 'text-white/80'
-                    }`}
-                  />
-                )}
-                <span className="text-[10px] font-medium text-white/90 whitespace-nowrap shrink-0">
-                  {meta.shortLabel}
-                </span>
-                {configShowDailyCount && (
-                  <span className="text-[9px] text-white/70 whitespace-nowrap shrink-0">
-                    · 今日 {stats.todayCount}
-                  </span>
-                )}
-              </div>
-              <div className="text-[17px] font-bold tabular-nums leading-tight whitespace-nowrap">
-                {formatSeconds(clampedDisplaySec)}
-              </div>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-1 shrink-0" onPointerDown={stopPointer}>
-            <button
-              type="button"
-              onClick={toggleRun}
-              className="w-6 h-6 rounded-full bg-white/22 hover:bg-white/32 flex items-center justify-center transition cursor-pointer"
-              aria-label={isRunning ? '暂停' : '开始'}
-            >
-              {isRunning ? <Pause className="w-3 h-3" /> : <Play className="w-3 h-3 ml-0.5" />}
-            </button>
-            <button
-              type="button"
-              onClick={resetTimer}
-              className="w-5 h-5 rounded-full bg-white/12 hover:bg-white/22 flex items-center justify-center transition cursor-pointer"
-              aria-label="重置"
-            >
-              <RotateCcw className="w-2.5 h-2.5" />
-            </button>
-          </div>
-
-          {!showRing && (
-            <div className="absolute bottom-0 left-0 right-0 h-[3px] bg-white/15">
-              <div
-                className="h-full transition-all duration-300"
-                style={{ width: `${progressPct}%`, backgroundColor: meta.strokeColor }}
-              />
-            </div>
-          )}
-        </div>
-        {renderStatsPopover()}
-      </>
-    );
-  }
-
-  // 1x2: Vertical focus card
-  if (item.size === '1x2') {
-    return (
-      <>
-        <div
-          ref={cardRef}
-          className={`w-full h-full flex flex-col items-center justify-between py-2.5 px-1.5 bg-gradient-to-b ${meta.gradient} text-white select-none`}
-        >
-          <button
-            type="button"
-            onPointerDown={stopPointer}
-            onClick={() => switchMode(mode === 'focus' ? 'shortBreak' : 'focus')}
-            className="text-[10px] font-medium px-1.5 py-0.5 rounded-full bg-white/15 hover:bg-white/25 cursor-pointer"
-          >
-            {meta.shortLabel}
-          </button>
-
-          <div
-            onPointerDown={stopPointer}
-            onClick={() => setPopoverOpen(true)}
-            className="cursor-pointer"
-            title="点击展开专注统计"
-          >
-            {renderRing(
-              52,
-              3.5,
-              <span className="text-xs font-bold tabular-nums">
-                {formatSeconds(clampedDisplaySec)}
-              </span>,
-            )}
-          </div>
-
-          <div className="flex flex-col items-center gap-1" onPointerDown={stopPointer}>
-            <div className="flex items-center gap-1">
-              <button
-                type="button"
-                onClick={toggleRun}
-                className="w-6 h-6 rounded-full bg-white/22 hover:bg-white/32 flex items-center justify-center cursor-pointer"
-              >
-                {isRunning ? <Pause className="w-3 h-3" /> : <Play className="w-3 h-3 ml-0.5" />}
-              </button>
-              <button
-                type="button"
-                onClick={resetTimer}
-                className="w-6 h-6 rounded-full bg-white/12 hover:bg-white/22 flex items-center justify-center cursor-pointer"
-              >
-                <RotateCcw className="w-2.5 h-2.5" />
-              </button>
-            </div>
-            <button
-              type="button"
-              onClick={() => setPopoverOpen(true)}
-              className="text-[9px] text-white/75 hover:text-white cursor-pointer"
-            >
-              今日 {stats.todayCount} · 7天 {stats.weekCount}
-            </button>
-          </div>
-        </div>
-        {renderStatsPopover()}
+        <PomodoroCompactView
+          size={item.size}
+          width={width}
+          cardRef={cardRef}
+          mode={mode}
+          meta={meta}
+          isRunning={isRunning}
+          clampedDisplaySec={clampedDisplaySec}
+          progress={progress}
+          configShowDailyCount={configShowDailyCount}
+          stats={stats}
+          onToggleRun={toggleRun}
+          onResetTimer={resetTimer}
+          onSwitchMode={switchMode}
+          onOpenStats={() => setPopoverOpen(true)}
+        />
+        {statsPopover}
       </>
     );
   }
@@ -467,9 +299,12 @@ export const PomodoroWidget: React.FC<PomodoroWidgetProps> = ({ item, width }) =
         >
           {/* Left Ring */}
           <div
+            role="button"
+            tabIndex={0}
             className="flex items-center justify-center pl-1 cursor-pointer"
             onPointerDown={stopPointer}
             onClick={() => setPopoverOpen(true)}
+            onKeyDown={(e) => handleRoleButtonKeyDown(e, () => setPopoverOpen(true))}
             title="点击展开 7 日专注趋势图"
           >
             {renderRing(
@@ -512,6 +347,7 @@ export const PomodoroWidget: React.FC<PomodoroWidgetProps> = ({ item, width }) =
                   onClick={() => setPopoverOpen(true)}
                   className="p-1 rounded-md hover:bg-white/15 text-white/75 hover:text-white cursor-pointer"
                   title="查看 7 日专注统计与时长设置"
+                  aria-label="查看 7 日专注统计与时长设置"
                 >
                   <BarChart3 className="w-3.5 h-3.5" />
                 </button>
@@ -520,6 +356,7 @@ export const PomodoroWidget: React.FC<PomodoroWidgetProps> = ({ item, width }) =
                   onClick={toggleMuted}
                   className="p-1 rounded-md hover:bg-white/15 text-white/75 hover:text-white cursor-pointer"
                   title={configMuted ? '开启提示音' : '静音'}
+                  aria-label={configMuted ? '开启提示音' : '静音'}
                 >
                   {configMuted ? (
                     <VolumeX className="w-3.5 h-3.5" />
@@ -532,9 +369,12 @@ export const PomodoroWidget: React.FC<PomodoroWidgetProps> = ({ item, width }) =
 
             {/* Inline Today / 7 Days / Month Stats */}
             <div
+              role="button"
+              tabIndex={0}
               className="grid grid-cols-3 gap-1.5 cursor-pointer"
               onPointerDown={stopPointer}
               onClick={() => setPopoverOpen(true)}
+              onKeyDown={(e) => handleRoleButtonKeyDown(e, () => setPopoverOpen(true))}
             >
               <div className="bg-white/10 hover:bg-white/15 transition rounded-lg px-2 py-1 flex flex-col">
                 <span className="text-[9px] text-white/65">今日专注</span>
@@ -564,13 +404,14 @@ export const PomodoroWidget: React.FC<PomodoroWidgetProps> = ({ item, width }) =
                 onClick={resetTimer}
                 className="px-2.5 py-1.5 rounded-lg bg-white/12 hover:bg-white/20 text-xs flex items-center justify-center transition cursor-pointer"
                 title="重置计时"
+                aria-label="重置计时"
               >
                 <RotateCcw className="w-3.5 h-3.5" />
               </button>
             </div>
           </div>
         </div>
-        {renderStatsPopover()}
+        {statsPopover}
       </>
     );
   }
@@ -608,6 +449,7 @@ export const PomodoroWidget: React.FC<PomodoroWidgetProps> = ({ item, width }) =
               onClick={() => setPopoverOpen(true)}
               className="p-0.5 rounded hover:bg-white/15 text-white/75 hover:text-white cursor-pointer"
               title="查看今日 / 近7天 / 本月统计"
+              aria-label="查看专注统计"
             >
               <BarChart3 className="w-3 h-3" />
             </button>
@@ -616,6 +458,7 @@ export const PomodoroWidget: React.FC<PomodoroWidgetProps> = ({ item, width }) =
               onClick={toggleMuted}
               className="p-0.5 rounded hover:bg-white/15 text-white/75 hover:text-white cursor-pointer"
               title={configMuted ? '开启提示音' : '静音'}
+              aria-label={configMuted ? '开启提示音' : '静音'}
             >
               {configMuted ? <VolumeX className="w-3 h-3" /> : <Volume2 className="w-3 h-3" />}
             </button>
@@ -626,6 +469,7 @@ export const PomodoroWidget: React.FC<PomodoroWidgetProps> = ({ item, width }) =
                 showSettings ? 'bg-white/20 text-white' : 'text-white/75'
               }`}
               title="时长设置"
+              aria-label="时长设置"
             >
               <Settings2 className="w-3 h-3" />
             </button>
@@ -679,9 +523,12 @@ export const PomodoroWidget: React.FC<PomodoroWidgetProps> = ({ item, width }) =
           </div>
         ) : (
           <div
+            role="button"
+            tabIndex={0}
             className="flex-1 flex flex-col items-center justify-center my-0.5 cursor-pointer"
             onPointerDown={stopPointer}
             onClick={() => setPopoverOpen(true)}
+            onKeyDown={(e) => handleRoleButtonKeyDown(e, () => setPopoverOpen(true))}
             title="点击查看完整专注统计"
           >
             {renderRing(
@@ -724,12 +571,13 @@ export const PomodoroWidget: React.FC<PomodoroWidgetProps> = ({ item, width }) =
             onClick={resetTimer}
             className="px-2 py-1 rounded-lg bg-white/12 hover:bg-white/22 transition cursor-pointer"
             title="重置"
+            aria-label="重置"
           >
             <RotateCcw className="w-3 h-3" />
           </button>
         </div>
       </div>
-      {renderStatsPopover()}
+      {statsPopover}
     </>
   );
 };

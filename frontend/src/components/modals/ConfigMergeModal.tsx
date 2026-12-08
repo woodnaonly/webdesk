@@ -1,4 +1,5 @@
-import React, { useMemo, useState } from 'react';
+import type React from 'react';
+import { useMemo, useState } from 'react';
 import { Cloud, Laptop, GitMerge, Loader2, Sparkles } from 'lucide-react';
 import { type ConfigMergeStrategy, useAuthStore } from '@/store/useAuthStore';
 import { useDesktopStore } from '@/store/useDesktopStore';

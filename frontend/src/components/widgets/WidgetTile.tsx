@@ -1,4 +1,5 @@
-import React, { Suspense, useMemo } from 'react';
+import type React from 'react';
+import { Suspense, useMemo } from 'react';
 import { WidgetErrorBoundary, lazyWithRetry } from '@/components/ErrorBoundary';
 import { getWidgetRegistryEntry } from '@/registry/widgetRegistry';
 import { useDesktopStore } from '@/store/useDesktopStore';
@@ -98,7 +99,7 @@ export const WidgetTile: React.FC<WidgetTileProps> = ({ item, width, height }) =
     const classes = ['relative overflow-hidden transition-shadow duration-200'];
     if (frameless) {
       classes.push(
-        'bg-transparent border-none shadow-none [&>*]:!bg-transparent [&>*]:!bg-none [text-shadow:0_1px_6px_rgba(0,0,0,0.45)]',
+        'bg-transparent border-none shadow-none [&>:first-child]:bg-transparent [&>:first-child]:bg-none [text-shadow:0_1px_6px_rgba(0,0,0,0.45)]',
       );
     } else {
       if (useGlass) {
@@ -109,7 +110,7 @@ export const WidgetTile: React.FC<WidgetTileProps> = ({ item, width, height }) =
         );
       }
       if (safeBgTint) {
-        classes.push('[&>*]:!bg-transparent [&>*]:!bg-none');
+        classes.push('[&>:first-child]:bg-transparent [&>:first-child]:bg-none');
       }
     }
     return classes.join(' ');

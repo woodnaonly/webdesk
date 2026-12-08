@@ -1,4 +1,4 @@
-import React from 'react';
+import type React from 'react';
 import { TEXT_COLOR_SWATCHES } from '@/data/defaultPresets';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';

@@ -1,4 +1,4 @@
-import React from 'react';
+import type React from 'react';
 import { Image as ImageIcon, Monitor, Moon, Sun, Sunrise } from 'lucide-react';
 import { useIdbAssetUrl } from '@/hooks/useIdbAssetUrl';
 import { useDesktopStore } from '@/store/useDesktopStore';

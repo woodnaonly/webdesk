@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import type React from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Blocks, Compass, PlusCircle, Search, Wrench } from 'lucide-react';
 import { directoryApi } from '@/api/endpoints';
 import {

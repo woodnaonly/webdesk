@@ -1,4 +1,5 @@
-import React, { useEffect, useState } from 'react';
+import type React from 'react';
+import { useEffect, useState } from 'react';
 import { wallpaperApi } from '@/api/endpoints';
 import { useIdbAssetUrl } from '@/hooks/useIdbAssetUrl';
 import { useDesktopStore } from '@/store/useDesktopStore';
@@ -110,7 +111,10 @@ export const WallpaperLayer: React.FC = () => {
 
   // Sync CSS variables directly so sliders update smoothly in real time
   useEffect(() => {
-    applyWallpaperCssTokens(wallpaper);
+    applyWallpaperCssTokens({
+      blur: wallpaper.blur,
+      maskOpacity: wallpaper.maskOpacity,
+    });
   }, [wallpaper.blur, wallpaper.maskOpacity]);
 
   // Preload image wallpaper & asynchronously cache remote frame into IndexedDB dual-res store
@@ -154,6 +158,9 @@ export const WallpaperLayer: React.FC = () => {
 
     return () => {
       cancelled = true;
+      img.onload = null;
+      img.onerror = null;
+      img.src = '';
     };
   }, [directIsIdb, rawResolvedUrl, targetImageUrl]);
 

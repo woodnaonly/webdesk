@@ -1,10 +1,12 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import type React from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Check, Copy, Quote, RefreshCw, X } from 'lucide-react';
 import { widgetsApi } from '@/api/endpoints';
 import { toast } from '@/components/desktop/ToastContainer';
 import { usePageVisibility } from '@/hooks/usePageVisibility';
 import type { DesktopItem, QuoteResponse } from '@/types';
 import { ActionPopover } from './ActionPopover';
+import { stopPointer } from './widgetShared';
 
 export interface QuotesWidgetProps {
   item: DesktopItem;
@@ -39,10 +41,6 @@ function formatQuoteSource(quote: QuoteResponse): string {
   return '';
 }
 
-const stopPointer = (e: React.PointerEvent) => {
-  e.stopPropagation();
-};
-
 export const QuotesWidget: React.FC<QuotesWidgetProps> = ({ item }) => {
   const isPageVisible = usePageVisibility();
 
@@ -70,8 +68,9 @@ export const QuotesWidget: React.FC<QuotesWidgetProps> = ({ item }) => {
 
   const fetchNextQuote = useCallback(
     async (forceRefresh: boolean) => {
-      if (!forceRefresh && QUOTE_MEM_CACHE.has(cacheKey)) {
-        setQuote(QUOTE_MEM_CACHE.get(cacheKey)!);
+      const cached = QUOTE_MEM_CACHE.get(cacheKey);
+      if (!forceRefresh && cached) {
+        setQuote(cached);
         return;
       }
 

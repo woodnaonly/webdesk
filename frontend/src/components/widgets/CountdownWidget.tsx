@@ -1,10 +1,12 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import type React from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { CalendarClock, CalendarHeart, MoonStar, Repeat, Sparkles, X } from 'lucide-react';
 import { usePageVisibility } from '@/hooks/usePageVisibility';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import type { DesktopItem } from '@/types';
 import { formatLunarShort, formatWeekday, getLunarDate } from '@/utils/lunar';
 import { ActionPopover } from './ActionPopover';
+import { stopPointer } from './widgetShared';
 
 export interface CountdownWidgetProps {
   item: DesktopItem;
@@ -185,10 +187,6 @@ function computeCountdownDetails(
     yearProgressPct,
   };
 }
-
-const stopPointer = (e: React.PointerEvent) => {
-  e.stopPropagation();
-};
 
 export const CountdownWidget: React.FC<CountdownWidgetProps> = ({ item }) => {
   const updateItem = useDesktopStore((s) => s.updateItem);

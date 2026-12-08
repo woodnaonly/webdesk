@@ -1,4 +1,5 @@
-import React, { Suspense } from 'react';
+import type React from 'react';
+import { Suspense } from 'react';
 import { ModalErrorBoundary, lazyWithRetry } from '@/components/ErrorBoundary';
 import { ModalSuspenseFallback } from '@/components/modals/ModalShell';
 import { useModalStore } from '@/store/useModalStore';

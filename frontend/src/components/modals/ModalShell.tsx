@@ -1,9 +1,11 @@
-import React, { useEffect, useRef, useState } from 'react';
+import type React from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { X, Check, Loader2 } from 'lucide-react';
 import { useIdbAssetUrl } from '@/hooks/useIdbAssetUrl';
 import { resolveAssetUrl } from '@/utils/extensionBridge';
 import { getFallbackColor, getFallbackIconText } from '@/utils/layout';
 import { sanitizeHttpUrl } from '@/utils/urlSafety';
+import { useModalStackLayer } from './modalStack';
 import { useFocusTrap } from './useFocusTrap';
 
 export const ModalSuspenseFallback: React.FC = () => {
@@ -55,10 +57,11 @@ export const ModalShell: React.FC<ModalShellProps> = ({
   ariaLabel,
 }) => {
   const dialogRef = useRef<HTMLDivElement>(null);
-  useFocusTrap(dialogRef, open);
+  const isTopModal = useModalStackLayer(open);
+  useFocusTrap(dialogRef, open && isTopModal);
 
   useEffect(() => {
-    if (!open || !closeOnEscape) return;
+    if (!open || !closeOnEscape || !isTopModal) return;
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !e.defaultPrevented) {
         e.preventDefault();
@@ -68,7 +71,7 @@ export const ModalShell: React.FC<ModalShellProps> = ({
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [open, closeOnEscape, onClose]);
+  }, [open, closeOnEscape, isTopModal, onClose]);
 
   if (!open) return null;
 
@@ -179,12 +182,6 @@ export const MacSlider: React.FC<MacSliderProps> = ({
   return (
     <div className={`flex items-center gap-3 ${className}`}>
       <div className="relative flex-1 flex items-center h-5">
-        <div className="w-full h-1.5 rounded-full bg-black/12 dark:bg-white/15 overflow-hidden">
-          <div
-            className="h-full bg-[#1890ff] rounded-full transition-[width] duration-75"
-            style={{ width: `${pct}%` }}
-          />
-        </div>
         <input
           type="range"
           min={min}
@@ -197,10 +194,16 @@ export const MacSlider: React.FC<MacSliderProps> = ({
           aria-valuenow={value}
           aria-valuetext={display}
           onChange={(e) => onChange(Number(e.target.value))}
-          className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
+          className="peer absolute inset-0 z-10 w-full h-full opacity-0 cursor-pointer"
         />
+        <div className="w-full h-1.5 rounded-full bg-black/12 dark:bg-white/15 overflow-hidden transition-shadow peer-focus-visible:ring-2 peer-focus-visible:ring-[#1890ff] peer-focus-visible:ring-offset-1 peer-focus-visible:ring-offset-transparent">
+          <div
+            className="h-full bg-[#1890ff] rounded-full transition-[width] duration-75"
+            style={{ width: `${pct}%` }}
+          />
+        </div>
         <div
-          className="pointer-events-none absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-4 h-4 rounded-full bg-white border border-black/15 shadow-md"
+          className="pointer-events-none absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-4 h-4 rounded-full bg-white border border-black/15 shadow-md transition-shadow peer-focus-visible:ring-2 peer-focus-visible:ring-[#1890ff]"
           style={{ left: `${pct}%` }}
         />
       </div>
@@ -318,13 +321,14 @@ export const FaviconBadge: React.FC<FaviconBadgeProps> = ({
   const rawAssetUrl = resolveAssetUrl(src);
   const idbResolvedUrl = useIdbAssetUrl(rawAssetUrl);
   const resolvedSrc = sanitizeHttpUrl(idbResolvedUrl, true);
-  const [failed, setFailed] = useState(false);
-  const [loaded, setLoaded] = useState(false);
+  const [imgState, setImgState] = useState<{ src: string; failed: boolean; loaded: boolean }>({
+    src: resolvedSrc,
+    failed: false,
+    loaded: false,
+  });
 
-  useEffect(() => {
-    setFailed(false);
-    setLoaded(false);
-  }, [resolvedSrc]);
+  const failed = imgState.src === resolvedSrc && imgState.failed;
+  const loaded = imgState.src === resolvedSrc && imgState.loaded;
 
   const normalizedBg = bgColor?.trim().toLowerCase();
   const isLightOrTransparent =
@@ -333,7 +337,8 @@ export const FaviconBadge: React.FC<FaviconBadgeProps> = ({
     normalizedBg === '#fff' ||
     normalizedBg === '#ffffff';
 
-  const fallbackBg = isLightOrTransparent ? getFallbackColor(name + (url ?? '')) : bgColor!;
+  const fallbackBg =
+    isLightOrTransparent || !bgColor ? getFallbackColor(name + (url ?? '')) : bgColor;
   const label = iconText || getFallbackIconText(name, url);
   const shouldAttemptImage = Boolean(resolvedSrc && !failed);
   const showImage = shouldAttemptImage && loaded;
@@ -360,14 +365,13 @@ export const FaviconBadge: React.FC<FaviconBadgeProps> = ({
           loading="lazy"
           onLoad={(e) => {
             if (e.currentTarget.naturalWidth > 0) {
-              setLoaded(true);
+              setImgState({ src: resolvedSrc, failed: false, loaded: true });
             } else {
-              setFailed(true);
+              setImgState({ src: resolvedSrc, failed: true, loaded: false });
             }
           }}
           onError={() => {
-            setLoaded(false);
-            setFailed(true);
+            setImgState({ src: resolvedSrc, failed: true, loaded: false });
           }}
         />
       )}

@@ -1,4 +1,5 @@
-import React, { useEffect, useRef, useState } from 'react';
+import type React from 'react';
+import { useEffect, useRef, useState } from 'react';
 import QRCode from 'qrcode';
 import {
   ArrowLeftRight,
@@ -13,6 +14,7 @@ import {
   Wifi,
   X,
 } from 'lucide-react';
+import { useModalStackLayer } from '@/components/modals/modalStack';
 import { useFocusTrap } from '@/components/modals/useFocusTrap';
 import { downloadTextFile } from '@/utils/bookmarks';
 
@@ -46,7 +48,9 @@ const QUICK_TEMPLATES = [
 
 export const QrCodeModal: React.FC<QrCodeModalProps> = ({ onClose }) => {
   const dialogRef = useRef<HTMLDivElement>(null);
-  useFocusTrap(dialogRef, true);
+  const tipTimerRef = useRef<number | null>(null);
+  const isTopModal = useModalStackLayer(true);
+  useFocusTrap(dialogRef, isTopModal);
 
   const [text, setText] = useState('https://www.webdesk.cc/');
   const [fgColor, setFgColor] = useState('#111827');
@@ -60,6 +64,13 @@ export const QrCodeModal: React.FC<QrCodeModalProps> = ({ onClose }) => {
   const [copiedTip, setCopiedTip] = useState<string | null>(null);
 
   useEffect(() => {
+    return () => {
+      if (tipTimerRef.current !== null) window.clearTimeout(tipTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isTopModal) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !e.defaultPrevented) {
         e.preventDefault();
@@ -69,7 +80,7 @@ export const QrCodeModal: React.FC<QrCodeModalProps> = ({ onClose }) => {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onClose]);
+  }, [isTopModal, onClose]);
 
   useEffect(() => {
     let cancelled = false;
@@ -109,7 +120,11 @@ export const QrCodeModal: React.FC<QrCodeModalProps> = ({ onClose }) => {
 
   const flashTip = (msg: string) => {
     setCopiedTip(msg);
-    window.setTimeout(() => setCopiedTip(null), 1800);
+    if (tipTimerRef.current !== null) window.clearTimeout(tipTimerRef.current);
+    tipTimerRef.current = window.setTimeout(() => {
+      tipTimerRef.current = null;
+      setCopiedTip(null);
+    }, 1800);
   };
 
   const handleDownloadPng = () => {
@@ -179,11 +194,15 @@ export const QrCodeModal: React.FC<QrCodeModalProps> = ({ onClose }) => {
       aria-modal="true"
       aria-label="二维码实时生成器"
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 backdrop-blur-[3px] p-4 outline-none"
-      onClick={onClose}
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) {
+          onClose();
+        }
+      }}
     >
       <div
         className="w-[860px] h-[590px] max-w-[95vw] max-h-[88vh] rounded-2xl overflow-hidden glass-modal-shadow animate-modal-in border border-white/25 dark:border-white/12 flex flex-col mac-window-content"
-        onClick={(e) => e.stopPropagation()}
+        onMouseDown={(e) => e.stopPropagation()}
       >
         {/* Titlebar */}
         <div className="h-12 px-4 flex items-center justify-between border-b border-[var(--mac-divider)] mac-sidebar shrink-0">

@@ -1,4 +1,5 @@
-import React, { useMemo, useRef, useState } from 'react';
+import type React from 'react';
+import { useMemo, useRef, useState } from 'react';
 import {
   Check,
   CheckCircle2,
@@ -11,6 +12,7 @@ import {
 import { useDesktopStore } from '@/store/useDesktopStore';
 import type { DesktopItem, TodoItem } from '@/types';
 import { ActionPopover } from './ActionPopover';
+import { stopPointer } from './widgetShared';
 
 export interface TodoWidgetProps {
   item: DesktopItem;
@@ -42,10 +44,6 @@ const PRIORITY_META: Record<
     badgeClass: 'bg-sky-500/25 text-sky-200 border-sky-400/30',
     next: 'medium',
   },
-};
-
-const stopPointer = (e: React.PointerEvent) => {
-  e.stopPropagation();
 };
 
 export const TodoWidget: React.FC<TodoWidgetProps> = ({ item }) => {

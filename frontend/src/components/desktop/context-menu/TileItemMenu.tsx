@@ -1,4 +1,4 @@
-import React from 'react';
+import type React from 'react';
 import {
   AppWindow,
   CornerUpLeft,
@@ -77,7 +77,7 @@ export const TileItemContextMenu: React.FC<TileItemContextMenuProps> = ({
             icon={<AppWindow className="h-4 w-4 text-sky-500" />}
             label="🪟 页内小窗速览"
             onClick={() => {
-              openIframePreview(item.url!, item.name);
+              if (item.url) openIframePreview(item.url, item.name);
             }}
           />
         )}
@@ -248,7 +248,7 @@ export const TileItemContextMenu: React.FC<TileItemContextMenuProps> = ({
             icon={<ExternalLink className="h-4 w-4" />}
             label="在新标签页打开"
             onClick={() => {
-              openUrl(item.url!, true);
+              if (item.url) openUrl(item.url, true);
               closeContextMenu();
             }}
           />
@@ -256,7 +256,7 @@ export const TileItemContextMenu: React.FC<TileItemContextMenuProps> = ({
             icon={<AppWindow className="h-4 w-4 text-sky-500" />}
             label="🪟 页内小窗速览"
             onClick={() => {
-              openIframePreview(item.url!, item.name);
+              if (item.url) openIframePreview(item.url, item.name);
             }}
           />
         </>

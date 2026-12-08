@@ -1,4 +1,5 @@
-import React, { useState } from 'react';
+import type React from 'react';
+import { useState } from 'react';
 import {
   BookOpen,
   Move,
@@ -293,9 +294,14 @@ export const GuideModal: React.FC<GuideModalProps> = ({ open, onClose }) => {
             {topic.cta && (
               <button
                 type="button"
-                onClick={() =>
-                  openModal(topic.cta!.modal, topic.id === 'widgets' ? { addIconTab: 'widgets' } : undefined)
-                }
+                onClick={() => {
+                  if (topic.cta) {
+                    openModal(
+                      topic.cta.modal,
+                      topic.id === 'widgets' ? { addIconTab: 'widgets' } : undefined,
+                    );
+                  }
+                }}
                 className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-[#1890ff] hover:bg-[#1677ff] text-white transition-colors cursor-pointer"
               >
                 {topic.cta.label}

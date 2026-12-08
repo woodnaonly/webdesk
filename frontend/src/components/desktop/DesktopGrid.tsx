@@ -1,4 +1,5 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import type React from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useDroppable } from '@dnd-kit/core';
 import { SortableContext, rectSortingStrategy, useSortable } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
@@ -19,7 +20,7 @@ interface SortableTileWrapperProps {
   maxCols: number;
 }
 
-const SortableTileWrapper: React.FC<SortableTileWrapperProps> = React.memo(
+const SortableTileWrapper: React.FC<SortableTileWrapperProps> = memo(
   ({ item, pageIndex, isMergeTarget, shortcutBadge, maxCols }) => {
     const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
       id: `grid:${item.id}`,
@@ -70,12 +71,16 @@ const SortableTileWrapper: React.FC<SortableTileWrapperProps> = React.memo(
       }
     };
 
+    const { role: _dndRole, tabIndex: dndTabIndex, ...restSortableAttributes } = attributes;
+
     return (
       <div
         ref={setNodeRef}
         data-sortable-tile="1"
         style={style}
-        {...attributes}
+        {...restSortableAttributes}
+        role="button"
+        tabIndex={dndTabIndex}
         {...listeners}
         aria-label={item.name}
         onKeyDown={handleWrapperKeyDown}
@@ -121,6 +126,7 @@ export const DesktopGrid: React.FC = () => {
   );
 
   useEffect(() => {
+    if (layoutSettings.mode === 'minimal') return;
     const updateWidth = () => {
       const el = scrollContainerRef.current;
       if (el) {
@@ -161,28 +167,36 @@ export const DesktopGrid: React.FC = () => {
     resetKey: String(page?.id ?? safePageIndex),
   });
 
-  const isDragActive = activeDrag !== null;
   const renderedItems = useMemo(() => {
-    if (isDragActive || !progressive.isProgressive) {
+    if (!progressive.isProgressive) {
       return items;
     }
+    let endCount = progressive.visibleItems.length;
     if (highlightedItemId) {
       const targetIdx = items.findIndex((it) => it.id === highlightedItemId);
-      if (targetIdx >= progressive.visibleItems.length) {
-        return items.slice(0, targetIdx + 1);
+      if (targetIdx >= endCount) {
+        endCount = targetIdx + 1;
       }
     }
-    return progressive.visibleItems;
+    if (activeDrag?.zone === 'grid' && activeDrag.itemId) {
+      const draggedIdx = items.findIndex((it) => it.id === activeDrag.itemId);
+      if (draggedIdx >= endCount) {
+        endCount = draggedIdx + 1;
+      }
+    }
+    return endCount === progressive.visibleItems.length
+      ? progressive.visibleItems
+      : items.slice(0, endCount);
   }, [
+    activeDrag?.itemId,
+    activeDrag?.zone,
     highlightedItemId,
-    isDragActive,
     items,
     progressive.isProgressive,
     progressive.visibleItems,
   ]);
 
-  const showLoadMoreSentinel =
-    !isDragActive && progressive.isProgressive && renderedItems.length < items.length;
+  const showLoadMoreSentinel = progressive.isProgressive && renderedItems.length < items.length;
 
   const sortableIds = useMemo(() => renderedItems.map((it) => `grid:${it.id}`), [renderedItems]);
 
@@ -201,10 +215,13 @@ export const DesktopGrid: React.FC = () => {
     },
   });
 
-  const setCombinedSectionRef = (node: HTMLDivElement | null) => {
-    scrollContainerRef.current = node;
-    setGridStageDropRef(node);
-  };
+  const setCombinedSectionRef = useCallback(
+    (node: HTMLDivElement | null) => {
+      scrollContainerRef.current = node;
+      setGridStageDropRef(node);
+    },
+    [setGridStageDropRef],
+  );
 
   // Optional mouse-wheel page switching (respects vertical scroll inside overflowed grid)
   const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {

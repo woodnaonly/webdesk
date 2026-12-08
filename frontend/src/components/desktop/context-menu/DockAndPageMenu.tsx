@@ -1,4 +1,5 @@
-import React, { useState } from 'react';
+import type React from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AppWindow,
   ArrowLeft,
@@ -37,6 +38,13 @@ export const DockContextMenu: React.FC<DockContextMenuProps> = ({ item, onEditin
   const [isEditing, setIsEditing] = useState(false);
   const [dockName, setDockName] = useState(item.name);
   const [dockUrl, setDockUrl] = useState(item.url ?? '');
+  const dockNameInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (isEditing) {
+      dockNameInputRef.current?.focus();
+    }
+  }, [isEditing]);
 
   const startEditing = () => {
     setDockName(item.name);
@@ -80,11 +88,11 @@ export const DockContextMenu: React.FC<DockContextMenuProps> = ({ item, onEditin
           编辑 Dock 图标
         </div>
         <input
+          ref={dockNameInputRef}
           type="text"
           value={dockName}
           onChange={(e) => setDockName(e.target.value)}
           placeholder="名称"
-          autoFocus
           className="w-full rounded-lg border border-black/15 bg-white/75 px-2.5 py-1.5 text-xs text-slate-800 outline-none focus:border-[#1890ff] dark:border-white/15 dark:bg-white/10 dark:text-zinc-100"
         />
         {item.type === 'link' && (
@@ -135,7 +143,7 @@ export const DockContextMenu: React.FC<DockContextMenuProps> = ({ item, onEditin
           icon={<AppWindow className="h-4 w-4 text-sky-500" />}
           label="🪟 页内小窗速览"
           onClick={() => {
-            openIframePreview(item.url!, item.name);
+            if (item.url) openIframePreview(item.url, item.name);
           }}
         />
       )}
@@ -178,6 +186,13 @@ export const PageDotContextMenu: React.FC<PageDotContextMenuProps> = ({
   const [pageNameInput, setPageNameInput] = useState(
     page?.name || `第 ${pageIndex + 1} 页`,
   );
+  const pageNameInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (isRenaming) {
+      pageNameInputRef.current?.focus();
+    }
+  }, [isRenaming]);
 
   if (!page) return null;
 
@@ -211,11 +226,11 @@ export const PageDotContextMenu: React.FC<PageDotContextMenuProps> = ({
           重命名桌面分页
         </div>
         <input
+          ref={pageNameInputRef}
           type="text"
           value={pageNameInput}
           onChange={(e) => setPageNameInput(e.target.value)}
           placeholder="输入分页名称"
-          autoFocus
           maxLength={24}
           className="w-full rounded-lg border border-black/15 bg-white/75 px-2.5 py-1.5 text-xs text-slate-800 outline-none focus:border-[#1890ff] dark:border-white/15 dark:bg-white/10 dark:text-zinc-100"
         />

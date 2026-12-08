@@ -1,9 +1,11 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import type React from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Clock as ClockIcon, Globe2, Watch, X } from 'lucide-react';
 import { usePageVisibility } from '@/hooks/usePageVisibility';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import type { DesktopItem } from '@/types';
 import { ActionPopover } from './ActionPopover';
+import { stopPointer } from './widgetShared';
 
 export interface WorldClockWidgetProps {
   item: DesktopItem;
@@ -200,10 +202,6 @@ const AnalogClockDial: React.FC<{
       <circle cx={cx} cy={cy} r={2.2} fill={showSeconds ? '#f97316' : handColor} />
     </svg>
   );
-};
-
-const stopPointer = (e: React.PointerEvent) => {
-  e.stopPropagation();
 };
 
 export const WorldClockWidget: React.FC<WorldClockWidgetProps> = ({ item }) => {

@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import type React from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Puzzle,
   Search,
@@ -95,6 +96,16 @@ export const ExtensionManagerModal: React.FC<ExtensionManagerModalProps> = ({ op
   const [uninstallingId, setUninstallingId] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [copiedDevDir, setCopiedDevDir] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const loadExtensions = useCallback(async () => {
     if (!inExtension) return;
@@ -180,15 +191,19 @@ export const ExtensionManagerModal: React.FC<ExtensionManagerModalProps> = ({ op
 
   const handleToggleEnabled = async (ext: ChromeExtensionInfo, next: boolean) => {
     if (ext.isSelf || !ext.mayDisable) return;
-    const permissionPromise = requestExtensionPermission('management');
+    // Skip re-requesting optional permission when already granted
+    const permissionPromise =
+      permissionGranted === true ? null : requestExtensionPermission('management');
     setTogglingId(ext.id);
     setNotice(null);
     try {
-      const granted = await permissionPromise;
-      if (!granted) {
-        setPermissionGranted(false);
-        setNotice({ type: 'err', text: '需要授予扩展管理权限后才能启用或禁用扩展' });
-        return;
+      if (permissionPromise) {
+        const granted = await permissionPromise;
+        setPermissionGranted(granted);
+        if (!granted) {
+          setNotice({ type: 'err', text: '需要授予扩展管理权限后才能启用或禁用扩展' });
+          return;
+        }
       }
       await setChromeExtensionEnabled(ext.id, next);
       setExtensions((prev) =>
@@ -199,6 +214,10 @@ export const ExtensionManagerModal: React.FC<ExtensionManagerModalProps> = ({ op
         text: `已${next ? '启用' : '禁用'}扩展「${ext.name}」`,
       });
     } catch (err) {
+      const stillGranted = await hasExtensionPermission('management').catch(() => false);
+      if (!stillGranted) {
+        setPermissionGranted(false);
+      }
       setNotice({
         type: 'err',
         text: err instanceof Error ? err.message : '切换扩展状态失败',
@@ -210,21 +229,29 @@ export const ExtensionManagerModal: React.FC<ExtensionManagerModalProps> = ({ op
 
   const handleUninstall = async (ext: ChromeExtensionInfo) => {
     if (ext.isSelf || !ext.mayDisable) return;
-    const permissionPromise = requestExtensionPermission('management');
+    // Skip re-requesting optional permission when already granted
+    const permissionPromise =
+      permissionGranted === true ? null : requestExtensionPermission('management');
     setUninstallingId(ext.id);
     setNotice(null);
     try {
-      const granted = await permissionPromise;
-      if (!granted) {
-        setPermissionGranted(false);
-        setNotice({ type: 'err', text: '需要授予扩展管理权限后才能卸载扩展' });
-        return;
+      if (permissionPromise) {
+        const granted = await permissionPromise;
+        setPermissionGranted(granted);
+        if (!granted) {
+          setNotice({ type: 'err', text: '需要授予扩展管理权限后才能卸载扩展' });
+          return;
+        }
       }
       await uninstallChromeExtension(ext.id);
       setExtensions((prev) => prev.filter((item) => item.id !== ext.id));
       setConfirmUninstallId(null);
       setNotice({ type: 'ok', text: `已卸载扩展「${ext.name}」` });
     } catch (err) {
+      const stillGranted = await hasExtensionPermission('management').catch(() => false);
+      if (!stillGranted) {
+        setPermissionGranted(false);
+      }
       setNotice({
         type: 'err',
         text: err instanceof Error ? err.message : '卸载已取消或失败',
@@ -238,7 +265,13 @@ export const ExtensionManagerModal: React.FC<ExtensionManagerModalProps> = ({ op
     try {
       await navigator.clipboard.writeText(DEV_EXTENSION_RELATIVE_DIR);
       setCopiedDevDir(true);
-      setTimeout(() => setCopiedDevDir(false), 1800);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopiedDevDir(false);
+      }, 1800);
     } catch {
       // Ignore clipboard failure
     }
@@ -460,7 +493,9 @@ export const ExtensionManagerModal: React.FC<ExtensionManagerModalProps> = ({ op
                             {canOpenExtOptions && ext.optionsUrl && (
                               <button
                                 type="button"
-                                onClick={() => openExtensionOptionsUrl(ext.optionsUrl!)}
+                                onClick={() => {
+                                  if (ext.optionsUrl) openExtensionOptionsUrl(ext.optionsUrl);
+                                }}
                                 className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium bg-white/75 dark:bg-white/10 border border-[var(--mac-card-border)] hover:border-[#1890ff] text-[var(--mac-text-primary)] transition-colors cursor-pointer"
                               >
                                 <Settings className="w-3 h-3" />

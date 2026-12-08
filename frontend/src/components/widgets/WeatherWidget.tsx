@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import type React from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Droplets,
   Loader2,
@@ -25,16 +26,13 @@ import {
 } from './weatherCache';
 import { WeatherDetailPopover } from './weather/WeatherDetailPopover';
 import { formatDayLabel, getWeatherVisual } from './weather/weatherHelpers';
+import { stopPointer } from './widgetShared';
 
 export interface WeatherWidgetProps {
   item: DesktopItem;
   width: number;
   height: number;
 }
-
-const stopPointer = (e: React.PointerEvent) => {
-  e.stopPropagation();
-};
 
 export const WeatherWidget: React.FC<WeatherWidgetProps> = ({ item }) => {
   const globalCity = useDesktopStore((s) => s.widgetData.weatherCity || '北京');

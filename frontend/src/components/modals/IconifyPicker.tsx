@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import type React from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Search, Loader2, Sparkles, Palette, RefreshCw, Check } from 'lucide-react';
 import { CUSTOM_ICON_BG_SWATCHES } from '@/data/defaultPresets';
 import { sanitizeHttpUrl } from '@/utils/urlSafety';

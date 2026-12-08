@@ -1,9 +1,14 @@
 import type { PomodoroMode } from '@/utils/pomodoroSync';
 
-export const MODE_META: Record<
-  PomodoroMode,
-  { label: string; shortLabel: string; strokeColor: string; pillBg: string; gradient: string }
-> = {
+export interface ModeMeta {
+  label: string;
+  shortLabel: string;
+  strokeColor: string;
+  pillBg: string;
+  gradient: string;
+}
+
+export const MODE_META: Record<PomodoroMode, ModeMeta> = {
   focus: {
     label: '专注中',
     shortLabel: '专注',

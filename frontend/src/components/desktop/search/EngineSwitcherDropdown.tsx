@@ -1,4 +1,5 @@
-import React, { useEffect, useState } from 'react';
+import type React from 'react';
+import { useState } from 'react';
 import { Plus } from 'lucide-react';
 import type { SearchEngine } from '@/types';
 import { resolveAssetUrl } from '@/utils/extensionBridge';
@@ -9,16 +10,15 @@ export const EngineIcon: React.FC<{ engine: SearchEngine; size?: number }> = ({
   engine,
   size = 18,
 }) => {
-  const [failed, setFailed] = useState(false);
-  const [loaded, setLoaded] = useState(false);
-
   const iconSrc = sanitizeHttpUrl(resolveAssetUrl(engine.icon), true);
+  const [imgState, setImgState] = useState<{ src: string; failed: boolean; loaded: boolean }>({
+    src: iconSrc,
+    failed: false,
+    loaded: false,
+  });
 
-  useEffect(() => {
-    setFailed(false);
-    setLoaded(false);
-  }, [iconSrc]);
-
+  const failed = imgState.src === iconSrc && imgState.failed;
+  const loaded = imgState.src === iconSrc && imgState.loaded;
   const showImg = Boolean(iconSrc) && !failed && loaded;
 
   return (
@@ -39,12 +39,12 @@ export const EngineIcon: React.FC<{ engine: SearchEngine; size?: number }> = ({
           height={size}
           onLoad={(e) => {
             if (e.currentTarget.naturalWidth > 0) {
-              setLoaded(true);
+              setImgState({ src: iconSrc, failed: false, loaded: true });
             } else {
-              setFailed(true);
+              setImgState({ src: iconSrc, failed: true, loaded: false });
             }
           }}
-          onError={() => setFailed(true)}
+          onError={() => setImgState({ src: iconSrc, failed: true, loaded: false })}
           className={`shrink-0 rounded-[4px] object-contain ${
             showImg ? 'opacity-100' : 'pointer-events-none absolute opacity-0'
           }`}

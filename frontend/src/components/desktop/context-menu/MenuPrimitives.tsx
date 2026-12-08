@@ -1,4 +1,5 @@
-import React, { useState } from 'react';
+import type React from 'react';
+import { useState } from 'react';
 import { ArrowRight, Check, ChevronRight, Plus } from 'lucide-react';
 import { toast } from '@/components/desktop/ToastContainer';
 import type { DesktopPage, ItemSize } from '@/types';
@@ -22,36 +23,60 @@ export const MenuButton: React.FC<MenuButtonProps> = ({
   disabled = false,
   danger = false,
   onClick,
-}) => (
-  <button
-    type="button"
-    role="menuitem"
-    aria-checked={checked}
-    disabled={disabled}
-    onClick={onClick}
-    className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[13px] font-medium transition-colors outline-none focus-visible:ring-1 focus-visible:ring-[#1890ff]/60 disabled:cursor-not-allowed disabled:opacity-40 ${
-      danger
-        ? 'text-rose-600 hover:bg-rose-500/15 focus:bg-rose-500/15 dark:text-rose-400'
-        : 'text-slate-800 hover:bg-black/8 focus:bg-black/8 dark:text-zinc-100 dark:hover:bg-white/12 dark:focus:bg-white/12'
-    }`}
-  >
-    <span className="flex min-w-0 items-center gap-2.5">
-      <span className="flex h-4 w-4 shrink-0 items-center justify-center opacity-80">{icon}</span>
-      <span className="truncate">{label}</span>
-    </span>
-    {checked !== undefined ? (
-      <span
-        className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full ${
-          checked ? 'text-[#1890ff] dark:text-sky-400' : 'opacity-0'
-        }`}
-      >
-        <Check className="h-3.5 w-3.5 stroke-[2.5]" />
+}) => {
+  const buttonClassName = `flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[13px] font-medium transition-colors outline-none focus-visible:ring-1 focus-visible:ring-[#1890ff]/60 disabled:cursor-not-allowed disabled:opacity-40 ${
+    danger
+      ? 'text-rose-600 hover:bg-rose-500/15 focus:bg-rose-500/15 dark:text-rose-400'
+      : 'text-slate-800 hover:bg-black/8 focus:bg-black/8 dark:text-zinc-100 dark:hover:bg-white/12 dark:focus:bg-white/12'
+  }`;
+
+  const content = (
+    <>
+      <span className="flex min-w-0 items-center gap-2.5">
+        <span className="flex h-4 w-4 shrink-0 items-center justify-center opacity-80">{icon}</span>
+        <span className="truncate">{label}</span>
       </span>
-    ) : badge ? (
-      <span className="shrink-0 text-[11px] text-slate-500 dark:text-zinc-400">{badge}</span>
-    ) : null}
-  </button>
-);
+      {checked !== undefined ? (
+        <span
+          className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full ${
+            checked ? 'text-[#1890ff] dark:text-sky-400' : 'opacity-0'
+          }`}
+        >
+          <Check className="h-3.5 w-3.5 stroke-[2.5]" />
+        </span>
+      ) : badge ? (
+        <span className="shrink-0 text-[11px] text-slate-500 dark:text-zinc-400">{badge}</span>
+      ) : null}
+    </>
+  );
+
+  if (checked !== undefined) {
+    return (
+      <button
+        type="button"
+        role="menuitemcheckbox"
+        aria-checked={checked}
+        disabled={disabled}
+        onClick={onClick}
+        className={buttonClassName}
+      >
+        {content}
+      </button>
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      role="menuitem"
+      disabled={disabled}
+      onClick={onClick}
+      className={buttonClassName}
+    >
+      {content}
+    </button>
+  );
+};
 
 export const MenuDivider: React.FC = () => (
   <div role="separator" className="my-1.5 h-px w-full bg-black/10 dark:bg-white/12" />

@@ -1,6 +1,9 @@
-import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import type React from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { useModalStackLayer } from '@/components/modals/modalStack';
 import { useFocusTrap } from '@/components/modals/useFocusTrap';
+import { stopPointer } from './widgetShared';
 
 export interface ActionPopoverProps {
   open: boolean;
@@ -34,10 +37,6 @@ interface ComputedLayout {
 
 const VIEWPORT_MARGIN = 12;
 
-const stopPointer = (e: React.PointerEvent | React.MouseEvent) => {
-  e.stopPropagation();
-};
-
 /**
  * Origin-growing frosted-glass popover container.
  * Measures the trigger's `getBoundingClientRect()` and the panel dimensions to pick
@@ -59,7 +58,8 @@ export const ActionPopover: React.FC<ActionPopoverProps> = ({
   children,
 }) => {
   const panelRef = useRef<HTMLDivElement | null>(null);
-  useFocusTrap(panelRef, open);
+  const isTopLayer = useModalStackLayer(open);
+  useFocusTrap(panelRef, open && isTopLayer);
   const [entered, setEntered] = useState(false);
   const [layout, setLayout] = useState<ComputedLayout>({
     left: 0,
@@ -174,15 +174,32 @@ export const ActionPopover: React.FC<ActionPopoverProps> = ({
   useEffect(() => {
     if (!open) return;
 
+    let viewportRafId: number | null = null;
+
+    const scheduleRecompute = () => {
+      if (viewportRafId !== null) return;
+      viewportRafId = window.requestAnimationFrame(() => {
+        viewportRafId = null;
+        recomputePosition();
+      });
+    };
+
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' && isTopLayer) {
         e.stopPropagation();
         onClose();
       }
     };
 
-    const onViewportChange = () => {
-      recomputePosition();
+    const onViewportChange = (e: Event) => {
+      if (
+        e.type === 'scroll' &&
+        e.target instanceof Node &&
+        panelRef.current?.contains(e.target)
+      ) {
+        return;
+      }
+      scheduleRecompute();
     };
 
     window.addEventListener('keydown', onKeyDown, true);
@@ -192,18 +209,22 @@ export const ActionPopover: React.FC<ActionPopoverProps> = ({
     let observer: ResizeObserver | null = null;
     if (typeof ResizeObserver !== 'undefined' && panelRef.current) {
       observer = new ResizeObserver(() => {
-        recomputePosition();
+        scheduleRecompute();
       });
       observer.observe(panelRef.current);
     }
 
     return () => {
+      if (viewportRafId !== null) {
+        window.cancelAnimationFrame(viewportRafId);
+        viewportRafId = null;
+      }
       window.removeEventListener('keydown', onKeyDown, true);
       window.removeEventListener('resize', onViewportChange);
       window.removeEventListener('scroll', onViewportChange, true);
       observer?.disconnect();
     };
-  }, [open, onClose, recomputePosition]);
+  }, [open, isTopLayer, onClose, recomputePosition]);
 
   if (!open || typeof document === 'undefined') {
     return null;

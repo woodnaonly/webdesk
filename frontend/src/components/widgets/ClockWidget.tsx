@@ -1,4 +1,5 @@
-import React, { Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import type React from 'react';
+import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { lazyWithRetry } from '@/components/ErrorBoundary';
 import { toast } from '@/components/desktop/ToastContainer';
 import { usePageVisibility } from '@/hooks/usePageVisibility';

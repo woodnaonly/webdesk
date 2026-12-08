@@ -1,4 +1,4 @@
-import React from 'react';
+import type React from 'react';
 import { Check, CornerUpLeft, Plus, Sparkles } from 'lucide-react';
 import { DesktopTile } from '../DesktopTile';
 import { TileIconVisual } from '../TileVisual';

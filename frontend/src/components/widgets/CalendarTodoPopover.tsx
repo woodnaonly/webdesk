@@ -1,4 +1,5 @@
-import React, { useMemo, useState } from 'react';
+import type React from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   Calendar as CalendarIcon,
   CheckCircle2,
@@ -231,7 +232,12 @@ export const CalendarTodoPopover: React.FC<CalendarTodoPopoverProps> = ({
   const toggleTodo = useDesktopStore((s) => s.toggleTodo);
   const deleteTodo = useDesktopStore((s) => s.deleteTodo);
 
-  const today = useMemo(() => new Date(), [open]);
+  const [today, setToday] = useState(() => new Date());
+  useEffect(() => {
+    if (open) {
+      setToday(new Date());
+    }
+  }, [open]);
   const [viewYear, setViewYear] = useState(() => today.getFullYear());
   const [viewMonth, setViewMonth] = useState(() => today.getMonth());
   const [selectedDate, setSelectedDate] = useState<Date>(() => today);

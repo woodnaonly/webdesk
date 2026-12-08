@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type React from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ExternalLink,
@@ -13,6 +14,7 @@ import { useModalStore } from '@/store/useModalStore';
 import type { DesktopItem, HotListItem, HotListResponse, HotSourceId } from '@/types';
 import { sanitizeHttpUrl } from '@/utils/urlSafety';
 import { ActionPopover } from './ActionPopover';
+import { handleRoleButtonKeyDown, stopPointer } from './widgetShared';
 
 export interface HotListWidgetProps {
   item: DesktopItem;
@@ -62,9 +64,15 @@ function getRankBadgeClass(index: number): string {
   return 'bg-white/10 text-white/65 font-medium';
 }
 
-const stopPointer = (e: React.PointerEvent) => {
-  e.stopPropagation();
-};
+type HotApiWithSignal = (
+  source: HotSourceId,
+  refresh?: boolean,
+  options?: { signal?: AbortSignal },
+) => Promise<HotListResponse>;
+
+function isAbortError(err: unknown): boolean {
+  return err instanceof Error && err.name === 'AbortError';
+}
 
 export const HotListWidget: React.FC<HotListWidgetProps> = ({ item }) => {
   const iconOpenInNewTab = useDesktopStore((s) => s.settings.openMode.iconOpenInNewTab);
@@ -103,12 +111,24 @@ export const HotListWidget: React.FC<HotListWidgetProps> = ({ item }) => {
 
   const cardRef = useRef<HTMLDivElement | null>(null);
   const reqSeqRef = useRef(0);
+  const abortControllerRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     setActiveSource(primarySource);
   }, [primarySource]);
 
+  useEffect(() => {
+    return () => {
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
+    };
+  }, []);
+
   const loadHotList = useCallback(async (source: HotSourceId, force = false) => {
+    const seq = ++reqSeqRef.current;
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+
     const cached = HOT_MEM_CACHE.get(source);
     if (!force && cached && Date.now() - cached.fetchedAt < HOT_CACHE_TTL_MS) {
       setData(cached.data);
@@ -117,20 +137,25 @@ export const HotListWidget: React.FC<HotListWidgetProps> = ({ item }) => {
       return;
     }
 
-    const seq = ++reqSeqRef.current;
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
     setLoading(true);
     setErrorMsg(null);
 
     try {
-      const res = await widgetsApi.hot(source, force);
-      if (seq !== reqSeqRef.current) return;
+      const fetchHot = widgetsApi.hot as HotApiWithSignal;
+      const res = await fetchHot(source, force, { signal: controller.signal });
+      if (seq !== reqSeqRef.current || controller.signal.aborted) return;
       HOT_MEM_CACHE.set(source, { data: res, fetchedAt: Date.now() });
       setData(res);
     } catch (err) {
-      if (seq !== reqSeqRef.current) return;
+      if (seq !== reqSeqRef.current || controller.signal.aborted || isAbortError(err)) return;
       setErrorMsg(err instanceof Error ? err.message : '热榜加载失败');
     } finally {
       if (seq === reqSeqRef.current) {
+        if (abortControllerRef.current === controller) {
+          abortControllerRef.current = null;
+        }
         setLoading(false);
       }
     }
@@ -323,6 +348,7 @@ export const HotListWidget: React.FC<HotListWidgetProps> = ({ item }) => {
           tabIndex={0}
           onPointerDown={stopPointer}
           onClick={() => setPopoverOpen(true)}
+          onKeyDown={(e) => handleRoleButtonKeyDown(e, () => setPopoverOpen(true))}
           className="w-full h-full flex flex-col items-center justify-center gap-0.5 bg-gradient-to-br from-orange-500/82 via-rose-600/80 to-slate-900/88 text-white p-1.5 select-none hover:brightness-110 transition cursor-pointer"
           title={`${sourceMeta.fullName}（点击展开完整 30 条热榜）`}
         >
@@ -346,6 +372,7 @@ export const HotListWidget: React.FC<HotListWidgetProps> = ({ item }) => {
           tabIndex={0}
           onPointerDown={stopPointer}
           onClick={() => setPopoverOpen(true)}
+          onKeyDown={(e) => handleRoleButtonKeyDown(e, () => setPopoverOpen(true))}
           className="w-full h-full flex flex-col justify-between bg-slate-900/66 text-white px-2.5 py-2 select-none hover:bg-slate-900/74 transition cursor-pointer"
           title="点击展开完整 30 条热榜与切换榜单源"
         >
@@ -400,6 +427,7 @@ export const HotListWidget: React.FC<HotListWidgetProps> = ({ item }) => {
           tabIndex={0}
           onPointerDown={stopPointer}
           onClick={() => setPopoverOpen(true)}
+          onKeyDown={(e) => handleRoleButtonKeyDown(e, () => setPopoverOpen(true))}
           className="w-full h-full flex flex-col justify-between bg-slate-900/66 text-white p-2 select-none hover:bg-slate-900/75 transition cursor-pointer"
           title="点击展开完整 30 条榜单"
         >

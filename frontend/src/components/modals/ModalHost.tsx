@@ -1,4 +1,5 @@
-import React, { Suspense } from 'react';
+import type React from 'react';
+import { Suspense } from 'react';
 import { ModalErrorBoundary, lazyWithRetry } from '@/components/ErrorBoundary';
 import { useAuthStore } from '@/store/useAuthStore';
 import { useModalStore } from '@/store/useModalStore';
@@ -69,14 +70,16 @@ export const ModalHost: React.FC = () => {
   ].join('|');
 
   const handleBoundaryClose = () => {
+    if (pendingMerge && !hasActiveBusinessModal && !iframePreview) {
+      useAuthStore.setState({ pendingMerge: null });
+      return;
+    }
     if (iframePreview) {
       closeIframePreview();
+      return;
     }
     if (hasActiveBusinessModal) {
       closeModal();
-    }
-    if (pendingMerge && !hasActiveBusinessModal && !iframePreview) {
-      useAuthStore.setState({ pendingMerge: null });
     }
   };
 

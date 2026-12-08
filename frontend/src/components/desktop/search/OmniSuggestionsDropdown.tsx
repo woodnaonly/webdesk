@@ -1,4 +1,4 @@
-import React from 'react';
+import type React from 'react';
 import {
   CheckSquare,
   Crosshair,
@@ -84,6 +84,7 @@ function renderLocalHitIcon(hit: OmniSearchHit): React.ReactNode {
 }
 
 export interface OmniSuggestionsDropdownProps {
+  listboxId?: string;
   trimmedQuery: string;
   directUrl: string | null;
   localHits: OmniSearchHit[];
@@ -102,6 +103,7 @@ export interface OmniSuggestionsDropdownProps {
 }
 
 export const OmniSuggestionsDropdown: React.FC<OmniSuggestionsDropdownProps> = ({
+  listboxId,
   trimmedQuery,
   directUrl,
   localHits,
@@ -118,7 +120,12 @@ export const OmniSuggestionsDropdown: React.FC<OmniSuggestionsDropdownProps> = (
   onExecuteLocalHit,
   onLocateLocalHit,
 }) => (
-  <div className="glass-suggest animate-modal-in mac-scrollbar absolute top-[calc(100%+10px)] left-0 max-h-[66vh] w-full overflow-y-auto rounded-[20px] py-2">
+  <div
+    id={listboxId}
+    role="listbox"
+    aria-label="搜索建议与本地结果"
+    className="glass-suggest animate-modal-in mac-scrollbar absolute top-[calc(100%+10px)] left-0 max-h-[66vh] w-full overflow-y-auto rounded-[20px] py-2"
+  >
     {/* Direct URL Row (when matched) */}
     {directUrl &&
       (() => {
@@ -129,6 +136,9 @@ export const OmniSuggestionsDropdown: React.FC<OmniSuggestionsDropdownProps> = (
         return (
           <div className="px-2 pb-1">
             <button
+              id={listboxId ? `${listboxId}-opt-${directIdx}` : undefined}
+              role="option"
+              aria-selected={activeIndex === directIdx}
               type="button"
               data-nav-index={directIdx}
               data-active={activeIndex === directIdx ? 'true' : 'false'}
@@ -156,6 +166,9 @@ export const OmniSuggestionsDropdown: React.FC<OmniSuggestionsDropdownProps> = (
             </button>
 
             <button
+              id={listboxId ? `${listboxId}-opt-${webIdx}` : undefined}
+              role="option"
+              aria-selected={activeIndex === webIdx}
               type="button"
               data-nav-index={webIdx}
               data-active={activeIndex === webIdx ? 'true' : 'false'}
@@ -196,6 +209,10 @@ export const OmniSuggestionsDropdown: React.FC<OmniSuggestionsDropdownProps> = (
             return (
               <div
                 key={hit.uid}
+                id={listboxId && rowIdx >= 0 ? `${listboxId}-opt-${rowIdx}` : undefined}
+                role="option"
+                tabIndex={-1}
+                aria-selected={isActive}
                 data-nav-index={rowIdx}
                 onMouseEnter={() => onSetActiveIndex(rowIdx)}
                 className={`group flex w-full items-center justify-between gap-2.5 rounded-xl px-2.5 py-2 transition-colors ${
@@ -268,6 +285,9 @@ export const OmniSuggestionsDropdown: React.FC<OmniSuggestionsDropdownProps> = (
         const fbIdx = rowIndexByKey.get(fbKey) ?? -1;
         return (
           <button
+            id={listboxId && fbIdx >= 0 ? `${listboxId}-opt-${fbIdx}` : undefined}
+            role="option"
+            aria-selected={activeIndex === fbIdx}
             type="button"
             data-nav-index={fbIdx}
             data-active={activeIndex === fbIdx ? 'true' : 'false'}
@@ -300,6 +320,9 @@ export const OmniSuggestionsDropdown: React.FC<OmniSuggestionsDropdownProps> = (
           return (
             <button
               key={sugKey}
+              id={listboxId && sugIdx >= 0 ? `${listboxId}-opt-${sugIdx}` : undefined}
+              role="option"
+              aria-selected={activeIndex === sugIdx}
               type="button"
               data-nav-index={sugIdx}
               data-active={activeIndex === sugIdx ? 'true' : 'false'}
@@ -318,6 +341,7 @@ export const OmniSuggestionsDropdown: React.FC<OmniSuggestionsDropdownProps> = (
 );
 
 export interface SearchHistoryDropdownProps {
+  listboxId?: string;
   history: string[];
   activeIndex: number;
   onSelectHistoryItem: (item: string) => void;
@@ -326,13 +350,19 @@ export interface SearchHistoryDropdownProps {
 }
 
 export const SearchHistoryDropdown: React.FC<SearchHistoryDropdownProps> = ({
+  listboxId,
   history,
   activeIndex,
   onSelectHistoryItem,
   onRemoveHistoryItem,
   onClearHistory,
 }) => (
-  <div className="glass-suggest animate-modal-in absolute top-[calc(100%+10px)] left-0 w-full rounded-[20px] p-3.5">
+  <div
+    id={listboxId}
+    role="listbox"
+    aria-label="搜索历史"
+    className="glass-suggest animate-modal-in absolute top-[calc(100%+10px)] left-0 w-full rounded-[20px] p-3.5"
+  >
     <div className="mb-2.5 flex items-center justify-between px-1">
       <span className="flex items-center gap-1.5 text-xs font-medium text-slate-600 dark:text-zinc-300">
         <History className="h-3.5 w-3.5" />
@@ -351,6 +381,10 @@ export const SearchHistoryDropdown: React.FC<SearchHistoryDropdownProps> = ({
       {history.slice(0, 12).map((item, idx) => (
         <div
           key={item}
+          id={listboxId ? `${listboxId}-opt-${idx}` : undefined}
+          role="option"
+          tabIndex={-1}
+          aria-selected={activeIndex === idx}
           data-nav-index={idx}
           className={`group flex max-w-full items-center gap-1 rounded-full border px-3 py-1 text-[13px] transition-all ${
             activeIndex === idx

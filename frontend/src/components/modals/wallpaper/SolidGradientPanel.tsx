@@ -1,4 +1,5 @@
-import React, { useState } from 'react';
+import type React from 'react';
+import { useState } from 'react';
 import { Check, Heart } from 'lucide-react';
 import type { WallpaperItem, WallpaperType } from '@/types';
 import type { FavoriteWallpaperEntry } from './WallpaperGalleryGrid';

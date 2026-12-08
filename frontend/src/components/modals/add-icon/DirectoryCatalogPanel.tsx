@@ -1,4 +1,4 @@
-import React from 'react';
+import type React from 'react';
 import { Check, Loader2, Plus } from 'lucide-react';
 import { FaviconBadge } from '@/components/modals/ModalShell';
 import { useProgressiveList } from '@/hooks/useProgressiveList';

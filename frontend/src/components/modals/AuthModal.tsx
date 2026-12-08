@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import type React from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { Check, Sparkles } from 'lucide-react';
 import { authApi, uploadApi } from '@/api/endpoints';
 import { useAuthStore } from '@/store/useAuthStore';

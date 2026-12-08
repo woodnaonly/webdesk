@@ -1,4 +1,5 @@
-import React, { useEffect, useState } from 'react';
+import type React from 'react';
+import { useEffect, useState } from 'react';
 import { AlertTriangle, Check, Loader2, Server, Wifi } from 'lucide-react';
 import { DEFAULT_OFFICIAL_SERVER_URL } from '@webdesk/shared';
 import { type ServerConnectionTestResult, testServerConnection } from '@/api/client';

@@ -1,7 +1,8 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { CheckCircle2, AlertCircle, Info, X } from 'lucide-react';
+import type React from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { AlertCircle, AlertTriangle, CheckCircle2, Info, X } from 'lucide-react';
 
-export type ToastType = 'success' | 'error' | 'info';
+export type ToastType = 'success' | 'error' | 'info' | 'warning';
 
 export interface ToastAction {
   label: string;
@@ -57,7 +58,9 @@ function emitToast(
     duration,
     action,
   };
-  listeners.forEach((fn) => fn(item));
+  listeners.forEach((fn) => {
+    fn(item);
+  });
 }
 
 export const toast = {
@@ -67,6 +70,8 @@ export const toast = {
     emitToast('error', message, durationOrOptions, 3400),
   info: (message: string, durationOrOptions?: number | ToastOptions) =>
     emitToast('info', message, durationOrOptions, 2600),
+  warning: (message: string, durationOrOptions?: number | ToastOptions) =>
+    emitToast('warning', message, durationOrOptions, 3000),
 };
 
 export const ToastContainer: React.FC = () => {
@@ -85,7 +90,20 @@ export const ToastContainer: React.FC = () => {
   useEffect(() => {
     const timers = timersRef.current;
     const onToast: ToastListener = (item) => {
-      setItems((prev) => [...prev.slice(-4), item]);
+      setItems((prev) => {
+        const overflowCount = Math.max(0, prev.length - 4);
+        if (overflowCount > 0) {
+          for (let i = 0; i < overflowCount; i += 1) {
+            const dropped = prev[i];
+            const droppedTimer = timers.get(dropped.id);
+            if (droppedTimer !== undefined) {
+              window.clearTimeout(droppedTimer);
+              timers.delete(dropped.id);
+            }
+          }
+        }
+        return [...prev.slice(-4), item];
+      });
       const timer = window.setTimeout(() => {
         timers.delete(item.id);
         setItems((prev) => prev.filter((t) => t.id !== item.id));
@@ -95,7 +113,9 @@ export const ToastContainer: React.FC = () => {
     listeners.add(onToast);
     return () => {
       listeners.delete(onToast);
-      timers.forEach((timer) => window.clearTimeout(timer));
+      timers.forEach((timer) => {
+        window.clearTimeout(timer);
+      });
       timers.clear();
     };
   }, []);
@@ -113,13 +133,17 @@ export const ToastContainer: React.FC = () => {
             ? CheckCircle2
             : item.type === 'error'
               ? AlertCircle
-              : Info;
+              : item.type === 'warning'
+                ? AlertTriangle
+                : Info;
         const iconColor =
           item.type === 'success'
             ? 'text-emerald-500'
             : item.type === 'error'
               ? 'text-rose-500'
-              : 'text-sky-500';
+              : item.type === 'warning'
+                ? 'text-amber-500'
+                : 'text-sky-500';
 
         return (
           <div

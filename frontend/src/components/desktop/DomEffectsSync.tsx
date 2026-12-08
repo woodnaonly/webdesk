@@ -1,4 +1,5 @@
-import React, { useEffect } from 'react';
+import type React from 'react';
+import { memo, useEffect } from 'react';
 import { fetchSharedWeather } from '@/components/widgets/weatherCache';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import type { ThemeMode } from '@/types';
@@ -30,7 +31,7 @@ function applyThemeClass(theme: ThemeMode): void {
  * custom CSS so high-frequency slider drags never re-render AppContent or reset
  * sunset weather timers.
  */
-export const DomEffectsSync: React.FC = React.memo(function DomEffectsSync() {
+export const DomEffectsSync: React.FC = memo(function DomEffectsSync() {
   const wallpaperBlur = useDesktopStore((s) => s.settings.wallpaper.blur);
   const wallpaperMaskOpacity = useDesktopStore((s) => s.settings.wallpaper.maskOpacity);
 
@@ -121,10 +122,11 @@ export const DomEffectsSync: React.FC = React.memo(function DomEffectsSync() {
     applyPotatoMode(potatoMode ?? 'auto');
   }, [potatoMode]);
 
-  // Synchronize custom local / HTTPS WebFont
+  // Synchronize custom local / HTTPS WebFont (block external font URL in ?preview= sandbox until approved)
   useEffect(() => {
-    applyCustomFont(customFontFamily, customFontUrl);
-  }, [customFontFamily, customFontUrl]);
+    const allowExternalFont = !isPreviewMode || previewCustomCssApproved;
+    applyCustomFont(customFontFamily, allowExternalFont ? customFontUrl : undefined);
+  }, [customFontFamily, customFontUrl, isPreviewMode, previewCustomCssApproved]);
 
   // Synchronize sanitized custom CSS (blocked by default in ?preview= sandbox until user approves!)
   useEffect(() => {

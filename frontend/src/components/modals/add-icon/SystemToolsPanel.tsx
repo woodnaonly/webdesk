@@ -1,4 +1,4 @@
-import React from 'react';
+import type React from 'react';
 import { Blocks, Check, ExternalLink, PanelBottom, Plus } from 'lucide-react';
 import { resolveRegistryLucideIcon } from '@/components/desktop/lucideIcons';
 import type { ToolRegistryEntry } from '@/registry/toolRegistry';

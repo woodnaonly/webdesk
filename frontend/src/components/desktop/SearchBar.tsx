@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type React from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { ChevronDown, Languages, Search, X } from 'lucide-react';
 import { useOmniSearch, type OmniSearchHit } from '@/hooks/useOmniSearch';
 import { useResolvedDarkTheme } from '@/hooks/useResolvedDarkTheme';
@@ -53,6 +54,10 @@ export const SearchBar: React.FC = () => {
 
   const containerRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const copiedTranslateTimerRef = useRef<number | null>(null);
+  const listboxBaseId = useId();
+  const omniListboxId = `${listboxBaseId}-omni`;
+  const historyListboxId = `${listboxBaseId}-history`;
 
   const [query, setQuery] = useState('');
   const [isFocused, setIsFocused] = useState(false);
@@ -104,6 +109,10 @@ export const SearchBar: React.FC = () => {
 
   useEffect(() => {
     return () => {
+      if (copiedTranslateTimerRef.current !== null) {
+        window.clearTimeout(copiedTranslateTimerRef.current);
+        copiedTranslateTimerRef.current = null;
+      }
       if (typeof document !== 'undefined') {
         document.documentElement.dataset.searchFocus = '0';
       }
@@ -391,7 +400,13 @@ export const SearchBar: React.FC = () => {
       await navigator.clipboard.writeText(translateResult.translatedText);
       setCopiedTranslate(true);
       toast.success('译文已复制');
-      window.setTimeout(() => setCopiedTranslate(false), 1800);
+      if (copiedTranslateTimerRef.current !== null) {
+        window.clearTimeout(copiedTranslateTimerRef.current);
+      }
+      copiedTranslateTimerRef.current = window.setTimeout(() => {
+        copiedTranslateTimerRef.current = null;
+        setCopiedTranslate(false);
+      }, 1800);
     } catch {
       toast.error('复制失败');
     }
@@ -418,6 +433,14 @@ export const SearchBar: React.FC = () => {
     !engineMenuOpen &&
     Boolean(trimmedQuery) &&
     navigableRows.length > 0;
+
+  const activeListboxId = showingOmniDropdown
+    ? omniListboxId
+    : showingHistory
+      ? historyListboxId
+      : undefined;
+  const activeDescendantId =
+    activeListboxId && activeIndex >= 0 ? `${activeListboxId}-opt-${activeIndex}` : undefined;
 
   return (
     <div
@@ -470,6 +493,8 @@ export const SearchBar: React.FC = () => {
           aria-label="搜索网页、本地书签或输入网址"
           aria-autocomplete="list"
           aria-expanded={showingOmniDropdown || showingHistory}
+          aria-controls={activeListboxId}
+          aria-activedescendant={activeDescendantId}
           aria-haspopup="listbox"
           value={query}
           onChange={(e) => {
@@ -586,6 +611,7 @@ export const SearchBar: React.FC = () => {
       {/* Omni-Search Hybrid Dropdown */}
       {showingOmniDropdown && (
         <OmniSuggestionsDropdown
+          listboxId={omniListboxId}
           trimmedQuery={trimmedQuery}
           directUrl={directUrl}
           localHits={localHits}
@@ -612,6 +638,7 @@ export const SearchBar: React.FC = () => {
       {/* Search History Dropdown */}
       {showingHistory && (
         <SearchHistoryDropdown
+          listboxId={historyListboxId}
           history={searchHistory}
           activeIndex={activeIndex}
           onSelectHistoryItem={(item) => {

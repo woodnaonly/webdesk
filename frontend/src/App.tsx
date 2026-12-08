@@ -1,4 +1,5 @@
-import React, { Suspense, useEffect } from 'react';
+import type React from 'react';
+import { Suspense, useEffect } from 'react';
 import { AppErrorBoundary, lazyWithRetry } from '@/components/ErrorBoundary';
 import { ClockWidget } from '@/components/desktop/ClockWidget';
 import { DesktopDndCoordinator } from '@/components/desktop/DesktopDndCoordinator';

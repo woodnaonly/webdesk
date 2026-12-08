@@ -1,4 +1,5 @@
-import React, { Suspense, useRef } from 'react';
+import type React from 'react';
+import { Suspense, useRef } from 'react';
 import { Loader2, Sparkles, Upload, Wand2 } from 'lucide-react';
 import { lazyWithRetry } from '@/components/ErrorBoundary';
 import { MacColorPicker } from '@/components/modals/ModalShell';

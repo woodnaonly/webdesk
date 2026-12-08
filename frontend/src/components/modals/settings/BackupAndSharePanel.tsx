@@ -1,4 +1,5 @@
-import React, { useState } from 'react';
+import type React from 'react';
+import { useState } from 'react';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import { isChromeExtension } from '@/utils/extensionBridge';
 import { CloudAndLocalBackupSection } from './backup/CloudAndLocalBackupSection';

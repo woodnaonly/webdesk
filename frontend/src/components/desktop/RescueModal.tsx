@@ -1,4 +1,5 @@
-import React, { useRef } from 'react';
+import type React from 'react';
+import { useRef } from 'react';
 import {
   Download,
   Gauge,
@@ -50,10 +51,8 @@ export const RescueModal: React.FC = () => {
 
   if (!rescueModalOpen) return null;
 
-  const hasCustomCss = Boolean(customCss && customCss.trim().length > 0);
-  const hasCustomFont = Boolean(
-    (customFontFamily && customFontFamily.trim()) || (customFontUrl && customFontUrl.trim()),
-  );
+  const hasCustomCss = Boolean(customCss?.trim().length);
+  const hasCustomFont = Boolean(customFontFamily?.trim() || customFontUrl?.trim());
 
   const handleClose = () => {
     setRescueModalOpen(false);
@@ -197,8 +196,8 @@ export const RescueModal: React.FC = () => {
                   一键清空并禁用自定义 CSS
                 </span>
                 <span className="block text-[11px] text-rose-200/75">
-                  {hasCustomCss
-                    ? `当前已配置 ${customCss!.length} 字符自定义样式，点击立即移除`
+                  {hasCustomCss && customCss
+                    ? `当前已配置 ${customCss.length} 字符自定义样式，点击立即移除`
                     : '当前未配置自定义 CSS（点击可强制卸载残留样式节点）'}
                 </span>
               </span>

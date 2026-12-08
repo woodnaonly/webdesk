@@ -73,7 +73,7 @@ export function isDockDropHighlighted(
   canMoveToDock: boolean,
   zone: DragZone,
 ): boolean {
-  return Boolean(overRawId) && isDockContainerId(overRawId!) && canMoveToDock && zone !== 'dock';
+  return Boolean(overRawId && isDockContainerId(overRawId)) && canMoveToDock && zone !== 'dock';
 }
 
 export function parseHoveredPageDotIndex(

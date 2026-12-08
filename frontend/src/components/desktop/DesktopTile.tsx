@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import type React from 'react';
+import { memo, useCallback, useEffect, useRef, useState } from 'react';
 import { MoveDiagonal2, Pencil, X } from 'lucide-react';
 import { WidgetTile } from '@/components/widgets';
 import { getWidgetRegistryEntry } from '@/registry/widgetRegistry';
@@ -74,7 +75,7 @@ export function isInteractiveKeyboardTarget(
   return interactive !== tileContainer;
 }
 
-export const DesktopTile: React.FC<DesktopTileProps> = React.memo(
+export const DesktopTile: React.FC<DesktopTileProps> = memo(
   ({
     item,
     pageIndex,
@@ -327,6 +328,27 @@ export const DesktopTile: React.FC<DesktopTileProps> = React.memo(
       });
     };
 
+    const getAllowedSizes = useCallback((): readonly ItemSize[] => {
+      return item.type === 'widget'
+        ? (getWidgetRegistryEntry(item.widgetType)?.supportedSizes ?? ITEM_SIZES)
+        : ITEM_SIZES;
+    }, [item.type, item.widgetType]);
+
+    const cycleItemSize = useCallback(() => {
+      const allowedSizes = getAllowedSizes();
+      const currIdx = allowedSizes.indexOf(item.size);
+      const nextSize = allowedSizes[(currIdx + 1) % allowedSizes.length] ?? '1x1';
+      resizeItem(item.id, nextSize, pageIndex);
+    }, [getAllowedSizes, item.id, item.size, pageIndex, resizeItem]);
+
+    const handleResizeHandleKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        e.stopPropagation();
+        cycleItemSize();
+      }
+    };
+
     const handleResizeHandlePointerDown = (e: React.PointerEvent<HTMLButtonElement>) => {
       e.stopPropagation();
       e.preventDefault();
@@ -335,10 +357,7 @@ export const DesktopTile: React.FC<DesktopTileProps> = React.memo(
       resizeCleanupRef.current?.();
       resizeCleanupRef.current = null;
 
-      const allowedSizes =
-        item.type === 'widget'
-          ? (getWidgetRegistryEntry(item.widgetType)?.supportedSizes ?? ITEM_SIZES)
-          : ITEM_SIZES;
+      const allowedSizes = getAllowedSizes();
 
       const startX = e.clientX;
       const startY = e.clientY;
@@ -412,6 +431,8 @@ export const DesktopTile: React.FC<DesktopTileProps> = React.memo(
     const renderTileBody = () => {
       // 1. Live Desktop Widget (opacity & shell are applied inside WidgetTile to avoid double-multiplication)
       if (item.type === 'widget') {
+        const previewWidgetItem =
+          effectiveSize !== item.size ? { ...item, size: effectiveSize } : item;
         return (
           <div
             className="relative overflow-hidden transition-transform duration-150"
@@ -421,7 +442,7 @@ export const DesktopTile: React.FC<DesktopTileProps> = React.memo(
               borderRadius: widgetRadius,
             }}
           >
-            <WidgetTile item={item} width={dims.width} height={dims.height} />
+            <WidgetTile item={previewWidgetItem} width={dims.width} height={dims.height} />
           </div>
         );
       }
@@ -501,18 +522,18 @@ export const DesktopTile: React.FC<DesktopTileProps> = React.memo(
       // 3. Multi-size Link / System / Tool Card (2x1, 1x2, 2x2, 4x2)
       if (isMultiSize) {
         const innerIconSize =
-          item.size === '1x2'
+          effectiveSize === '1x2'
             ? Math.min(48, Math.round(iconSettings.size * 0.72))
-            : item.size === '2x1'
+            : effectiveSize === '2x1'
               ? Math.min(44, Math.round(dims.height * 0.68))
               : Math.min(56, Math.round(iconSettings.size * 0.85));
 
         return (
           <div
             className={`glass-widget flex overflow-hidden p-3 text-white transition-all duration-150 hover:bg-white/30 ${
-              item.size === '1x2'
+              effectiveSize === '1x2'
                 ? 'flex-col items-center justify-center gap-2.5 text-center'
-                : item.size === '2x1'
+                : effectiveSize === '2x1'
                   ? 'flex-row items-center gap-3 text-left'
                   : 'flex-col justify-between p-4 text-left'
             }`}
@@ -696,10 +717,12 @@ export const DesktopTile: React.FC<DesktopTileProps> = React.memo(
               <button
                 type="button"
                 onPointerDown={handleResizeHandlePointerDown}
+                onKeyDown={handleResizeHandleKeyDown}
                 onClick={(e) => e.stopPropagation()}
-                title={`当前尺寸 ${effectiveSize}（拖拽自由缩放，或单击循环切换 1x1~4x2）`}
-                aria-label={`调整 ${item.name} 尺寸（当前 ${effectiveSize}）`}
-                className={`animate-modal-in absolute -right-2 -bottom-2 z-30 flex h-5 items-center gap-0.5 rounded-full border border-white/60 px-1.5 text-[10px] font-bold text-white shadow-md transition-transform hover:scale-110 ${
+                title={`当前尺寸 ${effectiveSize}（拖拽自由缩放，或单击 / 按回车循环切换尺寸）`}
+                aria-label={`调整 ${item.name} 尺寸，当前 ${effectiveSize}，按回车或空格切换尺寸`}
+                aria-roledescription="尺寸调整手柄"
+                className={`animate-modal-in absolute -right-2 -bottom-2 z-30 flex h-5 items-center gap-0.5 rounded-full border border-white/60 px-1.5 text-[10px] font-bold text-white shadow-md transition-transform hover:scale-110 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white ${
                   isResizing
                     ? 'scale-110 cursor-nwse-resize bg-[#1677ff]'
                     : 'cursor-nwse-resize bg-zinc-900/88 hover:bg-[#1890ff]'

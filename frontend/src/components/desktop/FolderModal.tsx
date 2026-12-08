@@ -167,18 +167,28 @@ export const FolderModal: React.FC = () => {
   const [newName, setNewName] = useState('');
   const [newUrl, setNewUrl] = useState('');
   const dialogRef = useRef<HTMLDivElement>(null);
+  const newUrlInputRef = useRef<HTMLInputElement>(null);
 
   useFocusTrap(dialogRef, Boolean(openFolderId && found));
 
+  const foundFolderId = found?.folder.id;
+  const foundFolderName = found?.folder.name;
+
   useEffect(() => {
-    if (found?.folder) {
-      setTitle(found.folder.name);
+    if (foundFolderId !== undefined && foundFolderName !== undefined) {
+      setTitle(foundFolderName);
     }
     setSearchKeyword('');
     setAdding(false);
     setNewName('');
     setNewUrl('');
-  }, [found?.folder?.id, found?.folder?.name]);
+  }, [foundFolderId, foundFolderName]);
+
+  useEffect(() => {
+    if (adding) {
+      newUrlInputRef.current?.focus();
+    }
+  }, [adding]);
 
   useEffect(() => {
     return () => {
@@ -475,11 +485,11 @@ export const FolderModal: React.FC = () => {
               className="min-w-[140px] flex-1 rounded-lg border border-white/20 bg-white/15 px-3 py-1.5 text-sm text-white placeholder:text-white/60 outline-none focus:border-white/60"
             />
             <input
+              ref={newUrlInputRef}
               type="text"
               value={newUrl}
               onChange={(e) => setNewUrl(e.target.value)}
               placeholder="网址，如 https://github.com"
-              autoFocus
               className="min-w-[200px] flex-[1.6] rounded-lg border border-white/20 bg-white/15 px-3 py-1.5 text-sm text-white placeholder:text-white/60 outline-none focus:border-white/60"
             />
             <button

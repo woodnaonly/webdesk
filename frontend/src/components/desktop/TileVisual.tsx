@@ -1,4 +1,5 @@
-import React, { useEffect, useState } from 'react';
+import type React from 'react';
+import { memo, useState } from 'react';
 import {
   AppWindow,
   BookOpen,
@@ -127,7 +128,7 @@ export interface TileIconVisualProps {
   mini?: boolean;
 }
 
-export const TileIconVisual: React.FC<TileIconVisualProps> = React.memo(
+export const TileIconVisual: React.FC<TileIconVisualProps> = memo(
   ({
     id,
     type,
@@ -142,20 +143,22 @@ export const TileIconVisual: React.FC<TileIconVisualProps> = React.memo(
     borderRadius,
     mini = false,
   }) => {
-    const [imgStage, setImgStage] = useState<'primary' | 'favicon' | 'fallback'>('primary');
-    const [imgLoaded, setImgLoaded] = useState(false);
-
     const rawIcon = resolveAssetUrl(icon);
     const isPendingIdb = isIdbAssetUrl(rawIcon);
     const resolvedIconUrl = useIdbAssetUrl(rawIcon);
 
     const primarySrc = resolvedIconUrl ? sanitizeHttpUrl(resolvedIconUrl, true) : '';
     const faviconSrc = !primarySrc && !isPendingIdb && url ? sanitizeHttpUrl(getFaviconUrl(url), true) : '';
+    const sourceKey = `${primarySrc}|${rawIcon}|${url ?? ''}`;
 
-    useEffect(() => {
-      setImgStage('primary');
-      setImgLoaded(false);
-    }, [primarySrc, rawIcon, url]);
+    const [imgState, setImgState] = useState<{
+      key: string;
+      stage: 'primary' | 'favicon' | 'fallback';
+      loaded: boolean;
+    }>({ key: sourceKey, stage: 'primary', loaded: false });
+
+    const imgStage = imgState.key === sourceKey ? imgState.stage : 'primary';
+    const imgLoaded = imgState.key === sourceKey ? imgState.loaded : false;
 
     const clampedRadius = Math.min(borderRadius, Math.round(size / 2));
 
@@ -206,15 +209,14 @@ export const TileIconVisual: React.FC<TileIconVisualProps> = React.memo(
     const labelText = (iconText?.trim() || getFallbackIconText(name, url)).slice(0, mini ? 1 : 3);
 
     const handleImgError = () => {
-      setImgLoaded(false);
       if (imgStage === 'primary' && primarySrc && url) {
         const alt = sanitizeHttpUrl(getFaviconUrl(url), true);
         if (alt && alt !== primarySrc) {
-          setImgStage('favicon');
+          setImgState({ key: sourceKey, stage: 'favicon', loaded: false });
           return;
         }
       }
-      setImgStage('fallback');
+      setImgState({ key: sourceKey, stage: 'fallback', loaded: false });
     };
 
     const fontSize = mini
@@ -255,7 +257,7 @@ export const TileIconVisual: React.FC<TileIconVisualProps> = React.memo(
             draggable={false}
             onLoad={(e) => {
               if (e.currentTarget.naturalWidth > 0) {
-                setImgLoaded(true);
+                setImgState({ key: sourceKey, stage: imgStage, loaded: true });
               } else {
                 handleImgError();
               }
