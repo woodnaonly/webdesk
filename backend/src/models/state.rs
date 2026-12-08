@@ -22,6 +22,7 @@ pub const MAX_AUTH_USER_CACHE_ENTRIES: usize = 2048;
 pub const AUTH_USER_CACHE_TTL: Duration = Duration::from_secs(45);
 pub const MAX_CONCURRENT_ANON_AI_STREAMS: usize = 6;
 pub const MAX_CONCURRENT_ANON_AI_STREAMS_PER_IP: usize = 2;
+pub const ARGON2_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
 
 const SINGLEFLIGHT_CLEANUP_THRESHOLD: usize = 256;
 pub const MAX_RATE_LIMIT_KEYS: usize = 65_536;
@@ -204,10 +205,7 @@ impl AuthRateLimiter {
         if !self.register_attempts.contains_key(&key)
             && self.register_attempts.len() >= MAX_RATE_LIMIT_KEYS
         {
-            self.register_attempts.retain(|_, list| {
-                list.retain(|&t| now.duration_since(t) < REGISTER_WINDOW);
-                !list.is_empty()
-            });
+            prune_instant_map(&mut self.register_attempts, REGISTER_WINDOW, now);
             if self.register_attempts.len() >= MAX_RATE_LIMIT_KEYS {
                 if let Some(oldest_key) = self
                     .register_attempts
@@ -424,6 +422,7 @@ pub struct AuthUserCacheEntry {
 
 pub struct AppState {
     pub db: SqlitePool,
+    pub read_db: SqlitePool,
     pub config: AppConfig,
     pub presets: Arc<PresetsFile>,
     pub http_client: reqwest::Client,
@@ -431,6 +430,7 @@ pub struct AppState {
     pub ai_http_client: reqwest::Client,
     pub ai_local_http_client: reqwest::Client,
     pub daily_hot_http_client: reqwest::Client,
+    pub argon2_semaphore: Arc<Semaphore>,
     pub ai_stream_semaphore: Arc<Semaphore>,
     pub anon_ai_stream_semaphore: Arc<Semaphore>,
     anon_ai_ip_streams: Arc<std::sync::Mutex<HashMap<String, usize>>>,
@@ -451,17 +451,29 @@ impl AppState {
     }
 
     pub fn new_with_presets(db: SqlitePool, config: AppConfig, presets: Arc<PresetsFile>) -> Self {
+        let read_db = db.clone();
+        Self::new_with_pools(db, read_db, config, presets)
+    }
+
+    pub fn new_with_pools(
+        db: SqlitePool,
+        read_db: SqlitePool,
+        config: AppConfig,
+        presets: Arc<PresetsFile>,
+    ) -> Self {
         let http_client = net_guard::build_general_http_client();
         let icon_http_client = net_guard::build_icon_http_client(5);
         let ai_http_client = net_guard::build_ai_http_client(false);
         let ai_local_http_client = net_guard::build_ai_http_client(true);
         let daily_hot_http_client = net_guard::build_ai_http_client(true);
+        let argon2_semaphore = Arc::new(Semaphore::new(config.argon2_max_concurrency.max(1)));
         let ai_stream_semaphore = Arc::new(Semaphore::new(config.max_concurrent_ai_streams.max(1)));
         let anon_ai_stream_semaphore =
             Arc::new(Semaphore::new(MAX_CONCURRENT_ANON_AI_STREAMS.max(1)));
 
         Self {
             db,
+            read_db,
             config,
             presets,
             http_client,
@@ -469,6 +481,7 @@ impl AppState {
             ai_http_client,
             ai_local_http_client,
             daily_hot_http_client,
+            argon2_semaphore,
             ai_stream_semaphore,
             anon_ai_stream_semaphore,
             anon_ai_ip_streams: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -714,6 +727,29 @@ pub fn spawn_cache_cleanup_task(weak_state: Weak<AppState>) {
                 Ok(_) => {}
                 Err(err) => {
                     tracing::warn!(error = %err, "Failed to purge expired SQLite cache_entries");
+                }
+            }
+            match db::purge_expired_shares(&state.db).await {
+                Ok(removed) if removed > 0 => {
+                    tracing::debug!(removed, "Purged expired SQLite shares");
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(error = %err, "Failed to purge expired SQLite shares");
+                }
+            }
+            match db::cleanup_orphan_uploads(
+                &state.db,
+                std::path::Path::new(&state.config.upload_dir),
+            )
+            .await
+            {
+                Ok(reclaimed) if reclaimed > 0 => {
+                    tracing::info!(reclaimed, "Reclaimed orphaned upload records and files");
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(error = %err, "Failed to cleanup orphaned upload files");
                 }
             }
         }

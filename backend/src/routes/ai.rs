@@ -13,6 +13,7 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use url::Url;
+use zeroize::Zeroizing;
 
 use crate::{
     crypto,
@@ -309,10 +310,26 @@ async fn delete_ai_settings(
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct AiMessage {
     role: String,
-    content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    content: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(
+        default,
+        rename = "tool_calls",
+        alias = "toolCalls",
+        skip_serializing_if = "Option::is_none"
+    )]
+    tool_calls: Option<Value>,
+    #[serde(
+        default,
+        rename = "tool_call_id",
+        alias = "toolCallId",
+        skip_serializing_if = "Option::is_none"
+    )]
+    tool_call_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -454,7 +471,7 @@ async fn ai_chat_proxy(
             }
         }
 
-        let decrypted_key = crypto::decrypt_secret_with_aad(
+        let decrypted_key = crypto::decrypt_secret_with_aad_zeroizing(
             &enc,
             &nonce,
             &state.config.encryption_key,
@@ -488,12 +505,13 @@ async fn ai_chat_proxy(
             .unwrap_or(DEFAULT_AI_MODEL)
             .to_string();
 
-        let resolved_key = req
-            .api_key
-            .as_deref()
-            .map(str::trim)
-            .unwrap_or("")
-            .to_string();
+        let resolved_key = Zeroizing::new(
+            req.api_key
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string(),
+        );
 
         (resolved_base_url, resolved_key, resolved_model)
     };
@@ -590,7 +608,7 @@ async fn ai_chat_proxy(
     }
 
     if !api_key.is_empty() {
-        request_builder = request_builder.bearer_auth(&api_key);
+        request_builder = request_builder.bearer_auth(api_key.as_str());
     }
 
     let send_future = request_builder.send();
@@ -819,12 +837,62 @@ fn validate_ai_chat_messages(messages: &[AiMessage]) -> AppResult<()> {
                 "消息 role 仅支持 system、developer、user、assistant 或 tool".to_string(),
             ));
         }
-        if msg.content.len() > MAX_AI_MESSAGE_CONTENT_CHARS * 4
-            || msg.content.chars().count() > MAX_AI_MESSAGE_CONTENT_CHARS
-        {
-            return Err(AppError::BadRequest(format!(
-                "单条消息内容长度不能超过 {MAX_AI_MESSAGE_CONTENT_CHARS} 个字符"
-            )));
+
+        if let Some(ref content) = msg.content {
+            match content {
+                Value::Null => {}
+                Value::String(s) => {
+                    if s.len() > MAX_AI_MESSAGE_CONTENT_CHARS * 4
+                        || s.chars().count() > MAX_AI_MESSAGE_CONTENT_CHARS
+                    {
+                        return Err(AppError::BadRequest(format!(
+                            "单条消息内容长度不能超过 {MAX_AI_MESSAGE_CONTENT_CHARS} 个字符"
+                        )));
+                    }
+                }
+                Value::Array(parts) => {
+                    if parts.len() > 64 {
+                        return Err(AppError::BadRequest(
+                            "单条多模态消息分片数量不能超过 64 个".to_string(),
+                        ));
+                    }
+                    let mut total_chars = 0usize;
+                    for part in parts {
+                        if let Some(text) = part.get("text").and_then(|v| v.as_str()) {
+                            total_chars = total_chars.saturating_add(text.chars().count());
+                            if total_chars > MAX_AI_MESSAGE_CONTENT_CHARS {
+                                return Err(AppError::BadRequest(format!(
+                                    "单条消息内容长度不能超过 {MAX_AI_MESSAGE_CONTENT_CHARS} 个字符"
+                                )));
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    return Err(AppError::BadRequest(
+                        "消息 content 仅支持字符串、多模态内容数组或 null".to_string(),
+                    ));
+                }
+            }
+        } else if msg.tool_calls.is_none() {
+            return Err(AppError::BadRequest(
+                "消息缺少 content 或 tool_calls 字段".to_string(),
+            ));
+        }
+
+        if let Some(ref tool_calls) = msg.tool_calls {
+            if !tool_calls.is_array() {
+                return Err(AppError::BadRequest(
+                    "消息 tool_calls 字段必须为数组".to_string(),
+                ));
+            }
+        }
+        if let Some(ref tool_call_id) = msg.tool_call_id {
+            if tool_call_id.len() > 256 {
+                return Err(AppError::BadRequest(
+                    "消息 tool_call_id 长度不能超过 256 字符".to_string(),
+                ));
+            }
         }
     }
     Ok(())

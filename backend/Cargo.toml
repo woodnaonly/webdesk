@@ -29,6 +29,7 @@ regex = "1"
 url = "2"
 thiserror = "2"
 dotenvy = "0.15"
+zeroize = "1"
 
 [profile.release]
 strip = true

@@ -37,12 +37,16 @@ async fn main() {
         }
     };
 
-    let bind_addr: SocketAddr = format!("{}:{}", config.host, config.port)
+    let bind_ip: std::net::IpAddr = config
+        .host
+        .trim()
+        .trim_matches(['[', ']'])
         .parse()
         .unwrap_or_else(|err| {
-            tracing::error!(host = %config.host, port = config.port, error = %err, "Invalid HOST:PORT address");
+            tracing::error!(host = %config.host, port = config.port, error = %err, "Invalid HOST IP address");
             std::process::exit(1);
         });
+    let bind_addr = SocketAddr::new(bind_ip, config.port);
 
     let state = init_app_state(config).await.unwrap_or_else(|err| {
         tracing::error!(error = %err, "Failed to initialize application state");

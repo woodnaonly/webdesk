@@ -17,13 +17,13 @@ use sqlx::{QueryBuilder, Sqlite};
 use url::Url;
 
 use crate::{
-    db,
     error::{AppError, AppQuery, AppResult},
+    infra::TieredCache,
     middleware::auth::OptionalAuthUser,
     models::{
         default_desktop_config_from_presets, ApiResponse, AppState, DirectoryCategoriesResponse,
         DirectoryCategory, DirectoryCategoryRow, DirectoryLink, DirectoryLinkRow,
-        DirectoryLinksResponse, DirectoryPresetsResponse, RoleCategory, MAX_MEMORY_CACHE_TTL_SECS,
+        DirectoryLinksResponse, DirectoryPresetsResponse, RoleCategory,
     },
     net_guard,
     utils::{extract_client_ip, normalize_rate_limit_ip},
@@ -106,6 +106,21 @@ struct DirectoryLinksQuery {
     limit: Option<i64>,
 }
 
+#[derive(Debug, sqlx::FromRow)]
+struct DirectoryLinkWithTotalRow {
+    id: String,
+    name: String,
+    url: String,
+    description: String,
+    category_id: String,
+    role_tag: Option<String>,
+    icon: Option<String>,
+    bg_color: Option<String>,
+    icon_text: Option<String>,
+    sort_order: i64,
+    total_count: i64,
+}
+
 async fn get_links(
     State(state): State<Arc<AppState>>,
     AppQuery(params): AppQuery<DirectoryLinksQuery>,
@@ -126,14 +141,9 @@ async fn get_links(
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
     let keyword = params.q.as_deref().map(str::trim).filter(|s| !s.is_empty());
 
-    let mut count_qb: QueryBuilder<Sqlite> =
-        QueryBuilder::new("SELECT COUNT(*) FROM directory_links WHERE 1=1");
-    append_link_filters(&mut count_qb, category, role, keyword);
-
-    let total: i64 = count_qb.build_query_scalar().fetch_one(&state.db).await?;
-
+    // Single-pass query with `COUNT(*) OVER()` eliminates double full-table scan on normal pages.
     let mut list_qb: QueryBuilder<Sqlite> = QueryBuilder::new(
-        "SELECT id, name, url, description, category_id, role_tag, icon, bg_color, icon_text, sort_order FROM directory_links WHERE 1=1",
+        "SELECT id, name, url, description, category_id, role_tag, icon, bg_color, icon_text, sort_order, COUNT(*) OVER() AS total_count FROM directory_links WHERE 1=1",
     );
     append_link_filters(&mut list_qb, category, role, keyword);
     list_qb.push(" ORDER BY sort_order ASC, id ASC LIMIT ");
@@ -141,8 +151,40 @@ async fn get_links(
     list_qb.push(" OFFSET ");
     list_qb.push_bind(offset);
 
-    let rows: Vec<DirectoryLinkRow> = list_qb.build_query_as().fetch_all(&state.db).await?;
-    let items: Vec<DirectoryLink> = rows.into_iter().map(DirectoryLink::from).collect();
+    let rows: Vec<DirectoryLinkWithTotalRow> =
+        list_qb.build_query_as().fetch_all(&state.read_db).await?;
+
+    let total = if let Some(first) = rows.first() {
+        first.total_count
+    } else if offset > 0 {
+        let mut count_qb: QueryBuilder<Sqlite> =
+            QueryBuilder::new("SELECT COUNT(*) FROM directory_links WHERE 1=1");
+        append_link_filters(&mut count_qb, category, role, keyword);
+        count_qb
+            .build_query_scalar()
+            .fetch_one(&state.read_db)
+            .await?
+    } else {
+        0
+    };
+
+    let items: Vec<DirectoryLink> = rows
+        .into_iter()
+        .map(|r| {
+            DirectoryLink::from(DirectoryLinkRow {
+                id: r.id,
+                name: r.name,
+                url: r.url,
+                description: r.description,
+                category_id: r.category_id,
+                role_tag: r.role_tag,
+                icon: r.icon,
+                bg_color: r.bg_color,
+                icon_text: r.icon_text,
+                sort_order: r.sort_order,
+            })
+        })
+        .collect();
 
     Ok(ApiResponse::ok(DirectoryLinksResponse {
         items,
@@ -288,10 +330,11 @@ async fn fetch_icon(
         return Err(AppError::BadRequest("url 参数不能为空".to_string()));
     }
 
-    let parsed = Url::parse(raw_url)
+    let mut parsed = Url::parse(raw_url)
         .map_err(|_| AppError::BadRequest("无效的 URL，仅支持 http:// 或 https://".to_string()))?;
 
     validate_public_http_url(&parsed)?;
+    parsed.set_fragment(None);
 
     let host = parsed
         .host_str()
@@ -301,7 +344,8 @@ async fn fetch_icon(
     let normalized_url = parsed.to_string();
     let cache_key = format!("fetch_icon:{normalized_url}");
 
-    if let Some(cached) = get_cached_fetch_icon(&state, &cache_key).await {
+    let tiered = TieredCache::new(&state);
+    if let Some(cached) = tiered.get::<FetchIconResponse>(&cache_key).await {
         return Ok(ApiResponse::ok(cached));
     }
 
@@ -309,7 +353,7 @@ async fn fetch_icon(
     let flight_lock = state.acquire_singleflight(&cache_key);
     let _flight_guard = flight_lock.lock().await;
 
-    if let Some(cached) = get_cached_fetch_icon(&state, &cache_key).await {
+    if let Some(cached) = tiered.get::<FetchIconResponse>(&cache_key).await {
         return Ok(ApiResponse::ok(cached));
     }
 
@@ -389,34 +433,9 @@ async fn fetch_icon(
         FETCH_ICON_CACHE_TTL_FALLBACK
     };
 
-    if let Ok(json_str) = serde_json::to_string(&result) {
-        let _ = db::cache_set(&state.db, &cache_key, &json_str, ttl).await;
-    }
-    if let Ok(val) = serde_json::to_value(&result) {
-        state.mem_cache_set(cache_key, val, ttl.min(600)).await;
-    }
+    tiered.set(&cache_key, &result, ttl, ttl.min(600)).await;
 
     Ok(ApiResponse::ok(result))
-}
-
-async fn get_cached_fetch_icon(state: &AppState, cache_key: &str) -> Option<FetchIconResponse> {
-    if let Some(cached) = state.mem_cache_get(cache_key).await {
-        if let Ok(resp) = serde_json::from_value::<FetchIconResponse>(cached) {
-            return Some(resp);
-        }
-    }
-    if let Some((cached_str, remaining_ttl)) = db::cache_get_with_ttl(&state.db, cache_key).await {
-        if let Ok(resp) = serde_json::from_str::<FetchIconResponse>(&cached_str) {
-            if let Ok(val) = serde_json::to_value(&resp) {
-                let mem_ttl = (remaining_ttl.min(MAX_MEMORY_CACHE_TTL_SECS as u64) as i64).max(1);
-                state
-                    .mem_cache_set(cache_key.to_string(), val, mem_ttl)
-                    .await;
-            }
-            return Some(resp);
-        }
-    }
-    None
 }
 
 fn host_with_optional_port(url: &Url) -> String {
@@ -742,7 +761,7 @@ async fn check_embed(
         return Err(AppError::BadRequest("url 参数不能为空".to_string()));
     }
 
-    let parsed = Url::parse(raw_url)
+    let mut parsed = Url::parse(raw_url)
         .map_err(|_| AppError::BadRequest("无效的 URL，仅支持 http:// 或 https://".to_string()))?;
 
     if !matches!(parsed.scheme(), "http" | "https") {
@@ -763,19 +782,21 @@ async fn check_embed(
         }));
     }
 
+    parsed.set_fragment(None);
     let normalized_url = parsed.to_string();
     let mut hasher = Sha256::new();
     hasher.update(normalized_url.as_bytes());
     let cache_key = format!("embed:v1:{:x}", hasher.finalize());
 
-    if let Some(cached) = get_cached_check_embed(&state, &cache_key).await {
+    let tiered = TieredCache::new(&state);
+    if let Some(cached) = tiered.get::<CheckEmbedResponse>(&cache_key).await {
         return Ok(ApiResponse::ok(cached));
     }
 
     let flight_lock = state.acquire_singleflight(&cache_key);
     let _flight_guard = flight_lock.lock().await;
 
-    if let Some(cached) = get_cached_check_embed(&state, &cache_key).await {
+    if let Some(cached) = tiered.get::<CheckEmbedResponse>(&cache_key).await {
         return Ok(ApiResponse::ok(cached));
     }
 
@@ -855,34 +876,9 @@ async fn check_embed(
         }
     };
 
-    if let Ok(json_str) = serde_json::to_string(&result) {
-        let _ = db::cache_set(&state.db, &cache_key, &json_str, ttl).await;
-    }
-    if let Ok(val) = serde_json::to_value(&result) {
-        state.mem_cache_set(cache_key, val, ttl).await;
-    }
+    tiered.set(&cache_key, &result, ttl, ttl).await;
 
     Ok(ApiResponse::ok(result))
-}
-
-async fn get_cached_check_embed(state: &AppState, cache_key: &str) -> Option<CheckEmbedResponse> {
-    if let Some(cached) = state.mem_cache_get(cache_key).await {
-        if let Ok(resp) = serde_json::from_value::<CheckEmbedResponse>(cached) {
-            return Some(resp);
-        }
-    }
-    if let Some((cached_str, remaining_ttl)) = db::cache_get_with_ttl(&state.db, cache_key).await {
-        if let Ok(resp) = serde_json::from_str::<CheckEmbedResponse>(&cached_str) {
-            if let Ok(val) = serde_json::to_value(&resp) {
-                let mem_ttl = (remaining_ttl.min(MAX_MEMORY_CACHE_TTL_SECS as u64) as i64).max(1);
-                state
-                    .mem_cache_set(cache_key.to_string(), val, mem_ttl)
-                    .await;
-            }
-            return Some(resp);
-        }
-    }
-    None
 }
 
 fn classify_embed_fetch_error(err: &reqwest::Error) -> CheckEmbedResponse {

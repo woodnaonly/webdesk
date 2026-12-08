@@ -22,6 +22,7 @@ use crate::{
     models::{
         ApiResponse, AppState, AuthResponse, LoginRequest, LogoutResponse, RegisterRequest,
         UpdatePasswordRequest, UpdateProfileRequest, UpdatedResponse, UserProfile, UserRow,
+        ARGON2_ACQUIRE_TIMEOUT,
     },
     utils::{extract_client_ip, normalize_rate_limit_ip},
 };
@@ -196,7 +197,12 @@ async fn register(
         }
     }
 
-    let password_hash = crypto::hash_password_async(req.password).await?;
+    let password_hash = crypto::hash_password_with_semaphore(
+        req.password,
+        Arc::clone(&state.argon2_semaphore),
+        ARGON2_ACQUIRE_TIMEOUT,
+    )
+    .await?;
     let id = Uuid::new_v4().to_string();
     let now = Utc::now().to_rfc3339();
 
@@ -314,7 +320,16 @@ async fn login(
         Some(u) => u,
         None => {
             // Equalize Argon2id timing side-channel when account does not exist
-            let _ = crypto::verify_password_async(req.password, dummy_argon2_hash()).await;
+            if let Err(err @ AppError::TooManyRequests(_)) = crypto::verify_password_with_semaphore(
+                req.password,
+                dummy_argon2_hash(),
+                Arc::clone(&state.argon2_semaphore),
+                ARGON2_ACQUIRE_TIMEOUT,
+            )
+            .await
+            {
+                return Err(err);
+            }
             state
                 .auth_rate_limiter
                 .lock()
@@ -331,7 +346,13 @@ async fn login(
         }
     };
 
-    let valid = crypto::verify_password_async(req.password, user.password_hash.clone()).await?;
+    let valid = crypto::verify_password_with_semaphore(
+        req.password,
+        user.password_hash.clone(),
+        Arc::clone(&state.argon2_semaphore),
+        ARGON2_ACQUIRE_TIMEOUT,
+    )
+    .await?;
     if !valid {
         state
             .auth_rate_limiter
@@ -582,7 +603,13 @@ async fn update_password(
     .await?
     .ok_or_else(|| AppError::Unauthorized("用户不存在或登录已过期".to_string()))?;
 
-    let valid = crypto::verify_password_async(req.current_password, user.password_hash).await?;
+    let valid = crypto::verify_password_with_semaphore(
+        req.current_password,
+        user.password_hash,
+        Arc::clone(&state.argon2_semaphore),
+        ARGON2_ACQUIRE_TIMEOUT,
+    )
+    .await?;
     if !valid {
         state
             .auth_rate_limiter
@@ -600,7 +627,12 @@ async fn update_password(
         return Err(AppError::BadRequest("当前密码不正确".to_string()));
     }
 
-    let new_hash = crypto::hash_password_async(req.new_password).await?;
+    let new_hash = crypto::hash_password_with_semaphore(
+        req.new_password,
+        Arc::clone(&state.argon2_semaphore),
+        ARGON2_ACQUIRE_TIMEOUT,
+    )
+    .await?;
     let now = Utc::now().to_rfc3339();
 
     sqlx::query(

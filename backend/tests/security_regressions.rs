@@ -1927,3 +1927,269 @@ async fn test_wallpaper_favorites_title_length_1000_cap_and_legacy_v1_ai_key_fal
     assert_eq!(v1_chat["code"], 0);
     assert_eq!(v1_chat["data"]["content"], "v1_ok");
 }
+
+#[tokio::test]
+async fn test_p0_p1_p2_audit_regressions_argon2_svg_fragment_shares_cors_and_validators() {
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::sync::Semaphore;
+
+    // 1. Argon2id concurrency semaphore returns 429 TooManyRequests on timeout
+    let sem = Arc::new(Semaphore::new(1));
+    let _held = sem.clone().acquire_owned().await.unwrap();
+    let err = webdesk_backend::crypto::hash_password_with_semaphore(
+        "Password123!".to_string(),
+        sem.clone(),
+        Duration::from_millis(25),
+    )
+    .await
+    .expect_err("saturated Argon2 semaphore must time out with 429");
+    assert_eq!(err.status_code(), axum::http::StatusCode::TOO_MANY_REQUESTS);
+
+    let err_verify = webdesk_backend::crypto::verify_password_with_semaphore(
+        "Password123!".to_string(),
+        "$argon2id$v=19$m=19456,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string(),
+        sem,
+        Duration::from_millis(25),
+    )
+    .await
+    .expect_err("saturated Argon2 verify semaphore must time out with 429");
+    assert_eq!(
+        err_verify.status_code(),
+        axum::http::StatusCode::TOO_MANY_REQUESTS
+    );
+
+    // 2. IPv6 healthcheck probe URL awareness (`::1` / `::` -> `[::1]`)
+    assert_eq!(
+        webdesk_backend::healthcheck_probe_url("::1", 3000),
+        "http://[::1]:3000/api/v1/health"
+    );
+    assert_eq!(
+        webdesk_backend::healthcheck_probe_url("::", 8080),
+        "http://[::1]:8080/api/v1/health"
+    );
+    assert_eq!(
+        webdesk_backend::healthcheck_probe_url("0.0.0.0", 3000),
+        "http://127.0.0.1:3000/api/v1/health"
+    );
+
+    // 3. SVG adjacent-attribute-without-whitespace bypass & MAX_SVG_UPLOAD_BYTES constant
+    assert_eq!(
+        webdesk_backend::routes::upload::MAX_SVG_UPLOAD_BYTES,
+        256 * 1024
+    );
+    for bypass_svg in [
+        r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"><use href="#ok"xlink:href="https://evil.com/x.svg"/></svg>"##,
+        r#"<svg xmlns="http://www.w3.org/2000/svg"><rect width="10"onload="alert(1)"/></svg>"#,
+        r#"<svg xmlns="http://www.w3.org/2000/svg"><style>@import url("https://evil.com/x.css");</style></svg>"#,
+        r#"<svg xmlns="http://www.w3.org/2000/svg"><rect style="background:url(https://evil.com/leak)"/></svg>"#,
+    ] {
+        assert!(
+            webdesk_backend::routes::upload::validate_safe_svg(bypass_svg.as_bytes()).is_err(),
+            "SVG XML parser must reject bypass payload: {bypass_svg}"
+        );
+    }
+
+    // 4. IPv6 fec0::/10 and 2001:2::/48 SSRF blocks
+    for blocked_v6 in ["fec0::1", "feff::1", "2001:2::1", "2001:2:0:abcd::1"] {
+        let ip: std::net::IpAddr = blocked_v6.parse().unwrap();
+        assert!(
+            webdesk_backend::net_guard::is_disallowed_ip(ip),
+            "expected IPv6 {blocked_v6} to be disallowed"
+        );
+    }
+
+    // 5. CORS_ORIGINS trailing slash normalization, protocol check & production fail-fast
+    let cors_cfg = config::AppConfig::try_from_lookup(|k| match k {
+        "CORS_ORIGINS" => Some("https://app.example.com/, http://localhost:5173///".to_string()),
+        _ => None,
+    })
+    .expect("valid CORS_ORIGINS with trailing slashes should normalize");
+    assert_eq!(
+        cors_cfg.cors_origins,
+        vec![
+            "https://app.example.com".to_string(),
+            "http://localhost:5173".to_string(),
+        ]
+    );
+    assert!(cors_cfg.is_allowed_origin("https://app.example.com"));
+    assert!(cors_cfg.is_allowed_origin("http://localhost:5173"));
+
+    assert!(
+        config::AppConfig::try_from_lookup(|k| match k {
+            "CORS_ORIGINS" => Some("ftp://invalid.example.com".to_string()),
+            _ => None,
+        })
+        .is_err(),
+        "non-http(s) CORS_ORIGINS must fail validation"
+    );
+    assert!(
+        config::AppConfig::try_from_lookup(|k| match k {
+            "CORS_ORIGINS" => Some("https://app.example.com/subpath".to_string()),
+            _ => None,
+        })
+        .is_err(),
+        "CORS_ORIGINS with path must fail validation"
+    );
+    assert!(
+        config::AppConfig::try_from_lookup(|k| match k {
+            "WEBDESK_ENV" => Some("production".to_string()),
+            "JWT_SECRET" => Some("distinct-jwt-secret-key-at-least-32-bytes!!".to_string()),
+            "AI_ENCRYPTION_KEY" => Some("distinct-aes-encryption-key-at-least-32b!!".to_string()),
+            "COOKIE_SECURE" => Some("maybe".to_string()),
+            _ => None,
+        })
+        .is_err(),
+        "invalid boolean COOKIE_SECURE in production must fail-fast"
+    );
+
+    // 6. Fragment normalization in fetch_icon & check_embed cache keys
+    let srv = spawn_security_server(|_, _| {}).await;
+    let client = reqwest::Client::new();
+
+    let canonical_url = "https://example.com/docs";
+    let fetch_icon_cache_key = format!("fetch_icon:{canonical_url}");
+    srv.state
+        .mem_cache_set(
+            fetch_icon_cache_key,
+            json!({
+                "url": canonical_url,
+                "domain": "example.com",
+                "title": "Cached Example",
+                "icon": "https://example.com/favicon.ico",
+                "fallbackColor": "#3B82F6",
+                "iconText": "CE",
+                "fetched": true
+            }),
+            300,
+        )
+        .await;
+
+    let icon_with_frag: Value = client
+        .get(format!(
+            "{}/api/v1/directory/fetch-icon?url=https%3A%2F%2Fexample.com%2Fdocs%23section-99",
+            srv.base_url
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(icon_with_frag["code"], 0);
+    assert_eq!(icon_with_frag["data"]["title"], "Cached Example");
+
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(canonical_url.as_bytes());
+    let embed_cache_key = format!("embed:v1:{:x}", hasher.finalize());
+    srv.state
+        .mem_cache_set(
+            embed_cache_key,
+            json!({ "embeddable": true, "reason": null }),
+            300,
+        )
+        .await;
+
+    let embed_with_frag: Value = client
+        .get(format!(
+            "{}/api/v1/directory/check-embed?url=https%3A%2F%2Fexample.com%2Fdocs%23frag-abc",
+            srv.base_url
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(embed_with_frag["code"], 0);
+    assert_eq!(embed_with_frag["data"]["embeddable"], true);
+
+    // 7. Dedicated `shares` table isolation (not stored in `cache_entries`) & orphan upload cleanup
+    let base_cfg = webdesk_backend::models::default_desktop_config("__nonexistent__");
+    let share_res: Value = client
+        .post(format!("{}/api/v1/share", srv.base_url))
+        .json(&json!({ "config": base_cfg }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(share_res["code"], 0);
+    let share_code = share_res["data"]["code"].as_str().unwrap().to_string();
+
+    let shares_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM shares WHERE code = ?1")
+        .bind(&share_code)
+        .fetch_one(&srv.state.db)
+        .await
+        .unwrap();
+    assert_eq!(shares_count, 1);
+
+    let legacy_cache_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM cache_entries WHERE cache_key = ?1")
+            .bind(format!("share:v1:{share_code}"))
+            .fetch_one(&srv.state.db)
+            .await
+            .unwrap();
+    assert_eq!(
+        legacy_cache_count, 0,
+        "new shares must NOT be written into cache_entries"
+    );
+
+    // Orphan upload cleanup reclaims `user_id IS NULL` rows & physical file
+    let orphan_name = "orphan-test-file.png";
+    let orphan_path = std::path::Path::new(&srv.state.config.upload_dir).join(orphan_name);
+    std::fs::create_dir_all(&srv.state.config.upload_dir).unwrap();
+    std::fs::write(&orphan_path, b"\x89PNG\r\n\x1a\n").unwrap();
+    sqlx::query(
+        "INSERT INTO uploads (id, user_id, purpose, filename, original_name, mime_type, size_bytes, created_at) VALUES ('orphan-1', NULL, 'wallpaper', ?1, 'o.png', 'image/png', 8, '2026-01-01T00:00:00Z')",
+    )
+    .bind(orphan_name)
+    .execute(&srv.state.db)
+    .await
+    .unwrap();
+
+    let reclaimed = webdesk_backend::db::cleanup_orphan_uploads(
+        &srv.state.db,
+        std::path::Path::new(&srv.state.config.upload_dir),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reclaimed, 1);
+    assert!(
+        !orphan_path.exists(),
+        "orphan physical file must be deleted"
+    );
+
+    // 8. DesktopConfig::validate() enum whitelists, third-party blob: rejection, 64KB UTF-8 CSS cap, and restore_backup validation
+    let mut bad_enum = base_cfg.clone();
+    bad_enum.pages[0].items[0].item_type = "evil_type".to_string();
+    assert!(bad_enum.validate().is_err());
+
+    let mut bad_size = base_cfg.clone();
+    bad_size.pages[0].items[0].size = "99x99".to_string();
+    assert!(bad_size.validate().is_err());
+
+    let mut bad_mode = base_cfg.clone();
+    bad_mode.settings.layout.mode = "unsupported_mode".to_string();
+    assert!(bad_mode.validate().is_err());
+
+    let mut third_party_blob = base_cfg.clone();
+    third_party_blob.settings.layout.custom_css = Some(
+        r#".hero { background-image: url("blob:https://evil.example.com/12345678-1234-1234-1234-1234567890ab"); }"#
+            .to_string(),
+    );
+    assert!(
+        third_party_blob.validate().is_err(),
+        "third-party blob:https:// URL must be rejected in custom CSS"
+    );
+
+    let mut cjk_over_64kb = base_cfg.clone();
+    // 22,000 CJK chars = 66,000 UTF-8 bytes (> 65,536 byte cap even though < 65,536 chars!)
+    cjk_over_64kb.settings.layout.custom_css = Some(format!("/* {} */", "中".repeat(22_000)));
+    assert!(
+        cjk_over_64kb.validate().is_err(),
+        "custom CSS > 64KB UTF-8 bytes must be rejected"
+    );
+}

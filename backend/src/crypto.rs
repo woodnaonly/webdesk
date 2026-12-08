@@ -14,6 +14,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::{AppError, AppResult};
+use std::{sync::Arc, time::Duration as StdDuration};
+use tokio::sync::Semaphore;
+use zeroize::Zeroizing;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Claims {
@@ -37,9 +40,32 @@ pub fn hash_password(password: &str) -> AppResult<String> {
 
 /// Offload CPU-heavy Argon2id password hashing onto Tokio's blocking thread pool.
 pub async fn hash_password_async(password: String) -> AppResult<String> {
-    tokio::task::spawn_blocking(move || hash_password(&password))
+    tokio::task::spawn_blocking(move || {
+        let secret = Zeroizing::new(password);
+        hash_password(&secret)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("password hashing task panicked: {e}")))?
+}
+
+/// Acquire an Argon2id concurrency permit with timeout before running `hash_password` on `spawn_blocking`.
+pub async fn hash_password_with_semaphore(
+    password: String,
+    semaphore: Arc<Semaphore>,
+    timeout: StdDuration,
+) -> AppResult<String> {
+    let permit = tokio::time::timeout(timeout, semaphore.acquire_owned())
         .await
-        .map_err(|e| AppError::Internal(format!("password hashing task panicked: {e}")))?
+        .map_err(|_| AppError::TooManyRequests("认证服务繁忙，请稍后再试".to_string()))?
+        .map_err(|_| AppError::Internal("argon2 semaphore closed".to_string()))?;
+
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let secret = Zeroizing::new(password);
+        hash_password(&secret)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("password hashing task panicked: {e}")))?
 }
 
 /// Verify a plaintext password against a stored Argon2id PHC hash string.
@@ -53,9 +79,33 @@ pub fn verify_password(password: &str, password_hash: &str) -> AppResult<bool> {
 
 /// Offload CPU-heavy Argon2id password verification onto Tokio's blocking thread pool.
 pub async fn verify_password_async(password: String, password_hash: String) -> AppResult<bool> {
-    tokio::task::spawn_blocking(move || verify_password(&password, &password_hash))
+    tokio::task::spawn_blocking(move || {
+        let secret = Zeroizing::new(password);
+        verify_password(&secret, &password_hash)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("password verification task panicked: {e}")))?
+}
+
+/// Acquire an Argon2id concurrency permit with timeout before running `verify_password` on `spawn_blocking`.
+pub async fn verify_password_with_semaphore(
+    password: String,
+    password_hash: String,
+    semaphore: Arc<Semaphore>,
+    timeout: StdDuration,
+) -> AppResult<bool> {
+    let permit = tokio::time::timeout(timeout, semaphore.acquire_owned())
         .await
-        .map_err(|e| AppError::Internal(format!("password verification task panicked: {e}")))?
+        .map_err(|_| AppError::TooManyRequests("认证服务繁忙，请稍后再试".to_string()))?
+        .map_err(|_| AppError::Internal("argon2 semaphore closed".to_string()))?;
+
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let secret = Zeroizing::new(password);
+        verify_password(&secret, &password_hash)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("password verification task panicked: {e}")))?
 }
 
 /// Sign an HS256 JWT containing user ID (`sub`), `username`, `ver` (`token_version`), `iat`, and `exp`.
@@ -112,23 +162,23 @@ const V2_SECRET_PREFIX: &str = "v2:";
 const V2_SECRET_KEY_DOMAIN: &[u8] = b"webdesk:aes-256-gcm:secret:v2\0";
 
 /// Derive a 32-byte AES-256 key from an arbitrary secret string via SHA-256 (v1 legacy).
-fn derive_aes_key(encryption_key: &str) -> [u8; 32] {
+fn derive_aes_key(encryption_key: &str) -> Zeroizing<[u8; 32]> {
     let mut hasher = Sha256::new();
     hasher.update(encryption_key.as_bytes());
     let digest = hasher.finalize();
-    let mut key = [0u8; 32];
+    let mut key = Zeroizing::new([0u8; 32]);
     key.copy_from_slice(&digest);
     key
 }
 
 /// Derive a domain-separated 32-byte AES-256 key for `v2:` AAD-bound secrets.
-fn derive_aes_key_v2(encryption_key: &str) -> [u8; 32] {
+fn derive_aes_key_v2(encryption_key: &str) -> Zeroizing<[u8; 32]> {
     let mut hasher = Sha256::new();
     hasher.update(V2_SECRET_KEY_DOMAIN);
     hasher.update((encryption_key.len() as u64).to_le_bytes());
     hasher.update(encryption_key.as_bytes());
     let digest = hasher.finalize();
-    let mut key = [0u8; 32];
+    let mut key = Zeroizing::new([0u8; 32]);
     key.copy_from_slice(&digest);
     key
 }
@@ -137,7 +187,7 @@ fn derive_aes_key_v2(encryption_key: &str) -> [u8; 32] {
 /// Returns `(ciphertext_base64, nonce_base64)`.
 pub fn encrypt_secret(plaintext: &str, encryption_key: &str) -> AppResult<(String, String)> {
     let key_bytes = derive_aes_key(encryption_key);
-    let cipher = Aes256Gcm::new_from_slice(&key_bytes)
+    let cipher = Aes256Gcm::new_from_slice(key_bytes.as_ref())
         .map_err(|e| AppError::Internal(format!("AES key init failed: {e}")))?;
 
     let mut nonce_bytes = [0u8; 12];
@@ -158,7 +208,7 @@ pub fn decrypt_secret(
     encryption_key: &str,
 ) -> AppResult<String> {
     let key_bytes = derive_aes_key(encryption_key);
-    let cipher = Aes256Gcm::new_from_slice(&key_bytes)
+    let cipher = Aes256Gcm::new_from_slice(key_bytes.as_ref())
         .map_err(|e| AppError::Internal(format!("AES key init failed: {e}")))?;
 
     let ciphertext = BASE64
@@ -175,11 +225,13 @@ pub fn decrypt_secret(
     }
     let nonce = Nonce::from_slice(&nonce_vec);
 
-    let plaintext_bytes = cipher
-        .decrypt(nonce, ciphertext.as_ref())
-        .map_err(|e| AppError::Internal(format!("AES decryption failed: {e}")))?;
+    let plaintext_bytes = Zeroizing::new(
+        cipher
+            .decrypt(nonce, ciphertext.as_ref())
+            .map_err(|e| AppError::Internal(format!("AES decryption failed: {e}")))?,
+    );
 
-    String::from_utf8(plaintext_bytes)
+    String::from_utf8(plaintext_bytes.to_vec())
         .map_err(|e| AppError::Internal(format!("decrypted secret is not UTF-8: {e}")))
 }
 
@@ -191,7 +243,7 @@ pub fn encrypt_secret_with_aad(
     aad: &[u8],
 ) -> AppResult<(String, String)> {
     let key_bytes = derive_aes_key_v2(encryption_key);
-    let cipher = Aes256Gcm::new_from_slice(&key_bytes)
+    let cipher = Aes256Gcm::new_from_slice(key_bytes.as_ref())
         .map_err(|e| AppError::Internal(format!("AES v2 key init failed: {e}")))?;
 
     let mut nonce_bytes = [0u8; 12];
@@ -227,7 +279,7 @@ pub fn decrypt_secret_with_aad(
     };
 
     let key_bytes = derive_aes_key_v2(encryption_key);
-    let cipher = Aes256Gcm::new_from_slice(&key_bytes)
+    let cipher = Aes256Gcm::new_from_slice(key_bytes.as_ref())
         .map_err(|e| AppError::Internal(format!("AES v2 key init failed: {e}")))?;
 
     let ciphertext = BASE64
@@ -244,18 +296,30 @@ pub fn decrypt_secret_with_aad(
     }
     let nonce = Nonce::from_slice(&nonce_vec);
 
-    let plaintext_bytes = cipher
-        .decrypt(
-            nonce,
-            Payload {
-                msg: ciphertext.as_ref(),
-                aad,
-            },
-        )
-        .map_err(|e| AppError::Internal(format!("AES v2 decryption failed: {e}")))?;
+    let plaintext_bytes = Zeroizing::new(
+        cipher
+            .decrypt(
+                nonce,
+                Payload {
+                    msg: ciphertext.as_ref(),
+                    aad,
+                },
+            )
+            .map_err(|e| AppError::Internal(format!("AES v2 decryption failed: {e}")))?,
+    );
 
-    String::from_utf8(plaintext_bytes)
+    String::from_utf8(plaintext_bytes.to_vec())
         .map_err(|e| AppError::Internal(format!("decrypted secret is not UTF-8: {e}")))
+}
+
+/// Decrypt a secret into a `Zeroizing<String>` so callers automatically wipe plaintext secrets on drop.
+pub fn decrypt_secret_with_aad_zeroizing(
+    ciphertext_b64: &str,
+    nonce_b64: &str,
+    encryption_key: &str,
+    aad: &[u8],
+) -> AppResult<Zeroizing<String>> {
+    decrypt_secret_with_aad(ciphertext_b64, nonce_b64, encryption_key, aad).map(Zeroizing::new)
 }
 
 /// Produce a masked representation of an API key (e.g. `sk-****a1b2`) for safe display.

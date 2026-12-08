@@ -12,6 +12,7 @@ pub const DEFAULT_MAX_UPLOAD_QUOTA_MB: u64 = 100;
 pub const DEFAULT_AI_CHAT_RATE_LIMIT_PER_MIN: usize = 30;
 pub const DEFAULT_DIRECTORY_PROXY_RATE_LIMIT_PER_MIN: usize = 60;
 pub const DEFAULT_MAX_CONCURRENT_AI_STREAMS: usize = 32;
+pub const DEFAULT_ARGON2_MAX_CONCURRENCY: usize = 6;
 pub const MIN_JWT_EXPIRES_DAYS: i64 = 1;
 pub const MAX_JWT_EXPIRES_DAYS: i64 = 365;
 
@@ -38,9 +39,15 @@ pub struct AppConfig {
     pub ai_chat_rate_limit_per_min: usize,
     pub directory_proxy_rate_limit_per_min: usize,
     pub max_concurrent_ai_streams: usize,
+    pub argon2_max_concurrency: usize,
 }
 
-fn parse_bool_from<F>(get_var: &F, name: &str, default_val: bool) -> bool
+fn parse_bool_strict<F>(
+    get_var: &F,
+    name: &str,
+    default_val: bool,
+    fail_fast: bool,
+) -> Result<bool, String>
 where
     F: Fn(&str) -> Option<String>,
 {
@@ -48,18 +55,56 @@ where
         Some(raw) => {
             let v = raw.trim().to_ascii_lowercase();
             if v.is_empty() {
-                default_val
+                Ok(default_val)
             } else if matches!(v.as_str(), "1" | "true" | "yes" | "on") {
-                true
+                Ok(true)
             } else if matches!(v.as_str(), "0" | "false" | "no" | "off") {
-                false
+                Ok(false)
+            } else if fail_fast {
+                Err(format!(
+                    "安全启动校验失败：环境变量 {name} 的布尔值无效（{raw:?}），请使用 true/false 或 1/0"
+                ))
             } else {
                 tracing::warn!(env_var = name, value = %raw, default = default_val, "Invalid boolean env value, falling back to default");
-                default_val
+                Ok(default_val)
             }
         }
-        None => default_val,
+        None => Ok(default_val),
     }
+}
+
+fn normalize_and_validate_cors_origin(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err("CORS_ORIGINS 包含空项".to_string());
+    }
+    if trimmed == "*" {
+        return Ok("*".to_string());
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|_| {
+        format!("安全启动校验失败：CORS_ORIGINS 包含格式非法的源地址 \"{raw}\"，必须为 http:// 或 https:// 协议的合法 Origin")
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!(
+            "安全启动校验失败：CORS_ORIGINS 仅支持 http:// 或 https:// 协议（非法值：\"{raw}\"）"
+        ));
+    }
+    if parsed.host_str().is_none() {
+        return Err(format!(
+            "安全启动校验失败：CORS_ORIGINS 缺少有效主机名（非法值：\"{raw}\"）"
+        ));
+    }
+    if parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || (parsed.path() != "/" && !parsed.path().is_empty())
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err(format!(
+            "安全启动校验失败：CORS_ORIGINS 不能包含路径、查询参数、锚点或凭据（非法值：\"{raw}\"）"
+        ));
+    }
+    Ok(trimmed.to_string())
 }
 
 pub fn is_loopback_host(host: &str) -> bool {
@@ -272,8 +317,15 @@ pub fn default_trusted_proxies() -> Vec<IpNet> {
 }
 
 pub fn parse_trusted_proxies(raw: Option<&str>) -> Vec<IpNet> {
+    parse_trusted_proxies_strict(raw, false).unwrap_or_else(|_| default_trusted_proxies())
+}
+
+pub fn parse_trusted_proxies_strict(
+    raw: Option<&str>,
+    fail_fast: bool,
+) -> Result<Vec<IpNet>, String> {
     let Some(raw_val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return default_trusted_proxies();
+        return Ok(default_trusted_proxies());
     };
 
     let mut out = Vec::new();
@@ -289,11 +341,16 @@ pub fn parse_trusted_proxies(raw: Option<&str>) -> Vec<IpNet> {
                 }
             }
             Err(_) => {
+                if fail_fast {
+                    return Err(format!(
+                        "安全启动校验失败：TRUSTED_PROXIES 包含非法的 IP/CIDR 条目 \"{trimmed}\""
+                    ));
+                }
                 tracing::warn!(value = %trimmed, "Invalid IP or CIDR in TRUSTED_PROXIES, ignoring entry");
             }
         }
     }
-    out
+    Ok(out)
 }
 
 impl AppConfig {
@@ -310,9 +367,21 @@ impl AppConfig {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "127.0.0.1".to_string());
 
+        let webdesk_env = get_var("WEBDESK_ENV").unwrap_or_default();
+        let is_prod_env = matches!(
+            webdesk_env.trim().to_ascii_lowercase().as_str(),
+            "production" | "prod"
+        );
+        let strict_env = is_prod_env || !is_loopback_host(&host);
+
         let port = match get_var("PORT") {
             Some(raw) if !raw.trim().is_empty() => match raw.trim().parse::<u16>() {
                 Ok(p) if p > 0 => p,
+                _ if strict_env => {
+                    return Err(format!(
+                        "安全启动校验失败：PORT 环境变量值无效（{raw:?}），必须为 1..=65535 整数"
+                    ));
+                }
                 _ => {
                     tracing::warn!(value = %raw, "Invalid PORT env value, falling back to 3000");
                     3000
@@ -321,7 +390,7 @@ impl AppConfig {
             _ => 3000,
         };
 
-        let dev_mode = parse_bool_from(&get_var, "DEV_MODE", false);
+        let dev_mode = parse_bool_strict(&get_var, "DEV_MODE", false, strict_env)?;
 
         let database_url = get_var("DATABASE_URL")
             .filter(|s| !s.trim().is_empty())
@@ -356,6 +425,11 @@ impl AppConfig {
                     );
                     MAX_JWT_EXPIRES_DAYS
                 }
+                _ if strict_env => {
+                    return Err(format!(
+                        "安全启动校验失败：JWT_EXPIRES_DAYS 环境变量值无效（{raw:?}），必须为正整数"
+                    ));
+                }
                 _ => {
                     tracing::warn!(value = %raw, "Invalid JWT_EXPIRES_DAYS env value, falling back to 7");
                     7
@@ -375,18 +449,24 @@ impl AppConfig {
         let using_default_enc = enc_key_env.is_none();
         let encryption_key = enc_key_env.unwrap_or_else(|| DEFAULT_DEV_ENCRYPTION_KEY.to_string());
 
-        let cookie_secure = parse_bool_from(&get_var, "COOKIE_SECURE", false);
+        let cookie_secure = parse_bool_strict(&get_var, "COOKIE_SECURE", false, strict_env)?;
 
         let cors_raw = get_var("CORS_ORIGINS")
             .filter(|s| !s.trim().is_empty())
             .or_else(|| get_var("CORS_ORIGIN").filter(|s| !s.trim().is_empty()))
             .unwrap_or_else(|| "http://localhost:5173,http://127.0.0.1:5173".to_string());
 
-        let cors_origins = cors_raw
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
+        let mut cors_origins = Vec::new();
+        for token in cors_raw.split(',') {
+            let trimmed = token.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let normalized = normalize_and_validate_cors_origin(trimmed)?;
+            if !cors_origins.contains(&normalized) {
+                cors_origins.push(normalized);
+            }
+        }
 
         let ext_ids_raw = get_var("ALLOWED_EXTENSION_IDS")
             .filter(|s| !s.trim().is_empty())
@@ -398,18 +478,26 @@ impl AppConfig {
             .filter(|s| !s.is_empty())
             .collect();
 
-        let ai_allow_local_base_url = parse_bool_from(&get_var, "AI_ALLOW_LOCAL_BASE_URL", false);
+        let ai_allow_local_base_url =
+            parse_bool_strict(&get_var, "AI_ALLOW_LOCAL_BASE_URL", false, strict_env)?;
 
         let daily_hot_api_url = get_var("DAILY_HOT_API_URL")
             .map(|s| s.trim().trim_end_matches('/').to_string())
             .filter(|s| !s.is_empty());
 
-        let trust_proxy_headers = parse_bool_from(&get_var, "TRUST_PROXY_HEADERS", false);
-        let trusted_proxies = parse_trusted_proxies(get_var("TRUSTED_PROXIES").as_deref());
+        let trust_proxy_headers =
+            parse_bool_strict(&get_var, "TRUST_PROXY_HEADERS", false, strict_env)?;
+        let trusted_proxies =
+            parse_trusted_proxies_strict(get_var("TRUSTED_PROXIES").as_deref(), strict_env)?;
 
         let max_upload_quota_mb = match get_var("MAX_UPLOAD_QUOTA_MB") {
             Some(raw) if !raw.trim().is_empty() => match raw.trim().parse::<u64>() {
                 Ok(mb) if mb > 0 => mb,
+                _ if strict_env => {
+                    return Err(format!(
+                        "安全启动校验失败：MAX_UPLOAD_QUOTA_MB 环境变量值无效（{raw:?}），必须为正整数"
+                    ));
+                }
                 _ => {
                     tracing::warn!(value = %raw, "Invalid MAX_UPLOAD_QUOTA_MB env value, falling back to 100");
                     DEFAULT_MAX_UPLOAD_QUOTA_MB
@@ -421,6 +509,11 @@ impl AppConfig {
         let ai_chat_rate_limit_per_min = match get_var("AI_CHAT_RATE_LIMIT_PER_MIN") {
             Some(raw) if !raw.trim().is_empty() => match raw.trim().parse::<usize>() {
                 Ok(n) if n > 0 => n,
+                _ if strict_env => {
+                    return Err(format!(
+                        "安全启动校验失败：AI_CHAT_RATE_LIMIT_PER_MIN 环境变量值无效（{raw:?}），必须为正整数"
+                    ));
+                }
                 _ => DEFAULT_AI_CHAT_RATE_LIMIT_PER_MIN,
             },
             _ => DEFAULT_AI_CHAT_RATE_LIMIT_PER_MIN,
@@ -430,6 +523,11 @@ impl AppConfig {
         {
             Some(raw) if !raw.trim().is_empty() => match raw.trim().parse::<usize>() {
                 Ok(n) if n > 0 => n,
+                _ if strict_env => {
+                    return Err(format!(
+                        "安全启动校验失败：DIRECTORY_PROXY_RATE_LIMIT_PER_MIN 环境变量值无效（{raw:?}），必须为正整数"
+                    ));
+                }
                 _ => DEFAULT_DIRECTORY_PROXY_RATE_LIMIT_PER_MIN,
             },
             _ => DEFAULT_DIRECTORY_PROXY_RATE_LIMIT_PER_MIN,
@@ -438,16 +536,28 @@ impl AppConfig {
         let max_concurrent_ai_streams = match get_var("AI_MAX_CONCURRENT_STREAMS") {
             Some(raw) if !raw.trim().is_empty() => match raw.trim().parse::<usize>() {
                 Ok(n) if (1..=1024).contains(&n) => n,
+                _ if strict_env => {
+                    return Err(format!(
+                        "安全启动校验失败：AI_MAX_CONCURRENT_STREAMS 环境变量值无效（{raw:?}），必须在 1..=1024 范围内"
+                    ));
+                }
                 _ => DEFAULT_MAX_CONCURRENT_AI_STREAMS,
             },
             _ => DEFAULT_MAX_CONCURRENT_AI_STREAMS,
         };
 
-        let webdesk_env = get_var("WEBDESK_ENV").unwrap_or_default();
-        let is_prod_env = matches!(
-            webdesk_env.trim().to_ascii_lowercase().as_str(),
-            "production" | "prod"
-        );
+        let argon2_max_concurrency = match get_var("ARGON2_MAX_CONCURRENCY") {
+            Some(raw) if !raw.trim().is_empty() => match raw.trim().parse::<usize>() {
+                Ok(n) if (1..=64).contains(&n) => n,
+                _ if strict_env => {
+                    return Err(format!(
+                        "安全启动校验失败：ARGON2_MAX_CONCURRENCY 环境变量值无效（{raw:?}），必须在 1..=64 范围内"
+                    ));
+                }
+                _ => DEFAULT_ARGON2_MAX_CONCURRENCY,
+            },
+            _ => DEFAULT_ARGON2_MAX_CONCURRENCY,
+        };
 
         let cfg = Self {
             host,
@@ -471,6 +581,7 @@ impl AppConfig {
             ai_chat_rate_limit_per_min,
             directory_proxy_rate_limit_per_min,
             max_concurrent_ai_streams,
+            argon2_max_concurrency,
         };
 
         cfg.validate_security(is_prod_env)?;
@@ -600,6 +711,7 @@ impl Default for AppConfig {
             ai_chat_rate_limit_per_min: DEFAULT_AI_CHAT_RATE_LIMIT_PER_MIN,
             directory_proxy_rate_limit_per_min: DEFAULT_DIRECTORY_PROXY_RATE_LIMIT_PER_MIN,
             max_concurrent_ai_streams: DEFAULT_MAX_CONCURRENT_AI_STREAMS,
+            argon2_max_concurrency: DEFAULT_ARGON2_MAX_CONCURRENCY,
         }
     }
 }

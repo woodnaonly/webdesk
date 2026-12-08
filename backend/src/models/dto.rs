@@ -432,7 +432,8 @@ impl Default for WallpaperSettings {
     }
 }
 
-pub const MAX_CUSTOM_CSS_CHARS: usize = 65_536;
+pub const MAX_CUSTOM_CSS_BYTES: usize = 64 * 1024;
+pub const MAX_CUSTOM_CSS_CHARS: usize = MAX_CUSTOM_CSS_BYTES;
 pub const MAX_DESKTOP_PAGES: usize = 50;
 pub const MAX_ITEMS_PER_CONTAINER: usize = 5_000;
 pub const MAX_TOTAL_DESKTOP_ITEMS: usize = 10_000;
@@ -786,12 +787,16 @@ pub fn is_safe_blob_asset_url(raw: &str) -> bool {
         return false;
     }
     match Url::parse(&trimmed[5..]) {
-        Ok(inner) => {
-            matches!(
-                inner.scheme(),
-                "http" | "https" | "chrome-extension" | "moz-extension"
-            ) && inner.host_str().is_some_and(|h| !h.is_empty())
-        }
+        Ok(inner) => match inner.scheme() {
+            // Only allow loopback dev origins or browser extension origins; disallow third-party `blob:https://...`
+            "http" => inner
+                .host_str()
+                .is_some_and(crate::config::is_loopback_host),
+            "chrome-extension" | "moz-extension" => inner
+                .host_str()
+                .is_some_and(crate::is_valid_extension_id_token),
+            _ => false,
+        },
         Err(_) => false,
     }
 }
@@ -1121,10 +1126,10 @@ fn css_valid_image_mime_regex() -> &'static Regex {
 
 /// Zero-trust server-side validator for `LayoutSettings.custom_css`, aligned with `frontend/src/utils/cssSafety.ts`.
 pub fn validate_safe_custom_css(raw_css: &str) -> Result<(), String> {
-    if raw_css.chars().count() > MAX_CUSTOM_CSS_CHARS {
+    if raw_css.len() > MAX_CUSTOM_CSS_BYTES {
         return Err(format!(
-            "自定义 CSS 长度不能超过 {} 个字符",
-            MAX_CUSTOM_CSS_CHARS
+            "自定义 CSS 大小不能超过 {} 字节（64KB）",
+            MAX_CUSTOM_CSS_BYTES
         ));
     }
 
@@ -1322,6 +1327,60 @@ fn validate_desktop_item_tree(
     }
     if depth > MAX_FOLDER_NESTING_DEPTH {
         return Err("桌面文件夹嵌套层级过深".to_string());
+    }
+    if item.id.trim().is_empty() || item.id.chars().count() > 128 {
+        return Err("桌面项目 ID 长度必须在 1~128 个字符之间".to_string());
+    }
+    if item.name.chars().count() > 256 {
+        return Err("桌面项目名称长度不能超过 256 个字符".to_string());
+    }
+    if !matches!(
+        item.item_type.as_str(),
+        "link" | "folder" | "widget" | "system" | "tool"
+    ) {
+        return Err(format!(
+            "不支持的桌面项目类型: {}",
+            item.item_type.chars().take(32).collect::<String>()
+        ));
+    }
+    if !matches!(item.size.as_str(), "1x1" | "2x1" | "1x2" | "2x2" | "4x2") {
+        return Err(format!(
+            "不支持的桌面项目尺寸: {}",
+            item.size.chars().take(16).collect::<String>()
+        ));
+    }
+    if let Some(ref wt) = item.widget_type {
+        let wt_trimmed = wt.trim();
+        if !wt_trimmed.is_empty()
+            && !matches!(
+                wt_trimmed,
+                "weather"
+                    | "todo"
+                    | "notes"
+                    | "pomodoro"
+                    | "translate"
+                    | "ai"
+                    | "clock"
+                    | "countdown"
+                    | "hotlist"
+                    | "quotes"
+            )
+        {
+            return Err(format!(
+                "不支持的小组件类型: {}",
+                wt_trimmed.chars().take(32).collect::<String>()
+            ));
+        }
+    }
+    if let Some(ref icon_text) = item.icon_text {
+        if icon_text.chars().count() > 32 {
+            return Err("桌面图标文字长度不能超过 32 个字符".to_string());
+        }
+    }
+    if let Some(ref desc) = item.description {
+        if desc.chars().count() > 1024 {
+            return Err("桌面项目描述长度不能超过 1024 个字符".to_string());
+        }
     }
     if let Some(ref url) = item.url {
         validate_safe_link_or_font_url(url, "桌面图标链接")?;
@@ -1589,6 +1648,11 @@ impl DesktopConfig {
             validate_json_value_depth(extra, MAX_JSON_VALUE_DEPTH, "扩展字段 extra")?;
         }
 
+        let layout_mode = self.settings.layout.mode.trim();
+        if !layout_mode.is_empty() && !matches!(layout_mode, "widget" | "minimal") {
+            return Err("布局模式仅支持 widget 或 minimal".to_string());
+        }
+
         let theme = self.settings.layout.theme.trim();
         if !theme.is_empty() && !matches!(theme, "light" | "dark" | "auto" | "sunset") {
             return Err("主题模式仅支持 light、dark、auto 或 sunset".to_string());
@@ -1646,6 +1710,12 @@ impl DesktopConfig {
 
         let mut total_items = 0usize;
         for page in &self.pages {
+            if page.id.trim().is_empty() || page.id.chars().count() > 128 {
+                return Err("桌面分页 ID 长度必须在 1~128 个字符之间".to_string());
+            }
+            if page.name.chars().count() > 128 {
+                return Err("桌面分页名称长度不能超过 128 个字符".to_string());
+            }
             if page.items.len() > MAX_ITEMS_PER_CONTAINER {
                 return Err(format!(
                     "单页桌面项目数量不能超过 {} 个",
@@ -1658,6 +1728,23 @@ impl DesktopConfig {
         }
 
         for dock_item in &self.dock {
+            if dock_item.id.trim().is_empty() || dock_item.id.chars().count() > 128 {
+                return Err("Dock 项目 ID 长度必须在 1~128 个字符之间".to_string());
+            }
+            if dock_item.name.chars().count() > 256 {
+                return Err("Dock 项目名称长度不能超过 256 个字符".to_string());
+            }
+            if !matches!(dock_item.item_type.as_str(), "link" | "system" | "tool") {
+                return Err(format!(
+                    "不支持的 Dock 项目类型: {}",
+                    dock_item.item_type.chars().take(32).collect::<String>()
+                ));
+            }
+            if let Some(ref icon_text) = dock_item.icon_text {
+                if icon_text.chars().count() > 32 {
+                    return Err("Dock 图标文字长度不能超过 32 个字符".to_string());
+                }
+            }
             if let Some(ref url) = dock_item.url {
                 validate_safe_link_or_font_url(url, "Dock 图标链接")?;
             }
@@ -1669,13 +1756,37 @@ impl DesktopConfig {
             }
         }
 
+        for todo in &self.widget_data.todos {
+            if todo.text.chars().count() > 2000 {
+                return Err("单条待办内容长度不能超过 2000 个字符".to_string());
+            }
+        }
+
         for note in &self.widget_data.notes {
+            if note.title.chars().count() > 256 {
+                return Err("便签标题长度不能超过 256 个字符".to_string());
+            }
+            if note.content.chars().count() > 50_000 {
+                return Err("单条便签内容长度不能超过 50000 个字符".to_string());
+            }
             if let Some(ref color) = note.color {
                 validate_optional_css_color(color, "便签背景色")?;
             }
         }
 
+        for query in &self.search_history {
+            if query.chars().count() > 512 {
+                return Err("单条搜索历史长度不能超过 512 个字符".to_string());
+            }
+        }
+
         for engine in &self.search_engines {
+            if engine.id.trim().is_empty() || engine.id.chars().count() > 64 {
+                return Err("搜索引擎 ID 长度必须在 1~64 个字符之间".to_string());
+            }
+            if engine.name.chars().count() > 128 {
+                return Err("搜索引擎名称长度不能超过 128 个字符".to_string());
+            }
             if !engine.url.trim().is_empty() {
                 validate_safe_link_or_font_url(&engine.url, "搜索引擎链接")?;
             }

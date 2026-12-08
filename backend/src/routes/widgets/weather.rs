@@ -14,6 +14,7 @@ use crate::{
     error::{AppError, AppQuery, AppResult},
     middleware::auth::OptionalAuthUser,
     models::{ApiResponse, AppState, MAX_MEMORY_CACHE_TTL_SECS},
+    net_guard::{read_json_capped, DEFAULT_UPSTREAM_MAX_BYTES},
     utils::{contains_cjk, encode_uri_component, extract_client_ip, normalize_rate_limit_ip},
 };
 
@@ -911,7 +912,7 @@ async fn fetch_open_meteo_geocoding(
         _ => return Vec::new(),
     };
 
-    let body: Value = match resp.json().await {
+    let body: Value = match read_json_capped(resp, DEFAULT_UPSTREAM_MAX_BYTES).await {
         Ok(v) => v,
         Err(_) => return Vec::new(),
     };
@@ -1082,7 +1083,7 @@ async fn reverse_geocode_coords(client: &reqwest::Client, lat: f64, lon: f64) ->
         .await
     {
         if resp.status().is_success() {
-            if let Ok(body) = resp.json::<Value>().await {
+            if let Ok(body) = read_json_capped::<Value>(resp, DEFAULT_UPSTREAM_MAX_BYTES).await {
                 let raw_city = body
                     .get("city")
                     .and_then(|v| v.as_str())
@@ -1396,7 +1397,9 @@ async fn fetch_open_meteo_forecast(
         return None;
     }
 
-    let body: Value = resp.json().await.ok()?;
+    let body: Value = read_json_capped(resp, DEFAULT_UPSTREAM_MAX_BYTES)
+        .await
+        .ok()?;
     let current = body.get("current")?;
 
     let temperature = current.get("temperature_2m")?.as_f64()?;

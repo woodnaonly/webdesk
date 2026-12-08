@@ -13,6 +13,7 @@ use crate::{
     error::{AppError, AppQuery, AppResult},
     middleware::auth::OptionalAuthUser,
     models::{ApiResponse, AppState},
+    net_guard::{read_json_capped, DEFAULT_UPSTREAM_MAX_BYTES},
     utils::{extract_client_ip, normalize_rate_limit_ip},
 };
 
@@ -470,7 +471,7 @@ pub(crate) async fn get_daily_quote(
         .await
     {
         if resp.status().is_success() {
-            if let Ok(body) = resp.json::<Value>().await {
+            if let Ok(body) = read_json_capped::<Value>(resp, DEFAULT_UPSTREAM_MAX_BYTES).await {
                 if let Some(text) = body
                     .get("hitokoto")
                     .and_then(|v| v.as_str())

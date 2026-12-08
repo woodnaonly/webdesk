@@ -2113,14 +2113,22 @@ async fn test_share_create_fetch_privacy_expiry_and_rate_limit() {
         .unwrap();
     assert_eq!(too_big.status(), 413);
 
-    // 4. Expired share returns 404
-    sqlx::query(
-        "UPDATE cache_entries SET expires_at = '2000-01-01T00:00:00Z' WHERE cache_key = ?1",
-    )
-    .bind(format!("share:v1:{code1}"))
-    .execute(&srv.state.db)
-    .await
-    .unwrap();
+    // 4. Expired share returns 404 (persisted in dedicated `shares` table)
+    let in_shares: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM shares WHERE code = ?1")
+        .bind(&code1)
+        .fetch_one(&srv.state.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        in_shares, 1,
+        "share must be stored in dedicated shares table"
+    );
+
+    sqlx::query("UPDATE shares SET expires_at = '2000-01-01T00:00:00Z' WHERE code = ?1")
+        .bind(&code1)
+        .execute(&srv.state.db)
+        .await
+        .unwrap();
     let expired_res = client
         .get(format!("{}/api/v1/share/{code1}", srv.base_url))
         .send()

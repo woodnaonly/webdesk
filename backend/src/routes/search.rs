@@ -11,9 +11,9 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    db,
     error::{AppError, AppJson, AppQuery, AppResult},
-    models::{ApiResponse, AppState, SearchEngine, MAX_MEMORY_CACHE_TTL_SECS},
+    models::{ApiResponse, AppState, SearchEngine},
+    net_guard::{read_bytes_capped, read_json_capped, DEFAULT_UPSTREAM_MAX_BYTES},
     utils::{contains_cjk, encode_uri_component, extract_client_ip, normalize_rate_limit_ip},
 };
 
@@ -111,8 +111,17 @@ async fn search_suggest(
         }));
     }
 
-    // High-frequency keystroke suggestions stay strictly in bounded memory cache (never hit SQLite disk writes)
+    // High-frequency keystroke suggestions stay strictly in bounded memory cache + Singleflight
     let cache_key = format!("search_suggest:{}:{}", engine, query.to_lowercase());
+    if let Some(val) = state.mem_cache_get(&cache_key).await {
+        if let Ok(resp) = serde_json::from_value::<SearchSuggestResponse>(val) {
+            return Ok(ApiResponse::ok(resp));
+        }
+    }
+
+    let flight_lock = state.acquire_singleflight(&cache_key);
+    let _flight_guard = flight_lock.lock().await;
+
     if let Some(val) = state.mem_cache_get(&cache_key).await {
         if let Ok(resp) = serde_json::from_value::<SearchSuggestResponse>(val) {
             return Ok(ApiResponse::ok(resp));
@@ -173,7 +182,7 @@ async fn fetch_suggestions(client: &reqwest::Client, engine: &str, query: &str) 
         }
     };
 
-    let bytes = match resp.bytes().await {
+    let bytes = match read_bytes_capped(resp, DEFAULT_UPSTREAM_MAX_BYTES).await {
         Ok(b) => b,
         Err(_) => return Vec::new(),
     };
@@ -310,17 +319,18 @@ async fn translate_text(
     hasher.update(format!("{provider}|{from}|{to}|{text}").as_bytes());
     let cache_key = format!("translate:{:x}", hasher.finalize());
 
+    // High-cardinality dynamic translations stay strictly in L1 memory cache + Singleflight
     if let Some(val) = state.mem_cache_get(&cache_key).await {
         if let Ok(resp) = serde_json::from_value::<TranslateResponse>(val) {
             return Ok(ApiResponse::ok(resp));
         }
     }
-    if let Some((raw, remaining_ttl)) = db::cache_get_with_ttl(&state.db, &cache_key).await {
-        if let Ok(resp) = serde_json::from_str::<TranslateResponse>(&raw) {
-            if let Ok(val) = serde_json::to_value(&resp) {
-                let mem_ttl = (remaining_ttl.min(MAX_MEMORY_CACHE_TTL_SECS as u64) as i64).max(1);
-                state.mem_cache_set(cache_key, val, mem_ttl).await;
-            }
+
+    let flight_lock = state.acquire_singleflight(&cache_key);
+    let _flight_guard = flight_lock.lock().await;
+
+    if let Some(val) = state.mem_cache_get(&cache_key).await {
+        if let Ok(resp) = serde_json::from_value::<TranslateResponse>(val) {
             return Ok(ApiResponse::ok(resp));
         }
     }
@@ -362,9 +372,6 @@ async fn translate_text(
                 fallback_used: false,
                 external_links,
             };
-            if let Ok(raw) = serde_json::to_string(&r) {
-                let _ = db::cache_set(&state.db, &cache_key, &raw, TRANSLATE_CACHE_TTL_SECS).await;
-            }
             if let Ok(val) = serde_json::to_value(&r) {
                 state
                     .mem_cache_set(cache_key, val, TRANSLATE_CACHE_TTL_SECS)
@@ -410,7 +417,9 @@ async fn translate_via_google(
         return None;
     }
 
-    let body: Value = resp.json().await.ok()?;
+    let body: Value = read_json_capped(resp, DEFAULT_UPSTREAM_MAX_BYTES)
+        .await
+        .ok()?;
     let segments = body.as_array()?.first()?.as_array()?;
     let mut translated = String::new();
     for seg in segments {
@@ -465,7 +474,9 @@ async fn translate_via_mymemory(
         return None;
     }
 
-    let body: Value = resp.json().await.ok()?;
+    let body: Value = read_json_capped(resp, DEFAULT_UPSTREAM_MAX_BYTES)
+        .await
+        .ok()?;
     let status = body
         .get("responseStatus")
         .and_then(|v| v.as_i64())

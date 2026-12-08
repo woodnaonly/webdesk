@@ -270,7 +270,7 @@ fn fallback_search_engines() -> Vec<SearchEngine> {
             url: "https://www.google.com/search?q={query}".to_string(),
             icon: Some("https://www.google.com/favicon.ico".to_string()),
             enabled: true,
-            default_active: Some(true),
+            default_active: Some(false),
             is_custom: Some(false),
         },
         SearchEngine {
@@ -279,7 +279,7 @@ fn fallback_search_engines() -> Vec<SearchEngine> {
             url: "https://cn.bing.com/search?q={query}".to_string(),
             icon: Some("https://cn.bing.com/favicon.ico".to_string()),
             enabled: true,
-            default_active: Some(true),
+            default_active: Some(false),
             is_custom: Some(false),
         },
     ]

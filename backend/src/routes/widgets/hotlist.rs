@@ -294,7 +294,9 @@ async fn fetch_from_daily_hot_api(
         if !resp.status().is_success() {
             continue;
         }
-        if let Ok(body) = resp.json::<Value>().await {
+        if let Ok(body) =
+            net_guard::read_json_capped::<Value>(resp, net_guard::DEFAULT_UPSTREAM_MAX_BYTES).await
+        {
             let items = parse_daily_hot_api_payload(&body);
             if !items.is_empty() {
                 return Some(items);
@@ -380,7 +382,10 @@ async fn fetch_native_hot_items(
             if !resp.status().is_success() {
                 return None;
             }
-            let body: Value = resp.json().await.ok()?;
+            let body: Value =
+                net_guard::read_json_capped(resp, net_guard::DEFAULT_UPSTREAM_MAX_BYTES)
+                    .await
+                    .ok()?;
             let items = parse_github_hot(&body);
             (!items.is_empty()).then_some(items)
         }
@@ -396,7 +401,10 @@ async fn fetch_native_hot_items(
             if !resp.status().is_success() {
                 return None;
             }
-            let body: Value = resp.json().await.ok()?;
+            let body: Value =
+                net_guard::read_json_capped(resp, net_guard::DEFAULT_UPSTREAM_MAX_BYTES)
+                    .await
+                    .ok()?;
             let items = parse_hackernews_hot(&body);
             (!items.is_empty()).then_some(items)
         }
@@ -412,7 +420,10 @@ async fn fetch_native_hot_items(
             if !resp.status().is_success() {
                 return None;
             }
-            let body: Value = resp.json().await.ok()?;
+            let body: Value =
+                net_guard::read_json_capped(resp, net_guard::DEFAULT_UPSTREAM_MAX_BYTES)
+                    .await
+                    .ok()?;
             let items = parse_v2ex_hot(&body);
             (!items.is_empty()).then_some(items)
         }
@@ -430,7 +441,12 @@ async fn fetch_native_hot_items(
                     .await
                 {
                     if resp.status().is_success() {
-                        if let Ok(body) = resp.json::<Value>().await {
+                        if let Ok(body) = net_guard::read_json_capped::<Value>(
+                            resp,
+                            net_guard::DEFAULT_UPSTREAM_MAX_BYTES,
+                        )
+                        .await
+                        {
                             let items = parse_bilibili_hot(&body);
                             if !items.is_empty() {
                                 return Some(items);
@@ -454,7 +470,10 @@ async fn fetch_native_hot_items(
             if !resp.status().is_success() {
                 return None;
             }
-            let body: Value = resp.json().await.ok()?;
+            let body: Value =
+                net_guard::read_json_capped(resp, net_guard::DEFAULT_UPSTREAM_MAX_BYTES)
+                    .await
+                    .ok()?;
             let items = parse_juejin_hot(&body);
             (!items.is_empty()).then_some(items)
         }
@@ -471,7 +490,10 @@ async fn fetch_native_hot_items(
             if !resp.status().is_success() {
                 return None;
             }
-            let body: Value = resp.json().await.ok()?;
+            let body: Value =
+                net_guard::read_json_capped(resp, net_guard::DEFAULT_UPSTREAM_MAX_BYTES)
+                    .await
+                    .ok()?;
             let items = parse_sspai_hot(&body);
             (!items.is_empty()).then_some(items)
         }
@@ -489,7 +511,10 @@ async fn fetch_native_hot_items(
             if !resp.status().is_success() {
                 return None;
             }
-            let body: Value = resp.json().await.ok()?;
+            let body: Value =
+                net_guard::read_json_capped(resp, net_guard::DEFAULT_UPSTREAM_MAX_BYTES)
+                    .await
+                    .ok()?;
             let items = parse_weibo_hot(&body);
             (!items.is_empty()).then_some(items)
         }
@@ -507,7 +532,12 @@ async fn fetch_native_hot_items(
                     .await
                 {
                     if resp.status().is_success() {
-                        if let Ok(body) = resp.json::<Value>().await {
+                        if let Ok(body) = net_guard::read_json_capped::<Value>(
+                            resp,
+                            net_guard::DEFAULT_UPSTREAM_MAX_BYTES,
+                        )
+                        .await
+                        {
                             let items = parse_zhihu_hot(&body);
                             if !items.is_empty() {
                                 return Some(items);

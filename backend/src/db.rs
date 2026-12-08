@@ -7,36 +7,60 @@ use sqlx::{
 };
 
 const INIT_MIGRATION_SQL: &str = include_str!("../migrations/0001_init.sql");
+const SHARES_AND_INDEXES_MIGRATION_SQL: &str =
+    include_str!("../migrations/0003_shares_and_indexes.sql");
 pub const MIGRATION_0001_INIT: &str = "0001_init";
 pub const MIGRATION_0002_USERS_TOKEN_VERSION: &str = "0002_users_token_version";
+pub const MIGRATION_0003_SHARES_AND_INDEXES: &str = "0003_shares_and_indexes";
 
-/// Initialize the SQLite connection pool, ensure parent directory exists,
-/// configure WAL mode, `synchronous = NORMAL`, and foreign key enforcement,
-/// and run embedded schema migrations idempotently.
-pub async fn init_db(database_url: &str) -> Result<SqlitePool, sqlx::Error> {
-    ensure_sqlite_parent_dir(database_url)?;
+/// Maximum total rows retained in `cache_entries` after periodic cleanup (watermark protection).
+pub const MAX_CACHE_ENTRIES_ROWS: i64 = 10_000;
 
-    let options = SqliteConnectOptions::from_str(database_url)?
-        .create_if_missing(true)
+fn base_sqlite_options(database_url: &str) -> Result<SqliteConnectOptions, sqlx::Error> {
+    Ok(SqliteConnectOptions::from_str(database_url)?
         .journal_mode(SqliteJournalMode::Wal)
         .synchronous(SqliteSynchronous::Normal)
         .foreign_keys(true)
-        .busy_timeout(Duration::from_secs(5));
+        .busy_timeout(Duration::from_secs(5))
+        .pragma("temp_store", "MEMORY")
+        .pragma("cache_size", "-16000"))
+}
 
-    let max_connections = if database_url.contains(":memory:") {
-        1
-    } else {
-        10
-    };
+/// Initialize separate SQLite write (`max=2`) and read-only (`max=8`) connection pools for file-backed DBs
+/// (reusing a single connection pool for `:memory:` SQLite databases).
+pub async fn init_db_pools(database_url: &str) -> Result<(SqlitePool, SqlitePool), sqlx::Error> {
+    ensure_sqlite_parent_dir(database_url)?;
 
-    let pool = SqlitePoolOptions::new()
-        .max_connections(max_connections)
-        .connect_with(options)
+    let is_memory = database_url.contains(":memory:");
+    let write_options = base_sqlite_options(database_url)?.create_if_missing(true);
+    let write_pool = SqlitePoolOptions::new()
+        .max_connections(if is_memory { 1 } else { 2 })
+        .connect_with(write_options)
         .await?;
 
-    run_migrations(&pool).await?;
+    run_migrations(&write_pool).await?;
 
-    Ok(pool)
+    if is_memory {
+        return Ok((write_pool.clone(), write_pool));
+    }
+
+    let read_options = base_sqlite_options(database_url)?
+        .create_if_missing(false)
+        .read_only(true);
+    let read_pool = SqlitePoolOptions::new()
+        .max_connections(8)
+        .connect_with(read_options)
+        .await?;
+
+    Ok((write_pool, read_pool))
+}
+
+/// Initialize the SQLite connection pool, ensure parent directory exists,
+/// configure WAL mode, `synchronous = NORMAL`, `temp_store = MEMORY`, `cache_size = -16000`,
+/// foreign key enforcement, and run embedded schema migrations idempotently.
+pub async fn init_db(database_url: &str) -> Result<SqlitePool, sqlx::Error> {
+    let (write_pool, _) = init_db_pools(database_url).await?;
+    Ok(write_pool)
 }
 
 /// Run versioned SQLite schema migrations idempotently, tracking applied versions
@@ -69,6 +93,13 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     if !applied.contains(MIGRATION_0002_USERS_TOKEN_VERSION) {
         ensure_users_token_version_column_tx(&mut tx).await?;
         record_migration_tx(&mut tx, MIGRATION_0002_USERS_TOKEN_VERSION).await?;
+    }
+
+    if !applied.contains(MIGRATION_0003_SHARES_AND_INDEXES) {
+        sqlx::raw_sql(SHARES_AND_INDEXES_MIGRATION_SQL)
+            .execute(&mut *tx)
+            .await?;
+        record_migration_tx(&mut tx, MIGRATION_0003_SHARES_AND_INDEXES).await?;
     }
 
     tx.commit().await?;
@@ -256,11 +287,28 @@ pub async fn cache_set(
 
 pub const STALE_CACHE_RETENTION_SECS: i64 = 86_400; // Keep expired upstream API caches for 24h for stale-if-error disaster recovery
 
-/// Purge expired entries from SQLite `cache_entries`:
-/// - `share:v1:%` entries are purged strictly when `expires_at <= now`.
-/// - General upstream API cache entries are physically deleted only when `expires_at <= now - 86400s`,
-///   preserving up to 24 hours of stale fallback data for `cache_get_allow_stale`.
+/// Purge expired entries from SQLite `cache_entries` and `shares`, plus enforce
+/// `MAX_CACHE_ENTRIES_ROWS` total-row watermark protection on `cache_entries`.
 pub async fn purge_expired_cache(pool: &SqlitePool) -> Result<u64, sqlx::Error> {
+    purge_expired_cache_with_watermark(pool, MAX_CACHE_ENTRIES_ROWS).await
+}
+
+/// Purge expired `shares` rows strictly when `expires_at <= now`.
+pub async fn purge_expired_shares(pool: &SqlitePool) -> Result<u64, sqlx::Error> {
+    let now_str = Utc::now().to_rfc3339();
+    let res = sqlx::query("DELETE FROM shares WHERE expires_at <= ?1")
+        .bind(now_str)
+        .execute(pool)
+        .await?;
+    Ok(res.rows_affected())
+}
+
+/// Purge expired entries from `cache_entries` (retaining 24h stale window for API fallback)
+/// and evict oldest rows whenever total count exceeds `max_rows`.
+pub async fn purge_expired_cache_with_watermark(
+    pool: &SqlitePool,
+    max_rows: i64,
+) -> Result<u64, sqlx::Error> {
     let now = Utc::now();
     let now_str = now.to_rfc3339();
     let stale_cutoff_str = (now - ChronoDuration::seconds(STALE_CACHE_RETENTION_SECS)).to_rfc3339();
@@ -272,11 +320,75 @@ pub async fn purge_expired_cache(pool: &SqlitePool) -> Result<u64, sqlx::Error> 
            OR (cache_key NOT LIKE 'share:v1:%' AND expires_at <= ?2)
         "#,
     )
-    .bind(now_str)
-    .bind(stale_cutoff_str)
+    .bind(&now_str)
+    .bind(&stale_cutoff_str)
     .execute(pool)
     .await?;
-    Ok(res.rows_affected())
+    let mut removed = res.rows_affected();
+
+    // Watermark protection: cap total `cache_entries` row count by evicting oldest `updated_at` rows
+    if max_rows > 0 {
+        let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM cache_entries")
+            .fetch_one(pool)
+            .await?;
+        if total > max_rows {
+            let excess = total - max_rows;
+            let wm_res = sqlx::query(
+                r#"
+                DELETE FROM cache_entries
+                WHERE cache_key IN (
+                    SELECT cache_key FROM cache_entries
+                    ORDER BY updated_at ASC
+                    LIMIT ?1
+                )
+                "#,
+            )
+            .bind(excess)
+            .execute(pool)
+            .await?;
+            removed = removed.saturating_add(wm_res.rows_affected());
+        }
+    }
+
+    Ok(removed)
+}
+
+/// Reclaim orphaned `uploads` rows (`user_id IS NULL`, e.g. after user deletion)
+/// along with their physical files on disk.
+pub async fn cleanup_orphan_uploads(
+    pool: &SqlitePool,
+    upload_dir: &Path,
+) -> Result<u64, sqlx::Error> {
+    let orphans: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id, filename FROM uploads WHERE user_id IS NULL ORDER BY created_at ASC LIMIT 100",
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let mut reclaimed = 0u64;
+    for (id, filename) in orphans {
+        if let Some(safe_name) = Path::new(&filename).file_name() {
+            let file_path = upload_dir.join(safe_name);
+            if let Err(err) = tokio::fs::remove_file(&file_path).await {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(
+                        error = %err,
+                        upload_id = %id,
+                        path = %file_path.display(),
+                        "Failed to remove orphaned physical upload file; will retry next cycle"
+                    );
+                    continue;
+                }
+            }
+        }
+        let res = sqlx::query("DELETE FROM uploads WHERE id = ?1 AND user_id IS NULL")
+            .bind(&id)
+            .execute(pool)
+            .await?;
+        reclaimed = reclaimed.saturating_add(res.rows_affected());
+    }
+
+    Ok(reclaimed)
 }
 
 #[cfg(test)]
@@ -302,9 +414,10 @@ mod tests {
         let migrations_first = list_applied_migrations(&pool)
             .await
             .expect("list migrations");
-        assert_eq!(migrations_first.len(), 2);
+        assert_eq!(migrations_first.len(), 3);
         assert_eq!(migrations_first[0].0, MIGRATION_0001_INIT);
         assert_eq!(migrations_first[1].0, MIGRATION_0002_USERS_TOKEN_VERSION);
+        assert_eq!(migrations_first[2].0, MIGRATION_0003_SHARES_AND_INDEXES);
 
         // Idempotent second migration call
         run_migrations(&pool).await.expect("second migration");
@@ -379,9 +492,10 @@ mod tests {
         }));
 
         let applied = list_applied_migrations(&pool).await.unwrap();
-        assert_eq!(applied.len(), 2);
+        assert_eq!(applied.len(), 3);
         assert_eq!(applied[0].0, MIGRATION_0001_INIT);
         assert_eq!(applied[1].0, MIGRATION_0002_USERS_TOKEN_VERSION);
+        assert_eq!(applied[2].0, MIGRATION_0003_SHARES_AND_INDEXES);
     }
 
     #[tokio::test]

@@ -17,6 +17,7 @@ pub mod config;
 pub mod crypto;
 pub mod db;
 pub mod error;
+pub mod infra;
 pub mod middleware;
 pub mod models;
 pub mod net_guard;
@@ -33,8 +34,19 @@ use crate::{
 
 const JSON_API_BODY_LIMIT_BYTES: usize = 1024 * 1024; // 1 MB default for regular JSON APIs
 
-/// Lightweight built-in CLI `--healthcheck` HTTP probe (`GET http://127.0.0.1:{port}/api/v1/health` with 3s timeout).
-pub async fn run_healthcheck_probe(port: u16) -> bool {
+/// Build the local `--healthcheck` probe URL for the configured `HOST` and `PORT`.
+/// Uses IPv6 loopback `[::1]` when listening on `::1` or `::`.
+pub fn healthcheck_probe_url(host: &str, port: u16) -> String {
+    let cleaned = host.trim().trim_matches(['[', ']']);
+    if matches!(cleaned, "::1" | "::") {
+        format!("http://[::1]:{port}/api/v1/health")
+    } else {
+        format!("http://127.0.0.1:{port}/api/v1/health")
+    }
+}
+
+/// Lightweight built-in CLI `--healthcheck` HTTP probe (3s timeout), IPv4/IPv6 loopback aware.
+pub async fn run_healthcheck_probe_for_host(host: &str, port: u16) -> bool {
     let Ok(client) = reqwest::Client::builder()
         .no_proxy()
         .timeout(std::time::Duration::from_secs(3))
@@ -42,23 +54,32 @@ pub async fn run_healthcheck_probe(port: u16) -> bool {
     else {
         return false;
     };
-    let url = format!("http://127.0.0.1:{port}/api/v1/health");
+    let url = healthcheck_probe_url(host, port);
     match client.get(&url).send().await {
         Ok(resp) => resp.status().as_u16() == 200,
         Err(_) => false,
     }
 }
 
+/// Lightweight built-in CLI `--healthcheck` HTTP probe reading `HOST` env var (default `127.0.0.1`).
+pub async fn run_healthcheck_probe(port: u16) -> bool {
+    let host = std::env::var("HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
+    run_healthcheck_probe_for_host(&host, port).await
+}
+
 /// Initialize the SQLite database, run migrations, load & cache `PresetsFile`,
 /// seed preset data idempotently, spawn background cache cleanup, and return `Arc<AppState>`.
 pub async fn init_app_state(config: AppConfig) -> Result<Arc<AppState>, AppError> {
-    let pool = db::init_db(&config.database_url).await?;
-    let _ = db::purge_expired_cache(&pool).await;
+    let (write_pool, read_pool) = db::init_db_pools(&config.database_url).await?;
+    let _ = db::purge_expired_cache(&write_pool).await;
+    let _ = db::purge_expired_shares(&write_pool).await;
 
     let presets = Arc::new(seed::load_presets_with_fallback(&config.presets_path)?);
-    seed::seed_if_needed_with_presets(&pool, &presets).await?;
+    seed::seed_if_needed_with_presets(&write_pool, &presets).await?;
 
-    let state = Arc::new(AppState::new_with_presets(pool, config, presets));
+    let state = Arc::new(AppState::new_with_pools(
+        write_pool, read_pool, config, presets,
+    ));
     spawn_cache_cleanup_task(Arc::downgrade(&state));
 
     Ok(state)

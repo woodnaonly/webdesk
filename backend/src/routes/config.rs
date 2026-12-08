@@ -492,6 +492,10 @@ async fn restore_backup(
     let restored_config: DesktopConfig = serde_json::from_str(&target.config_json)
         .map_err(|e| AppError::Internal(format!("backup config JSON corrupted: {e}")))?;
 
+    restored_config
+        .validate()
+        .map_err(|msg| AppError::UnprocessableEntity(format!("备份配置安全校验失败: {msg}")))?;
+
     let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
 
     // Save pre-restore safety snapshot if user already has a cloud config

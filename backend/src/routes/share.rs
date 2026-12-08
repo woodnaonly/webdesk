@@ -136,21 +136,21 @@ async fn create_share(
 
     for _ in 0..MAX_CODE_COLLISION_RETRIES {
         let code = generate_share_code();
-        let cache_key = format!("share:v1:{code}");
 
         // Atomic insert or overwrite ONLY if existing row is already expired (`expires_at <= now_str`)
         let res = sqlx::query(
             r#"
-            INSERT INTO cache_entries (cache_key, value_json, expires_at, updated_at)
-            VALUES (?1, ?2, ?3, ?4)
-            ON CONFLICT(cache_key) DO UPDATE SET
+            INSERT INTO shares (code, value_json, expires_at, created_at, updated_at)
+            VALUES (?1, ?2, ?3, ?4, ?4)
+            ON CONFLICT(code) DO UPDATE SET
                 value_json = excluded.value_json,
                 expires_at = excluded.expires_at,
+                created_at = excluded.created_at,
                 updated_at = excluded.updated_at
-            WHERE cache_entries.expires_at <= ?4
+            WHERE shares.expires_at <= ?4
             "#,
         )
-        .bind(&cache_key)
+        .bind(&code)
         .bind(&value_json)
         .bind(&expires_at)
         .bind(&now_str)
@@ -202,15 +202,14 @@ async fn get_share(
         return Err(AppError::NotFound("分享码不存在或已过期".to_string()));
     }
 
-    let cache_key = format!("share:v1:{code}");
     let now_str = Utc::now().to_rfc3339();
 
     let row: Option<(String, String)> = sqlx::query_as(
-        "SELECT value_json, expires_at FROM cache_entries WHERE cache_key = ?1 AND expires_at > ?2",
+        "SELECT value_json, expires_at FROM shares WHERE code = ?1 AND expires_at > ?2",
     )
-    .bind(&cache_key)
+    .bind(&code)
     .bind(&now_str)
-    .fetch_optional(&state.db)
+    .fetch_optional(&state.read_db)
     .await?;
 
     let Some((value_json, expires_at)) = row else {

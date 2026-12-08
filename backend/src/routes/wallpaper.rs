@@ -11,13 +11,14 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::{
-    db,
     error::{AppError, AppJson, AppQuery, AppResult},
+    infra::TieredCache,
     middleware::auth::AuthUser,
     models::{
         validate_safe_wallpaper_value, ApiResponse, AppState, DeleteIdResponse, WallpaperFavorite,
-        WallpaperFavoriteRow, WallpaperItem, WallpaperRow, MAX_MEMORY_CACHE_TTL_SECS,
+        WallpaperFavoriteRow, WallpaperItem, WallpaperRow,
     },
+    net_guard::{read_json_capped, DEFAULT_UPSTREAM_MAX_BYTES},
 };
 
 const BING_CACHE_KEY: &str = "wallpapers:bing:zh-CN";
@@ -155,56 +156,20 @@ async fn get_wallpapers(
     Ok(ApiResponse::ok(WallpaperListResponse { category, items }))
 }
 
-async fn get_cached_bing_wallpapers(state: &AppState) -> Option<Vec<WallpaperItem>> {
-    if let Some(val) = state.mem_cache_get(BING_CACHE_KEY).await {
-        if let Ok(items) = serde_json::from_value::<Vec<WallpaperItem>>(val) {
-            if !items.is_empty() {
-                return Some(items);
-            }
-        }
-    }
-
-    if let Some((raw, remaining_ttl)) = db::cache_get_with_ttl(&state.db, BING_CACHE_KEY).await {
-        if let Ok(items) = serde_json::from_str::<Vec<WallpaperItem>>(&raw) {
-            if !items.is_empty() {
-                if let Ok(val) = serde_json::to_value(&items) {
-                    let mem_ttl =
-                        (remaining_ttl.min(MAX_MEMORY_CACHE_TTL_SECS as u64) as i64).max(1);
-                    state
-                        .mem_cache_set(BING_CACHE_KEY.to_string(), val, mem_ttl)
-                        .await;
-                }
-                return Some(items);
-            }
-        }
-    }
-
-    None
-}
-
 async fn fetch_bing_wallpapers_with_fallback(state: &AppState) -> AppResult<Vec<WallpaperItem>> {
-    if let Some(cached) = get_cached_bing_wallpapers(state).await {
-        return Ok(cached);
-    }
-
-    // Singleflight coalescing: prevent concurrent thundering-herd requests when Bing cache expires
-    let flight_lock = state.acquire_singleflight(BING_CACHE_KEY);
-    let _flight_guard = flight_lock.lock().await;
-
-    if let Some(cached) = get_cached_bing_wallpapers(state).await {
-        return Ok(cached);
-    }
-
-    if let Some(items) = fetch_bing_upstream(&state.http_client).await {
+    let tiered = TieredCache::new(state);
+    if let Some(items) = tiered
+        .get_or_load(BING_CACHE_KEY, || async {
+            let items = fetch_bing_upstream(&state.http_client).await?;
+            if items.is_empty() {
+                None
+            } else {
+                Some((items, BING_CACHE_TTL_SECS, BING_CACHE_TTL_SECS))
+            }
+        })
+        .await
+    {
         if !items.is_empty() {
-            if let Ok(raw) = serde_json::to_string(&items) {
-                let _ = db::cache_set(&state.db, BING_CACHE_KEY, &raw, BING_CACHE_TTL_SECS).await;
-            }
-            if let Ok(val) = serde_json::to_value(&items) {
-                state
-                    .mem_cache_set(BING_CACHE_KEY.to_string(), val, BING_CACHE_TTL_SECS)
-                    .await;
-            }
             return Ok(items);
         }
     }
@@ -219,7 +184,7 @@ async fn fetch_bing_wallpapers_with_fallback(state: &AppState) -> AppResult<Vec<
         LIMIT 8
         "#,
     )
-    .fetch_all(&state.db)
+    .fetch_all(&state.read_db)
     .await?;
 
     Ok(rows.into_iter().map(WallpaperItem::from).collect())
@@ -238,7 +203,9 @@ async fn fetch_bing_upstream(client: &reqwest::Client) -> Option<Vec<WallpaperIt
         return None;
     }
 
-    let body: Value = resp.json().await.ok()?;
+    let body: Value = read_json_capped(resp, DEFAULT_UPSTREAM_MAX_BYTES)
+        .await
+        .ok()?;
     let images = body.get("images")?.as_array()?;
 
     let mut items = Vec::with_capacity(images.len());

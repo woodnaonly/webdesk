@@ -11,6 +11,59 @@ use url::Url;
 
 use crate::error::{AppError, AppResult};
 
+/// Default byte cap (512 KB) for external upstream API responses.
+pub const DEFAULT_UPSTREAM_MAX_BYTES: usize = 512 * 1024;
+const WEBDESK_USER_AGENT: &str = concat!(
+    "WebDesk/",
+    env!("CARGO_PKG_VERSION"),
+    " (+https://webdesk.local)"
+);
+
+/// Stream a `reqwest::Response` body into memory with a strict byte ceiling (`max_bytes`).
+/// Rejects immediately if `Content-Length` exceeds `max_bytes` or if streamed chunks overflow.
+pub async fn read_bytes_capped(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> AppResult<Vec<u8>> {
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return Err(AppError::BadGateway(format!(
+                "Upstream response Content-Length {len} exceeds {max_bytes} byte limit"
+            )));
+        }
+    }
+
+    let cap_hint = resp
+        .content_length()
+        .map(|l| (l as usize).min(max_bytes).min(64 * 1024))
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(cap_hint);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| AppError::BadGateway(format!("Upstream response read error: {e}")))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(AppError::BadGateway(format!(
+                "Upstream response body exceeded {max_bytes} byte limit"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+
+    Ok(buf)
+}
+
+/// Read and deserialize a JSON response from an external upstream with a strict byte ceiling.
+pub async fn read_json_capped<T: serde::de::DeserializeOwned>(
+    resp: reqwest::Response,
+    max_bytes: usize,
+) -> AppResult<T> {
+    let bytes = read_bytes_capped(resp, max_bytes).await?;
+    serde_json::from_slice(&bytes)
+        .map_err(|e| AppError::BadGateway(format!("Upstream response JSON parse error: {e}")))
+}
+
 #[derive(Debug)]
 pub enum SafeDnsError {
     DisallowedHost(String),
@@ -288,8 +341,12 @@ fn is_disallowed_ipv6(ip: Ipv6Addr, allow_loopback: bool) -> bool {
         || (seg0 & 0xfe00) == 0xfc00
         // Link-Local fe80::/10
         || (seg0 & 0xffc0) == 0xfe80
+        // Deprecated Site-Local fec0::/10 (RFC 3879)
+        || (seg0 & 0xffc0) == 0xfec0
         // Documentation 2001:db8::/32
         || (seg0 == 0x2001 && seg1 == 0x0db8)
+        // Benchmarking 2001:2::/48 (RFC 5180)
+        || (seg0 == 0x2001 && seg1 == 0x0002 && segs[2] == 0x0000)
         // Teredo 2001:0000::/32 & 6to4 2002::/16 (can embed private IPv4)
         || (seg0 == 0x2001 && seg1 == 0x0000)
         || seg0 == 0x2002
@@ -322,7 +379,7 @@ pub fn build_general_http_client() -> reqwest::Client {
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(30))
         .redirect(safe_redirect_policy(3))
-        .user_agent("WebDesk/0.1 (+https://webdesk.local)")
+        .user_agent(WEBDESK_USER_AGENT)
         .build()
         .expect("build general safe reqwest client")
 }
@@ -347,7 +404,7 @@ pub fn build_ai_http_client(allow_loopback: bool) -> reqwest::Client {
         .dns_resolver(Arc::new(SafeDnsResolver { allow_loopback }))
         .connect_timeout(Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::none())
-        .user_agent("WebDesk/0.1 (+https://webdesk.local)")
+        .user_agent(WEBDESK_USER_AGENT)
         .build()
         .expect("build AI safe reqwest client")
 }
