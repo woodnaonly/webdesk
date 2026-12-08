@@ -1,6 +1,8 @@
 use axum::{
+    body::Bytes,
     extract::{
-        rejection::{JsonRejection, QueryRejection},
+        multipart::{Multipart, MultipartRejection},
+        rejection::{BytesRejection, JsonRejection, QueryRejection},
         FromRequest, FromRequestParts, Query, Request,
     },
     http::{request::Parts, StatusCode},
@@ -170,5 +172,63 @@ where
                 Err(AppError::BadRequest("查询参数格式不正确".to_string()))
             }
         }
+    }
+}
+
+/// Raw body bytes extractor that converts Axum `BytesRejection` (e.g. `413 Payload Too Large`)
+/// into uniform JSON `ApiErrorBody` responses.
+#[derive(Debug, Clone, Default)]
+pub struct AppBytes(pub Bytes);
+
+impl<S> FromRequest<S> for AppBytes
+where
+    S: Send + Sync,
+{
+    type Rejection = AppError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        match Bytes::from_request(req, state).await {
+            Ok(bytes) => Ok(AppBytes(bytes)),
+            Err(rejection) => Err(map_bytes_rejection(rejection)),
+        }
+    }
+}
+
+fn map_bytes_rejection(rejection: BytesRejection) -> AppError {
+    let status = rejection.status();
+    tracing::debug!(error = %rejection, %status, "Raw body bytes rejection");
+    if status == StatusCode::PAYLOAD_TOO_LARGE {
+        AppError::PayloadTooLarge("请求体大小超过限制".to_string())
+    } else {
+        AppError::BadRequest("读取请求体失败".to_string())
+    }
+}
+
+/// Multipart form extractor that converts Axum `MultipartRejection` (e.g. invalid `Content-Type`
+/// or missing boundary) into uniform JSON `ApiErrorBody` responses.
+#[derive(Debug)]
+pub struct AppMultipart(pub Multipart);
+
+impl<S> FromRequest<S> for AppMultipart
+where
+    S: Send + Sync,
+{
+    type Rejection = AppError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        match Multipart::from_request(req, state).await {
+            Ok(multipart) => Ok(AppMultipart(multipart)),
+            Err(rejection) => Err(map_multipart_rejection(rejection)),
+        }
+    }
+}
+
+fn map_multipart_rejection(rejection: MultipartRejection) -> AppError {
+    let status = rejection.status();
+    tracing::debug!(error = %rejection, %status, "Multipart form rejection");
+    if status == StatusCode::PAYLOAD_TOO_LARGE {
+        AppError::PayloadTooLarge("上传请求体大小超过限制".to_string())
+    } else {
+        AppError::BadRequest("请求头 Content-Type 需为合法的 multipart/form-data".to_string())
     }
 }

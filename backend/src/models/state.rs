@@ -9,12 +9,12 @@ use std::{
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use sqlx::SqlitePool;
-use tokio::sync::{Mutex, OwnedSemaphorePermit, RwLock, Semaphore};
+use tokio::sync::{watch, Mutex, OwnedSemaphorePermit, RwLock, Semaphore};
 
 use crate::{config::AppConfig, db, infra::rate_limit, net_guard, seed};
 
 pub use crate::infra::rate_limit::{
-    AuthRateLimiter, ShardedRateLimiter, ShareRateLimiter, DEFAULT_RATE_LIMIT_SHARDS,
+    AuthRateLimiter, ShardedRateLimiter, DEFAULT_AUTH_RATE_LIMIT_SHARDS, DEFAULT_RATE_LIMIT_SHARDS,
     MAX_LOGIN_FAILURES_PER_WINDOW, MAX_LOGIN_IP_FAILURES_PER_WINDOW,
     MAX_PASSWORD_FAILURES_PER_WINDOW, MAX_RATE_LIMIT_KEYS, MAX_SHARES_PER_WINDOW, SHARE_WINDOW,
 };
@@ -22,6 +22,7 @@ pub use crate::infra::rate_limit::{
 use super::presets::PresetsFile;
 
 pub const MAX_MEMORY_CACHE_ENTRIES: usize = 2048;
+pub const MAX_MEMORY_CACHE_ENTRY_BYTES: usize = 256 * 1024; // 256 KB per-entry L1 cap
 pub const MAX_MEMORY_CACHE_TTL_SECS: i64 = 900; // 15-minute max TTL in memory cache (longer TTLs persist in SQLite)
 pub const CACHE_CLEANUP_INTERVAL_SECS: u64 = 10 * 60; // Purge expired SQLite cache every 10 minutes
 pub const MAX_AUTH_USER_CACHE_ENTRIES: usize = 2048;
@@ -29,11 +30,46 @@ pub const AUTH_USER_CACHE_TTL: Duration = Duration::from_secs(45);
 pub const MAX_CONCURRENT_ANON_AI_STREAMS: usize = 6;
 pub const MAX_CONCURRENT_ANON_AI_STREAMS_PER_IP: usize = 2;
 pub const ARGON2_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
+pub const MAX_SINGLEFLIGHT_LOCKS: usize = 4096;
 
 const SINGLEFLIGHT_CLEANUP_THRESHOLD: usize = 256;
 // Kept in sync with `infra::rate_limit::MAX_REGISTERS_PER_WINDOW` (checked by contract_parity.rs).
 const MAX_REGISTERS_PER_WINDOW: usize = 15;
 const _: () = assert!(MAX_REGISTERS_PER_WINDOW == rate_limit::MAX_REGISTERS_PER_WINDOW);
+
+/// Iteratively estimate the serialized JSON byte footprint of a `serde_json::Value`,
+/// short-circuiting as soon as the accumulator exceeds `limit`.
+fn exceeds_json_byte_limit(root: &serde_json::Value, limit: usize) -> bool {
+    let mut total = 0usize;
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        let delta = match node {
+            serde_json::Value::Null => 4,
+            serde_json::Value::Bool(b) => if *b { 4 } else { 5 },
+            serde_json::Value::Number(_) => 16,
+            serde_json::Value::String(s) => s.len().saturating_add(2),
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    stack.push(item);
+                }
+                items.len().saturating_add(2)
+            }
+            serde_json::Value::Object(map) => {
+                let mut key_bytes = 2usize;
+                for (k, v) in map {
+                    key_bytes = key_bytes.saturating_add(k.len().saturating_add(4));
+                    stack.push(v);
+                }
+                key_bytes
+            }
+        };
+        total = total.saturating_add(delta);
+        if total > limit {
+            return true;
+        }
+    }
+    false
+}
 
 /// RAII guard that automatically decrements and cleans up per-IP active anonymous AI stream count on drop.
 #[derive(Debug)]
@@ -65,7 +101,7 @@ pub enum AiStreamLease {
 
 #[derive(Debug)]
 pub struct MemoryCacheEntry {
-    pub value: serde_json::Value,
+    pub value: Arc<serde_json::Value>,
     pub expires_at: DateTime<Utc>,
     pub last_access_seq: AtomicU64,
 }
@@ -73,7 +109,7 @@ pub struct MemoryCacheEntry {
 impl Clone for MemoryCacheEntry {
     fn clone(&self) -> Self {
         Self {
-            value: self.value.clone(),
+            value: Arc::clone(&self.value),
             expires_at: self.expires_at,
             last_access_seq: AtomicU64::new(self.last_access_seq.load(Ordering::Relaxed)),
         }
@@ -117,13 +153,16 @@ pub struct AppState {
     pub auth_user_cache: RwLock<HashMap<String, AuthUserCacheEntry>>,
     singleflight_locks: std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>,
     cache_access_seq: AtomicU64,
-    pub auth_rate_limiter: Mutex<AuthRateLimiter>,
+    pub auth_rate_limiter: AuthRateLimiter,
     pub share_rate_limiter: ShardedRateLimiter,
     pub proxy_rate_limiter: ShardedRateLimiter,
     pub search_rate_limiter: ShardedRateLimiter,
     pub widget_rate_limiter: ShardedRateLimiter,
     pub ai_rate_limiter: ShardedRateLimiter,
     pub upload_rate_limiter: ShardedRateLimiter,
+    pub write_rate_limiter: ShardedRateLimiter,
+    shutdown_tx: watch::Sender<bool>,
+    cleanup_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl AppState {
@@ -153,6 +192,7 @@ impl AppState {
         let ai_stream_semaphore = Arc::new(Semaphore::new(config.max_concurrent_ai_streams.max(1)));
         let anon_ai_stream_semaphore =
             Arc::new(Semaphore::new(MAX_CONCURRENT_ANON_AI_STREAMS.max(1)));
+        let (shutdown_tx, _) = watch::channel(false);
 
         Self {
             db,
@@ -172,14 +212,35 @@ impl AppState {
             auth_user_cache: RwLock::new(HashMap::new()),
             singleflight_locks: std::sync::Mutex::new(HashMap::new()),
             cache_access_seq: AtomicU64::new(1),
-            auth_rate_limiter: Mutex::new(AuthRateLimiter::default()),
+            auth_rate_limiter: AuthRateLimiter::default(),
             share_rate_limiter: ShardedRateLimiter::default(),
             proxy_rate_limiter: ShardedRateLimiter::default(),
             search_rate_limiter: ShardedRateLimiter::default(),
             widget_rate_limiter: ShardedRateLimiter::default(),
             ai_rate_limiter: ShardedRateLimiter::default(),
             upload_rate_limiter: ShardedRateLimiter::default(),
+            write_rate_limiter: ShardedRateLimiter::default(),
+            shutdown_tx,
+            cleanup_task: Mutex::new(None),
         }
+    }
+
+    pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
+    }
+
+    pub async fn register_cleanup_task(&self, handle: tokio::task::JoinHandle<()>) {
+        *self.cleanup_task.lock().await = Some(handle);
+    }
+
+    /// Gracefully stop background maintenance tasks before closing read and write SQLite pools in order.
+    pub async fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+        if let Some(handle) = self.cleanup_task.lock().await.take() {
+            let _ = handle.await;
+        }
+        self.read_db.close().await;
+        self.db.close().await;
     }
 
     fn ensure_auth_cache_capacity(
@@ -323,17 +384,18 @@ impl AppState {
     }
 
     pub async fn prune_expired_rate_limiters(&self) {
-        self.auth_rate_limiter.lock().await.prune_expired();
+        self.auth_rate_limiter.prune_expired();
         self.share_rate_limiter.prune_expired();
         self.proxy_rate_limiter.prune_expired();
         self.search_rate_limiter.prune_expired();
         self.widget_rate_limiter.prune_expired();
         self.ai_rate_limiter.prune_expired();
         self.upload_rate_limiter.prune_expired();
+        self.write_rate_limiter.prune_expired();
     }
 
     /// Acquire a per-key async Mutex for coalescing concurrent upstream cache-miss requests (Singleflight).
-    /// Automatically prunes idle entries that have no external strong `Arc` references.
+    /// Automatically prunes idle entries and enforces `MAX_SINGLEFLIGHT_LOCKS` hard cap against DoS.
     pub fn acquire_singleflight(&self, key: &str) -> Arc<Mutex<()>> {
         let mut map = self
             .singleflight_locks
@@ -349,7 +411,9 @@ impl AppState {
         }
 
         let lock = Arc::new(Mutex::new(()));
-        map.insert(key.to_string(), Arc::clone(&lock));
+        if map.len() < MAX_SINGLEFLIGHT_LOCKS {
+            map.insert(key.to_string(), Arc::clone(&lock));
+        }
         lock
     }
 
@@ -361,25 +425,6 @@ impl AppState {
         map.retain(|_, lock| Arc::strong_count(lock) > 1);
     }
 
-    /// Route a rate-limit key to its domain-isolated [`ShardedRateLimiter`],
-    /// eliminating cross-endpoint single-lock contention and capacity eviction interference.
-    pub fn check_rate_limit(&self, key: &str, window: Duration, max_attempts: usize) -> bool {
-        let limiter = if key.starts_with("share:") || key.starts_with("share_get:") {
-            &self.share_rate_limiter
-        } else if key.starts_with("search_") {
-            &self.search_rate_limiter
-        } else if key.starts_with("widget_") || key.starts_with("weather_") {
-            &self.widget_rate_limiter
-        } else if key.starts_with("ai_") {
-            &self.ai_rate_limiter
-        } else if key.starts_with("upload:") {
-            &self.upload_rate_limiter
-        } else {
-            &self.proxy_rate_limiter
-        };
-        limiter.check_and_record(key, window, max_attempts)
-    }
-
     pub fn try_acquire_authed_ai_stream(&self) -> Option<AiStreamLease> {
         Arc::clone(&self.ai_stream_semaphore)
             .try_acquire_owned()
@@ -387,9 +432,9 @@ impl AppState {
             .map(AiStreamLease::Authenticated)
     }
 
-    /// Acquire an isolated anonymous AI SSE stream lease:
+    /// Acquire an isolated anonymous AI concurrency lease:
     /// enforces both `MAX_CONCURRENT_ANON_AI_STREAMS_PER_IP` (2 per normalized IP)
-    /// and `MAX_CONCURRENT_ANON_AI_STREAMS` (6 total anonymous streams),
+    /// and `MAX_CONCURRENT_ANON_AI_STREAMS` (6 total anonymous requests),
     /// leaving authenticated users' `ai_stream_semaphore` completely untouched.
     pub fn try_acquire_anon_ai_stream(&self, norm_ip: &str) -> Option<AiStreamLease> {
         let ip_guard = {
@@ -427,16 +472,25 @@ impl AppState {
             .unwrap_or(0)
     }
 
-    pub async fn mem_cache_get(&self, key: &str) -> Option<serde_json::Value> {
+    pub async fn mem_cache_get(&self, key: &str) -> Option<Arc<serde_json::Value>> {
         let now = Utc::now();
         let guard = self.memory_cache.read().await;
         let entry = guard.get(key).filter(|entry| entry.expires_at > now)?;
         let seq = self.cache_access_seq.fetch_add(1, Ordering::Relaxed);
         entry.last_access_seq.store(seq, Ordering::Relaxed);
-        Some(entry.value.clone())
+        Some(Arc::clone(&entry.value))
     }
 
     pub async fn mem_cache_set(&self, key: String, value: serde_json::Value, ttl_secs: i64) {
+        if exceeds_json_byte_limit(&value, MAX_MEMORY_CACHE_ENTRY_BYTES) {
+            tracing::debug!(
+                cache_key = %key,
+                max_bytes = MAX_MEMORY_CACHE_ENTRY_BYTES,
+                "Skipping L1 memory cache insert for oversized entry"
+            );
+            return;
+        }
+
         let now = Utc::now();
         let clamped_ttl = ttl_secs.clamp(1, MAX_MEMORY_CACHE_TTL_SECS);
         let expires_at = now + ChronoDuration::seconds(clamped_ttl);
@@ -464,7 +518,7 @@ impl AppState {
         guard.insert(
             key,
             MemoryCacheEntry {
-                value,
+                value: Arc::new(value),
                 expires_at,
                 last_access_seq: AtomicU64::new(seq),
             },
@@ -472,16 +526,35 @@ impl AppState {
     }
 }
 
-/// Spawn a background periodic task that purges expired rows from SQLite `cache_entries`.
-/// Holds only a `Weak<AppState>` so the task exits automatically when `AppState` is dropped.
-pub fn spawn_cache_cleanup_task(weak_state: Weak<AppState>) {
+/// Spawn a background periodic task that purges expired rows from SQLite `cache_entries` & `shares`.
+/// Exits immediately when `shutdown_rx` signals `true` or when `AppState` is dropped.
+pub fn spawn_cache_cleanup_task(
+    weak_state: Weak<AppState>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(CACHE_CLEANUP_INTERVAL_SECS));
         // First tick fires immediately; skip since init_app_state already ran an initial purge
         ticker.tick().await;
 
         loop {
-            ticker.tick().await;
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            tokio::select! {
+                biased;
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+                _ = ticker.tick() => {}
+            }
+
+            if *shutdown_rx.borrow() {
+                break;
+            }
             let Some(state) = weak_state.upgrade() else {
                 break;
             };
@@ -525,7 +598,7 @@ pub fn spawn_cache_cleanup_task(weak_state: Weak<AppState>) {
                 }
             }
         }
-    });
+    })
 }
 
 #[cfg(test)]
@@ -534,13 +607,23 @@ mod tests {
     use serde_json::json;
 
     #[tokio::test]
-    async fn test_memory_cache_clamps_ttl_and_evicts_true_lru_instead_of_short_ttl() {
+    async fn test_memory_cache_clamps_ttl_evicts_lru_and_enforces_entry_size_cap() {
         let pool = db::init_db("sqlite::memory:").await.unwrap();
         let state = AppState::new_with_presets(
             pool,
             AppConfig::default(),
             Arc::new(PresetsFile::default()),
         );
+
+        // Oversized entry (> MAX_MEMORY_CACHE_ENTRY_BYTES) is skipped without polluting L1 RAM
+        state
+            .mem_cache_set(
+                "oversized-entry".to_string(),
+                json!({ "blob": "x".repeat(MAX_MEMORY_CACHE_ENTRY_BYTES + 128) }),
+                60,
+            )
+            .await;
+        assert!(state.mem_cache_get("oversized-entry").await.is_none());
 
         // 1. Insert entry 0 with a 24h TTL (86400s) -> must be clamped to <= 900s in memory
         state
@@ -556,6 +639,11 @@ mod tests {
             );
         }
 
+        // Zero-copy Arc sharing across reads
+        let first_ref = state.mem_cache_get("long-ttl-0").await.unwrap();
+        let second_ref = state.mem_cache_get("long-ttl-0").await.unwrap();
+        assert!(Arc::ptr_eq(&first_ref, &second_ref));
+
         // 2. Fill remaining capacity up to MAX_MEMORY_CACHE_ENTRIES with short-TTL (60s) hot items
         for i in 1..MAX_MEMORY_CACHE_ENTRIES {
             state
@@ -569,8 +657,8 @@ mod tests {
 
         // Touch `short-ttl-1` so it becomes recently accessed; `long-ttl-0` remains the oldest untouched (LRU)
         assert_eq!(
-            state.mem_cache_get("short-ttl-1").await,
-            Some(json!({"idx": 1}))
+            state.mem_cache_get("short-ttl-1").await.as_deref(),
+            Some(&json!({"idx": 1}))
         );
 
         // 3. Insert one more item -> must evict `long-ttl-0` (smallest last_access_seq), NOT `short-ttl-1`!
@@ -587,19 +675,19 @@ mod tests {
             "oldest untouched long-TTL entry must be evicted by LRU"
         );
         assert_eq!(
-            state.mem_cache_get("short-ttl-1").await,
-            Some(json!({"idx": 1})),
+            state.mem_cache_get("short-ttl-1").await.as_deref(),
+            Some(&json!({"idx": 1})),
             "recently accessed short-TTL entry must survive"
         );
         assert_eq!(
-            state.mem_cache_get("new-hot-entry").await,
-            Some(json!({"hot": true}))
+            state.mem_cache_get("new-hot-entry").await.as_deref(),
+            Some(&json!({"hot": true}))
         );
     }
 
     #[test]
     fn test_dual_dimension_auth_rate_limiter_blocks_random_account_eviction_bypass() {
-        let mut limiter = AuthRateLimiter::default();
+        let limiter = AuthRateLimiter::default();
         let attacker_ip = "198.51.100.44";
 
         // 9 failures on victim account -> still below 10 per-account limit
@@ -626,7 +714,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_auth_user_cache_and_singleflight_cleanup() {
+    async fn test_auth_user_cache_and_singleflight_cleanup_and_hard_cap() {
         let pool = db::init_db("sqlite::memory:").await.unwrap();
         let state = AppState::new_with_presets(
             pool,
@@ -651,6 +739,19 @@ mod tests {
         drop(l1);
         drop(l2);
 
+        state.prune_idle_singleflight_locks();
+        assert_eq!(state.singleflight_locks.lock().unwrap().len(), 0);
+
+        // Hard cap: even if MAX_SINGLEFLIGHT_LOCKS active handles are held, map size never exceeds cap
+        let mut active_locks = Vec::with_capacity(MAX_SINGLEFLIGHT_LOCKS + 16);
+        for idx in 0..(MAX_SINGLEFLIGHT_LOCKS + 16) {
+            active_locks.push(state.acquire_singleflight(&format!("flood:{idx}")));
+        }
+        assert_eq!(
+            state.singleflight_locks.lock().unwrap().len(),
+            MAX_SINGLEFLIGHT_LOCKS
+        );
+        drop(active_locks);
         state.prune_idle_singleflight_locks();
         assert_eq!(state.singleflight_locks.lock().unwrap().len(), 0);
     }
@@ -729,67 +830,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_share_rate_limiter_per_entry_window_isolation_and_periodic_cleanup() {
-        let mut limiter = ShareRateLimiter::default();
-
-        // Exhaust a 1-hour bucket (max 2)
-        assert!(limiter.check_and_record_with_window(
-            "long_window:1.2.3.4".to_string(),
-            Duration::from_secs(3600),
-            2,
-        ));
-        assert!(limiter.check_and_record_with_window(
-            "long_window:1.2.3.4".to_string(),
-            Duration::from_secs(3600),
-            2,
-        ));
-        assert!(!limiter.check_and_record_with_window(
-            "long_window:1.2.3.4".to_string(),
-            Duration::from_secs(3600),
-            2,
-        ));
-
-        // Fill up to MAX_RATE_LIMIT_KEYS with short-window (5ms) entries
-        for idx in 1..MAX_RATE_LIMIT_KEYS {
-            assert!(limiter.check_and_record_with_window(
-                format!("short_window:{idx}"),
-                Duration::from_millis(5),
-                10,
-            ));
-        }
-        assert_eq!(limiter.len(), MAX_RATE_LIMIT_KEYS);
-
-        // Wait 15ms so all 5ms entries expire, while the 3600s entry is STILL active!
-        tokio::time::sleep(Duration::from_millis(15)).await;
-
-        // Trigger capacity check with another short-window caller (5ms):
-        // MUST purge the expired 5ms entries using their own 5ms window, while preserving `long_window:1.2.3.4`!
-        assert!(limiter.check_and_record_with_window(
-            "short_window:trigger".to_string(),
-            Duration::from_millis(5),
-            10,
-        ));
-
-        // Long-window entry MUST STILL be rate-limited (not cross-window wiped)!
-        assert!(
-            !limiter.check_and_record_with_window(
-                "long_window:1.2.3.4".to_string(),
-                Duration::from_secs(3600),
-                2,
-            ),
-            "long-window rate limit entry must survive short-window eviction sweep"
-        );
-
-        tokio::time::sleep(Duration::from_millis(15)).await;
-        limiter.prune_expired();
-        assert_eq!(
-            limiter.len(),
-            1,
-            "only the active 1-hour entry should remain after prune_expired"
-        );
-    }
-
-    #[tokio::test]
     async fn test_app_state_sharded_rate_limiters_isolate_domains_and_prune() {
         let pool = db::init_db("sqlite::memory:").await.unwrap();
         let state = AppState::new_with_presets(
@@ -798,11 +838,27 @@ mod tests {
             Arc::new(PresetsFile::default()),
         );
 
-        assert!(state.check_rate_limit("share:1.2.3.4", Duration::from_secs(60), 1));
-        assert!(!state.check_rate_limit("share:1.2.3.4", Duration::from_secs(60), 1));
-        assert!(state.check_rate_limit("search_suggest:1.2.3.4", Duration::from_millis(10), 1));
-        assert!(state.check_rate_limit("weather_anon:1.2.3.4", Duration::from_millis(10), 1));
-        assert!(state.check_rate_limit("fetch_icon:ip:1.2.3.4", Duration::from_millis(10), 1));
+        assert!(state
+            .share_rate_limiter
+            .check_and_record("share:1.2.3.4", Duration::from_secs(60), 1));
+        assert!(!state
+            .share_rate_limiter
+            .check_and_record("share:1.2.3.4", Duration::from_secs(60), 1));
+        assert!(state.search_rate_limiter.check_and_record(
+            "search_suggest:1.2.3.4",
+            Duration::from_millis(10),
+            1
+        ));
+        assert!(state.widget_rate_limiter.check_and_record(
+            "weather_anon:1.2.3.4",
+            Duration::from_millis(10),
+            1
+        ));
+        assert!(state.proxy_rate_limiter.check_and_record(
+            "fetch_icon:ip:1.2.3.4",
+            Duration::from_millis(10),
+            1
+        ));
 
         assert_eq!(state.share_rate_limiter.len(), 1);
         assert_eq!(state.search_rate_limiter.len(), 1);

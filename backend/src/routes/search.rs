@@ -1,10 +1,9 @@
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use axum::{
-    extract::{ConnectInfo, State},
-    http::HeaderMap,
+    extract::State,
     routing::{get, post},
-    Extension, Json, Router,
+    Json, Router,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -13,14 +12,16 @@ use sha2::{Digest, Sha256};
 use crate::{
     error::{AppError, AppJson, AppQuery, AppResult},
     infra::TieredCache,
+    middleware::ClientIp,
     models::{ApiResponse, AppState, SearchEngine},
     net_guard::{read_bytes_capped, read_json_capped, DEFAULT_UPSTREAM_MAX_BYTES},
-    utils::{contains_cjk, encode_uri_component, extract_client_ip, normalize_rate_limit_ip},
+    utils::{contains_cjk, encode_uri_component},
 };
 
 const SUGGEST_TIMEOUT_SECS: u64 = 3;
 const SUGGEST_CACHE_TTL_SECS: i64 = 5 * 60;
 const SUGGEST_RATE_LIMIT_PER_MIN: usize = 120;
+const SUGGEST_MAX_QUERY_CHARS: usize = 128;
 const TRANSLATE_TIMEOUT_SECS: u64 = 5;
 const TRANSLATE_CACHE_TTL_SECS: i64 = 3600;
 const TRANSLATE_RATE_LIMIT_PER_MIN: usize = 60;
@@ -64,24 +65,17 @@ struct SearchSuggestResponse {
 
 async fn search_suggest(
     State(state): State<Arc<AppState>>,
-    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
-    req_headers: HeaderMap,
+    client_ip: ClientIp,
     AppQuery(params): AppQuery<SuggestQuery>,
 ) -> AppResult<Json<ApiResponse<SearchSuggestResponse>>> {
-    let client_ip = extract_client_ip(
-        &req_headers,
-        conn.map(|Extension(ConnectInfo(a))| a),
-        &state.config,
-    );
-    let rate_ip = normalize_rate_limit_ip(&client_ip);
     if !state.search_rate_limiter.check_and_record(
-        &format!("search_suggest:{rate_ip}"),
+        &format!("search_suggest:{}", client_ip.rate_key),
         Duration::from_secs(60),
         SUGGEST_RATE_LIMIT_PER_MIN,
     ) {
         tracing::warn!(
             event = "search.suggest.rate_limited",
-            client_ip = %client_ip,
+            client_ip = %client_ip.raw,
             "Search suggest rate limit exceeded (429)"
         );
         return Err(AppError::TooManyRequests(
@@ -90,6 +84,11 @@ async fn search_suggest(
     }
 
     let query = params.q.trim().to_string();
+    if query.chars().count() > SUGGEST_MAX_QUERY_CHARS {
+        return Err(AppError::BadRequest(format!(
+            "搜索建议关键词长度不能超过 {SUGGEST_MAX_QUERY_CHARS} 个字符"
+        )));
+    }
     let engine = match params
         .engine
         .as_deref()
@@ -238,24 +237,17 @@ struct TranslateResponse {
 
 async fn translate_text(
     State(state): State<Arc<AppState>>,
-    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
-    req_headers: HeaderMap,
+    client_ip: ClientIp,
     AppJson(req): AppJson<TranslateRequest>,
 ) -> AppResult<Json<ApiResponse<TranslateResponse>>> {
-    let client_ip = extract_client_ip(
-        &req_headers,
-        conn.map(|Extension(ConnectInfo(a))| a),
-        &state.config,
-    );
-    let rate_ip = normalize_rate_limit_ip(&client_ip);
     if !state.search_rate_limiter.check_and_record(
-        &format!("search_translate:{rate_ip}"),
+        &format!("search_translate:{}", client_ip.rate_key),
         Duration::from_secs(60),
         TRANSLATE_RATE_LIMIT_PER_MIN,
     ) {
         tracing::warn!(
             event = "search.translate.rate_limited",
-            client_ip = %client_ip,
+            client_ip = %client_ip.raw,
             "Translate proxy rate limit exceeded (429)"
         );
         return Err(AppError::TooManyRequests(

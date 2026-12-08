@@ -19,10 +19,13 @@ impl<T: Serialize> ApiResponse<T> {
 }
 
 #[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct HealthData {
     pub status: &'static str,
     pub version: &'static str,
     pub time: String,
+    pub db_writable: bool,
+    pub upload_dir_writable: bool,
 }
 
 #[derive(Debug, Serialize)]

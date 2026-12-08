@@ -1,7 +1,6 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use axum::{
-    body::Bytes,
     extract::{Path, State},
     routing::{delete, get, post},
     Json, Router,
@@ -11,7 +10,7 @@ use sqlx::{Sqlite, Transaction};
 use uuid::Uuid;
 
 use crate::{
-    error::{AppError, AppJson, AppResult},
+    error::{AppBytes, AppError, AppJson, AppResult},
     middleware::auth::AuthUser,
     models::{
         default_desktop_config_from_presets, default_pages_and_dock_from_presets,
@@ -24,6 +23,44 @@ use crate::{
 
 const MAX_MANUAL_BACKUPS_PER_USER: i64 = 20;
 const MAX_AUTO_BACKUPS_PER_USER: i64 = 20;
+const CONFIG_WRITE_RATE_LIMIT_PER_MIN: usize = 60;
+const BACKUP_WRITE_RATE_LIMIT_PER_MIN: usize = 60;
+
+fn enforce_config_write_rate_limit(state: &AppState, user_id: &str) -> AppResult<()> {
+    if !state.write_rate_limiter.check_and_record(
+        &format!("config_write:user:{user_id}"),
+        Duration::from_secs(60),
+        CONFIG_WRITE_RATE_LIMIT_PER_MIN,
+    ) {
+        tracing::warn!(
+            event = "config.write.rate_limited",
+            user_id = %user_id,
+            "Config write rate limit exceeded (429)"
+        );
+        return Err(AppError::TooManyRequests(
+            "配置保存过于频繁，请稍后再试".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn enforce_backup_write_rate_limit(state: &AppState, user_id: &str) -> AppResult<()> {
+    if !state.write_rate_limiter.check_and_record(
+        &format!("backup_write:user:{user_id}"),
+        Duration::from_secs(60),
+        BACKUP_WRITE_RATE_LIMIT_PER_MIN,
+    ) {
+        tracing::warn!(
+            event = "backups.write.rate_limited",
+            user_id = %user_id,
+            "Backup write rate limit exceeded (429)"
+        );
+        return Err(AppError::TooManyRequests(
+            "备份操作过于频繁，请稍后再试".to_string(),
+        ));
+    }
+    Ok(())
+}
 
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
@@ -151,6 +188,7 @@ async fn save_config(
     auth: AuthUser,
     AppJson(req): AppJson<SaveConfigRequest>,
 ) -> AppResult<Json<ApiResponse<SaveConfigResponse>>> {
+    enforce_config_write_rate_limit(&state, &auth.user_id)?;
     req.config.validate().map_err(AppError::BadRequest)?;
     let config_json = serde_json::to_string(&req.config)
         .map_err(|e| AppError::BadRequest(format!("配置序列化失败: {e}")))?;
@@ -260,6 +298,7 @@ async fn reset_settings(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
 ) -> AppResult<Json<ApiResponse<ResetConfigResponse>>> {
+    enforce_config_write_rate_limit(&state, &auth.user_id)?;
     let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
 
     let existing_json: Option<String> =
@@ -310,6 +349,7 @@ async fn reset_icons(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
 ) -> AppResult<Json<ApiResponse<ResetConfigResponse>>> {
+    enforce_config_write_rate_limit(&state, &auth.user_id)?;
     let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
 
     let existing_json: Option<String> =
@@ -381,8 +421,9 @@ async fn list_backups(
 async fn create_backup(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
-    body_bytes: Bytes,
+    AppBytes(body_bytes): AppBytes,
 ) -> AppResult<Json<ApiResponse<BackupRecord>>> {
+    enforce_backup_write_rate_limit(&state, &auth.user_id)?;
     let req: CreateBackupRequest = if body_bytes.iter().all(|b| b.is_ascii_whitespace()) {
         CreateBackupRequest::default()
     } else {
@@ -474,6 +515,7 @@ async fn restore_backup(
     auth: AuthUser,
     Path(backup_id): Path<String>,
 ) -> AppResult<Json<ApiResponse<ResetConfigResponse>>> {
+    enforce_backup_write_rate_limit(&state, &auth.user_id)?;
     let target: Option<ConfigBackupRow> = sqlx::query_as(
         r#"
         SELECT id, user_id, note, source, config_json, size_bytes, created_at
@@ -532,6 +574,7 @@ async fn delete_backup(
     auth: AuthUser,
     Path(backup_id): Path<String>,
 ) -> AppResult<Json<ApiResponse<DeleteIdResponse>>> {
+    enforce_backup_write_rate_limit(&state, &auth.user_id)?;
     let result = sqlx::query("DELETE FROM config_backups WHERE id = ?1 AND user_id = ?2")
         .bind(&backup_id)
         .bind(&auth.user_id)

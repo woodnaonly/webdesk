@@ -14,6 +14,8 @@ pub const DEFAULT_AI_CHAT_RATE_LIMIT_PER_MIN: usize = 30;
 pub const DEFAULT_DIRECTORY_PROXY_RATE_LIMIT_PER_MIN: usize = 60;
 pub const DEFAULT_MAX_CONCURRENT_AI_STREAMS: usize = 32;
 pub const DEFAULT_ARGON2_MAX_CONCURRENCY: usize = 6;
+pub const DEFAULT_ALLOW_REGISTRATION: bool = true;
+pub const DEFAULT_AI_ALLOWED_LOCAL_PORTS: &[u16] = &[11434, 1234];
 pub const MIN_JWT_EXPIRES_DAYS: i64 = 1;
 pub const MAX_JWT_EXPIRES_DAYS: i64 = 365;
 
@@ -32,7 +34,10 @@ pub struct AppConfig {
     pub cookie_secure: bool,
     pub cors_origins: Vec<String>,
     pub allowed_extension_ids: Vec<String>,
+    pub allow_registration: bool,
+    pub max_users: Option<u64>,
     pub ai_allow_local_base_url: bool,
+    pub ai_allowed_local_ports: Vec<u16>,
     pub ai_require_auth_for_proxy: bool,
     pub daily_hot_api_url: Option<String>,
     pub trust_proxy_headers: bool,
@@ -111,7 +116,11 @@ fn normalize_and_validate_cors_origin(raw: &str) -> Result<String, String> {
 }
 
 pub fn is_loopback_host(host: &str) -> bool {
-    let h = host.trim().trim_matches(['[', ']']).to_ascii_lowercase();
+    let h = host
+        .trim()
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     if h == "localhost" || h.ends_with(".localhost") {
         return true;
     }
@@ -356,6 +365,42 @@ pub fn parse_trusted_proxies_strict(
     Ok(out)
 }
 
+pub fn parse_ai_allowed_local_ports_strict(
+    raw: Option<&str>,
+    fail_fast: bool,
+) -> Result<Vec<u16>, String> {
+    let Some(raw_val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(DEFAULT_AI_ALLOWED_LOCAL_PORTS.to_vec());
+    };
+
+    let mut out = Vec::new();
+    for token in raw_val.split(',') {
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match trimmed.parse::<u16>() {
+            Ok(port) if port > 0 => {
+                if !out.contains(&port) {
+                    out.push(port);
+                }
+            }
+            _ => {
+                if fail_fast {
+                    return Err(format!(
+                        "安全启动校验失败：AI_ALLOWED_LOCAL_PORTS 包含非法的端口条目 \"{trimmed}\"，必须为 1..=65535 整数"
+                    ));
+                }
+                tracing::warn!(value = %trimmed, "Invalid port in AI_ALLOWED_LOCAL_PORTS, ignoring entry");
+            }
+        }
+    }
+    if out.is_empty() {
+        return Ok(DEFAULT_AI_ALLOWED_LOCAL_PORTS.to_vec());
+    }
+    Ok(out)
+}
+
 impl AppConfig {
     pub fn try_from_env() -> Result<Self, String> {
         Self::try_from_lookup(|name| env::var(name).ok())
@@ -481,8 +526,35 @@ impl AppConfig {
             .filter(|s| !s.is_empty())
             .collect();
 
+        let allow_registration = parse_bool_strict(
+            &get_var,
+            "ALLOW_REGISTRATION",
+            DEFAULT_ALLOW_REGISTRATION,
+            strict_env,
+        )?;
+
+        let max_users = match get_var("MAX_USERS") {
+            Some(raw) if !raw.trim().is_empty() => match raw.trim().parse::<u64>() {
+                Ok(n) => Some(n),
+                Err(_) if strict_env => {
+                    return Err(format!(
+                        "安全启动校验失败：MAX_USERS 环境变量值无效（{raw:?}），必须为非负整数"
+                    ));
+                }
+                Err(_) => {
+                    tracing::warn!(value = %raw, "Invalid MAX_USERS env value, ignoring user cap");
+                    None
+                }
+            },
+            _ => None,
+        };
+
         let ai_allow_local_base_url =
             parse_bool_strict(&get_var, "AI_ALLOW_LOCAL_BASE_URL", false, strict_env)?;
+        let ai_allowed_local_ports = parse_ai_allowed_local_ports_strict(
+            get_var("AI_ALLOWED_LOCAL_PORTS").as_deref(),
+            strict_env,
+        )?;
         let ai_require_auth_for_proxy = parse_bool_strict(
             &get_var,
             "AI_REQUIRE_AUTH_FOR_PROXY",
@@ -595,7 +667,10 @@ impl AppConfig {
             cookie_secure,
             cors_origins,
             allowed_extension_ids,
+            allow_registration,
+            max_users,
             ai_allow_local_base_url,
+            ai_allowed_local_ports,
             ai_require_auth_for_proxy,
             daily_hot_api_url,
             trust_proxy_headers,
@@ -632,10 +707,18 @@ impl AppConfig {
     }
 
     /// Enforce security guardrails:
+    /// - Always reject `DEV_MODE=true` when `WEBDESK_ENV=production`.
     /// - Always reject wildcard `"*"` in `CORS_ORIGINS` and out-of-range `JWT_EXPIRES_DAYS` (`1..=365`).
     /// - Reject default, `< 32`-byte, or identical `JWT_SECRET` / `AI_ENCRYPTION_KEY` secrets whenever
-    ///   binding to a non-loopback `HOST` (even if `DEV_MODE=true`), or when `DEV_MODE=false` in `WEBDESK_ENV=production`.
+    ///   binding to a non-loopback `HOST`, running in `WEBDESK_ENV=production`, or enabling `TRUST_PROXY_HEADERS=true`.
     pub fn validate_security(&self, is_production_env: bool) -> Result<(), String> {
+        if is_production_env && self.dev_mode {
+            return Err(
+                "安全启动校验失败：生产环境（WEBDESK_ENV=production）严禁开启 DEV_MODE=true"
+                    .to_string(),
+            );
+        }
+
         if self.cors_origins.iter().any(|origin| origin.trim() == "*") {
             return Err(
                 "安全启动校验失败：CORS_ORIGINS 严禁包含通配符 \"*\"，请显式配置受信任的前端域名白名单"
@@ -650,7 +733,7 @@ impl AppConfig {
         }
 
         let non_loopback = !is_loopback_host(&self.host);
-        let requires_strict_secrets = non_loopback || (!self.dev_mode && is_production_env);
+        let requires_strict_secrets = non_loopback || is_production_env || self.trust_proxy_headers;
 
         if (is_production_env || (!self.dev_mode && non_loopback)) && !self.cookie_secure {
             tracing::warn!(
@@ -727,7 +810,10 @@ impl Default for AppConfig {
                 "http://127.0.0.1:5173".to_string(),
             ],
             allowed_extension_ids: vec![DEFAULT_EXTENSION_ID.to_string()],
+            allow_registration: DEFAULT_ALLOW_REGISTRATION,
+            max_users: None,
             ai_allow_local_base_url: false,
+            ai_allowed_local_ports: DEFAULT_AI_ALLOWED_LOCAL_PORTS.to_vec(),
             ai_require_auth_for_proxy: false,
             daily_hot_api_url: None,
             trust_proxy_headers: false,

@@ -840,7 +840,7 @@ async fn test_oversized_login_credentials_rejected_before_rate_limiter_and_argon
     }
 
     // Verify oversized accounts were NEVER inserted into AuthRateLimiter memory map
-    let limiter = srv.state.auth_rate_limiter.lock().await;
+    let limiter = &srv.state.auth_rate_limiter;
     assert_eq!(
         limiter.login_failure_keys_len(),
         0,
@@ -937,6 +937,7 @@ async fn test_loopback_port_isolation_local_ai_guest_401_sse_content_type_and_se
 
     let srv = spawn_security_server(|cfg, _| {
         cfg.ai_allow_local_base_url = true;
+        cfg.ai_allowed_local_ports.push(mock_addr.port());
         cfg.max_concurrent_ai_streams = 1;
         cfg.ai_chat_rate_limit_per_min = 60;
     })
@@ -1356,6 +1357,7 @@ async fn test_ai_chat_query_fragment_bypass_blocked_message_validation_and_anon_
 
     let srv = spawn_security_server(|cfg, _| {
         cfg.ai_allow_local_base_url = true;
+        cfg.ai_allowed_local_ports.push(mock_addr.port());
         cfg.trust_proxy_headers = true;
         cfg.trusted_proxies = config::parse_trusted_proxies(Some("127.0.0.1/32, ::1/128"));
         cfg.ai_chat_rate_limit_per_min = 200;
@@ -1554,37 +1556,26 @@ async fn test_ai_chat_query_fragment_bypass_blocked_message_validation_and_anon_
 #[tokio::test]
 async fn test_ipv6_64_subnet_rate_limit_sharing_prefix_eviction_isolation_and_weather_user_quota() {
     use std::time::Duration;
-    use webdesk_backend::models::{ShareRateLimiter, MAX_RATE_LIMIT_KEYS};
+    use webdesk_backend::models::{ShardedRateLimiter, MAX_RATE_LIMIT_KEYS};
 
-    // 1. Prefix-isolated 65,536-capacity ShareRateLimiter: flooding `search_suggest:*` never evicts `ai_chat:*`
+    // 1. Domain-isolated 65,536-capacity ShardedRateLimiters: flooding `search_suggest:*` never evicts `ai_chat:*`
     assert_eq!(MAX_RATE_LIMIT_KEYS, 65_536);
-    let mut limiter = ShareRateLimiter::default();
-    assert!(limiter.check_and_record_with_window(
-        "ai_chat:ip:203.0.113.7".to_string(),
-        Duration::from_secs(60),
-        1,
-    ));
-    assert!(!limiter.check_and_record_with_window(
-        "ai_chat:ip:203.0.113.7".to_string(),
-        Duration::from_secs(60),
-        1,
-    ));
+    let ai_limiter = ShardedRateLimiter::default();
+    let search_limiter = ShardedRateLimiter::default();
+    assert!(ai_limiter.check_and_record("ai_chat:ip:203.0.113.7", Duration::from_secs(60), 1));
+    assert!(!ai_limiter.check_and_record("ai_chat:ip:203.0.113.7", Duration::from_secs(60), 1));
 
-    // Flood MAX_RATE_LIMIT_KEYS + 512 unexpired `search_suggest:*` buckets
+    // Flood MAX_RATE_LIMIT_KEYS + 512 unexpired `search_suggest:*` buckets in search domain
     for idx in 0..(MAX_RATE_LIMIT_KEYS + 512) {
-        assert!(limiter.check_and_record_with_window(
-            format!("search_suggest:10.0.{}.{}", (idx >> 8) & 0xff, idx & 0xff),
+        assert!(search_limiter.check_and_record(
+            &format!("search_suggest:10.0.{}.{}", (idx >> 8) & 0xff, idx & 0xff),
             Duration::from_secs(60),
             120,
         ));
     }
-    assert_eq!(limiter.len(), MAX_RATE_LIMIT_KEYS);
+    assert!(search_limiter.len() <= MAX_RATE_LIMIT_KEYS);
     assert!(
-        !limiter.check_and_record_with_window(
-            "ai_chat:ip:203.0.113.7".to_string(),
-            Duration::from_secs(60),
-            1,
-        ),
+        !ai_limiter.check_and_record("ai_chat:ip:203.0.113.7", Duration::from_secs(60), 1),
         "active ai_chat rate limit bucket must NEVER be evicted by search_suggest flood"
     );
 
@@ -1786,8 +1777,12 @@ async fn test_sqlite_to_memory_cache_remaining_ttl_is_never_amplified() {
 async fn test_wallpaper_favorites_title_length_1000_cap_and_legacy_v1_ai_key_fallback() {
     use axum::{http::StatusCode, response::IntoResponse, routing::post, Json, Router};
 
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+
     let srv = spawn_security_server(|cfg, _| {
         cfg.ai_allow_local_base_url = true;
+        cfg.ai_allowed_local_ports.push(mock_addr.port());
     })
     .await;
     let client = reqwest::Client::new();
@@ -1881,8 +1876,6 @@ async fn test_wallpaper_favorites_title_length_1000_cap_and_legacy_v1_ai_key_fal
                 .into_response()
         }),
     );
-    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mock_addr = mock_listener.local_addr().unwrap();
     tokio::spawn(async move {
         axum::serve(mock_listener, mock_ai).await.unwrap();
     });
@@ -2048,7 +2041,8 @@ async fn test_p0_p1_p2_audit_regressions_argon2_svg_fragment_shares_cors_and_val
     let client = reqwest::Client::new();
 
     let canonical_url = "https://example.com/docs";
-    let fetch_icon_cache_key = format!("fetch_icon:{canonical_url}");
+    let fetch_icon_cache_key =
+        webdesk_backend::routes::directory::fetch_icon_cache_key(canonical_url);
     srv.state
         .mem_cache_set(
             fetch_icon_cache_key,
@@ -2426,6 +2420,7 @@ async fn test_upload_rate_limit_temp_guard_quota_precheck_auth_cache_race_ai_aut
     let strict_srv = spawn_security_server(|cfg, _| {
         cfg.ai_require_auth_for_proxy = true;
         cfg.ai_allow_local_base_url = true;
+        cfg.ai_allowed_local_ports.push(mock_addr.port());
         cfg.cookie_secure = true;
     })
     .await;

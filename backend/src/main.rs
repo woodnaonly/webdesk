@@ -5,6 +5,12 @@ use webdesk_backend::{build_router, config::AppConfig, init_app_state};
 
 #[tokio::main]
 async fn main() {
+    if !Path::new(".env").exists() && Path::new("backend/.env").is_file() {
+        let _ = dotenvy::from_path("backend/.env");
+    } else {
+        let _ = dotenvy::dotenv();
+    }
+
     if std::env::args().any(|arg| arg == "--healthcheck") {
         let port = std::env::var("PORT")
             .ok()
@@ -13,12 +19,6 @@ async fn main() {
             .unwrap_or(3000);
         let ok = webdesk_backend::run_healthcheck_probe(port).await;
         std::process::exit(if ok { 0 } else { 1 });
-    }
-
-    if !Path::new(".env").exists() && Path::new("backend/.env").is_file() {
-        let _ = dotenvy::from_path("backend/.env");
-    } else {
-        let _ = dotenvy::dotenv();
     }
 
     tracing_subscriber::registry()
@@ -69,8 +69,8 @@ async fn main() {
     .await
     .expect("server error");
 
-    tracing::info!("Closing SQLite connection pool...");
-    state.db.close().await;
+    tracing::info!("Stopping background maintenance tasks and closing SQLite pools...");
+    state.shutdown().await;
     tracing::info!("WebDesk backend shut down cleanly.");
 }
 

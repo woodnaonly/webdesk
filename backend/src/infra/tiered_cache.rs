@@ -50,13 +50,13 @@ impl<'a> TieredCache<'a> {
         }
     }
 
-    /// Read from L1 memory cache only.
+    /// Read from L1 memory cache only (zero-copy Arc borrow into serde Deserializer).
     pub async fn get_mem<T>(&self, key: &str) -> Option<T>
     where
         T: DeserializeOwned,
     {
         let val = self.state.mem_cache_get(key).await?;
-        serde_json::from_value::<T>(val).ok()
+        T::deserialize(val.as_ref()).ok()
     }
 
     /// Write a value into L1 memory cache only.

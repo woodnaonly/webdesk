@@ -23,16 +23,21 @@ impl Drop for TestServer {
 }
 
 async fn spawn_test_server() -> TestServer {
+    spawn_test_server_with_ai_ports(&[]).await
+}
+
+async fn spawn_test_server_with_ai_ports(extra_ai_ports: &[u16]) -> TestServer {
     let upload_dir =
         std::env::temp_dir().join(format!("webdesk-api-tests-{}", uuid::Uuid::new_v4()));
 
-    let cfg = AppConfig {
+    let mut cfg = AppConfig {
         database_url: "sqlite::memory:".to_string(),
         upload_dir: upload_dir.to_string_lossy().to_string(),
         frontend_dist_dir: "__nonexistent_dist__".to_string(),
         ai_allow_local_base_url: true,
         ..AppConfig::default()
     };
+    cfg.ai_allowed_local_ports.extend_from_slice(extra_ai_ports);
 
     let state = webdesk_backend::init_app_state(cfg)
         .await
@@ -854,7 +859,11 @@ async fn test_upload_valid_invalid_and_oversized() {
 
 #[tokio::test]
 async fn test_ai_settings_encryption_db_verification_and_chat_proxy() {
-    let srv = spawn_test_server().await;
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock ai listener");
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let srv = spawn_test_server_with_ai_ports(&[mock_addr.port()]).await;
     let client = reqwest::Client::new();
     let (token, _, user_id) =
         register_user(&client, &srv.base_url, "ai_user", "ai@example.com").await;
@@ -935,10 +944,6 @@ async fn test_ai_settings_encryption_db_verification_and_chat_proxy() {
     }
 
     let mock_app = Router::new().route("/v1/chat/completions", post(mock_openai_handler));
-    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind mock ai listener");
-    let mock_addr = mock_listener.local_addr().unwrap();
     tokio::spawn(async move {
         axum::serve(mock_listener, mock_app).await.unwrap();
     });
@@ -1117,7 +1122,11 @@ async fn test_ai_settings_encryption_db_verification_and_chat_proxy() {
 
 #[tokio::test]
 async fn test_ai_use_cloud_key_blocks_baseurl_override_and_local_ssrf_by_default() {
-    let srv = spawn_test_server().await;
+    let legit_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let legit_addr = legit_listener.local_addr().unwrap();
+    let attacker_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let attacker_addr = attacker_listener.local_addr().unwrap();
+    let srv = spawn_test_server_with_ai_ports(&[legit_addr.port(), attacker_addr.port()]).await;
     let client = reqwest::Client::new();
     let (token, _, _) =
         register_user(&client, &srv.base_url, "sec_ai_user", "sec_ai@example.com").await;
@@ -1138,8 +1147,6 @@ async fn test_ai_use_cloud_key_blocks_baseurl_override_and_local_ssrf_by_default
             })),
         )
     }
-    let legit_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let legit_addr = legit_listener.local_addr().unwrap();
     tokio::spawn(async move {
         axum::serve(
             legit_listener,
@@ -1152,8 +1159,6 @@ async fn test_ai_use_cloud_key_blocks_baseurl_override_and_local_ssrf_by_default
     // 2. Spawn attackerhoneypot server that records if any request ever hits it
     let leaked = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let leaked_clone = leaked.clone();
-    let attacker_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let attacker_addr = attacker_listener.local_addr().unwrap();
     tokio::spawn(async move {
         axum::serve(
             attacker_listener,

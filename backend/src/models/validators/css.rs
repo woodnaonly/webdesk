@@ -48,7 +48,7 @@ fn decode_css_hex_escape(chars: &[char], hex_start: usize) -> Result<(char, usiz
 }
 
 /// Strip CSS comments and normalize CSS Syntax Level 3 hex/backslash escapes outside & inside quoted strings.
-fn normalize_css_for_security_scan(css: &str) -> Result<String, String> {
+pub(crate) fn normalize_css_for_security_scan(css: &str) -> Result<String, String> {
     let chars: Vec<char> = css.chars().collect();
     let len = chars.len();
     let mut out = String::with_capacity(css.len());

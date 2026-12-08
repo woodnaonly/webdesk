@@ -132,9 +132,10 @@ impl Resolve for SafeDnsResolver {
         let allow_loopback = self.allow_loopback;
 
         Box::pin(async move {
-            let host_lower = host.to_ascii_lowercase();
+            let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
 
-            if host_lower.ends_with(".local")
+            if host_lower.is_empty()
+                || host_lower.ends_with(".local")
                 || host_lower.ends_with(".internal")
                 || host_lower == "metadata.google.internal"
             {
@@ -199,7 +200,10 @@ pub fn is_loopback_url_target(url: &Url) -> bool {
     let Some(host) = url.host_str() else {
         return false;
     };
-    let host_lower = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    let host_lower = host
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     if host_lower == "localhost" || host_lower.ends_with(".localhost") {
         return true;
     }
@@ -239,10 +243,23 @@ fn validate_http_url_internal(
         }
     }
 
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(AppError::BadRequest(
+            "URL 禁止包含用户名或密码凭据".to_string(),
+        ));
+    }
+
     let host = url
         .host_str()
         .ok_or_else(|| AppError::BadRequest("URL 缺少主机名".to_string()))?;
-    let host_lower = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    let host_lower = host
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+
+    if host_lower.is_empty() {
+        return Err(AppError::BadRequest("URL 缺少主机名".to_string()));
+    }
 
     if host_lower.ends_with(".local")
         || host_lower.ends_with(".internal")
@@ -373,6 +390,7 @@ fn safe_redirect_policy(max_hops: usize) -> reqwest::redirect::Policy {
 /// Build the shared outbound HTTP client for public APIs (Bing, Weather, Suggest, Translate).
 pub fn build_general_http_client() -> reqwest::Client {
     reqwest::Client::builder()
+        .no_proxy()
         .dns_resolver(Arc::new(SafeDnsResolver {
             allow_loopback: false,
         }))
@@ -387,6 +405,7 @@ pub fn build_general_http_client() -> reqwest::Client {
 /// Build the shared outbound HTTP client for `/directory/fetch-icon`.
 pub fn build_icon_http_client(timeout_secs: u64) -> reqwest::Client {
     reqwest::Client::builder()
+        .no_proxy()
         .dns_resolver(Arc::new(SafeDnsResolver {
             allow_loopback: false,
         }))
@@ -398,11 +417,13 @@ pub fn build_icon_http_client(timeout_secs: u64) -> reqwest::Client {
         .expect("build icon safe reqwest client")
 }
 
-/// Build the shared outbound HTTP client for `/ai/chat` (no automatic redirects, 15s connect timeout).
+/// Build the shared outbound HTTP client for `/ai/chat` (no automatic redirects, 15s connect timeout, 60s read timeout).
 pub fn build_ai_http_client(allow_loopback: bool) -> reqwest::Client {
     reqwest::Client::builder()
+        .no_proxy()
         .dns_resolver(Arc::new(SafeDnsResolver { allow_loopback }))
         .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(60))
         .redirect(reqwest::redirect::Policy::none())
         .user_agent(WEBDESK_USER_AGENT)
         .build()

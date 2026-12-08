@@ -5,7 +5,7 @@ use std::{
 };
 
 use axum::{
-    extract::{DefaultBodyLimit, Multipart, Path as AxumPath, State},
+    extract::{DefaultBodyLimit, Path as AxumPath, State},
     routing::{delete, get, post},
     Json, Router,
 };
@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::{
     db,
-    error::{AppError, AppResult},
+    error::{AppError, AppMultipart, AppResult},
     middleware::auth::AuthUser,
     models::{
         ApiResponse, AppState, DeleteIdResponse, UploadListItem, UploadListResponse,
@@ -87,14 +87,21 @@ impl TempUploadGuard {
 impl Drop for TempUploadGuard {
     fn drop(&mut self) {
         if let Some(path) = self.path.take() {
-            if let Err(err) = std::fs::remove_file(&path) {
-                if err.kind() != std::io::ErrorKind::NotFound {
-                    tracing::warn!(
-                        error = %err,
-                        path = %path.display(),
-                        "TempUploadGuard failed to remove unpersisted upload file"
-                    );
+            let remove_fn = move || {
+                if let Err(err) = std::fs::remove_file(&path) {
+                    if err.kind() != std::io::ErrorKind::NotFound {
+                        tracing::warn!(
+                            error = %err,
+                            path = %path.display(),
+                            "TempUploadGuard failed to remove unpersisted upload file"
+                        );
+                    }
                 }
+            };
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(remove_fn);
+            } else {
+                remove_fn();
             }
         }
     }
@@ -299,7 +306,7 @@ enum StagedUpload {
 async fn upload_image(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
-    mut multipart: Multipart,
+    AppMultipart(mut multipart): AppMultipart,
 ) -> AppResult<Json<ApiResponse<UploadResponse>>> {
     // 1. Per-user sliding-window upload rate limit (e.g. 20 req/min)
     if !state.upload_rate_limiter.check_and_record(
@@ -543,6 +550,9 @@ async fn upload_image(
         .map_err(|e| AppError::Internal(format!("create upload dir failed: {e}")))?;
 
     let file_path = upload_dir.join(&filename);
+    // Declare the guard BEFORE writing/persisting to `file_path` so partial writes or
+    // cancellation during SVG `fs::write` or cross-mount copy are always cleaned up.
+    let mut final_file_guard = TempUploadGuard::new(file_path.clone());
     match staged_upload {
         StagedUpload::InMemory(bytes) => {
             fs::write(&file_path, &bytes)
@@ -556,9 +566,6 @@ async fn upload_image(
                 .map_err(|e| AppError::Internal(format!("finalize uploaded file failed: {e}")))?;
         }
     }
-
-    // Guard the finalized file until the SQLite `BEGIN IMMEDIATE` transaction commits cleanly
-    let mut final_file_guard = TempUploadGuard::new(file_path);
 
     let created_at = Utc::now().to_rfc3339();
 
@@ -631,29 +638,42 @@ async fn delete_upload(
         return Err(AppError::NotFound("上传文件不存在".to_string()));
     };
 
-    let result = sqlx::query("DELETE FROM uploads WHERE id = ?1 AND user_id = ?2")
-        .bind(&id)
-        .bind(&auth.user_id)
-        .execute(&state.db)
-        .await?;
+    // Detach record first (`user_id = NULL`) so it immediately leaves the user's quota & list.
+    // Only DELETE the DB row once physical file deletion succeeds or reports `NotFound`;
+    // otherwise keep `user_id = NULL` so periodic `cleanup_orphan_uploads` retries cleanly.
+    let detach_res =
+        sqlx::query("UPDATE uploads SET user_id = NULL WHERE id = ?1 AND user_id = ?2")
+            .bind(&id)
+            .bind(&auth.user_id)
+            .execute(&state.db)
+            .await?;
 
-    if result.rows_affected() == 0 {
+    if detach_res.rows_affected() == 0 {
         return Err(AppError::NotFound("上传文件不存在".to_string()));
     }
 
+    let mut physically_removed = true;
     if let Some(safe_name) = Path::new(&filename).file_name() {
         let file_path = Path::new(&state.config.upload_dir).join(safe_name);
         if let Err(err) = fs::remove_file(&file_path).await {
             if err.kind() != std::io::ErrorKind::NotFound {
+                physically_removed = false;
                 tracing::warn!(
                     error = %err,
                     upload_id = %id,
                     user_id = %auth.user_id,
                     path = %file_path.display(),
-                    "Failed to delete physical uploaded file from disk during delete_upload"
+                    "Failed to delete physical uploaded file during delete_upload; keeping detached row for orphan cleanup"
                 );
             }
         }
+    }
+
+    if physically_removed {
+        let _ = sqlx::query("DELETE FROM uploads WHERE id = ?1 AND user_id IS NULL")
+            .bind(&id)
+            .execute(&state.db)
+            .await;
     }
 
     Ok(ApiResponse::ok(DeleteIdResponse { deleted: true, id }))
@@ -676,6 +696,13 @@ mod tests {
         {
             let _guard = TempUploadGuard::new(leaked_path.clone());
             assert_eq!(_guard.path(), Some(leaked_path.as_path()));
+        }
+        // Drop offloads removal onto `spawn_blocking` inside a Tokio runtime; wait briefly.
+        for _ in 0..50 {
+            if !leaked_path.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(
             !leaked_path.exists(),

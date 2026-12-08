@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 
 use axum::{extract::State, routing::get, Json, Router};
 use chrono::Utc;
@@ -23,10 +23,22 @@ async fn health(State(state): State<Arc<AppState>>) -> AppResult<Json<ApiRespons
         .fetch_one(&state.read_db)
         .await?;
 
+    let db_writable = !state.db.is_closed()
+        && sqlx::query_scalar::<_, i32>("PRAGMA query_only")
+            .fetch_one(&state.db)
+            .await
+            .map(|v| v == 0)
+            .unwrap_or(false);
+    let upload_dir_writable = crate::probe_dir_writable(Path::new(&state.config.upload_dir))
+        .await
+        .is_ok();
+
     Ok(ApiResponse::ok(HealthData {
         status: "ok",
         version: env!("CARGO_PKG_VERSION"),
         time: Utc::now().to_rfc3339(),
+        db_writable,
+        upload_dir_writable,
     }))
 }
 

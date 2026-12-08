@@ -1,19 +1,20 @@
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use axum::{
-    extract::{ConnectInfo, Path, State},
-    http::HeaderMap,
+    extract::{Path, State},
     routing::{get, post},
-    Extension, Json, Router,
+    Json, Router,
 };
 use chrono::{Duration as ChronoDuration, Utc};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 use crate::{
+    db,
     error::{AppError, AppJson, AppResult},
+    middleware::ClientIp,
     models::{ApiResponse, AppState, DesktopConfig, MAX_SHARES_PER_WINDOW, SHARE_WINDOW},
-    utils::{extract_client_ip, normalize_rate_limit_ip},
 };
 
 /// 32 unambiguous uppercase alphanumeric characters (excludes I, O, 0, 1).
@@ -22,6 +23,9 @@ pub const SHARE_CODE_LEN: usize = 6;
 pub const MAX_SHARE_CONFIG_BYTES: usize = 256 * 1024; // 256 KB limit for serialized shared DesktopConfig
 const MAX_CODE_COLLISION_RETRIES: usize = 10;
 const SHARE_GET_RATE_LIMIT_PER_MIN: usize = 30;
+
+const SAFE_SHARED_EXTRA_KEYS: &[&str] =
+    &["schemaRev", "schemaVersion", "themePreset", "sharedTheme"];
 
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
@@ -55,10 +59,6 @@ pub struct GetShareResponse {
     pub expires_at: String,
 }
 
-fn socket_addr(conn: Option<Extension<ConnectInfo<SocketAddr>>>) -> Option<SocketAddr> {
-    conn.map(|Extension(ConnectInfo(addr))| addr)
-}
-
 pub fn parse_share_ttl(raw: Option<&str>) -> AppResult<(&'static str, i64)> {
     match raw.map(str::trim).filter(|s| !s.is_empty()) {
         None | Some("24h") => Ok(("24h", 86_400)),
@@ -84,9 +84,30 @@ pub fn is_valid_share_code(code: &str) -> bool {
     code.len() == SHARE_CODE_LEN && code.bytes().all(|b| SHARE_CODE_CHARSET.contains(&b))
 }
 
+fn sanitize_shared_extra(extra: Option<Value>) -> Option<Value> {
+    let Value::Object(map) = extra? else {
+        return None;
+    };
+    let mut safe = Map::new();
+    for (k, v) in map {
+        if SAFE_SHARED_EXTRA_KEYS.contains(&k.as_str())
+            && matches!(v, Value::Number(_) | Value::String(_) | Value::Bool(_))
+        {
+            safe.insert(k, v);
+        }
+    }
+    if safe.is_empty() {
+        None
+    } else {
+        Some(Value::Object(safe))
+    }
+}
+
 /// Server-side mandatory privacy stripping before persisting any shared `DesktopConfig`.
 pub fn sanitize_shared_config(config: &mut DesktopConfig, include_notes_todos: bool) {
     config.search_history.clear();
+    config.widget_data.weather_coords = None;
+    config.extra = sanitize_shared_extra(config.extra.take());
     if !include_notes_todos {
         config.widget_data.notes.clear();
         config.widget_data.todos.clear();
@@ -95,20 +116,17 @@ pub fn sanitize_shared_config(config: &mut DesktopConfig, include_notes_todos: b
 
 async fn create_share(
     State(state): State<Arc<AppState>>,
-    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
-    req_headers: HeaderMap,
+    client_ip: ClientIp,
     AppJson(mut req): AppJson<CreateShareRequest>,
 ) -> AppResult<Json<ApiResponse<CreateShareResponse>>> {
-    let client_ip = extract_client_ip(&req_headers, socket_addr(conn), &state.config);
-    let rate_ip = normalize_rate_limit_ip(&client_ip);
     if !state.share_rate_limiter.check_and_record(
-        &format!("share:{rate_ip}"),
+        &format!("share:{}", client_ip.rate_key),
         SHARE_WINDOW,
         MAX_SHARES_PER_WINDOW,
     ) {
         tracing::warn!(
             event = "share.create.rate_limited",
-            client_ip = %client_ip,
+            client_ip = %client_ip.raw,
             "Share creation rate limit exceeded (429)"
         );
         return Err(AppError::TooManyRequests(
@@ -118,6 +136,15 @@ async fn create_share(
 
     let (ttl_label, ttl_secs) = parse_share_ttl(req.ttl.as_deref())?;
     req.config.validate().map_err(AppError::BadRequest)?;
+
+    let raw_size = serde_json::to_vec(&req.config)
+        .map_err(|e| AppError::BadRequest(format!("配置序列化失败: {e}")))?
+        .len();
+    if raw_size > MAX_SHARE_CONFIG_BYTES {
+        return Err(AppError::PayloadTooLarge(
+            "分享配置序列化后不能超过 256KB，请精简数据后重试".to_string(),
+        ));
+    }
 
     let include_notes_todos = req.include_notes_todos == Some(true);
     sanitize_shared_config(&mut req.config, include_notes_todos);
@@ -159,6 +186,9 @@ async fn create_share(
         .await?;
 
         if res.rows_affected() == 1 {
+            if let Err(err) = db::enforce_shares_watermark(&state.db, db::MAX_SHARES_ROWS).await {
+                tracing::warn!(error = %err, "Failed to enforce shares global watermark");
+            }
             return Ok(ApiResponse::ok(CreateShareResponse {
                 code,
                 expires_at,
@@ -174,20 +204,17 @@ async fn create_share(
 
 async fn get_share(
     State(state): State<Arc<AppState>>,
-    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
-    req_headers: HeaderMap,
+    client_ip: ClientIp,
     Path(raw_code): Path<String>,
 ) -> AppResult<Json<ApiResponse<GetShareResponse>>> {
-    let client_ip = extract_client_ip(&req_headers, socket_addr(conn), &state.config);
-    let rate_ip = normalize_rate_limit_ip(&client_ip);
     if !state.share_rate_limiter.check_and_record(
-        &format!("share_get:{rate_ip}"),
+        &format!("share_get:{}", client_ip.rate_key),
         Duration::from_secs(60),
         SHARE_GET_RATE_LIMIT_PER_MIN,
     ) {
         tracing::warn!(
             event = "share.get.rate_limited",
-            client_ip = %client_ip,
+            client_ip = %client_ip.raw,
             "Share code lookup rate limit exceeded (429)"
         );
         return Err(AppError::TooManyRequests(
@@ -227,7 +254,7 @@ async fn get_share(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{NoteItem, ShareRateLimiter, TodoItem};
+    use crate::models::{NoteItem, ShardedRateLimiter, TodoItem, WeatherCoords};
 
     #[test]
     fn share_code_uses_unambiguous_6_char_uppercase_alphabet() {
@@ -254,6 +281,15 @@ mod tests {
 
         let mut cfg = crate::models::default_desktop_config("__nonexistent__");
         cfg.search_history = vec!["private query".to_string()];
+        cfg.widget_data.weather_coords = Some(WeatherCoords {
+            lat: 39.9042,
+            lon: 116.4074,
+        });
+        cfg.extra = Some(serde_json::json!({
+            "schemaRev": 2,
+            "privateToken": "secret-123",
+            "nestedState": { "apiKey": "sk-1234" }
+        }));
         cfg.widget_data.notes = vec![NoteItem {
             id: "n1".to_string(),
             title: "私密便签".to_string(),
@@ -276,35 +312,30 @@ mod tests {
             keep_notes.search_history.is_empty(),
             "searchHistory must always be stripped"
         );
+        assert!(
+            keep_notes.widget_data.weather_coords.is_none(),
+            "weatherCoords must always be stripped"
+        );
+        assert_eq!(keep_notes.extra, Some(serde_json::json!({ "schemaRev": 2 })));
         assert_eq!(keep_notes.widget_data.notes.len(), 1);
         assert_eq!(keep_notes.widget_data.todos.len(), 1);
 
         sanitize_shared_config(&mut cfg, false);
         assert!(cfg.search_history.is_empty());
+        assert!(cfg.widget_data.weather_coords.is_none());
+        assert_eq!(cfg.extra, Some(serde_json::json!({ "schemaRev": 2 })));
         assert!(cfg.widget_data.notes.is_empty());
         assert!(cfg.widget_data.todos.is_empty());
     }
 
     #[test]
     fn share_rate_limiter_enforces_10_per_window() {
-        let mut limiter = ShareRateLimiter::default();
+        let limiter = ShardedRateLimiter::default();
         for _ in 0..10 {
-            assert!(limiter.check_and_record_with_window(
-                "share:1.2.3.4".to_string(),
-                Duration::from_secs(3600),
-                10
-            ));
+            assert!(limiter.check_and_record("share:1.2.3.4", Duration::from_secs(3600), 10));
         }
-        assert!(!limiter.check_and_record_with_window(
-            "share:1.2.3.4".to_string(),
-            Duration::from_secs(3600),
-            10
-        ));
+        assert!(!limiter.check_and_record("share:1.2.3.4", Duration::from_secs(3600), 10));
         // Another IP is independent
-        assert!(limiter.check_and_record_with_window(
-            "share:5.6.7.8".to_string(),
-            Duration::from_secs(3600),
-            10
-        ));
+        assert!(limiter.check_and_record("share:5.6.7.8", Duration::from_secs(3600), 10));
     }
 }

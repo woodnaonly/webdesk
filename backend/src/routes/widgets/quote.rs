@@ -1,10 +1,6 @@
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
-use axum::{
-    extract::{ConnectInfo, State},
-    http::HeaderMap,
-    Extension, Json,
-};
+use axum::{extract::State, Json};
 use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -12,10 +8,9 @@ use serde_json::Value;
 use crate::{
     error::{AppError, AppQuery, AppResult},
     infra::TieredCache,
-    middleware::auth::OptionalAuthUser,
+    middleware::{auth::OptionalAuthUser, ClientIp},
     models::{ApiResponse, AppState},
     net_guard::{read_json_capped, DEFAULT_UPSTREAM_MAX_BYTES},
-    utils::{extract_client_ip, normalize_rate_limit_ip},
 };
 
 const QUOTE_MEM_CACHE_TTL_SECS: i64 = 2 * 60;
@@ -383,25 +378,18 @@ pub fn pick_fallback_quote(category: Option<&str>) -> QuoteResponse {
 
 pub(crate) async fn get_daily_quote(
     State(state): State<Arc<AppState>>,
-    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
-    req_headers: HeaderMap,
+    client_ip: ClientIp,
     OptionalAuthUser(maybe_user): OptionalAuthUser,
     AppQuery(params): AppQuery<QuoteQuery>,
 ) -> AppResult<Json<ApiResponse<QuoteResponse>>> {
-    let client_ip = extract_client_ip(
-        &req_headers,
-        conn.map(|Extension(ConnectInfo(a))| a),
-        &state.config,
-    );
-    let rate_ip = normalize_rate_limit_ip(&client_ip);
     if !state.widget_rate_limiter.check_and_record(
-        &format!("widget_quote:{rate_ip}"),
+        &format!("widget_quote:{}", client_ip.rate_key),
         Duration::from_secs(60),
         QUOTE_RATE_LIMIT_PER_MIN,
     ) {
         tracing::warn!(
             event = "widgets.quote.rate_limited",
-            client_ip = %client_ip,
+            client_ip = %client_ip.raw,
             "Daily quote widget rate limit exceeded (429)"
         );
         return Err(AppError::TooManyRequests(
@@ -412,7 +400,7 @@ pub(crate) async fn get_daily_quote(
     if params.refresh.unwrap_or(false) {
         let refresh_subject = match maybe_user.as_ref() {
             Some(u) => format!("user:{}", u.user_id),
-            None => format!("ip:{rate_ip}"),
+            None => format!("ip:{}", client_ip.rate_key),
         };
         if !state.widget_rate_limiter.check_and_record(
             &format!("widget_refresh:quote:{refresh_subject}"),

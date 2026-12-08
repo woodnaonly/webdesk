@@ -67,9 +67,39 @@ pub async fn run_healthcheck_probe(port: u16) -> bool {
     run_healthcheck_probe_for_host(&host, port).await
 }
 
-/// Initialize the SQLite database, run migrations, load & cache `PresetsFile`,
-/// seed preset data idempotently, spawn background cache cleanup, and return `Arc<AppState>`.
+/// Verify that `dir` exists and is writable by atomically creating and removing a 0-byte probe file.
+pub async fn probe_dir_writable(dir: &Path) -> Result<(), std::io::Error> {
+    tokio::fs::create_dir_all(dir).await?;
+    let probe_path = dir.join(format!(".write-probe-{}", uuid::Uuid::new_v4()));
+    let file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe_path)
+        .await?;
+    drop(file);
+    let _ = tokio::fs::remove_file(&probe_path).await;
+    Ok(())
+}
+
+/// Initialize the SQLite database, verify upload directory writability (fail-fast), run migrations,
+/// load & cache `PresetsFile`, seed preset data idempotently, spawn background cache cleanup,
+/// and return `Arc<AppState>`.
 pub async fn init_app_state(config: AppConfig) -> Result<Arc<AppState>, AppError> {
+    let upload_dir = Path::new(&config.upload_dir);
+    probe_dir_writable(upload_dir).await.map_err(|err| {
+        AppError::Internal(format!(
+            "上传目录不可创建或不可写（{}）: {err}",
+            upload_dir.display()
+        ))
+    })?;
+    let temp_upload_dir = db::upload_temp_dir(upload_dir);
+    probe_dir_writable(&temp_upload_dir).await.map_err(|err| {
+        AppError::Internal(format!(
+            "上传暂存目录不可创建或不可写（{}）: {err}",
+            temp_upload_dir.display()
+        ))
+    })?;
+
     let (write_pool, read_pool) = db::init_db_pools(&config.database_url).await?;
     let _ = db::purge_expired_cache(&write_pool).await;
     let _ = db::purge_expired_shares(&write_pool).await;
@@ -80,7 +110,9 @@ pub async fn init_app_state(config: AppConfig) -> Result<Arc<AppState>, AppError
     let state = Arc::new(AppState::new_with_pools(
         write_pool, read_pool, config, presets,
     ));
-    spawn_cache_cleanup_task(Arc::downgrade(&state));
+    let cleanup_handle =
+        spawn_cache_cleanup_task(Arc::downgrade(&state), state.subscribe_shutdown());
+    state.register_cleanup_task(cleanup_handle).await;
 
     Ok(state)
 }
@@ -218,10 +250,6 @@ async fn upload_static_security_headers(req: Request, next: Next) -> Response {
 /// strict CORS allowlist, 1MB default body limit (12MB on `/api/v1/upload`), HTTP tracing,
 /// and SPA fallback when `frontend/dist` exists.
 pub fn build_router(state: Arc<AppState>) -> Router {
-    if let Err(err) = std::fs::create_dir_all(&state.config.upload_dir) {
-        tracing::warn!(error = %err, dir = %state.config.upload_dir, "Failed to pre-create upload dir");
-    }
-
     let cors = build_cors_layer(&state.config);
     let upload_router = Router::new()
         .fallback_service(ServeDir::new(&state.config.upload_dir))

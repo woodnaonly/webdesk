@@ -1,30 +1,31 @@
 use std::{
-    net::SocketAddr,
+    path::Path,
     sync::{Arc, OnceLock},
 };
 
 use axum::{
-    extract::{ConnectInfo, State},
+    extract::State,
     http::{header::SET_COOKIE, HeaderMap},
     routing::{get, post, put},
-    Extension, Json, Router,
+    Json, Router,
 };
 use chrono::Utc;
 use regex::Regex;
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::{
     crypto,
     error::{AppError, AppJson, AppResult},
-    middleware::auth::{
-        build_auth_cookie_header, build_logout_cookie_header, AuthUser, OptionalAuthUser,
+    middleware::{
+        auth::{build_auth_cookie_header, build_logout_cookie_header, AuthUser, OptionalAuthUser},
+        ClientIp,
     },
     models::{
-        ApiResponse, AppState, AuthResponse, LoginRequest, LogoutResponse, RegisterRequest,
-        UpdatePasswordRequest, UpdateProfileRequest, UpdatedResponse, UserProfile, UserRow,
-        ARGON2_ACQUIRE_TIMEOUT,
+        ApiResponse, AppState, AuthResponse, DeleteAccountRequest, DeleteAccountResponse,
+        LoginRequest, LogoutResponse, RegisterRequest, UpdatePasswordRequest, UpdateProfileRequest,
+        UpdatedResponse, UserProfile, UserRow, ARGON2_ACQUIRE_TIMEOUT,
     },
-    utils::{extract_client_ip, normalize_rate_limit_ip},
 };
 
 pub fn router() -> Router<Arc<AppState>> {
@@ -32,7 +33,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/auth/register", post(register))
         .route("/auth/login", post(login))
         .route("/auth/logout", post(logout))
-        .route("/user/me", get(get_me))
+        .route("/user/me", get(get_me).delete(delete_me))
         .route("/user/profile", put(update_profile))
         .route("/user/password", put(update_password))
 }
@@ -45,6 +46,15 @@ fn username_regex() -> &'static Regex {
 fn email_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"^[^\s@]+@[^\s@]+\.[^\s@]+$").expect("valid email regex"))
+}
+
+/// Produce a short non-reversible SHA-256 prefix for logging failed login accounts so that
+/// passwords accidentally pasted into the username field are never written to server logs.
+fn account_log_fingerprint(account: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(account.trim().to_ascii_lowercase().as_bytes());
+    let digest = format!("{:x}", hasher.finalize());
+    digest[..12].to_string()
 }
 
 /// Pre-generated valid Argon2id PHC hash matching `Argon2::default()` (`m=19456,t=2,p=1`)
@@ -88,10 +98,6 @@ fn validate_avatar_url(raw: &str) -> AppResult<Option<String>> {
     Err(AppError::BadRequest(
         "头像链接仅支持 http://、https:// 或 /uploads/ 路径".to_string(),
     ))
-}
-
-fn socket_addr(conn: Option<Extension<ConnectInfo<SocketAddr>>>) -> Option<SocketAddr> {
-    conn.map(|Extension(ConnectInfo(addr))| addr)
 }
 
 fn validate_username(username: &str) -> AppResult<String> {
@@ -141,22 +147,41 @@ fn validate_password(password: &str) -> AppResult<()> {
 
 async fn register(
     State(state): State<Arc<AppState>>,
-    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
-    req_headers: HeaderMap,
+    client_ip: ClientIp,
     AppJson(req): AppJson<RegisterRequest>,
 ) -> AppResult<(HeaderMap, Json<ApiResponse<AuthResponse>>)> {
-    let client_ip = extract_client_ip(&req_headers, socket_addr(conn), &state.config);
-    let rate_ip = normalize_rate_limit_ip(&client_ip);
+    if !state.config.allow_registration {
+        tracing::warn!(
+            event = "auth.register.disabled",
+            client_ip = %client_ip.raw,
+            "Rejected registration attempt while ALLOW_REGISTRATION=false"
+        );
+        return Err(AppError::Forbidden(
+            "当前服务器已关闭新用户注册".to_string(),
+        ));
+    }
+
+    if !state
+        .auth_rate_limiter
+        .check_and_record_register(format!("reg:{}", client_ip.rate_key))
     {
-        let mut limiter = state.auth_rate_limiter.lock().await;
-        if !limiter.check_and_record_register(format!("reg:{rate_ip}")) {
-            tracing::warn!(
-                event = "auth.register.rate_limited",
-                client_ip = %client_ip,
-                "Registration rate limit exceeded (429)"
-            );
-            return Err(AppError::TooManyRequests(
-                "注册请求过于频繁，请稍后再试".to_string(),
+        tracing::warn!(
+            event = "auth.register.rate_limited",
+            client_ip = %client_ip.raw,
+            "Registration rate limit exceeded (429)"
+        );
+        return Err(AppError::TooManyRequests(
+            "注册请求过于频繁，请稍后再试".to_string(),
+        ));
+    }
+
+    if let Some(max_users) = state.config.max_users {
+        let current_users: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
+            .fetch_one(&state.read_db)
+            .await?;
+        if (current_users as u64) >= max_users {
+            return Err(AppError::Forbidden(
+                "当前服务器用户数量已达上限，暂不开放新用户注册".to_string(),
             ));
         }
     }
@@ -206,6 +231,20 @@ async fn register(
     let id = Uuid::new_v4().to_string();
     let now = Utc::now().to_rfc3339();
 
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+
+    if let Some(max_users) = state.config.max_users {
+        let current_users: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
+            .fetch_one(&mut *tx)
+            .await?;
+        if (current_users as u64) >= max_users {
+            let _ = tx.rollback().await;
+            return Err(AppError::Forbidden(
+                "当前服务器用户数量已达上限，暂不开放新用户注册".to_string(),
+            ));
+        }
+    }
+
     let insert_res = sqlx::query(
         r#"
         INSERT INTO users (id, username, email, password_hash, nickname, avatar, token_version, created_at, updated_at)
@@ -219,10 +258,11 @@ async fn register(
     .bind(&nickname)
     .bind(&now)
     .bind(&now)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await;
 
     if let Err(err) = insert_res {
+        let _ = tx.rollback().await;
         if let sqlx::Error::Database(ref db_err) = err {
             if db_err.message().contains("UNIQUE") {
                 return Err(AppError::Conflict("用户名或邮箱已被注册".to_string()));
@@ -230,6 +270,8 @@ async fn register(
         }
         return Err(AppError::Database(err));
     }
+
+    tx.commit().await?;
 
     let token = crypto::sign_jwt_with_version(
         &id,
@@ -255,7 +297,7 @@ async fn register(
         event = "auth.register.success",
         user_id = %profile.id,
         username = %profile.username,
-        client_ip = %client_ip,
+        client_ip = %client_ip.raw,
         "User registered successfully"
     );
 
@@ -270,8 +312,7 @@ async fn register(
 
 async fn login(
     State(state): State<Arc<AppState>>,
-    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
-    req_headers: HeaderMap,
+    client_ip: ClientIp,
     AppJson(req): AppJson<LoginRequest>,
 ) -> AppResult<(HeaderMap, Json<ApiResponse<AuthResponse>>)> {
     let account = req.account.trim();
@@ -287,21 +328,20 @@ async fn login(
         ));
     }
 
-    let client_ip = extract_client_ip(&req_headers, socket_addr(conn), &state.config);
-    let rate_ip = normalize_rate_limit_ip(&client_ip);
+    if !state
+        .auth_rate_limiter
+        .check_login_ip_and_account(&client_ip.rate_key, account)
     {
-        let mut limiter = state.auth_rate_limiter.lock().await;
-        if !limiter.check_login_ip_and_account(&rate_ip, account) {
-            tracing::warn!(
-                event = "auth.login.rate_limited",
-                account = %account,
-                client_ip = %client_ip,
-                "Login rate limit exceeded (429)"
-            );
-            return Err(AppError::TooManyRequests(
-                "登录失败次数过多，请稍后再试".to_string(),
-            ));
-        }
+        tracing::warn!(
+            event = "auth.login.rate_limited",
+            account_hash = %account_log_fingerprint(account),
+            account_len = account.chars().count(),
+            client_ip = %client_ip.raw,
+            "Login rate limit exceeded (429)"
+        );
+        return Err(AppError::TooManyRequests(
+            "登录失败次数过多，请稍后再试".to_string(),
+        ));
     }
 
     let user: Option<UserRow> = sqlx::query_as(
@@ -332,13 +372,12 @@ async fn login(
             }
             state
                 .auth_rate_limiter
-                .lock()
-                .await
-                .record_login_ip_and_account_failure(&rate_ip, account);
+                .record_login_ip_and_account_failure(&client_ip.rate_key, account);
             tracing::warn!(
                 event = "auth.login.failed",
-                account = %account,
-                client_ip = %client_ip,
+                account_hash = %account_log_fingerprint(account),
+                account_len = account.chars().count(),
+                client_ip = %client_ip.raw,
                 reason = "account_not_found",
                 "User login failed"
             );
@@ -356,14 +395,12 @@ async fn login(
     if !valid {
         state
             .auth_rate_limiter
-            .lock()
-            .await
-            .record_login_ip_and_account_failure(&rate_ip, account);
+            .record_login_ip_and_account_failure(&client_ip.rate_key, account);
         tracing::warn!(
             event = "auth.login.failed",
             user_id = %user.id,
             username = %user.username,
-            client_ip = %client_ip,
+            client_ip = %client_ip.raw,
             reason = "invalid_password",
             "User login failed"
         );
@@ -372,9 +409,7 @@ async fn login(
 
     state
         .auth_rate_limiter
-        .lock()
-        .await
-        .clear_login_account_failures(&rate_ip, account);
+        .clear_login_account_failures(&client_ip.rate_key, account);
 
     let token = crypto::sign_jwt_with_version(
         &user.id,
@@ -388,7 +423,7 @@ async fn login(
         event = "auth.login.success",
         user_id = %user.id,
         username = %user.username,
-        client_ip = %client_ip,
+        client_ip = %client_ip.raw,
         "User logged in successfully"
     );
 
@@ -465,6 +500,157 @@ async fn get_me(
 
     let user = user.ok_or_else(|| AppError::Unauthorized("用户不存在或登录已过期".to_string()))?;
     Ok(ApiResponse::ok(user.into()))
+}
+
+async fn delete_me(
+    State(state): State<Arc<AppState>>,
+    client_ip: ClientIp,
+    auth: AuthUser,
+    AppJson(req): AppJson<DeleteAccountRequest>,
+) -> AppResult<(HeaderMap, Json<ApiResponse<DeleteAccountResponse>>)> {
+    if !state
+        .auth_rate_limiter
+        .check_password_change_allowed(&auth.user_id, &client_ip.rate_key)
+    {
+        tracing::warn!(
+            event = "auth.delete_account.rate_limited",
+            user_id = %auth.user_id,
+            username = %auth.username,
+            client_ip = %client_ip.raw,
+            "Account deletion password verification rate limit exceeded (429)"
+        );
+        return Err(AppError::TooManyRequests(
+            "密码验证尝试次数过多，请稍后再试".to_string(),
+        ));
+    }
+
+    if req.current_password.is_empty() || req.current_password.len() > MAX_PASSWORD_BYTES {
+        return Err(AppError::BadRequest("当前密码不正确".to_string()));
+    }
+
+    let user: UserRow = sqlx::query_as(
+        r#"
+        SELECT id, username, email, password_hash, nickname, avatar, token_version, created_at, updated_at
+        FROM users
+        WHERE id = ?1
+        LIMIT 1
+        "#,
+    )
+    .bind(&auth.user_id)
+    .fetch_optional(&state.read_db)
+    .await?
+    .ok_or_else(|| AppError::Unauthorized("用户不存在或登录已过期".to_string()))?;
+
+    let valid = crypto::verify_password_with_semaphore(
+        req.current_password,
+        user.password_hash,
+        Arc::clone(&state.argon2_semaphore),
+        ARGON2_ACQUIRE_TIMEOUT,
+    )
+    .await?;
+    if !valid {
+        state
+            .auth_rate_limiter
+            .record_password_change_failure(&user.id, &client_ip.rate_key);
+        tracing::warn!(
+            event = "auth.delete_account.failed",
+            user_id = %user.id,
+            username = %user.username,
+            client_ip = %client_ip.raw,
+            reason = "invalid_current_password",
+            "User self-service account deletion failed"
+        );
+        return Err(AppError::BadRequest("当前密码不正确".to_string()));
+    }
+
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+
+    let owned_uploads: Vec<(String, String)> =
+        sqlx::query_as("SELECT id, filename FROM uploads WHERE user_id = ?1")
+            .bind(&user.id)
+            .fetch_all(&mut *tx)
+            .await?;
+
+    // Detach uploads explicitly for physical reclamation (in addition to ON DELETE SET NULL)
+    sqlx::query("UPDATE uploads SET user_id = NULL WHERE user_id = ?1")
+        .bind(&user.id)
+        .execute(&mut *tx)
+        .await?;
+
+    let deleted_res = sqlx::query("DELETE FROM users WHERE id = ?1")
+        .bind(&user.id)
+        .execute(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
+
+    if deleted_res.rows_affected() == 0 {
+        return Err(AppError::Unauthorized(
+            "用户不存在或登录已过期".to_string(),
+        ));
+    }
+
+    state
+        .auth_rate_limiter
+        .clear_password_change_failures(&user.id);
+    state
+        .invalidate_auth_cache_with_version(&user.id, user.token_version.saturating_add(1))
+        .await;
+
+    // Best-effort immediate physical cleanup for the deleted user's uploads; any file that fails
+    // to unlink stays as `user_id IS NULL` so background `cleanup_orphan_uploads` will retry cleanly.
+    if !owned_uploads.is_empty() {
+        let upload_dir = Path::new(&state.config.upload_dir);
+        let mut unlinked_ids = Vec::new();
+        for (upload_id, filename) in owned_uploads {
+            let mut physically_gone = true;
+            if let Some(safe_name) = Path::new(&filename).file_name() {
+                let file_path = upload_dir.join(safe_name);
+                if let Err(err) = tokio::fs::remove_file(&file_path).await {
+                    if err.kind() != std::io::ErrorKind::NotFound {
+                        physically_gone = false;
+                        tracing::warn!(
+                            error = %err,
+                            upload_id = %upload_id,
+                            path = %file_path.display(),
+                            "Failed to delete physical upload file during account deletion; deferred to orphan cleanup"
+                        );
+                    }
+                }
+            }
+            if physically_gone {
+                unlinked_ids.push(upload_id);
+            }
+        }
+
+        if !unlinked_ids.is_empty() {
+            if let Ok(mut cleanup_tx) = state.db.begin_with("BEGIN IMMEDIATE").await {
+                for upload_id in &unlinked_ids {
+                    let _ = sqlx::query("DELETE FROM uploads WHERE id = ?1 AND user_id IS NULL")
+                        .bind(upload_id)
+                        .execute(&mut *cleanup_tx)
+                        .await;
+                }
+                let _ = cleanup_tx.commit().await;
+            }
+        }
+    }
+
+    tracing::info!(
+        event = "auth.delete_account.success",
+        user_id = %user.id,
+        username = %user.username,
+        client_ip = %client_ip.raw,
+        "User permanently deleted their account and revoked sessions"
+    );
+
+    let mut headers = HeaderMap::new();
+    headers.insert(SET_COOKIE, build_logout_cookie_header(&state.config));
+
+    Ok((
+        headers,
+        ApiResponse::ok(DeleteAccountResponse { deleted: true }),
+    ))
 }
 
 async fn update_profile(
@@ -568,27 +754,24 @@ async fn update_profile(
 
 async fn update_password(
     State(state): State<Arc<AppState>>,
-    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
-    req_headers: HeaderMap,
+    client_ip: ClientIp,
     auth: AuthUser,
     AppJson(req): AppJson<UpdatePasswordRequest>,
 ) -> AppResult<(HeaderMap, Json<ApiResponse<UpdatedResponse>>)> {
-    let client_ip = extract_client_ip(&req_headers, socket_addr(conn), &state.config);
-    let rate_ip = normalize_rate_limit_ip(&client_ip);
+    if !state
+        .auth_rate_limiter
+        .check_password_change_allowed(&auth.user_id, &client_ip.rate_key)
     {
-        let mut limiter = state.auth_rate_limiter.lock().await;
-        if !limiter.check_password_change_allowed(&auth.user_id, &rate_ip) {
-            tracing::warn!(
-                event = "auth.password_change.rate_limited",
-                user_id = %auth.user_id,
-                username = %auth.username,
-                client_ip = %client_ip,
-                "Password change rate limit exceeded (429)"
-            );
-            return Err(AppError::TooManyRequests(
-                "密码修改尝试次数过多，请稍后再试".to_string(),
-            ));
-        }
+        tracing::warn!(
+            event = "auth.password_change.rate_limited",
+            user_id = %auth.user_id,
+            username = %auth.username,
+            client_ip = %client_ip.raw,
+            "Password change rate limit exceeded (429)"
+        );
+        return Err(AppError::TooManyRequests(
+            "密码修改尝试次数过多，请稍后再试".to_string(),
+        ));
     }
 
     if req.current_password.is_empty() || req.current_password.len() > MAX_PASSWORD_BYTES {
@@ -619,14 +802,12 @@ async fn update_password(
     if !valid {
         state
             .auth_rate_limiter
-            .lock()
-            .await
-            .record_password_change_failure(&user.id, &rate_ip);
+            .record_password_change_failure(&user.id, &client_ip.rate_key);
         tracing::warn!(
             event = "auth.password_change.failed",
             user_id = %user.id,
             username = %user.username,
-            client_ip = %client_ip,
+            client_ip = %client_ip.raw,
             reason = "invalid_current_password",
             "User password change failed"
         );
@@ -653,8 +834,6 @@ async fn update_password(
 
     state
         .auth_rate_limiter
-        .lock()
-        .await
         .clear_password_change_failures(&user.id);
     state
         .invalidate_auth_cache_with_version(&user.id, new_token_version)
@@ -719,5 +898,15 @@ mod tests {
             !crypto::verify_password("webdesk-dummy-timing-guard-2026", &h)
                 .expect("valid PHC format")
         );
+    }
+
+    #[test]
+    fn test_account_log_fingerprint_redacts_raw_input() {
+        let fp1 = account_log_fingerprint("MySecretPassword123!");
+        let fp2 = account_log_fingerprint("mysecretpassword123!");
+        assert_eq!(fp1.len(), 12);
+        assert_eq!(fp1, fp2);
+        assert!(!fp1.contains("Secret"));
+        assert!(!fp1.contains("Password"));
     }
 }

@@ -2,7 +2,10 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 
-use crate::error::{AppError, AppResult};
+use crate::{
+    error::{AppError, AppResult},
+    models::validators::css::normalize_css_for_security_scan,
+};
 
 fn is_allowed_svg_tag(local_name: &str) -> bool {
     matches!(
@@ -83,7 +86,7 @@ fn svg_unsafe_css_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r#"(?is)(@import\b|expression\s*\(|-moz-binding\s*:|behavior\s*:|javascript\s*:|vbscript\s*:)"#,
+            r#"(?is)(@\s*(?:import|charset|namespace)\b|(?:-(?:webkit|moz|o|ms)-)?image-set\s*\(|expression\s*\(|-moz-binding\s*:|behavior\s*:|javascript\s*:|vbscript\s*:)"#,
         )
         .expect("valid svg css regex")
     })
@@ -122,34 +125,61 @@ fn decode_xml_entities_for_scan(input: &str) -> String {
         .replace("&amp;", "&")
 }
 
+fn contains_dangerous_svg_css_normalized(candidate: &str) -> bool {
+    let compact: String = candidate
+        .chars()
+        .filter(|c| !c.is_control() && !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if compact.contains("javascript:")
+        || compact.contains("vbscript:")
+        || compact.contains("data:text/")
+        || compact.contains("data:image/svg")
+    {
+        return true;
+    }
+    if svg_unsafe_css_regex().is_match(candidate) {
+        return true;
+    }
+    for caps in svg_css_url_call_regex().captures_iter(candidate) {
+        let arg = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+        let cleaned: String = arg
+            .chars()
+            .filter(|c| !c.is_control() && !c.is_whitespace())
+            .collect();
+        if !cleaned.starts_with('#') || cleaned.len() < 2 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Strictly validate SVG `<style>` blocks and `style` attributes by decoding XML entities,
+/// stripping CSS comments and normalizing CSS hex/backslash escapes via `validators::css`,
+/// then rejecting `@import`, `image-set()`, expressions, dangerous schemes, and any external `url()`.
+fn contains_dangerous_svg_css(raw_css: &str) -> bool {
+    if contains_dangerous_svg_value(raw_css) {
+        return true;
+    }
+    let pass1 = decode_xml_entities_for_scan(raw_css);
+    let pass2 = decode_xml_entities_for_scan(&pass1);
+    for candidate in [raw_css, &pass1, &pass2] {
+        let Ok(normalized) = normalize_css_for_security_scan(candidate) else {
+            return true;
+        };
+        if contains_dangerous_svg_css_normalized(&normalized) {
+            return true;
+        }
+    }
+    false
+}
+
 fn contains_dangerous_svg_value(val: &str) -> bool {
     let pass1 = decode_xml_entities_for_scan(val);
     let pass2 = decode_xml_entities_for_scan(&pass1);
     for candidate in [val, &pass1, &pass2] {
-        let compact: String = candidate
-            .chars()
-            .filter(|c| !c.is_control() && !c.is_whitespace())
-            .collect::<String>()
-            .to_ascii_lowercase();
-        if compact.contains("javascript:")
-            || compact.contains("vbscript:")
-            || compact.contains("data:text/")
-            || compact.contains("data:image/svg")
-        {
+        if contains_dangerous_svg_css_normalized(candidate) {
             return true;
-        }
-        if svg_unsafe_css_regex().is_match(candidate) {
-            return true;
-        }
-        for caps in svg_css_url_call_regex().captures_iter(candidate) {
-            let arg = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-            let cleaned: String = arg
-                .chars()
-                .filter(|c| !c.is_control() && !c.is_whitespace())
-                .collect();
-            if !cleaned.starts_with('#') || cleaned.len() < 2 {
-                return true;
-            }
         }
     }
     false
@@ -193,6 +223,7 @@ pub fn validate_safe_svg(bytes: &[u8]) -> AppResult<()> {
     let mut stack: Vec<String> = Vec::new();
     let mut saw_root_svg = false;
     let mut in_style_element = false;
+    let mut style_buffer = String::new();
     const MAX_SVG_DEPTH: usize = 64;
     const MAX_SVG_ELEMENTS: usize = 4096;
     let mut element_count = 0usize;
@@ -204,10 +235,8 @@ pub fn validate_safe_svg(bytes: &[u8]) -> AppResult<()> {
                 i += 1;
             }
             let text_chunk = &trimmed[text_start..i];
-            if in_style_element && contains_dangerous_svg_value(text_chunk) {
-                return Err(AppError::UnprocessableEntity(
-                    "SVG <style> 内容包含不安全的外部引用或脚本".to_string(),
-                ));
+            if in_style_element {
+                style_buffer.push_str(text_chunk);
             }
             continue;
         }
@@ -289,6 +318,12 @@ pub fn validate_safe_svg(bytes: &[u8]) -> AppResult<()> {
             }
             let (_, local) = split_xml_qname(close_qname);
             if local.eq_ignore_ascii_case("style") {
+                if contains_dangerous_svg_css(&style_buffer) {
+                    return Err(AppError::UnprocessableEntity(
+                        "SVG <style> 内容包含不安全的外部引用或脚本".to_string(),
+                    ));
+                }
+                style_buffer.clear();
                 in_style_element = false;
             }
             continue;
@@ -439,7 +474,17 @@ pub fn validate_safe_svg(bytes: &[u8]) -> AppResult<()> {
                 continue;
             }
 
-            // 4. Reject dangerous scripts, CSS expressions, or external `url(...)` in any attribute value
+            // 4. Strictly validate `style` attributes with CSS comment/escape normalization
+            if attr_local_lower == "style" {
+                if contains_dangerous_svg_css(raw_val) {
+                    return Err(AppError::UnprocessableEntity(
+                        "SVG style 属性包含不安全的 CSS 规则或外部资源引用".to_string(),
+                    ));
+                }
+                continue;
+            }
+
+            // 5. Reject dangerous scripts, CSS expressions, or external `url(...)` in any attribute value
             if contains_dangerous_svg_value(raw_val) {
                 return Err(AppError::UnprocessableEntity(
                     "SVG 文件包含不安全的脚本协议或外部资源引用".to_string(),
@@ -454,6 +499,7 @@ pub fn validate_safe_svg(bytes: &[u8]) -> AppResult<()> {
                 ));
             }
             if tag_local.eq_ignore_ascii_case("style") {
+                style_buffer.clear();
                 in_style_element = true;
             }
             stack.push(tag_qname.to_string());

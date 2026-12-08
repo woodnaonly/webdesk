@@ -1,18 +1,14 @@
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
-use axum::{
-    extract::{ConnectInfo, State},
-    http::HeaderMap,
-    Extension, Json,
-};
+use axum::{extract::State, Json};
 use serde::{Deserialize, Serialize};
 
 use crate::{
     error::{AppError, AppQuery, AppResult},
     infra::{tiered_cache::CacheLookupOptions, TieredCache},
-    middleware::auth::OptionalAuthUser,
+    middleware::{auth::OptionalAuthUser, ClientIp},
     models::{ApiResponse, AppState},
-    utils::{contains_cjk, extract_client_ip, normalize_rate_limit_ip},
+    utils::contains_cjk,
 };
 
 mod cities;
@@ -31,6 +27,7 @@ const WEATHER_ANON_RATE_LIMIT_PER_MIN: usize = 60;
 const WEATHER_USER_RATE_LIMIT_PER_MIN: usize = 120;
 const WEATHER_CITY_SEARCH_RATE_LIMIT_PER_MIN: usize = 60;
 const WEATHER_FORCE_REFRESH_RATE_LIMIT_PER_MIN: usize = 8;
+const WEATHER_CITY_QUERY_MAX_CHARS: usize = 128;
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct WeatherQuery {
@@ -182,30 +179,29 @@ async fn search_city_candidates(state: &AppState, raw_query: &str) -> Vec<Weathe
 
 pub(crate) async fn search_weather_cities(
     State(state): State<Arc<AppState>>,
-    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
-    req_headers: HeaderMap,
+    client_ip: ClientIp,
     AppQuery(params): AppQuery<CitySearchQuery>,
 ) -> AppResult<Json<ApiResponse<WeatherCitiesResponse>>> {
     let q = params.q.unwrap_or_default();
-    if !q.trim().is_empty() {
-        let client_ip = extract_client_ip(
-            &req_headers,
-            conn.map(|Extension(ConnectInfo(a))| a),
-            &state.config,
-        );
-        let rate_ip = normalize_rate_limit_ip(&client_ip);
-        if !state.widget_rate_limiter.check_and_record(
-            &format!("weather_cities:{rate_ip}"),
+    let trimmed = q.trim();
+    if trimmed.chars().count() > WEATHER_CITY_QUERY_MAX_CHARS {
+        return Err(AppError::BadRequest(format!(
+            "城市搜索关键词长度不能超过 {WEATHER_CITY_QUERY_MAX_CHARS} 个字符"
+        )));
+    }
+    if !trimmed.is_empty()
+        && !state.widget_rate_limiter.check_and_record(
+            &format!("weather_cities:{}", client_ip.rate_key),
             Duration::from_secs(60),
             WEATHER_CITY_SEARCH_RATE_LIMIT_PER_MIN,
-        ) {
-            return Err(AppError::TooManyRequests(
-                "城市搜索请求过于频繁，请稍后再试".to_string(),
-            ));
-        }
+        )
+    {
+        return Err(AppError::TooManyRequests(
+            "城市搜索请求过于频繁，请稍后再试".to_string(),
+        ));
     }
 
-    let items = search_city_candidates(&state, &q).await;
+    let items = search_city_candidates(&state, trimmed).await;
     Ok(ApiResponse::ok(WeatherCitiesResponse { items }))
 }
 
@@ -244,18 +240,10 @@ async fn resolve_weather_location(
 
 pub(crate) async fn get_weather(
     State(state): State<Arc<AppState>>,
-    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
-    req_headers: HeaderMap,
+    client_ip: ClientIp,
     OptionalAuthUser(maybe_user): OptionalAuthUser,
     AppQuery(params): AppQuery<WeatherQuery>,
 ) -> AppResult<Json<ApiResponse<WeatherResponse>>> {
-    let client_ip = extract_client_ip(
-        &req_headers,
-        conn.map(|Extension(ConnectInfo(a))| a),
-        &state.config,
-    );
-    let rate_ip = normalize_rate_limit_ip(&client_ip);
-
     match maybe_user.as_ref() {
         Some(user) => {
             if !state.widget_rate_limiter.check_and_record(
@@ -275,13 +263,13 @@ pub(crate) async fn get_weather(
         }
         None => {
             if !state.widget_rate_limiter.check_and_record(
-                &format!("weather_anon:{rate_ip}"),
+                &format!("weather_anon:{}", client_ip.rate_key),
                 Duration::from_secs(60),
                 WEATHER_ANON_RATE_LIMIT_PER_MIN,
             ) {
                 tracing::warn!(
                     event = "widgets.weather.rate_limited",
-                    client_ip = %client_ip,
+                    client_ip = %client_ip.raw,
                     "Anonymous weather query rate limit exceeded (429)"
                 );
                 return Err(AppError::TooManyRequests(
@@ -294,7 +282,7 @@ pub(crate) async fn get_weather(
     if params.refresh.unwrap_or(false) {
         let refresh_subject = match maybe_user.as_ref() {
             Some(u) => format!("user:{}", u.user_id),
-            None => format!("ip:{rate_ip}"),
+            None => format!("ip:{}", client_ip.rate_key),
         };
         if !state.widget_rate_limiter.check_and_record(
             &format!("widget_refresh:weather:{refresh_subject}"),

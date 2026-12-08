@@ -22,8 +22,9 @@ use webdesk_backend::{
     middleware::{auth::AUTH_COOKIE_NAME, request_id::REQUEST_ID_HEADER},
     models::{
         default_desktop_config_from_presets, load_presets_file, ApiResponse, AuthRateLimiter,
-        DesktopConfig, DesktopItem, DesktopPage, DockItem, ShareRateLimiter,
+        DesktopConfig, DesktopItem, DesktopPage, DockItem, ShardedRateLimiter,
         MAX_LOGIN_FAILURES_PER_WINDOW, MAX_LOGIN_IP_FAILURES_PER_WINDOW, MAX_SHARES_PER_WINDOW,
+        SHARE_WINDOW,
     },
     routes::{
         share::{parse_share_ttl, MAX_SHARE_CONFIG_BYTES},
@@ -43,6 +44,16 @@ fn read_repo_file(rel_path: &str) -> String {
     let full = repo_root().join(rel_path);
     fs::read_to_string(&full)
         .unwrap_or_else(|err| panic!("failed to read {}: {err}", full.display()))
+}
+
+fn read_shared_contracts_ts() -> String {
+    let mut combined = read_repo_file("packages/shared/src/index.ts");
+    let constants_path = repo_root().join("packages/shared/src/constants.ts");
+    if let Ok(extra) = fs::read_to_string(&constants_path) {
+        combined.push('\n');
+        combined.push_str(&extra);
+    }
+    combined
 }
 
 /// Evaluate simple integer literal or `*`-chain expressions such as `100`, `10 * 1024 * 1024`, or `65_536`.
@@ -221,7 +232,7 @@ fn validate_preset_item_against_shared_contracts(
 
 #[test]
 fn shared_http_protocol_auth_cookie_and_error_codes_match_rust_backend() {
-    let shared_ts = read_repo_file("packages/shared/src/index.ts");
+    let shared_ts = read_shared_contracts_ts();
     let lib_rs = read_repo_file("backend/src/lib.rs");
 
     // 1. Auth cookie, request-id header, API & uploads mount prefixes, and extension ID
@@ -330,7 +341,7 @@ fn shared_http_protocol_auth_cookie_and_error_codes_match_rust_backend() {
 
 #[test]
 fn shared_enumerations_match_rust_validators_widget_registry_and_presets_json() {
-    let shared_ts = read_repo_file("packages/shared/src/index.ts");
+    let shared_ts = read_shared_contracts_ts();
     let presets_raw = read_repo_file("docs/presets.json");
     let widget_registry_ts = read_repo_file("frontend/src/registry/widgetRegistry.ts");
     let hotlist_rs = read_repo_file("backend/src/routes/widgets/hotlist.rs");
@@ -590,7 +601,7 @@ fn shared_enumerations_match_rust_validators_widget_registry_and_presets_json() 
 
 #[test]
 fn shared_quota_limits_and_rate_limit_defaults_match_rust_backend() {
-    let shared_ts = read_repo_file("packages/shared/src/index.ts");
+    let shared_ts = read_shared_contracts_ts();
     let lib_rs = read_repo_file("backend/src/lib.rs");
     let upload_rs = read_repo_file("backend/src/routes/upload.rs");
     let config_route_rs = read_repo_file("backend/src/routes/config.rs");
@@ -801,18 +812,26 @@ fn shared_quota_limits_and_rate_limit_defaults_match_rust_backend() {
         "RATE_LIMIT_DEFAULTS.WEATHER_COORDS_PER_MIN drifted from Rust WEATHER_CITY_SEARCH_RATE_LIMIT_PER_MIN"
     );
 
-    // Behavioral parity verification against live AuthRateLimiter & ShareRateLimiter thresholds
-    let mut auth_limiter = AuthRateLimiter::default();
+    // Behavioral parity verification against live AuthRateLimiter & ShardedRateLimiter thresholds
+    let auth_limiter = AuthRateLimiter::default();
     for _ in 0..rust_register_per_min {
         assert!(auth_limiter.check_and_record_register("reg:203.0.113.9".to_string()));
     }
     assert!(!auth_limiter.check_and_record_register("reg:203.0.113.9".to_string()));
 
-    let mut share_limiter = ShareRateLimiter::default();
+    let share_limiter = ShardedRateLimiter::default();
     for _ in 0..MAX_SHARES_PER_WINDOW {
-        assert!(share_limiter.check_and_record("share:203.0.113.9".to_string()));
+        assert!(share_limiter.check_and_record(
+            "share:203.0.113.9",
+            SHARE_WINDOW,
+            MAX_SHARES_PER_WINDOW
+        ));
     }
-    assert!(!share_limiter.check_and_record("share:203.0.113.9".to_string()));
+    assert!(!share_limiter.check_and_record(
+        "share:203.0.113.9",
+        SHARE_WINDOW,
+        MAX_SHARES_PER_WINDOW
+    ));
 }
 
 #[test]

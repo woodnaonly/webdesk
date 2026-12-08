@@ -1,6 +1,6 @@
 use std::{
-    collections::{HashMap, VecDeque},
-    hash::{Hash, Hasher},
+    collections::{hash_map::RandomState, HashMap, VecDeque},
+    hash::BuildHasher,
     sync::Mutex as StdMutex,
     time::{Duration, Instant},
 };
@@ -16,6 +16,7 @@ pub const SHARE_WINDOW: Duration = Duration::from_secs(3600);
 pub const MAX_SHARES_PER_WINDOW: usize = 10;
 
 pub const DEFAULT_RATE_LIMIT_SHARDS: usize = 32;
+pub const DEFAULT_AUTH_RATE_LIMIT_SHARDS: usize = 16;
 const SHARD_EVICT_SCAN_BUDGET: usize = 64;
 
 fn check_bucket_allowed(
@@ -41,11 +42,12 @@ fn record_bucket_event(
     map: &mut HashMap<String, Vec<Instant>>,
     key: String,
     window: Duration,
+    max_keys: usize,
     now: Instant,
 ) {
-    if !map.contains_key(&key) && map.len() >= MAX_RATE_LIMIT_KEYS {
+    if !map.contains_key(&key) && map.len() >= max_keys {
         prune_instant_map(map, window, now);
-        if map.len() >= MAX_RATE_LIMIT_KEYS {
+        if map.len() >= max_keys {
             if let Some(oldest_key) = map
                 .iter()
                 .min_by_key(|(_, list)| list.last().copied().unwrap_or(now))
@@ -67,33 +69,136 @@ fn prune_instant_map(map: &mut HashMap<String, Vec<Instant>>, window: Duration, 
     });
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
+struct ShardedInstantTable {
+    shards: Vec<StdMutex<HashMap<String, Vec<Instant>>>>,
+    hasher: RandomState,
+    max_keys_per_shard: usize,
+}
+
+impl ShardedInstantTable {
+    fn new(shard_count: usize, total_capacity: usize) -> Self {
+        let count = shard_count.max(1);
+        let max_keys_per_shard = total_capacity.div_ceil(count).max(1);
+        let shards = (0..count)
+            .map(|_| StdMutex::new(HashMap::new()))
+            .collect();
+        Self {
+            shards,
+            hasher: RandomState::new(),
+            max_keys_per_shard,
+        }
+    }
+
+    fn shard_index(&self, key: &str) -> usize {
+        (self.hasher.hash_one(key) as usize) % self.shards.len()
+    }
+
+    fn check_allowed(&self, key: &str, window: Duration, max_failures: usize, now: Instant) -> bool {
+        let idx = self.shard_index(key);
+        let mut map = self.shards[idx].lock().unwrap_or_else(|e| e.into_inner());
+        check_bucket_allowed(&mut map, key, window, max_failures, now)
+    }
+
+    fn record_event(&self, key: String, window: Duration, now: Instant) {
+        let idx = self.shard_index(&key);
+        let mut map = self.shards[idx].lock().unwrap_or_else(|e| e.into_inner());
+        record_bucket_event(&mut map, key, window, self.max_keys_per_shard, now);
+    }
+
+    fn check_and_record(&self, key: String, window: Duration, max_attempts: usize, now: Instant) -> bool {
+        let idx = self.shard_index(&key);
+        let mut map = self.shards[idx].lock().unwrap_or_else(|e| e.into_inner());
+        if !map.contains_key(&key) && map.len() >= self.max_keys_per_shard {
+            prune_instant_map(&mut map, window, now);
+            if map.len() >= self.max_keys_per_shard {
+                if let Some(oldest_key) = map
+                    .iter()
+                    .min_by_key(|(_, list)| list.last().copied().unwrap_or(now))
+                    .map(|(k, _)| k.clone())
+                {
+                    map.remove(&oldest_key);
+                }
+            }
+        }
+
+        let list = map.entry(key).or_default();
+        list.retain(|&t| now.saturating_duration_since(t) < window);
+        if list.len() >= max_attempts {
+            return false;
+        }
+        list.push(now);
+        true
+    }
+
+    fn remove(&self, key: &str) {
+        let idx = self.shard_index(key);
+        let mut map = self.shards[idx].lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(key);
+    }
+
+    fn contains_key(&self, key: &str) -> bool {
+        let idx = self.shard_index(key);
+        let map = self.shards[idx].lock().unwrap_or_else(|e| e.into_inner());
+        map.contains_key(key)
+    }
+
+    fn len(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).len())
+            .sum()
+    }
+
+    fn prune_expired(&self, window: Duration, now: Instant) {
+        for shard in &self.shards {
+            let mut map = shard.lock().unwrap_or_else(|e| e.into_inner());
+            prune_instant_map(&mut map, window, now);
+        }
+    }
+}
+
+/// Sharded, low-contention authentication rate limiter with process-random hashing.
+#[derive(Debug)]
 pub struct AuthRateLimiter {
-    login_ip_failures: HashMap<String, Vec<Instant>>,
-    login_failures: HashMap<String, Vec<Instant>>,
-    password_failures: HashMap<String, Vec<Instant>>,
-    register_attempts: HashMap<String, Vec<Instant>>,
+    login_ip_failures: ShardedInstantTable,
+    login_failures: ShardedInstantTable,
+    password_failures: ShardedInstantTable,
+    register_attempts: ShardedInstantTable,
+}
+
+impl Default for AuthRateLimiter {
+    fn default() -> Self {
+        Self::new(DEFAULT_AUTH_RATE_LIMIT_SHARDS, MAX_RATE_LIMIT_KEYS)
+    }
 }
 
 impl AuthRateLimiter {
+    pub fn new(shard_count: usize, total_capacity: usize) -> Self {
+        Self {
+            login_ip_failures: ShardedInstantTable::new(shard_count, total_capacity),
+            login_failures: ShardedInstantTable::new(shard_count, total_capacity),
+            password_failures: ShardedInstantTable::new(shard_count, total_capacity),
+            register_attempts: ShardedInstantTable::new(shard_count, total_capacity),
+        }
+    }
+
     fn login_account_key(client_ip: &str, account: &str) -> String {
         format!("login:{client_ip}:{}", account.trim().to_ascii_lowercase())
     }
 
     /// Dual-dimension login check: enforces both per-IP failure budget (prevents random-account
     /// cache eviction bypass) and per-(IP, account) failure budget.
-    pub fn check_login_ip_and_account(&mut self, client_ip: &str, account: &str) -> bool {
+    pub fn check_login_ip_and_account(&self, client_ip: &str, account: &str) -> bool {
         let now = Instant::now();
-        let ip_ok = check_bucket_allowed(
-            &mut self.login_ip_failures,
+        let ip_ok = self.login_ip_failures.check_allowed(
             client_ip,
             LOGIN_WINDOW,
             MAX_LOGIN_IP_FAILURES_PER_WINDOW,
             now,
         );
         let acct_key = Self::login_account_key(client_ip, account);
-        let acct_ok = check_bucket_allowed(
-            &mut self.login_failures,
+        let acct_ok = self.login_failures.check_allowed(
             &acct_key,
             LOGIN_WINDOW,
             MAX_LOGIN_FAILURES_PER_WINDOW,
@@ -102,16 +207,11 @@ impl AuthRateLimiter {
         ip_ok && acct_ok
     }
 
-    pub fn record_login_ip_and_account_failure(&mut self, client_ip: &str, account: &str) {
+    pub fn record_login_ip_and_account_failure(&self, client_ip: &str, account: &str) {
         let now = Instant::now();
-        record_bucket_event(
-            &mut self.login_ip_failures,
-            client_ip.to_string(),
-            LOGIN_WINDOW,
-            now,
-        );
-        record_bucket_event(
-            &mut self.login_failures,
+        self.login_ip_failures
+            .record_event(client_ip.to_string(), LOGIN_WINDOW, now);
+        self.login_failures.record_event(
             Self::login_account_key(client_ip, account),
             LOGIN_WINDOW,
             now,
@@ -119,24 +219,22 @@ impl AuthRateLimiter {
     }
 
     /// Clear per-(IP, account) failures on successful login without resetting per-IP failure budget.
-    pub fn clear_login_account_failures(&mut self, client_ip: &str, account: &str) {
+    pub fn clear_login_account_failures(&self, client_ip: &str, account: &str) {
         let acct_key = Self::login_account_key(client_ip, account);
         self.login_failures.remove(&acct_key);
     }
 
-    pub fn check_password_change_allowed(&mut self, user_id: &str, client_ip: &str) -> bool {
+    pub fn check_password_change_allowed(&self, user_id: &str, client_ip: &str) -> bool {
         let now = Instant::now();
         let ip_key = format!("pw_ip:{client_ip}");
         let user_key = format!("pw_user:{user_id}");
-        let ip_ok = check_bucket_allowed(
-            &mut self.password_failures,
+        let ip_ok = self.password_failures.check_allowed(
             &ip_key,
             LOGIN_WINDOW,
             MAX_LOGIN_IP_FAILURES_PER_WINDOW,
             now,
         );
-        let user_ok = check_bucket_allowed(
-            &mut self.password_failures,
+        let user_ok = self.password_failures.check_allowed(
             &user_key,
             LOGIN_WINDOW,
             MAX_PASSWORD_FAILURES_PER_WINDOW,
@@ -145,29 +243,20 @@ impl AuthRateLimiter {
         ip_ok && user_ok
     }
 
-    pub fn record_password_change_failure(&mut self, user_id: &str, client_ip: &str) {
+    pub fn record_password_change_failure(&self, user_id: &str, client_ip: &str) {
         let now = Instant::now();
-        record_bucket_event(
-            &mut self.password_failures,
-            format!("pw_ip:{client_ip}"),
-            LOGIN_WINDOW,
-            now,
-        );
-        record_bucket_event(
-            &mut self.password_failures,
-            format!("pw_user:{user_id}"),
-            LOGIN_WINDOW,
-            now,
-        );
+        self.password_failures
+            .record_event(format!("pw_ip:{client_ip}"), LOGIN_WINDOW, now);
+        self.password_failures
+            .record_event(format!("pw_user:{user_id}"), LOGIN_WINDOW, now);
     }
 
-    pub fn clear_password_change_failures(&mut self, user_id: &str) {
+    pub fn clear_password_change_failures(&self, user_id: &str) {
         self.password_failures.remove(&format!("pw_user:{user_id}"));
     }
 
-    pub fn check_login_allowed(&mut self, key: &str) -> bool {
-        check_bucket_allowed(
-            &mut self.login_failures,
+    pub fn check_login_allowed(&self, key: &str) -> bool {
+        self.login_failures.check_allowed(
             key,
             LOGIN_WINDOW,
             MAX_LOGIN_FAILURES_PER_WINDOW,
@@ -175,47 +264,30 @@ impl AuthRateLimiter {
         )
     }
 
-    pub fn record_login_failure(&mut self, key: String) {
-        record_bucket_event(&mut self.login_failures, key, LOGIN_WINDOW, Instant::now());
+    pub fn record_login_failure(&self, key: String) {
+        self.login_failures
+            .record_event(key, LOGIN_WINDOW, Instant::now());
     }
 
-    pub fn clear_login_failures(&mut self, key: &str) {
+    pub fn clear_login_failures(&self, key: &str) {
         self.login_failures.remove(key);
     }
 
-    pub fn check_and_record_register(&mut self, key: String) -> bool {
-        let now = Instant::now();
-        if !self.register_attempts.contains_key(&key)
-            && self.register_attempts.len() >= MAX_RATE_LIMIT_KEYS
-        {
-            prune_instant_map(&mut self.register_attempts, REGISTER_WINDOW, now);
-            if self.register_attempts.len() >= MAX_RATE_LIMIT_KEYS {
-                if let Some(oldest_key) = self
-                    .register_attempts
-                    .iter()
-                    .min_by_key(|(_, list)| list.last().copied().unwrap_or(now))
-                    .map(|(k, _)| k.clone())
-                {
-                    self.register_attempts.remove(&oldest_key);
-                }
-            }
-        }
-
-        let list = self.register_attempts.entry(key).or_default();
-        list.retain(|&t| now.saturating_duration_since(t) < REGISTER_WINDOW);
-        if list.len() >= MAX_REGISTERS_PER_WINDOW {
-            return false;
-        }
-        list.push(now);
-        true
+    pub fn check_and_record_register(&self, key: String) -> bool {
+        self.register_attempts.check_and_record(
+            key,
+            REGISTER_WINDOW,
+            MAX_REGISTERS_PER_WINDOW,
+            Instant::now(),
+        )
     }
 
-    pub fn prune_expired(&mut self) {
+    pub fn prune_expired(&self) {
         let now = Instant::now();
-        prune_instant_map(&mut self.login_ip_failures, LOGIN_WINDOW, now);
-        prune_instant_map(&mut self.login_failures, LOGIN_WINDOW, now);
-        prune_instant_map(&mut self.password_failures, LOGIN_WINDOW, now);
-        prune_instant_map(&mut self.register_attempts, REGISTER_WINDOW, now);
+        self.login_ip_failures.prune_expired(LOGIN_WINDOW, now);
+        self.login_failures.prune_expired(LOGIN_WINDOW, now);
+        self.password_failures.prune_expired(LOGIN_WINDOW, now);
+        self.register_attempts.prune_expired(REGISTER_WINDOW, now);
     }
 
     pub fn has_login_failure_entry(&self, client_ip: &str, account: &str) -> bool {
@@ -246,114 +318,6 @@ impl RateLimitBucket {
         self.timestamps
             .last()
             .is_none_or(|&last| now.saturating_duration_since(last) >= self.window)
-    }
-}
-
-#[derive(Debug, Default)]
-pub struct ShareRateLimiter {
-    by_prefix: HashMap<String, HashMap<String, RateLimitBucket>>,
-    total_len: usize,
-}
-
-impl ShareRateLimiter {
-    fn extract_prefix(key: &str) -> &str {
-        key.split(':').next().unwrap_or("default")
-    }
-
-    pub fn prune_expired(&mut self) {
-        self.prune_expired_at(Instant::now());
-    }
-
-    fn prune_expired_at(&mut self, now: Instant) {
-        let mut remaining = 0usize;
-        self.by_prefix.retain(|_, submap| {
-            submap.retain(|_, bucket| {
-                let entry_window = bucket.window;
-                bucket
-                    .timestamps
-                    .retain(|&t| now.saturating_duration_since(t) < entry_window);
-                !bucket.timestamps.is_empty()
-            });
-            remaining += submap.len();
-            !submap.is_empty()
-        });
-        self.total_len = remaining;
-    }
-
-    pub fn len(&self) -> usize {
-        self.total_len
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.total_len == 0
-    }
-
-    pub fn check_and_record_with_window(
-        &mut self,
-        key: String,
-        window: Duration,
-        max_attempts: usize,
-    ) -> bool {
-        let now = Instant::now();
-        let prefix = Self::extract_prefix(&key).to_string();
-        let already_exists = self
-            .by_prefix
-            .get(&prefix)
-            .is_some_and(|sub| sub.contains_key(&key));
-
-        if !already_exists && self.total_len >= MAX_RATE_LIMIT_KEYS {
-            // Prune each entry using its OWN recorded window so short-window callers never wipe long-window buckets!
-            self.prune_expired_at(now);
-            if self.total_len >= MAX_RATE_LIMIT_KEYS {
-                // Prefix-isolated eviction: evict from the prefix sub-map occupying the most slots so noisy
-                // endpoints (e.g. `search_suggest`) can NEVER evict active `ai_chat` or `share` buckets.
-                if let Some(largest_prefix) = self
-                    .by_prefix
-                    .iter()
-                    .max_by_key(|(_, sub)| sub.len())
-                    .map(|(p, _)| p.clone())
-                {
-                    if let Some(sub) = self.by_prefix.get_mut(&largest_prefix) {
-                        if let Some(earliest_expiring_key) = sub
-                            .iter()
-                            .min_by_key(|(_, bucket)| bucket.expires_at(now))
-                            .map(|(k, _)| k.clone())
-                        {
-                            if sub.remove(&earliest_expiring_key).is_some() {
-                                self.total_len = self.total_len.saturating_sub(1);
-                            }
-                        }
-                        if sub.is_empty() {
-                            self.by_prefix.remove(&largest_prefix);
-                        }
-                    }
-                }
-            }
-        }
-
-        let submap = self.by_prefix.entry(prefix).or_default();
-        if !submap.contains_key(&key) {
-            self.total_len += 1;
-        }
-        let bucket = submap.entry(key).or_insert_with(|| RateLimitBucket {
-            window,
-            timestamps: Vec::new(),
-        });
-        let retain_window = bucket.window.max(window);
-        bucket.window = retain_window;
-        bucket
-            .timestamps
-            .retain(|&t| now.saturating_duration_since(t) < window);
-        bucket.window = window;
-        if bucket.timestamps.len() >= max_attempts {
-            return false;
-        }
-        bucket.timestamps.push(now);
-        true
-    }
-
-    pub fn check_and_record(&mut self, key: String) -> bool {
-        self.check_and_record_with_window(key, SHARE_WINDOW, MAX_SHARES_PER_WINDOW)
     }
 }
 
@@ -418,12 +382,13 @@ impl RateLimitShard {
     }
 }
 
-/// High-concurrency sharded sliding-window rate limiter.
+/// High-concurrency sharded sliding-window rate limiter with process-random hashing (`RandomState`).
 /// Partitions keys across independent shards with bounded O(1) capacity eviction per shard,
-/// eliminating cross-domain lock contention and full-map O(N) stalls at capacity.
+/// eliminating cross-domain lock contention, hash-flooding shard pinning, and full-map O(N) stalls.
 #[derive(Debug)]
 pub struct ShardedRateLimiter {
     shards: Vec<StdMutex<RateLimitShard>>,
+    hasher: RandomState,
     max_keys_per_shard: usize,
 }
 
@@ -442,15 +407,13 @@ impl ShardedRateLimiter {
             .collect();
         Self {
             shards,
+            hasher: RandomState::new(),
             max_keys_per_shard,
         }
     }
 
     fn shard_index(&self, key: &str) -> usize {
-        // Deterministic FNV-1a 64-bit hash for low-overhead uniform shard distribution.
-        let mut hasher = Fnv1aHasher(0xcbf29ce484222325);
-        key.hash(&mut hasher);
-        (hasher.finish() as usize) % self.shards.len()
+        (self.hasher.hash_one(key) as usize) % self.shards.len()
     }
 
     pub fn check_and_record(&self, key: &str, window: Duration, max_attempts: usize) -> bool {
@@ -512,21 +475,6 @@ impl ShardedRateLimiter {
     }
 }
 
-struct Fnv1aHasher(u64);
-
-impl Hasher for Fnv1aHasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 ^= u64::from(b);
-            self.0 = self.0.wrapping_mul(0x100000001b3);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -571,5 +519,31 @@ mod tests {
         assert_eq!(limiter.len(), 1);
         assert!(limiter.check_and_record("k1", Duration::from_millis(10), 1));
         assert!(!limiter.check_and_record("k2", Duration::from_secs(60), 1));
+    }
+
+    #[tokio::test]
+    async fn test_sharded_rate_limiter_per_entry_window_isolation() {
+        let limiter = ShardedRateLimiter::new(4, 64);
+
+        assert!(limiter.check_and_record("long_window:1.2.3.4", Duration::from_secs(3600), 2));
+        assert!(limiter.check_and_record("long_window:1.2.3.4", Duration::from_secs(3600), 2));
+        assert!(!limiter.check_and_record("long_window:1.2.3.4", Duration::from_secs(3600), 2));
+
+        for idx in 0..64 {
+            assert!(limiter.check_and_record(
+                &format!("short_window:{idx}"),
+                Duration::from_millis(5),
+                10,
+            ));
+        }
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        limiter.prune_expired();
+
+        assert!(
+            !limiter.check_and_record("long_window:1.2.3.4", Duration::from_secs(3600), 2),
+            "active 1-hour bucket must survive pruning of expired 5ms entries"
+        );
+        assert_eq!(limiter.len(), 1);
     }
 }

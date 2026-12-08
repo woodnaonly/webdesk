@@ -17,13 +17,13 @@ pub fn is_safe_idb_asset_url(raw: &str) -> bool {
     }
 }
 
-/// Check whether `raw` is a safe same-origin relative asset path (`/uploads/...` or `/api/...`).
+/// Check whether `raw` is a safe same-origin relative asset path (`/uploads/...` only).
 pub fn is_safe_relative_asset_path(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
         return false;
     }
-    (trimmed.starts_with("/uploads/") || trimmed.starts_with("/api/"))
+    trimmed.starts_with("/uploads/")
         && !trimmed.starts_with("//")
         && !trimmed.contains("..")
         && !trimmed.contains('\\')

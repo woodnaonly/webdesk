@@ -1,41 +1,47 @@
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use axum::{
     body::Body,
-    extract::{ConnectInfo, State},
-    http::{header, HeaderMap, HeaderValue, StatusCode},
+    extract::State,
+    http::{header, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
-    Extension, Json, Router,
+    Json, Router,
 };
 use chrono::Utc;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use url::Url;
 use zeroize::Zeroizing;
 
 use crate::{
     crypto,
     error::{AppError, AppJson, AppResult},
-    middleware::auth::{AuthUser, OptionalAuthUser},
-    models::{AiCloudSettings, AiUserSettingsRow, ApiResponse, AppState, UpdateAiSettingsRequest},
-    net_guard::{
-        classify_ssrf_or_dns_error, is_loopback_url_target, validate_http_url_with_policy,
+    middleware::{
+        auth::{AuthUser, OptionalAuthUser},
+        ClientIp,
     },
-    utils::{extract_client_ip, normalize_rate_limit_ip},
+    models::{AiCloudSettings, AiUserSettingsRow, ApiResponse, AppState, UpdateAiSettingsRequest},
+    net_guard::classify_ssrf_or_dns_error,
+};
+
+mod helpers;
+pub use helpers::{normalize_chat_completions_url, redact_ai_secrets};
+use helpers::{
+    extract_upstream_error_message, is_local_host, read_response_bytes_capped, same_url_origin,
+    validate_ai_base_url, validate_ai_chat_messages, AiMessage,
 };
 
 const DEFAULT_AI_BASE_URL: &str = "https://api.openai.com/v1";
 const DEFAULT_AI_MODEL: &str = "gpt-4o-mini";
 const AI_FIRST_RESPONSE_TIMEOUT_SECS: u64 = 60;
 const AI_NON_STREAM_TIMEOUT_SECS: u64 = 120;
+const AI_ERROR_BODY_TIMEOUT_SECS: u64 = 15;
+const AI_ERROR_BODY_MAX_BYTES: usize = 64 * 1024;
 const AI_STREAM_CHUNK_IDLE_TIMEOUT_SECS: u64 = 60;
 const AI_STREAM_MAX_DURATION_SECS: u64 = 600;
-const MAX_AI_RESPONSE_BYTES: usize = 2 * 1024 * 1024; // 2 MB cap for non-streaming & error payloads
+const MAX_AI_RESPONSE_BYTES: usize = 2 * 1024 * 1024; // 2 MB cap for non-streaming payloads
 const MAX_AI_STREAM_BYTES: usize = 8 * 1024 * 1024; // 8 MB cumulative cap for SSE streaming responses
-const MAX_AI_CHAT_MESSAGES: usize = 100;
-const MAX_AI_MESSAGE_CONTENT_CHARS: usize = 128_000;
 
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
@@ -52,24 +58,6 @@ pub fn router() -> Router<Arc<AppState>> {
 #[serde(rename_all = "camelCase")]
 struct DeletedResponse {
     deleted: bool,
-}
-
-fn normalized_url_origin(url: &Url) -> (String, String, Option<u16>) {
-    (
-        url.scheme().to_ascii_lowercase(),
-        url.host_str()
-            .unwrap_or_default()
-            .trim_matches(['[', ']'])
-            .to_ascii_lowercase(),
-        url.port_or_known_default(),
-    )
-}
-
-fn same_url_origin(a: &str, b: &str) -> bool {
-    match (Url::parse(a), Url::parse(b)) {
-        (Ok(ua), Ok(ub)) => normalized_url_origin(&ua) == normalized_url_origin(&ub),
-        _ => false,
-    }
 }
 
 async fn get_ai_settings(
@@ -124,7 +112,11 @@ async fn update_ai_settings(
     } else {
         base_url
     };
-    validate_ai_base_url(&base_url, state.config.ai_allow_local_base_url)?;
+    validate_ai_base_url(
+        &base_url,
+        state.config.ai_allow_local_base_url,
+        &state.config.ai_allowed_local_ports,
+    )?;
 
     let model = req.model.trim().to_string();
     if model.is_empty() {
@@ -309,29 +301,6 @@ async fn delete_ai_settings(
     Ok(ApiResponse::ok(DeletedResponse { deleted: true }))
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct AiMessage {
-    role: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    content: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    name: Option<String>,
-    #[serde(
-        default,
-        rename = "tool_calls",
-        alias = "toolCalls",
-        skip_serializing_if = "Option::is_none"
-    )]
-    tool_calls: Option<Value>,
-    #[serde(
-        default,
-        rename = "tool_call_id",
-        alias = "toolCallId",
-        skip_serializing_if = "Option::is_none"
-    )]
-    tool_call_id: Option<String>,
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AiChatRequest {
@@ -372,8 +341,7 @@ struct AiChatResponse {
 
 async fn ai_chat_proxy(
     State(state): State<Arc<AppState>>,
-    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
-    req_headers: HeaderMap,
+    client_ip: ClientIp,
     OptionalAuthUser(maybe_user): OptionalAuthUser,
     AppJson(req): AppJson<AiChatRequest>,
 ) -> AppResult<Response> {
@@ -387,20 +355,9 @@ async fn ai_chat_proxy(
         ));
     }
 
-    let anon_rate_ip = if maybe_user.is_none() {
-        let raw_ip = extract_client_ip(
-            &req_headers,
-            conn.map(|Extension(ConnectInfo(a))| a),
-            &state.config,
-        );
-        Some(normalize_rate_limit_ip(&raw_ip))
-    } else {
-        None
-    };
-
     let rate_subject = match maybe_user.as_ref() {
         Some(u) => format!("user:{}", u.user_id),
-        None => format!("ip:{}", anon_rate_ip.as_deref().unwrap_or("local")),
+        None => format!("ip:{}", client_ip.rate_key),
     };
     if !state.ai_rate_limiter.check_and_record(
         &format!("ai_chat:{rate_subject}"),
@@ -523,7 +480,11 @@ async fn ai_chat_proxy(
         (resolved_base_url, resolved_key, resolved_model)
     };
 
-    let parsed_base = validate_ai_base_url(&base_url, state.config.ai_allow_local_base_url)?;
+    let parsed_base = validate_ai_base_url(
+        &base_url,
+        state.config.ai_allow_local_base_url,
+        &state.config.ai_allowed_local_ports,
+    )?;
     let endpoint = normalize_chat_completions_url(&parsed_base)?;
     let is_local = is_local_host(&parsed_base);
 
@@ -552,40 +513,38 @@ async fn ai_chat_proxy(
         ));
     }
 
-    let stream_permit = if stream_enabled {
-        if maybe_user.is_some() {
-            match state.try_acquire_authed_ai_stream() {
-                Some(permit) => Some(permit),
-                None => {
-                    tracing::warn!(
-                        event = "ai.chat.stream_semaphore_exhausted",
-                        subject = %rate_subject,
-                        max_concurrent = state.config.max_concurrent_ai_streams,
-                        "Authenticated concurrent AI SSE stream limit reached"
-                    );
-                    return Err(AppError::TooManyRequests(
-                        "当前并发 AI 流式对话请求过多，请稍后再试".to_string(),
-                    ));
-                }
-            }
-        } else {
-            let ip_key = anon_rate_ip.as_deref().unwrap_or("local");
-            match state.try_acquire_anon_ai_stream(ip_key) {
-                Some(permit) => Some(permit),
-                None => {
-                    tracing::warn!(
-                        event = "ai.chat.anon_stream_semaphore_exhausted",
-                        subject = %rate_subject,
-                        "Anonymous concurrent AI SSE stream limit reached (per-IP or global anon quota)"
-                    );
-                    return Err(AppError::TooManyRequests(
-                        "当前匿名并发 AI 流式对话请求过多，请登录账号或稍后再试".to_string(),
-                    ));
-                }
+    // Enforce concurrency semaphore for BOTH streaming (`stream: true`) and non-streaming (`stream: false`) requests
+    let concurrency_lease = if maybe_user.is_some() {
+        match state.try_acquire_authed_ai_stream() {
+            Some(permit) => permit,
+            None => {
+                tracing::warn!(
+                    event = "ai.chat.stream_semaphore_exhausted",
+                    subject = %rate_subject,
+                    stream = stream_enabled,
+                    max_concurrent = state.config.max_concurrent_ai_streams,
+                    "Authenticated concurrent AI request limit reached"
+                );
+                return Err(AppError::TooManyRequests(
+                    "当前并发 AI 对话请求过多，请稍后再试".to_string(),
+                ));
             }
         }
     } else {
-        None
+        match state.try_acquire_anon_ai_stream(&client_ip.rate_key) {
+            Some(permit) => permit,
+            None => {
+                tracing::warn!(
+                    event = "ai.chat.anon_stream_semaphore_exhausted",
+                    subject = %rate_subject,
+                    stream = stream_enabled,
+                    "Anonymous concurrent AI request limit reached (per-IP or global anon quota)"
+                );
+                return Err(AppError::TooManyRequests(
+                    "当前匿名并发 AI 对话请求过多，请登录账号或稍后再试".to_string(),
+                ));
+            }
+        }
     };
 
     let mut payload = json!({
@@ -634,8 +593,9 @@ async fn ai_chat_proxy(
             if let Some(ssrf_err) = classify_ssrf_or_dns_error(&err) {
                 return Err(ssrf_err);
             }
+            let safe_err = redact_ai_secrets(&err.to_string());
             return Err(AppError::BadGateway(format!(
-                "AI upstream connection failed ({endpoint}): {err}"
+                "AI upstream connection failed ({endpoint}): {safe_err}"
             )));
         }
         Err(_) => {
@@ -647,7 +607,27 @@ async fn ai_chat_proxy(
 
     let status = upstream.status();
     if !status.is_success() {
-        let err_bytes = read_response_bytes_capped(upstream, MAX_AI_RESPONSE_BYTES, true).await?;
+        let err_bytes = match tokio::time::timeout(
+            Duration::from_secs(AI_ERROR_BODY_TIMEOUT_SECS),
+            read_response_bytes_capped(upstream, AI_ERROR_BODY_MAX_BYTES, true),
+        )
+        .await
+        {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(err)) => {
+                let safe_err = redact_ai_secrets(&err.to_string());
+                return Err(AppError::BadGateway(format!(
+                    "AI upstream non-2xx status {} read failed ({endpoint}): {safe_err}",
+                    status.as_u16()
+                )));
+            }
+            Err(_) => {
+                return Err(AppError::BadGateway(format!(
+                    "AI upstream non-2xx status {} error body timed out ({endpoint})",
+                    status.as_u16()
+                )));
+            }
+        };
         let body_text = String::from_utf8_lossy(&err_bytes);
         let snippet = extract_upstream_error_message(&body_text);
         return Err(AppError::BadGateway(format!(
@@ -683,7 +663,13 @@ async fn ai_chat_proxy(
         let raw_stream = upstream.bytes_stream();
 
         let stream = futures_util::stream::unfold(
-            (raw_stream, stream_permit, 0usize, stream_deadline, false),
+            (
+                raw_stream,
+                Some(concurrency_lease),
+                0usize,
+                stream_deadline,
+                false,
+            ),
             move |(mut inner, permit, mut cumulative_bytes, deadline, terminated)| async move {
                 if terminated {
                     return None;
@@ -719,7 +705,7 @@ async fn ai_chat_proxy(
                         ))
                     }
                     Ok(Some(Err(err))) => Some((
-                        Err(std::io::Error::other(err.to_string())),
+                        Err(std::io::Error::other(redact_ai_secrets(&err.to_string()))),
                         (inner, permit, cumulative_bytes, deadline, true),
                     )),
                     Ok(None) => None,
@@ -755,6 +741,8 @@ async fn ai_chat_proxy(
     }
 
     let raw_bytes = read_response_bytes_capped(upstream, MAX_AI_RESPONSE_BYTES, false).await?;
+    drop(concurrency_lease);
+
     let body: Value = serde_json::from_slice(&raw_bytes).map_err(|err| {
         AppError::BadGateway(format!("AI upstream invalid JSON ({endpoint}): {err}"))
     })?;
@@ -787,194 +775,4 @@ async fn ai_chat_proxy(
         usage,
     })
     .into_response())
-}
-
-async fn read_response_bytes_capped(
-    mut resp: reqwest::Response,
-    max_bytes: usize,
-    truncate_on_overflow: bool,
-) -> AppResult<Vec<u8>> {
-    if !truncate_on_overflow {
-        if let Some(len) = resp.content_length() {
-            if len > max_bytes as u64 {
-                return Err(AppError::BadGateway(format!(
-                    "AI upstream Content-Length {len} exceeds {max_bytes} limit"
-                )));
-            }
-        }
-    }
-
-    let mut buf = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| AppError::BadGateway(format!("AI upstream read chunk error: {e}")))?
-    {
-        if buf.len().saturating_add(chunk.len()) > max_bytes {
-            if truncate_on_overflow {
-                let remaining = max_bytes.saturating_sub(buf.len());
-                buf.extend_from_slice(&chunk[..remaining]);
-                break;
-            }
-            return Err(AppError::BadGateway(format!(
-                "AI upstream response exceeded {max_bytes} byte limit"
-            )));
-        }
-        buf.extend_from_slice(&chunk);
-    }
-
-    Ok(buf)
-}
-
-fn validate_ai_chat_messages(messages: &[AiMessage]) -> AppResult<()> {
-    if messages.is_empty() {
-        return Err(AppError::BadRequest("messages 不能为空".to_string()));
-    }
-    if messages.len() > MAX_AI_CHAT_MESSAGES {
-        return Err(AppError::BadRequest(format!(
-            "单次对话消息条数不能超过 {MAX_AI_CHAT_MESSAGES} 条"
-        )));
-    }
-    for msg in messages {
-        if !matches!(
-            msg.role.as_str(),
-            "system" | "developer" | "user" | "assistant" | "tool"
-        ) {
-            return Err(AppError::BadRequest(
-                "消息 role 仅支持 system、developer、user、assistant 或 tool".to_string(),
-            ));
-        }
-
-        if let Some(ref content) = msg.content {
-            match content {
-                Value::Null => {}
-                Value::String(s) => {
-                    if s.len() > MAX_AI_MESSAGE_CONTENT_CHARS * 4
-                        || s.chars().count() > MAX_AI_MESSAGE_CONTENT_CHARS
-                    {
-                        return Err(AppError::BadRequest(format!(
-                            "单条消息内容长度不能超过 {MAX_AI_MESSAGE_CONTENT_CHARS} 个字符"
-                        )));
-                    }
-                }
-                Value::Array(parts) => {
-                    if parts.len() > 64 {
-                        return Err(AppError::BadRequest(
-                            "单条多模态消息分片数量不能超过 64 个".to_string(),
-                        ));
-                    }
-                    let mut total_chars = 0usize;
-                    for part in parts {
-                        if let Some(text) = part.get("text").and_then(|v| v.as_str()) {
-                            total_chars = total_chars.saturating_add(text.chars().count());
-                            if total_chars > MAX_AI_MESSAGE_CONTENT_CHARS {
-                                return Err(AppError::BadRequest(format!(
-                                    "单条消息内容长度不能超过 {MAX_AI_MESSAGE_CONTENT_CHARS} 个字符"
-                                )));
-                            }
-                        }
-                    }
-                }
-                _ => {
-                    return Err(AppError::BadRequest(
-                        "消息 content 仅支持字符串、多模态内容数组或 null".to_string(),
-                    ));
-                }
-            }
-        } else if msg.tool_calls.is_none() {
-            return Err(AppError::BadRequest(
-                "消息缺少 content 或 tool_calls 字段".to_string(),
-            ));
-        }
-
-        if let Some(ref tool_calls) = msg.tool_calls {
-            if !tool_calls.is_array() {
-                return Err(AppError::BadRequest(
-                    "消息 tool_calls 字段必须为数组".to_string(),
-                ));
-            }
-        }
-        if let Some(ref tool_call_id) = msg.tool_call_id {
-            if tool_call_id.len() > 256 {
-                return Err(AppError::BadRequest(
-                    "消息 tool_call_id 长度不能超过 256 字符".to_string(),
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn validate_ai_base_url(raw: &str, allow_local: bool) -> AppResult<Url> {
-    let parsed =
-        Url::parse(raw).map_err(|_| AppError::BadRequest("无效的 AI Base URL".to_string()))?;
-
-    match parsed.scheme() {
-        "http" | "https" => {}
-        _ => {
-            return Err(AppError::BadRequest(
-                "AI Base URL 仅支持 http:// 或 https://".to_string(),
-            ))
-        }
-    }
-
-    if parsed.query().is_some() || parsed.fragment().is_some() {
-        return Err(AppError::BadRequest(
-            "AI Base URL 不能包含查询参数（?）或锚点（#）".to_string(),
-        ));
-    }
-
-    if is_local_host(&parsed) && !allow_local {
-        return Err(AppError::BadRequest(
-            "当前服务器禁止访问本机 AI 接口".to_string(),
-        ));
-    }
-
-    validate_http_url_with_policy(&parsed, allow_local)?;
-    Ok(parsed)
-}
-
-fn is_local_host(url: &Url) -> bool {
-    is_loopback_url_target(url)
-}
-
-pub fn normalize_chat_completions_url(base: &Url) -> AppResult<String> {
-    if base.query().is_some() || base.fragment().is_some() {
-        return Err(AppError::BadRequest(
-            "AI Base URL 不能包含查询参数（?）或锚点（#）".to_string(),
-        ));
-    }
-
-    let mut normalized = base.clone();
-    let clean_path = normalized.path().trim_end_matches('/');
-    let target_path = if clean_path.ends_with("/chat/completions") {
-        clean_path.to_string()
-    } else if clean_path.is_empty() {
-        "/v1/chat/completions".to_string()
-    } else {
-        format!("{clean_path}/chat/completions")
-    };
-    normalized.set_path(&target_path);
-    Ok(normalized.to_string())
-}
-
-fn extract_upstream_error_message(raw: &str) -> String {
-    if let Ok(val) = serde_json::from_str::<Value>(raw) {
-        if let Some(msg) = val
-            .get("error")
-            .and_then(|e| e.get("message"))
-            .and_then(|m| m.as_str())
-        {
-            return msg.chars().take(300).collect();
-        }
-        if let Some(msg) = val.get("message").and_then(|m| m.as_str()) {
-            return msg.chars().take(300).collect();
-        }
-    }
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        "上游服务未返回详细错误信息".to_string()
-    } else {
-        trimmed.chars().take(300).collect()
-    }
 }

@@ -14,12 +14,17 @@ use sqlx::{
 const INIT_MIGRATION_SQL: &str = include_str!("../migrations/0001_init.sql");
 const SHARES_AND_INDEXES_MIGRATION_SQL: &str =
     include_str!("../migrations/0003_shares_and_indexes.sql");
+const CACHE_AND_INDEX_CLEANUP_MIGRATION_SQL: &str =
+    include_str!("../migrations/0004_cache_and_index_cleanup.sql");
 pub const MIGRATION_0001_INIT: &str = "0001_init";
 pub const MIGRATION_0002_USERS_TOKEN_VERSION: &str = "0002_users_token_version";
 pub const MIGRATION_0003_SHARES_AND_INDEXES: &str = "0003_shares_and_indexes";
+pub const MIGRATION_0004_CACHE_AND_INDEX_CLEANUP: &str = "0004_cache_and_index_cleanup";
 
 /// Maximum total rows retained in `cache_entries` after periodic cleanup (watermark protection).
 pub const MAX_CACHE_ENTRIES_ROWS: i64 = 10_000;
+/// Maximum total rows retained in `shares` (global watermark protection).
+pub const MAX_SHARES_ROWS: i64 = 10_000;
 
 fn base_sqlite_options(database_url: &str) -> Result<SqliteConnectOptions, sqlx::Error> {
     Ok(SqliteConnectOptions::from_str(database_url)?
@@ -31,7 +36,7 @@ fn base_sqlite_options(database_url: &str) -> Result<SqliteConnectOptions, sqlx:
         .pragma("cache_size", "-16000"))
 }
 
-/// Initialize separate SQLite write (`max=2`) and read-only (`max=8`) connection pools for file-backed DBs
+/// Initialize separate SQLite single-writer (`max=1`) and read-only (`max=8`) connection pools for file-backed DBs
 /// (reusing a single connection pool for `:memory:` SQLite databases).
 pub async fn init_db_pools(database_url: &str) -> Result<(SqlitePool, SqlitePool), sqlx::Error> {
     ensure_sqlite_parent_dir(database_url)?;
@@ -39,7 +44,7 @@ pub async fn init_db_pools(database_url: &str) -> Result<(SqlitePool, SqlitePool
     let is_memory = database_url.contains(":memory:");
     let write_options = base_sqlite_options(database_url)?.create_if_missing(true);
     let write_pool = SqlitePoolOptions::new()
-        .max_connections(if is_memory { 1 } else { 2 })
+        .max_connections(1)
         .connect_with(write_options)
         .await?;
 
@@ -105,6 +110,13 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<(), sqlx::Error> {
             .execute(&mut *tx)
             .await?;
         record_migration_tx(&mut tx, MIGRATION_0003_SHARES_AND_INDEXES).await?;
+    }
+
+    if !applied.contains(MIGRATION_0004_CACHE_AND_INDEX_CLEANUP) {
+        sqlx::raw_sql(CACHE_AND_INDEX_CLEANUP_MIGRATION_SQL)
+            .execute(&mut *tx)
+            .await?;
+        record_migration_tx(&mut tx, MIGRATION_0004_CACHE_AND_INDEX_CLEANUP).await?;
     }
 
     tx.commit().await?;
@@ -298,18 +310,60 @@ pub async fn purge_expired_cache(pool: &SqlitePool) -> Result<u64, sqlx::Error> 
     purge_expired_cache_with_watermark(pool, MAX_CACHE_ENTRIES_ROWS).await
 }
 
-/// Purge expired `shares` rows strictly when `expires_at <= now`.
+/// Purge expired `shares` rows (`expires_at <= now`) and enforce `MAX_SHARES_ROWS` global watermark.
 pub async fn purge_expired_shares(pool: &SqlitePool) -> Result<u64, sqlx::Error> {
+    purge_expired_shares_with_watermark(pool, MAX_SHARES_ROWS).await
+}
+
+/// Enforce a global row watermark on `shares`, evicting oldest rows (`created_at ASC, rowid ASC`) first.
+pub async fn enforce_shares_watermark(
+    pool: &SqlitePool,
+    max_rows: i64,
+) -> Result<u64, sqlx::Error> {
+    if max_rows <= 0 {
+        return Ok(0);
+    }
+    let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM shares")
+        .fetch_one(pool)
+        .await?;
+    if total <= max_rows {
+        return Ok(0);
+    }
+    let excess = total - max_rows;
+    let res = sqlx::query(
+        r#"
+        DELETE FROM shares
+        WHERE code IN (
+            SELECT code FROM shares
+            ORDER BY created_at ASC, rowid ASC
+            LIMIT ?1
+        )
+        "#,
+    )
+    .bind(excess)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected())
+}
+
+/// Purge expired `shares` rows strictly when `expires_at <= now`, then enforce `max_rows` watermark.
+pub async fn purge_expired_shares_with_watermark(
+    pool: &SqlitePool,
+    max_rows: i64,
+) -> Result<u64, sqlx::Error> {
     let now_str = Utc::now().to_rfc3339();
-    let res = sqlx::query("DELETE FROM shares WHERE expires_at <= ?1")
+    let expired_res = sqlx::query("DELETE FROM shares WHERE expires_at <= ?1")
         .bind(now_str)
         .execute(pool)
         .await?;
-    Ok(res.rows_affected())
+    let wm_removed = enforce_shares_watermark(pool, max_rows).await?;
+    Ok(expired_res.rows_affected().saturating_add(wm_removed))
 }
 
 /// Purge expired entries from `cache_entries` (retaining 24h stale window for API fallback)
 /// and evict oldest rows whenever total count exceeds `max_rows`.
+/// Splits the `OR` predicate into two index-friendly `DELETE` statements so `idx_cache_entries_expires`
+/// is always utilized instead of triggering a full table scan.
 pub async fn purge_expired_cache_with_watermark(
     pool: &SqlitePool,
     max_rows: i64,
@@ -318,18 +372,23 @@ pub async fn purge_expired_cache_with_watermark(
     let now_str = now.to_rfc3339();
     let stale_cutoff_str = (now - ChronoDuration::seconds(STALE_CACHE_RETENTION_SECS)).to_rfc3339();
 
-    let res = sqlx::query(
-        r#"
-        DELETE FROM cache_entries
-        WHERE (cache_key LIKE 'share:v1:%' AND expires_at <= ?1)
-           OR (cache_key NOT LIKE 'share:v1:%' AND expires_at <= ?2)
-        "#,
+    let share_res = sqlx::query(
+        "DELETE FROM cache_entries WHERE expires_at <= ?1 AND cache_key LIKE 'share:v1:%'",
     )
     .bind(&now_str)
+    .execute(pool)
+    .await?;
+
+    let api_res = sqlx::query(
+        "DELETE FROM cache_entries WHERE expires_at <= ?1 AND cache_key NOT LIKE 'share:v1:%'",
+    )
     .bind(&stale_cutoff_str)
     .execute(pool)
     .await?;
-    let mut removed = res.rows_affected();
+
+    let mut removed = share_res
+        .rows_affected()
+        .saturating_add(api_res.rows_affected());
 
     // Watermark protection: cap total `cache_entries` row count by evicting oldest `updated_at` rows
     if max_rows > 0 {
@@ -469,8 +528,9 @@ pub async fn cleanup_orphan_uploads(
     .fetch_all(pool)
     .await?;
 
-    let mut reclaimed = 0u64;
+    let mut unlinked_ids = Vec::with_capacity(orphans.len());
     for (id, filename) in orphans {
+        let mut can_delete_row = true;
         if let Some(safe_name) = Path::new(&filename).file_name() {
             let file_path = upload_dir.join(safe_name);
             if let Err(err) = tokio::fs::remove_file(&file_path).await {
@@ -481,15 +541,26 @@ pub async fn cleanup_orphan_uploads(
                         path = %file_path.display(),
                         "Failed to remove orphaned physical upload file; will retry next cycle"
                     );
-                    continue;
+                    can_delete_row = false;
                 }
             }
         }
-        let res = sqlx::query("DELETE FROM uploads WHERE id = ?1 AND user_id IS NULL")
-            .bind(&id)
-            .execute(pool)
-            .await?;
-        reclaimed = reclaimed.saturating_add(res.rows_affected());
+        if can_delete_row {
+            unlinked_ids.push(id);
+        }
+    }
+
+    let mut reclaimed = 0u64;
+    if !unlinked_ids.is_empty() {
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        for id in &unlinked_ids {
+            let res = sqlx::query("DELETE FROM uploads WHERE id = ?1 AND user_id IS NULL")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            reclaimed = reclaimed.saturating_add(res.rows_affected());
+        }
+        tx.commit().await?;
     }
 
     // Also reclaim stale `.tmp-*` staging files (> 1h) from both the sibling temp dir and legacy upload_dir
@@ -525,10 +596,31 @@ mod tests {
         let migrations_first = list_applied_migrations(&pool)
             .await
             .expect("list migrations");
-        assert_eq!(migrations_first.len(), 3);
+        assert_eq!(migrations_first.len(), 4);
         assert_eq!(migrations_first[0].0, MIGRATION_0001_INIT);
         assert_eq!(migrations_first[1].0, MIGRATION_0002_USERS_TOKEN_VERSION);
         assert_eq!(migrations_first[2].0, MIGRATION_0003_SHARES_AND_INDEXES);
+        assert_eq!(
+            migrations_first[3].0,
+            MIGRATION_0004_CACHE_AND_INDEX_CLEANUP
+        );
+
+        // Verify migration 0004 created `idx_cache_entries_updated_at` and dropped redundant `idx_uploads_user`
+        let has_cache_updated_idx: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_cache_entries_updated_at'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(has_cache_updated_idx, 1);
+
+        let has_redundant_uploads_idx: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_uploads_user'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(has_redundant_uploads_idx, 0);
 
         // Idempotent second migration call
         run_migrations(&pool).await.expect("second migration");
@@ -603,10 +695,11 @@ mod tests {
         }));
 
         let applied = list_applied_migrations(&pool).await.unwrap();
-        assert_eq!(applied.len(), 3);
+        assert_eq!(applied.len(), 4);
         assert_eq!(applied[0].0, MIGRATION_0001_INIT);
         assert_eq!(applied[1].0, MIGRATION_0002_USERS_TOKEN_VERSION);
         assert_eq!(applied[2].0, MIGRATION_0003_SHARES_AND_INDEXES);
+        assert_eq!(applied[3].0, MIGRATION_0004_CACHE_AND_INDEX_CLEANUP);
     }
 
     #[tokio::test]
