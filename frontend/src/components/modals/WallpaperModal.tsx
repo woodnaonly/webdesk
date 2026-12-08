@@ -13,15 +13,18 @@ import {
   RefreshCw,
   LogIn,
   ExternalLink,
+  HardDrive,
 } from 'lucide-react';
 import { uploadApi, wallpaperApi } from '@/api/endpoints';
 import { DEFAULT_PRESETS } from '@/data/defaultPresets';
+import { useIdbAssetUrl } from '@/hooks/useIdbAssetUrl';
 import { useAuthStore } from '@/store/useAuthStore';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
 import type { WallpaperFavorite, WallpaperItem, WallpaperType } from '@/types';
 import { resolveAssetUrl } from '@/utils/extensionBridge';
-import { escapeCssUrl, sanitizeHttpUrl } from '@/utils/urlSafety';
+import { escapeCssUrl, isIdbAssetUrl, sanitizeHttpUrl } from '@/utils/urlSafety';
+import { saveLocalWallpaperToIdb } from '@/utils/wallpaperCache';
 import {
   MacCloseButton,
   MacSlider,
@@ -53,6 +56,38 @@ const CURATED_SUBCATS = [
   { id: 'cyber', label: '赛博星空' },
   { id: 'nature', label: '森林雪原' },
 ];
+
+interface WallpaperThumbImgProps {
+  rawSrc?: string | null;
+  alt: string;
+  className?: string;
+  preferSmall?: boolean;
+}
+
+const WallpaperThumbImg: React.FC<WallpaperThumbImgProps> = ({
+  rawSrc,
+  alt,
+  className = 'w-full h-full object-cover',
+  preferSmall = true,
+}) => {
+  const assetUrl = resolveAssetUrl(rawSrc);
+  const resolved = useIdbAssetUrl(assetUrl, preferSmall);
+  const safeSrc = sanitizeHttpUrl(resolved, true);
+
+  if (!safeSrc) return null;
+
+  return (
+    <img
+      src={safeSrc}
+      alt={alt}
+      loading="lazy"
+      className={className}
+      onError={(e) => {
+        (e.currentTarget as HTMLImageElement).style.opacity = '0';
+      }}
+    />
+  );
+};
 
 export interface WallpaperModalProps {
   open: boolean;
@@ -96,8 +131,19 @@ export const WallpaperModal: React.FC<WallpaperModalProps> = ({ open, onClose })
   const [customUrl, setCustomUrl] = useState('');
   const [previewError, setPreviewError] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [isDragOver, setIsDragOver] = useState(false);
   const [notice, setNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Resolve IDB URLs for custom preview & params preview at top-level Hook call sites
+  const resolvedCustomPreviewUrl = useIdbAssetUrl(
+    customUrl.trim() ? resolveAssetUrl(customUrl.trim()) : '',
+    false,
+  );
+  const resolvedParamWallpaperUrl = useIdbAssetUrl(
+    resolveAssetUrl(wallpaper.thumbnail || wallpaper.value),
+    true,
+  );
 
   const loadBing = useCallback(async () => {
     setBingLoading(true);
@@ -126,7 +172,6 @@ export const WallpaperModal: React.FC<WallpaperModalProps> = ({ open, onClose })
       const apiCat = subCat === 'all' ? 'curated' : subCat;
       const res = await wallpaperApi.getList(apiCat);
       if (res.items && res.items.length > 0) {
-        // Merge API items with local presets when viewing 'all'
         if (subCat === 'all') {
           const seen = new Set(res.items.map((x) => x.url));
           const extra = DEFAULT_PRESETS.curatedWallpapers.filter((x) => !seen.has(x.url));
@@ -211,7 +256,10 @@ export const WallpaperModal: React.FC<WallpaperModalProps> = ({ open, onClose })
     if (type === 'image' || type === 'bing') {
       const safeUrl = sanitizeHttpUrl(resolveAssetUrl(value), true);
       if (!safeUrl) {
-        setNotice({ type: 'err', text: '图片链接协议不安全或格式无效，仅支持 HTTP / HTTPS 地址' });
+        setNotice({
+          type: 'err',
+          text: '图片链接协议不安全或格式无效，仅支持 HTTP / HTTPS 或本地缓存壁纸',
+        });
         return;
       }
     }
@@ -232,18 +280,17 @@ export const WallpaperModal: React.FC<WallpaperModalProps> = ({ open, onClose })
   }) => {
     const alreadyFav = isFavorited(item.url);
 
-    // Deterministically synchronize local favoriteWallpapers list
     if (alreadyFav && favoriteWallpapers.includes(item.url)) {
       toggleFavoriteWallpaper(item.url);
     } else if (!alreadyFav && !favoriteWallpapers.includes(item.url)) {
       toggleFavoriteWallpaper(item.url);
     }
 
-    if (isAuthenticated) {
+    // Do not push local-only `idb://wp-*` handles to cloud favorites endpoint
+    if (isAuthenticated && !isIdbAssetUrl(item.url)) {
       if (alreadyFav) {
         const prevCloud = cloudFavorites;
         const knownMatches = prevCloud.filter((f) => f.url === item.url);
-        // Optimistically remove from cloudFavorites immediately so heart icon updates without delay
         setCloudFavorites((prev) => prev.filter((f) => f.url !== item.url));
         try {
           let targets = knownMatches;
@@ -253,7 +300,7 @@ export const WallpaperModal: React.FC<WallpaperModalProps> = ({ open, onClose })
           }
           await Promise.all(targets.map((f) => wallpaperApi.removeFavorite(f.id)));
         } catch {
-          // Keep local un-favorite intent; next sync will reconcile if offline
+          // Keep local un-favorite intent
         }
       } else {
         try {
@@ -272,16 +319,7 @@ export const WallpaperModal: React.FC<WallpaperModalProps> = ({ open, onClose })
     }
   };
 
-  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-
-    if (!isAuthenticated) {
-      setNotice({ type: 'err', text: '上传自定义壁纸需要登录账号，请先登录后重试。' });
-      return;
-    }
-
+  const processSelectedWallpaperFile = async (file: File) => {
     if (!file.type.startsWith('image/')) {
       setNotice({ type: 'err', text: '请选择有效的图片文件（JPG / PNG / WebP）' });
       return;
@@ -290,19 +328,64 @@ export const WallpaperModal: React.FC<WallpaperModalProps> = ({ open, onClose })
     setUploading(true);
     setNotice(null);
     try {
-      const uploaded = await uploadApi.uploadImage(file, 'wallpaper');
-      setCustomUrl(uploaded.url);
-      setPreviewError(false);
-      handleApplyWallpaper('image', uploaded.url, uploaded.url);
-      setNotice({ type: 'ok', text: `壁纸「${uploaded.originalName}」上传并应用成功` });
+      if (!isAuthenticated) {
+        // Guest mode: store dual-resolution frames + 0ms tiny poster in IndexedDB
+        const idbHandle = await saveLocalWallpaperToIdb(file);
+        setCustomUrl(idbHandle);
+        setPreviewError(false);
+        setWallpaper({
+          type: 'image',
+          value: idbHandle,
+          thumbnail: idbHandle,
+        });
+        if (!useDesktopStore.getState().favoriteWallpapers.includes(idbHandle)) {
+          toggleFavoriteWallpaper(idbHandle);
+        }
+        setNotice({
+          type: 'ok',
+          text: `本地高清壁纸「${file.name}」已缓存至浏览器并设为桌面背景（已加入收藏）`,
+        });
+      } else {
+        try {
+          const uploaded = await uploadApi.uploadImage(file, 'wallpaper');
+          setCustomUrl(uploaded.url);
+          setPreviewError(false);
+          handleApplyWallpaper('image', uploaded.url, uploaded.url);
+          setNotice({ type: 'ok', text: `壁纸「${uploaded.originalName}」上传并应用成功` });
+        } catch {
+          // Offline / unreachable backend fallback to local IndexedDB dual-frame cache
+          const idbHandle = await saveLocalWallpaperToIdb(file);
+          setCustomUrl(idbHandle);
+          setPreviewError(false);
+          setWallpaper({
+            type: 'image',
+            value: idbHandle,
+            thumbnail: idbHandle,
+          });
+          if (!useDesktopStore.getState().favoriteWallpapers.includes(idbHandle)) {
+            toggleFavoriteWallpaper(idbHandle);
+          }
+          setNotice({
+            type: 'ok',
+            text: `云端暂不可达，已将「${file.name}」存入本地高清缓存并应用`,
+          });
+        }
+      }
     } catch (err) {
       setNotice({
         type: 'err',
-        text: err instanceof Error ? err.message : '图片上传失败，请稍后重试',
+        text: err instanceof Error ? err.message : '图片处理失败，请稍后重试',
       });
     } finally {
       setUploading(false);
     }
+  };
+
+  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    await processSelectedWallpaperFile(file);
   };
 
   const mergedFavorites = useMemo(() => {
@@ -329,18 +412,24 @@ export const WallpaperModal: React.FC<WallpaperModalProps> = ({ open, onClose })
           : url.startsWith('#') || url.startsWith('rgb')
             ? 'solid'
             : 'image';
+        const defaultTitle = isIdbAssetUrl(url) ? '本地高清壁纸' : '收藏壁纸';
         byUrl.set(url, {
           id: known?.id,
           type: known?.type ?? inferredType,
           url,
           thumbnail: known?.thumbnail ?? url,
-          title: known?.title ?? '收藏壁纸',
+          title: known?.title ?? defaultTitle,
         });
       }
     }
 
     return Array.from(byUrl.values());
   }, [cloudFavorites, favoriteWallpapers, allKnownWallpapers]);
+
+  const localIdbWallpapers = useMemo(
+    () => mergedFavorites.filter((item) => isIdbAssetUrl(item.url)),
+    [mergedFavorites],
+  );
 
   const renderImageGrid = (items: WallpaperItem[], sourceType: WallpaperType) => (
     <div className="grid grid-cols-2 md:grid-cols-3 gap-3.5">
@@ -351,8 +440,9 @@ export const WallpaperModal: React.FC<WallpaperModalProps> = ({ open, onClose })
           ? { background: item.fallbackColor }
           : { background: 'linear-gradient(135deg, #2b5876, #4e4376)' };
 
-        const safeThumbSrc = sanitizeHttpUrl(resolveAssetUrl(item.thumbnail || item.url), true);
-        const safeDownloadHref = sanitizeHttpUrl(resolveAssetUrl(item.url), true);
+        const safeDownloadHref = !isIdbAssetUrl(item.url)
+          ? sanitizeHttpUrl(resolveAssetUrl(item.url), true)
+          : '';
 
         return (
           <div
@@ -363,17 +453,11 @@ export const WallpaperModal: React.FC<WallpaperModalProps> = ({ open, onClose })
             }`}
             style={fallbackStyle}
           >
-            {safeThumbSrc && (
-              <img
-                src={safeThumbSrc}
-                alt={item.title}
-                loading="lazy"
-                className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-105"
-                onError={(e) => {
-                  (e.currentTarget as HTMLImageElement).style.opacity = '0';
-                }}
-              />
-            )}
+            <WallpaperThumbImg
+              rawSrc={item.thumbnail || item.url}
+              alt={item.title}
+              className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-105"
+            />
 
             {/* Top-right action pills */}
             <div className="absolute top-2 right-2 flex items-center gap-1.5 opacity-0 group-hover:opacity-100 transition-opacity">
@@ -639,9 +723,15 @@ export const WallpaperModal: React.FC<WallpaperModalProps> = ({ open, onClose })
         );
 
       case 'custom': {
-        const safeCustomPreviewSrc = customUrl.trim()
-          ? sanitizeHttpUrl(resolveAssetUrl(customUrl.trim()), true)
+        const trimmedCustom = customUrl.trim();
+        const isPendingIdbResolve = isIdbAssetUrl(trimmedCustom) && !resolvedCustomPreviewUrl;
+        const safeCustomPreviewSrc = trimmedCustom
+          ? sanitizeHttpUrl(resolvedCustomPreviewUrl, true)
           : '';
+        const isValidCustomCandidate = Boolean(
+          safeCustomPreviewSrc || isIdbAssetUrl(trimmedCustom),
+        );
+
         return (
           <div className="space-y-4">
             <div className="bg-mac p-4 space-y-3">
@@ -650,7 +740,7 @@ export const WallpaperModal: React.FC<WallpaperModalProps> = ({ open, onClose })
               </div>
               <div className="flex flex-col sm:flex-row gap-2.5">
                 <input
-                  type="url"
+                  type="text"
                   value={customUrl}
                   onChange={(e) => {
                     setCustomUrl(e.target.value);
@@ -661,20 +751,25 @@ export const WallpaperModal: React.FC<WallpaperModalProps> = ({ open, onClose })
                 />
                 <button
                   type="button"
-                  disabled={!safeCustomPreviewSrc || previewError}
-                  onClick={() => handleApplyWallpaper('image', customUrl.trim(), customUrl.trim())}
+                  disabled={!isValidCustomCandidate || previewError}
+                  onClick={() => handleApplyWallpaper('image', trimmedCustom, trimmedCustom)}
                   className="px-4 py-2 rounded-lg text-xs font-medium bg-[#1890ff] hover:bg-[#1677ff] text-white cursor-pointer disabled:opacity-50 shrink-0"
                 >
                   应用为壁纸
                 </button>
               </div>
 
-              {customUrl.trim() && (
+              {trimmedCustom && (
                 <div className="mt-2 rounded-xl overflow-hidden border border-[var(--mac-card-border)] bg-black/10 aspect-[16/9] max-h-[220px] flex items-center justify-center relative">
-                  {!safeCustomPreviewSrc ? (
+                  {isPendingIdbResolve ? (
+                    <div className="text-xs text-[var(--mac-text-secondary)] flex items-center gap-1.5">
+                      <Loader2 className="w-4 h-4 animate-spin text-[#1890ff]" />
+                      正在读取本地高清缓存...
+                    </div>
+                  ) : !safeCustomPreviewSrc ? (
                     <div className="text-xs text-red-500 flex items-center gap-1.5">
                       <ImageIcon className="w-4 h-4" />
-                      仅支持有效的 HTTP / HTTPS 图片链接
+                      仅支持有效的 HTTP / HTTPS 图片链接或本地壁纸
                     </div>
                   ) : previewError ? (
                     <div className="text-xs text-red-500 flex items-center gap-1.5">
@@ -694,56 +789,70 @@ export const WallpaperModal: React.FC<WallpaperModalProps> = ({ open, onClose })
             </div>
 
             <div className="bg-mac p-5 space-y-3">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <div className="text-[13px] font-semibold text-[var(--mac-text-primary)]">
-                    本地图片上传
+                  <div className="flex items-center gap-2">
+                    <span className="text-[13px] font-semibold text-[var(--mac-text-primary)]">
+                      本地高清壁纸上传
+                    </span>
+                    <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-emerald-500/12 text-emerald-700 dark:text-emerald-300">
+                      {isAuthenticated ? '云端同步模式' : '游客免登录 · 本地高清缓存'}
+                    </span>
                   </div>
-                  <div className="text-[11px] text-[var(--mac-text-secondary)]">
-                    支持 JPG / PNG / WebP 格式，上传后自动保存并跨设备同步
+                  <div className="text-[11px] text-[var(--mac-text-secondary)] mt-0.5">
+                    {isAuthenticated
+                      ? '支持 JPG / PNG / WebP 格式，上传后自动保存并跨设备同步'
+                      : '无需登录即可选择本地 4K 高清图！自动生成双分辨率帧缓存在浏览器 IndexedDB，0ms 瞬开不丢帧'}
                   </div>
                 </div>
                 {!isAuthenticated && (
                   <button
                     type="button"
                     onClick={() => openModal('auth')}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-[#1890ff] hover:bg-[#1677ff] text-white cursor-pointer"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] hover:border-[#1890ff] text-[var(--mac-text-primary)] cursor-pointer"
                   >
-                    <LogIn className="w-3.5 h-3.5" />
-                    登录账号
+                    <LogIn className="w-3.5 h-3.5 text-[#1890ff]" />
+                    登录开启跨端同步
                   </button>
                 )}
               </div>
 
               <div
-                onClick={() => {
-                  if (!isAuthenticated) {
-                    setNotice({ type: 'err', text: '本地图片上传需要先登录账号以存储到云端。' });
-                    return;
+                onClick={() => fileInputRef.current?.click()}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setIsDragOver(true);
+                }}
+                onDragLeave={() => setIsDragOver(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setIsDragOver(false);
+                  const droppedFile = e.dataTransfer.files?.[0];
+                  if (droppedFile) {
+                    void processSelectedWallpaperFile(droppedFile);
                   }
-                  fileInputRef.current?.click();
                 }}
                 className={`border-2 border-dashed rounded-xl p-8 flex flex-col items-center justify-center gap-2 text-center transition-colors cursor-pointer ${
-                  isAuthenticated
-                    ? 'border-[#1890ff]/40 hover:border-[#1890ff] bg-white/40 dark:bg-white/5'
-                    : 'border-[var(--mac-card-border)] bg-black/5 dark:bg-white/5 opacity-80'
+                  isDragOver
+                    ? 'border-[#1890ff] bg-[#1890ff]/10'
+                    : 'border-[#1890ff]/40 hover:border-[#1890ff] bg-white/40 dark:bg-white/5'
                 }`}
               >
                 {uploading ? (
                   <>
                     <Loader2 className="w-7 h-7 text-[#1890ff] animate-spin" />
                     <div className="text-xs font-medium text-[var(--mac-text-primary)]">
-                      正在上传高清壁纸...
+                      {isAuthenticated ? '正在上传高清壁纸...' : '正在解码并生成本地双分辨率高清缓存...'}
                     </div>
                   </>
                 ) : (
                   <>
                     <Upload className="w-7 h-7 text-[#1890ff]" />
                     <div className="text-xs font-medium text-[var(--mac-text-primary)]">
-                      {isAuthenticated ? '点击选择本地图片上传' : '登录后即可上传本地壁纸'}
+                      点击选择本地图片，或直接将高清壁纸拖拽至此
                     </div>
                     <div className="text-[11px] text-[var(--mac-text-secondary)]">
-                      推荐 1920×1080 及以上分辨率，单张最大 10MB
+                      推荐 1920×1080 / 4K 分辨率（JPG / PNG / WebP）
                     </div>
                   </>
                 )}
@@ -757,6 +866,41 @@ export const WallpaperModal: React.FC<WallpaperModalProps> = ({ open, onClose })
                 className="hidden"
               />
             </div>
+
+            {/* Quick Local Cached Wallpapers Gallery */}
+            {localIdbWallpapers.length > 0 && (
+              <div className="space-y-2">
+                <div className="px-1 flex items-center gap-1.5 text-xs font-semibold text-[var(--mac-text-primary)]">
+                  <HardDrive className="w-3.5 h-3.5 text-[#1890ff]" />
+                  <span>本机已缓存的本地壁纸 ({localIdbWallpapers.length})</span>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+                  {localIdbWallpapers.map((item) => {
+                    const active = wallpaper.value === item.url;
+                    return (
+                      <div
+                        key={item.url}
+                        onClick={() => handleApplyWallpaper('image', item.url, item.url)}
+                        className={`group relative aspect-[16/10] rounded-xl overflow-hidden cursor-pointer border-2 transition-all hover:-translate-y-0.5 hover:shadow-md bg-slate-800 ${
+                          active ? 'border-[#1890ff] ring-2 ring-[#1890ff]/35' : 'border-transparent'
+                        }`}
+                      >
+                        <WallpaperThumbImg rawSrc={item.url} alt={item.title} />
+                        {active && (
+                          <div className="absolute top-2 left-2 px-2 py-0.5 rounded-full bg-[#1890ff] text-white text-[10px] font-medium flex items-center gap-1 shadow">
+                            <Check className="w-3 h-3 stroke-[3]" />
+                            使用中
+                          </div>
+                        )}
+                        <div className="absolute inset-x-0 bottom-0 px-2.5 py-1.5 bg-gradient-to-t from-black/70 to-transparent text-white text-xs font-medium truncate">
+                          {item.title}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
         );
       }
@@ -776,7 +920,7 @@ export const WallpaperModal: React.FC<WallpaperModalProps> = ({ open, onClose })
                   还没有收藏任何壁纸
                 </div>
                 <div className="text-xs text-[var(--mac-text-secondary)]">
-                  在「必应壁纸」「精选壁纸」或「纯色/渐变」中点击心形图标即可收藏喜欢的壁纸
+                  在「必应壁纸」「精选壁纸」或上传本地壁纸后即可在此快速切换
                 </div>
               </div>
             ) : (
@@ -784,9 +928,7 @@ export const WallpaperModal: React.FC<WallpaperModalProps> = ({ open, onClose })
                 {mergedFavorites.map((fav) => {
                   const active = wallpaper.value === fav.url;
                   const isColor = fav.type === 'solid' || fav.type === 'gradient';
-                  const safeFavImgSrc = !isColor
-                    ? sanitizeHttpUrl(resolveAssetUrl(fav.thumbnail || fav.url), true)
-                    : '';
+                  const isLocal = isIdbAssetUrl(fav.url);
                   return (
                     <div
                       key={fav.url}
@@ -796,13 +938,8 @@ export const WallpaperModal: React.FC<WallpaperModalProps> = ({ open, onClose })
                       }`}
                       style={isColor ? { background: fav.url } : { background: '#1e293b' }}
                     >
-                      {!isColor && safeFavImgSrc && (
-                        <img
-                          src={safeFavImgSrc}
-                          alt={fav.title}
-                          loading="lazy"
-                          className="w-full h-full object-cover"
-                        />
+                      {!isColor && (
+                        <WallpaperThumbImg rawSrc={fav.thumbnail || fav.url} alt={fav.title} />
                       )}
                       <button
                         type="button"
@@ -820,8 +957,13 @@ export const WallpaperModal: React.FC<WallpaperModalProps> = ({ open, onClose })
                           使用中
                         </div>
                       )}
-                      <div className="absolute inset-x-0 bottom-0 px-2.5 py-1.5 bg-gradient-to-t from-black/65 to-transparent text-white text-xs font-medium truncate">
-                        {fav.title}
+                      <div className="absolute inset-x-0 bottom-0 px-2.5 py-1.5 bg-gradient-to-t from-black/65 to-transparent text-white text-xs font-medium flex items-center justify-between gap-2">
+                        <span className="truncate">{fav.title}</span>
+                        {isLocal && (
+                          <span className="px-1.5 py-0.5 rounded text-[9px] bg-white/20 backdrop-blur-sm shrink-0">
+                            本地
+                          </span>
+                        )}
                       </div>
                     </div>
                   );
@@ -832,9 +974,7 @@ export const WallpaperModal: React.FC<WallpaperModalProps> = ({ open, onClose })
         );
 
       case 'params': {
-        const safeParamCssUrl = escapeCssUrl(
-          resolveAssetUrl(wallpaper.thumbnail || wallpaper.value),
-        );
+        const safeParamCssUrl = escapeCssUrl(resolvedParamWallpaperUrl);
         const previewStyle: React.CSSProperties =
           wallpaper.type === 'solid' || wallpaper.type === 'gradient'
             ? { background: wallpaper.value }

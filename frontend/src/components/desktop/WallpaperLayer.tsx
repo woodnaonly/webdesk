@@ -1,14 +1,21 @@
 import React, { useEffect, useState } from 'react';
 import { wallpaperApi } from '@/api/endpoints';
+import { useIdbAssetUrl } from '@/hooks/useIdbAssetUrl';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import { resolveAssetUrl } from '@/utils/extensionBridge';
 import { applyWallpaperCssTokens } from '@/utils/themeTokens';
-import { escapeCssUrl, sanitizeHttpUrl } from '@/utils/urlSafety';
+import { escapeCssUrl, isIdbAssetUrl, sanitizeHttpUrl } from '@/utils/urlSafety';
+import {
+  cacheRemoteWallpaperFrame,
+  findCachedRemoteWallpaperHandle,
+  getTinyWallpaperPoster,
+} from '@/utils/wallpaperCache';
 
 const DEFAULT_FALLBACK_GRADIENT =
   'linear-gradient(135deg, #1d2671 0%, #c33764 55%, #f2994a 100%)';
 
 const BING_ROTATE_DATE_KEY = 'webdesk_last_bing_rotate_date';
+const HIGH_BLUR_SMALL_TEXTURE_THRESHOLD = 15;
 
 function isGradientOrColor(val: string): boolean {
   const trimmed = val.trim().toLowerCase();
@@ -26,6 +33,12 @@ export const WallpaperLayer: React.FC = () => {
   const wallpaper = useDesktopStore((s) => s.settings.wallpaper);
   const setWallpaper = useDesktopStore((s) => s.setWallpaper);
 
+  // 0ms synchronous tiny poster from localStorage to eliminate cold-boot purple-orange flash
+  const [tinyPoster, setTinyPoster] = useState<string | null>(() => getTinyWallpaperPoster());
+  const [cachedRemoteHandle, setCachedRemoteHandle] = useState<{
+    sourceUrl: string;
+    idbHandle: string;
+  } | null>(null);
   const [loadedUrl, setLoadedUrl] = useState<string | null>(null);
   const [failedUrl, setFailedUrl] = useState<string | null>(null);
 
@@ -34,23 +47,89 @@ export const WallpaperLayer: React.FC = () => {
     Boolean(wallpaper.value) &&
     !isGradientOrColor(wallpaper.value);
 
+  const preferSmallTexture = wallpaper.blur >= HIGH_BLUR_SMALL_TEXTURE_THRESHOLD;
+
   const rawResolvedUrl = isImageMode ? resolveAssetUrl(wallpaper.value) : '';
-  const targetImageUrl = rawResolvedUrl ? sanitizeHttpUrl(rawResolvedUrl, true) || null : null;
+  const directIsIdb = isIdbAssetUrl(rawResolvedUrl);
+
+  // Refresh tiny poster whenever wallpaper value changes (e.g. after user uploads a local wallpaper in WallpaperModal)
+  useEffect(() => {
+    setTinyPoster(getTinyWallpaperPoster());
+  }, [wallpaper.value, wallpaper.type]);
+
+  // Look up existing IndexedDB dual-resolution cache for remote wallpapers
+  useEffect(() => {
+    if (!isImageMode || !rawResolvedUrl || directIsIdb) {
+      setCachedRemoteHandle(null);
+      return;
+    }
+
+    let cancelled = false;
+    void findCachedRemoteWallpaperHandle(rawResolvedUrl).then((handle) => {
+      if (cancelled) return;
+      if (handle) {
+        setCachedRemoteHandle({ sourceUrl: rawResolvedUrl, idbHandle: handle });
+      } else {
+        setCachedRemoteHandle(null);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [directIsIdb, isImageMode, rawResolvedUrl]);
+
+  const activeIdbHandle = directIsIdb
+    ? rawResolvedUrl
+    : cachedRemoteHandle?.sourceUrl === rawResolvedUrl
+      ? cachedRemoteHandle.idbHandle
+      : '';
+
+  const resolvedIdbBlobUrl = useIdbAssetUrl(activeIdbHandle, preferSmallTexture);
+
+  // Prefer resolved IndexedDB blob URL (supports dual-res smallBlob when blur >= 15); otherwise fall back to sanitized remote URL
+  const candidateUrl = directIsIdb
+    ? resolvedIdbBlobUrl
+    : resolvedIdbBlobUrl || rawResolvedUrl;
+
+  const targetImageUrl =
+    isImageMode && candidateUrl ? sanitizeHttpUrl(candidateUrl, true) || null : null;
 
   // Sync CSS variables directly so sliders update smoothly in real time
   useEffect(() => {
     applyWallpaperCssTokens(wallpaper);
   }, [wallpaper.blur, wallpaper.maskOpacity]);
 
-  // Preload image wallpaper so transitions never flash white or show broken images
+  // Preload image wallpaper & asynchronously cache remote frame into IndexedDB dual-res store
   useEffect(() => {
     if (!targetImageUrl) return;
+
+    // Same-origin blob URLs from IndexedDB are already decoded in local memory; still verify via Image() for seamless swap
     let cancelled = false;
     const img = new Image();
     img.onload = () => {
-      if (!cancelled) {
-        setFailedUrl(null);
-        setLoadedUrl(targetImageUrl);
+      if (cancelled) return;
+      setFailedUrl(null);
+      setLoadedUrl(targetImageUrl);
+
+      // Asynchronously cache remote wallpaper frame (full + 360px small + 48px 0ms poster)
+      if (
+        rawResolvedUrl &&
+        !directIsIdb &&
+        !targetImageUrl.startsWith('blob:') &&
+        !targetImageUrl.startsWith('data:')
+      ) {
+        void cacheRemoteWallpaperFrame(rawResolvedUrl).then((cached) => {
+          if (cancelled || !cached) return;
+          if (cached.tinyPoster) {
+            setTinyPoster(cached.tinyPoster);
+          }
+          setCachedRemoteHandle((prev) =>
+            prev?.idbHandle === cached.idbUrl
+              ? prev
+              : { sourceUrl: rawResolvedUrl, idbHandle: cached.idbUrl },
+          );
+        });
       }
     };
     img.onerror = () => {
@@ -63,7 +142,7 @@ export const WallpaperLayer: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [targetImageUrl]);
+  }, [directIsIdb, rawResolvedUrl, targetImageUrl]);
 
   // Optional auto-rotate daily Bing wallpaper once per calendar day
   useEffect(() => {
@@ -97,17 +176,24 @@ export const WallpaperLayer: React.FC = () => {
     };
   }, [wallpaper.autoRotateBing, wallpaper.type, wallpaper.value, setWallpaper]);
 
-  // Only display external image once Image.onload has completed for the exact targetImageUrl
   const isImageReady =
     Boolean(targetImageUrl) &&
     loadedUrl === targetImageUrl &&
     failedUrl !== targetImageUrl;
   const safeCssImageUrl = isImageReady && targetImageUrl ? escapeCssUrl(targetImageUrl) : '';
+  const safeTinyPosterCssUrl = isImageMode && tinyPoster ? escapeCssUrl(tinyPoster) : '';
 
   const baseStyle: React.CSSProperties = isImageMode
-    ? {
-        background: DEFAULT_FALLBACK_GRADIENT,
-      }
+    ? safeTinyPosterCssUrl
+      ? {
+          backgroundImage: `url("${safeTinyPosterCssUrl}")`,
+          backgroundSize: 'cover',
+          backgroundPosition: 'center',
+          backgroundRepeat: 'no-repeat',
+        }
+      : {
+          background: DEFAULT_FALLBACK_GRADIENT,
+        }
     : {
         background: wallpaper.value || DEFAULT_FALLBACK_GRADIENT,
       };
@@ -116,24 +202,21 @@ export const WallpaperLayer: React.FC = () => {
 
   return (
     <div className="pointer-events-none fixed inset-0 -z-10 overflow-hidden select-none">
-      {/* Static blurred wallpaper stage (GPU filter on background texture instead of full-viewport backdrop-filter) */}
+      {/* Static blurred wallpaper stage — filter & scale are composed purely via CSS variables in index.css */}
       <div
         className="wallpaper-blur"
-        style={{
-          filter: hasBlur ? undefined : 'none',
-          transform: hasBlur ? 'scale(1.04)' : 'scale(1)',
-        }}
+        data-has-blur={hasBlur ? '1' : '0'}
       >
-        {/* Base solid / gradient / offline fallback backdrop */}
+        {/* Base solid / gradient / 0ms tiny poster backdrop */}
         <div
           className="absolute inset-0 transition-[background] duration-500 ease-out"
           style={baseStyle}
         />
 
-        {/* Image wallpaper layer — rendered only after Image.onload succeeds */}
+        {/* High-res (or 360px small-res when blur >= 15) wallpaper layer */}
         {isImageMode && isImageReady && safeCssImageUrl && (
           <div
-            className="absolute inset-0 bg-cover bg-center bg-no-repeat animate-[wd-fade-in_300ms_ease-out]"
+            className="absolute inset-0 animate-[wd-fade-in_260ms_ease-out] bg-cover bg-center bg-no-repeat"
             style={{
               backgroundImage: `url("${safeCssImageUrl}")`,
             }}
@@ -141,7 +224,7 @@ export const WallpaperLayer: React.FC = () => {
         )}
       </div>
 
-      {/* Lightweight dark mask overlay honoring --bg-mask */}
+      {/* Lightweight dark mask overlay honoring --bg-mask + search-focus depth darkening */}
       <div className="wallpaper-mask" />
     </div>
   );

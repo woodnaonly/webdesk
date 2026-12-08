@@ -1,5 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   Check,
   CheckCircle2,
@@ -11,6 +10,7 @@ import {
 } from 'lucide-react';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import type { DesktopItem, TodoItem } from '@/types';
+import { ActionPopover } from './ActionPopover';
 
 export interface TodoWidgetProps {
   item: DesktopItem;
@@ -54,37 +54,57 @@ export const TodoWidget: React.FC<TodoWidgetProps> = ({ item }) => {
   const toggleTodo = useDesktopStore((s) => s.toggleTodo);
   const deleteTodo = useDesktopStore((s) => s.deleteTodo);
 
+  const cardTitle =
+    typeof item.config?.title === 'string' && item.config.title.trim()
+      ? item.config.title.trim()
+      : '待办清单';
+  const hideCompleted = Boolean(item.config?.hideCompleted);
+  const filterPriority =
+    item.config?.filterPriority === 'high' || item.config?.filterPriority === 'medium'
+      ? item.config.filterPriority
+      : 'all';
+
   const [inputValue, setInputValue] = useState('');
   const [priority, setPriority] = useState<NonNullable<TodoItem['priority']>>('medium');
   const [filter, setFilter] = useState<TodoFilter>('all');
   const [popoverOpen, setPopoverOpen] = useState(false);
   const [quickAdding, setQuickAdding] = useState(false);
+
+  const cardRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
+  const baseScopedTodos = useMemo(() => {
+    if (filterPriority === 'high') {
+      return todos.filter((t) => t.priority === 'high');
+    }
+    if (filterPriority === 'medium') {
+      return todos.filter((t) => t.priority === 'high' || (t.priority ?? 'medium') === 'medium');
+    }
+    return todos;
+  }, [todos, filterPriority]);
+
   const stats = useMemo(() => {
-    const total = todos.length;
-    const completed = todos.filter((t) => t.done).length;
+    const total = baseScopedTodos.length;
+    const completed = baseScopedTodos.filter((t) => t.done).length;
     const pending = total - completed;
     const progress = total === 0 ? 0 : Math.round((completed / total) * 100);
     return { total, completed, pending, progress };
-  }, [todos]);
+  }, [baseScopedTodos]);
 
   const filteredTodos = useMemo(() => {
-    if (filter === 'active') return todos.filter((t) => !t.done);
-    if (filter === 'done') return todos.filter((t) => t.done);
-    return todos;
-  }, [todos, filter]);
+    let list = baseScopedTodos;
+    if (filter === 'active' || (filter === 'all' && hideCompleted)) {
+      list = list.filter((t) => !t.done);
+    } else if (filter === 'done') {
+      list = list.filter((t) => t.done);
+    }
+    return list;
+  }, [baseScopedTodos, filter, hideCompleted]);
 
-  const pendingTodos = useMemo(() => todos.filter((t) => !t.done), [todos]);
-
-  useEffect(() => {
-    if (!popoverOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setPopoverOpen(false);
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [popoverOpen]);
+  const pendingTodos = useMemo(
+    () => baseScopedTodos.filter((t) => !t.done),
+    [baseScopedTodos],
+  );
 
   const handleSubmit = (e?: React.FormEvent) => {
     e?.preventDefault();
@@ -99,136 +119,137 @@ export const TodoWidget: React.FC<TodoWidgetProps> = ({ item }) => {
     setPriority((prev) => PRIORITY_META[prev].next);
   };
 
-  const renderPopover = () => {
-    if (!popoverOpen || typeof document === 'undefined') return null;
-    return createPortal(
-      <div
-        className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 backdrop-blur-[3px] p-4"
-        onClick={() => setPopoverOpen(false)}
-        onPointerDown={stopPointer}
-      >
-        <div
-          className="w-[400px] max-w-[92vw] max-h-[80vh] rounded-2xl bg-slate-900/88 backdrop-blur-2xl border border-white/20 text-white shadow-2xl flex flex-col overflow-hidden animate-modal-in"
-          onClick={(e) => e.stopPropagation()}
-        >
-          <div className="flex items-center justify-between px-4 py-3 border-b border-white/12">
-            <div className="flex items-center gap-2">
-              <ListTodo className="w-4 h-4 text-sky-400" />
-              <span className="text-sm font-semibold">待办清单</span>
-              <span className="text-xs px-2 py-0.5 rounded-full bg-white/12 text-white/80">
-                {stats.completed}/{stats.total}
-              </span>
-            </div>
-            <button
-              type="button"
-              onClick={() => setPopoverOpen(false)}
-              className="mac-traffic-close"
-              aria-label="关闭待办弹窗"
-            >
-              <X className="w-2.5 h-2.5" />
-            </button>
-          </div>
-
-          <div className="px-4 pt-3 pb-2">
-            <div className="h-1.5 w-full rounded-full bg-white/12 overflow-hidden mb-3">
-              <div
-                className="h-full rounded-full bg-gradient-to-r from-sky-400 to-emerald-400 transition-all duration-300"
-                style={{ width: `${stats.progress}%` }}
-              />
-            </div>
-
-            <form onSubmit={handleSubmit} className="flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={cyclePriority}
-                title={`优先级：${PRIORITY_META[priority].label}（点击切换）`}
-                className={`shrink-0 px-2 py-1.5 rounded-lg text-xs border transition ${PRIORITY_META[priority].badgeClass}`}
-              >
-                {PRIORITY_META[priority].label}
-              </button>
-              <input
-                type="text"
-                value={inputValue}
-                onChange={(e) => setInputValue(e.target.value)}
-                placeholder="添加新的待办事项，回车确认..."
-                className="flex-1 min-w-0 bg-white/10 border border-white/15 rounded-lg px-2.5 py-1.5 text-xs text-white placeholder:text-white/45 focus:outline-none focus:border-sky-400/70"
-              />
-              <button
-                type="submit"
-                className="shrink-0 p-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-white transition cursor-pointer"
-                aria-label="添加待办"
-              >
-                <Plus className="w-4 h-4" />
-              </button>
-            </form>
-          </div>
-
-          <div className="flex-1 overflow-y-auto mac-scrollbar px-3 pb-3 space-y-1.5">
-            {todos.length === 0 ? (
-              <div className="py-10 text-center text-xs text-white/50">
-                暂无待办事项，先添一条吧
-              </div>
-            ) : (
-              todos.map((todo) => {
-                const p = todo.priority ?? 'medium';
-                return (
-                  <div
-                    key={todo.id}
-                    className="group flex items-start gap-2 rounded-xl px-2.5 py-2 bg-white/6 hover:bg-white/12 transition"
-                  >
-                    <button
-                      type="button"
-                      onClick={() => toggleTodo(todo.id)}
-                      className="mt-0.5 shrink-0 text-white/75 hover:text-sky-300 transition cursor-pointer"
-                      aria-label={todo.done ? '标记未完成' : '标记完成'}
-                    >
-                      {todo.done ? (
-                        <CheckCircle2 className="w-4 h-4 text-emerald-400" />
-                      ) : (
-                        <Circle className="w-4 h-4" />
-                      )}
-                    </button>
-                    <span
-                      onClick={() => toggleTodo(todo.id)}
-                      className={`flex-1 text-xs leading-relaxed cursor-pointer select-none break-words ${
-                        todo.done ? 'line-through text-white/45' : 'text-white/95'
-                      }`}
-                    >
-                      {todo.text}
-                    </span>
-                    <span
-                      className={`mt-1 w-1.5 h-1.5 rounded-full shrink-0 ${PRIORITY_META[p].dotClass}`}
-                      title={`优先级：${PRIORITY_META[p].label}`}
-                    />
-                    <button
-                      type="button"
-                      onClick={() => deleteTodo(todo.id)}
-                      className="opacity-0 group-hover:opacity-100 text-white/45 hover:text-rose-400 transition cursor-pointer shrink-0"
-                      aria-label="删除待办"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                );
-              })
-            )}
-          </div>
+  const renderPopover = () => (
+    <ActionPopover
+      open={popoverOpen}
+      onClose={() => setPopoverOpen(false)}
+      anchorEl={cardRef.current}
+      width={400}
+      maxHeight={480}
+    >
+      <div className="flex items-center justify-between px-4 py-3 border-b border-white/12 shrink-0">
+        <div className="flex items-center gap-2">
+          <ListTodo className="w-4 h-4 text-sky-400" />
+          <span className="text-sm font-semibold">{cardTitle}</span>
+          <span className="text-xs px-2 py-0.5 rounded-full bg-white/12 text-white/80">
+            {stats.completed}/{stats.total}
+          </span>
         </div>
-      </div>,
-      document.body,
-    );
-  };
+        <button
+          type="button"
+          onClick={() => setPopoverOpen(false)}
+          className="mac-traffic-close"
+          aria-label="关闭待办浮层"
+        >
+          <X className="w-2.5 h-2.5" />
+        </button>
+      </div>
 
-  // 1x1: Compact badge tile -> click opens quick view popover
+      <div className="px-4 pt-3 pb-2 shrink-0">
+        <div className="h-1.5 w-full rounded-full bg-white/12 overflow-hidden mb-3">
+          <div
+            className="h-full rounded-full bg-gradient-to-r from-sky-400 to-emerald-400 transition-all duration-300"
+            style={{ width: `${stats.progress}%` }}
+          />
+        </div>
+
+        <form onSubmit={handleSubmit} className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={cyclePriority}
+            title={`优先级：${PRIORITY_META[priority].label}（点击切换）`}
+            className={`shrink-0 px-2 py-1.5 rounded-lg text-xs border transition cursor-pointer ${PRIORITY_META[priority].badgeClass}`}
+          >
+            {PRIORITY_META[priority].label}
+          </button>
+          <input
+            type="text"
+            value={inputValue}
+            onChange={(e) => setInputValue(e.target.value)}
+            placeholder="添加新的待办事项，回车确认..."
+            className="flex-1 min-w-0 bg-white/10 border border-white/15 rounded-lg px-2.5 py-1.5 text-xs text-white placeholder:text-white/45 focus:outline-none focus:border-sky-400/70"
+          />
+          <button
+            type="submit"
+            className="shrink-0 p-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-white transition cursor-pointer"
+            aria-label="添加待办"
+          >
+            <Plus className="w-4 h-4" />
+          </button>
+        </form>
+      </div>
+
+      <div className="flex-1 min-h-0 overflow-y-auto mac-scrollbar px-3 pb-3 space-y-1.5">
+        {baseScopedTodos.length === 0 ? (
+          <div className="py-10 text-center text-xs text-white/50">
+            暂无待办事项，先添一条吧
+          </div>
+        ) : (
+          baseScopedTodos.map((todo) => {
+            const p = todo.priority ?? 'medium';
+            return (
+              <div
+                key={todo.id}
+                className="group flex items-start gap-2 rounded-xl px-2.5 py-2 bg-white/6 hover:bg-white/12 transition"
+              >
+                <button
+                  type="button"
+                  onClick={() => toggleTodo(todo.id)}
+                  className="mt-0.5 shrink-0 text-white/75 hover:text-sky-300 transition cursor-pointer"
+                  aria-label={todo.done ? '标记未完成' : '标记完成'}
+                >
+                  {todo.done ? (
+                    <CheckCircle2 className="w-4 h-4 text-emerald-400" />
+                  ) : (
+                    <Circle className="w-4 h-4" />
+                  )}
+                </button>
+                <span
+                  onClick={() => toggleTodo(todo.id)}
+                  className={`flex-1 text-xs leading-relaxed cursor-pointer select-none break-words ${
+                    todo.done ? 'line-through text-white/45' : 'text-white/95'
+                  }`}
+                >
+                  {todo.text}
+                </span>
+                <span
+                  className={`mt-1 w-1.5 h-1.5 rounded-full shrink-0 ${PRIORITY_META[p].dotClass}`}
+                  title={`优先级：${PRIORITY_META[p].label}`}
+                />
+                <button
+                  type="button"
+                  onClick={() => deleteTodo(todo.id)}
+                  className="opacity-0 group-hover:opacity-100 text-white/45 hover:text-rose-400 transition cursor-pointer shrink-0"
+                  aria-label="删除待办"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            );
+          })
+        )}
+      </div>
+    </ActionPopover>
+  );
+
+  // 1x1: Compact badge tile -> click opens ActionPopover
   if (item.size === '1x1') {
     return (
       <>
-        <button
-          type="button"
+        <div
+          ref={cardRef}
+          role="button"
+          tabIndex={0}
           onPointerDown={stopPointer}
           onClick={() => setPopoverOpen(true)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              setPopoverOpen(true);
+            }
+          }}
           className="w-full h-full flex flex-col items-center justify-center gap-0.5 bg-gradient-to-br from-sky-500/80 to-blue-700/85 text-white hover:brightness-110 transition cursor-pointer p-1.5"
-          title={`待办清单：${stats.pending} 项未完成`}
+          title={`${cardTitle}：${stats.pending} 项未完成`}
         >
           <div className="relative">
             <ListTodo className="w-6 h-6 drop-shadow-sm" />
@@ -241,29 +262,32 @@ export const TodoWidget: React.FC<TodoWidgetProps> = ({ item }) => {
           <span className="text-[10px] font-medium text-white/90 leading-none">
             {stats.pending > 0 ? `${stats.pending} 待办` : '已完成'}
           </span>
-        </button>
+        </div>
         {renderPopover()}
       </>
     );
   }
 
-  // 2x1: Compact horizontal strip showing next tasks + quick add
+  // 2x1: Compact horizontal strip showing next tasks + quick add + ActionPopover
   if (item.size === '2x1') {
-    const visibleItems = (pendingTodos.length > 0 ? pendingTodos : todos).slice(0, 2);
+    const visibleItems = (pendingTodos.length > 0 ? pendingTodos : filteredTodos).slice(0, 2);
     return (
       <>
-        <div className="w-full h-full flex flex-col justify-between bg-slate-900/58 text-white px-2.5 py-2 select-none">
+        <div
+          ref={cardRef}
+          className="w-full h-full flex flex-col justify-between bg-slate-900/58 text-white px-2.5 py-2 select-none"
+        >
           <div className="flex items-center justify-between gap-1">
             <button
               type="button"
               onPointerDown={stopPointer}
               onClick={() => setPopoverOpen(true)}
-              className="flex items-center gap-1 text-[11px] font-semibold text-sky-300 hover:text-sky-200 cursor-pointer"
-              title="展开待办清单"
+              className="flex items-center gap-1 text-[11px] font-semibold text-sky-300 hover:text-sky-200 cursor-pointer min-w-0"
+              title="原位展开待办清单"
             >
-              <ListTodo className="w-3.5 h-3.5" />
-              <span>待办</span>
-              <span className="text-[10px] font-normal text-white/65">
+              <ListTodo className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">{cardTitle}</span>
+              <span className="text-[10px] font-normal text-white/65 shrink-0">
                 {stats.completed}/{stats.total}
               </span>
             </button>
@@ -274,7 +298,7 @@ export const TodoWidget: React.FC<TodoWidgetProps> = ({ item }) => {
                 setQuickAdding((v) => !v);
                 setTimeout(() => inputRef.current?.focus(), 0);
               }}
-              className="p-0.5 rounded bg-white/12 hover:bg-white/22 text-white/85 transition cursor-pointer"
+              className="p-0.5 rounded bg-white/12 hover:bg-white/22 text-white/85 transition cursor-pointer shrink-0"
               title="快速添加"
             >
               <Plus className="w-3 h-3" />
@@ -306,7 +330,14 @@ export const TodoWidget: React.FC<TodoWidgetProps> = ({ item }) => {
               </button>
             </form>
           ) : visibleItems.length === 0 ? (
-            <div className="text-[11px] text-white/60 truncate">全部完成，轻松一下</div>
+            <button
+              type="button"
+              onPointerDown={stopPointer}
+              onClick={() => setPopoverOpen(true)}
+              className="text-left text-[11px] text-white/60 truncate cursor-pointer"
+            >
+              全部完成，点击查看或新增
+            </button>
           ) : (
             <div className="space-y-0.5 overflow-hidden">
               {visibleItems.map((todo) => (
@@ -345,10 +376,13 @@ export const TodoWidget: React.FC<TodoWidgetProps> = ({ item }) => {
 
   // 1x2: Vertical compact card
   if (item.size === '1x2') {
-    const visibleItems = (pendingTodos.length > 0 ? pendingTodos : todos).slice(0, 4);
+    const visibleItems = (pendingTodos.length > 0 ? pendingTodos : filteredTodos).slice(0, 4);
     return (
       <>
-        <div className="w-full h-full flex flex-col bg-slate-900/58 text-white p-2 select-none">
+        <div
+          ref={cardRef}
+          className="w-full h-full flex flex-col bg-slate-900/58 text-white p-2 select-none"
+        >
           <button
             type="button"
             onPointerDown={stopPointer}
@@ -414,12 +448,14 @@ export const TodoWidget: React.FC<TodoWidgetProps> = ({ item }) => {
   const isWide = item.size === '4x2';
 
   return (
-    <div className="w-full h-full flex flex-col bg-slate-900/58 text-white p-2.5 select-none">
-      {/* Header (draggable handle area) */}
+    <div
+      ref={cardRef}
+      className="w-full h-full flex flex-col bg-slate-900/58 text-white p-2.5 select-none"
+    >
       <div className="flex items-center justify-between gap-2 mb-1.5 shrink-0">
         <div className="flex items-center gap-1.5 min-w-0">
           <ListTodo className="w-3.5 h-3.5 text-sky-400 shrink-0" />
-          <span className="text-xs font-semibold truncate">待办清单</span>
+          <span className="text-xs font-semibold truncate">{cardTitle}</span>
           <span className="text-[10px] px-1.5 py-0.2 rounded-full bg-white/14 text-white/80 shrink-0">
             {stats.completed}/{stats.total}
           </span>
@@ -454,7 +490,6 @@ export const TodoWidget: React.FC<TodoWidgetProps> = ({ item }) => {
         )}
       </div>
 
-      {/* Progress Bar */}
       <div className="h-1 w-full rounded-full bg-white/12 overflow-hidden mb-2 shrink-0">
         <div
           className="h-full rounded-full bg-gradient-to-r from-sky-400 to-emerald-400 transition-all duration-300"
@@ -462,22 +497,19 @@ export const TodoWidget: React.FC<TodoWidgetProps> = ({ item }) => {
         />
       </div>
 
-      {/* Add Input */}
       <form
         onSubmit={handleSubmit}
         onPointerDown={stopPointer}
         className="flex items-center gap-1 mb-2 shrink-0"
       >
-        {isWide && (
-          <button
-            type="button"
-            onClick={cyclePriority}
-            title={`优先级：${PRIORITY_META[priority].label}（点击切换）`}
-            className={`shrink-0 px-1.5 py-1 rounded-md text-[10px] border transition cursor-pointer ${PRIORITY_META[priority].badgeClass}`}
-          >
-            {PRIORITY_META[priority].label}
-          </button>
-        )}
+        <button
+          type="button"
+          onClick={cyclePriority}
+          title={`优先级：${PRIORITY_META[priority].label}（点击切换）`}
+          className={`shrink-0 px-1.5 py-1 rounded-md text-[10px] border transition cursor-pointer ${PRIORITY_META[priority].badgeClass}`}
+        >
+          {PRIORITY_META[priority].label}
+        </button>
         <input
           type="text"
           value={inputValue}
@@ -494,7 +526,6 @@ export const TodoWidget: React.FC<TodoWidgetProps> = ({ item }) => {
         </button>
       </form>
 
-      {/* Scrollable Todo List */}
       <div
         className="flex-1 min-h-0 overflow-y-auto mac-scrollbar space-y-1 pr-0.5"
         onPointerDown={stopPointer}
@@ -552,3 +583,5 @@ export const TodoWidget: React.FC<TodoWidgetProps> = ({ item }) => {
     </div>
   );
 };
+
+export default TodoWidget;

@@ -1,12 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import {
-  DndContext,
-  PointerSensor,
-  closestCenter,
-  useSensor,
-  useSensors,
-  type DragEndEvent,
-} from '@dnd-kit/core';
+import { useDroppable } from '@dnd-kit/core';
 import {
   SortableContext,
   horizontalListSortingStrategy,
@@ -18,10 +11,12 @@ import { useModalStore } from '@/store/useModalStore';
 import type { DockItem } from '@/types';
 import { resolveAssetUrl } from '@/utils/extensionBridge';
 import { openUrl } from '@/utils/layout';
+import { useDesktopDnd } from './DesktopDndCoordinator';
 import { TileIconVisual, triggerSystemAction } from './TileVisual';
 
 interface SortableDockItemProps {
   item: DockItem;
+  index: number;
   iconSize: number;
   iconRadius: number;
   showLabels: boolean;
@@ -31,6 +26,7 @@ interface SortableDockItemProps {
 
 const SortableDockItem: React.FC<SortableDockItemProps> = ({
   item,
+  index,
   iconSize,
   iconRadius,
   showLabels,
@@ -38,8 +34,16 @@ const SortableDockItem: React.FC<SortableDockItemProps> = ({
   onContextMenu,
 }) => {
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
-    id: item.id,
+    id: `dock:${item.id}`,
+    data: {
+      zone: 'dock',
+      itemId: item.id,
+      dockItem: item,
+      index,
+    },
   });
+
+  const isHighlighted = useModalStore((s) => s.highlightedItemId === item.id);
 
   const style: React.CSSProperties = {
     transform: CSS.Transform.toString(transform),
@@ -65,14 +69,12 @@ const SortableDockItem: React.FC<SortableDockItemProps> = ({
       {...attributes}
       {...listeners}
       className={`group relative flex flex-col items-center outline-none select-none ${
-        isDragging ? 'opacity-60' : ''
+        isDragging ? 'opacity-40' : ''
       }`}
     >
-      {/* Hover Tooltip (macOS style frosted bubble) */}
+      {/* Hover Tooltip */}
       {!showLabels && !isDragging && (
-        <div
-          className="pointer-events-none absolute -top-9 left-1/2 z-40 -translate-x-1/2 scale-90 whitespace-nowrap rounded-[10px] border border-white/40 bg-[#eee5e6]/85 px-2.5 py-1 text-[11px] font-medium text-[#222] opacity-0 shadow-md backdrop-blur-xl transition-all duration-150 group-hover:-translate-y-1 group-hover:scale-100 group-hover:opacity-100 dark:border-white/15 dark:bg-zinc-900/85 dark:text-zinc-100"
-        >
+        <div className="pointer-events-none absolute -top-9 left-1/2 z-40 -translate-x-1/2 scale-90 rounded-[10px] border border-white/40 bg-[#eee5e6]/85 px-2.5 py-1 text-[11px] font-medium whitespace-nowrap text-[#222] opacity-0 shadow-md backdrop-blur-xl transition-all duration-150 group-hover:-translate-y-1 group-hover:scale-100 group-hover:opacity-100 dark:border-white/15 dark:bg-zinc-900/85 dark:text-zinc-100">
           {item.name}
         </div>
       )}
@@ -81,7 +83,10 @@ const SortableDockItem: React.FC<SortableDockItemProps> = ({
         type="button"
         onClick={handleClick}
         onContextMenu={(e) => onContextMenu(e, item)}
-        className="flex cursor-pointer flex-col items-center outline-none transition-transform duration-150 ease-out hover:-translate-y-1.5 hover:scale-110 active:scale-95"
+        className={`flex cursor-pointer flex-col items-center rounded-[inherit] outline-none transition-transform duration-150 ease-out hover:-translate-y-1.5 hover:scale-110 active:scale-95 ${
+          isHighlighted ? 'tile-highlight-pulse' : ''
+        }`}
+        style={{ borderRadius: iconRadius }}
       >
         <TileIconVisual
           id={item.id}
@@ -111,19 +116,19 @@ export const DockBar: React.FC = () => {
   const iconRadius = useDesktopStore((s) => s.settings.icon.borderRadius);
   const theme = useDesktopStore((s) => s.settings.layout.theme);
   const openInNewTab = useDesktopStore((s) => s.settings.openMode.iconOpenInNewTab);
-  const reorderDockItems = useDesktopStore((s) => s.reorderDockItems);
   const openContextMenu = useModalStore((s) => s.openContextMenu);
 
+  const { activeDrag, isDockDropActive } = useDesktopDnd();
   const [hovered, setHovered] = useState(false);
-  const [dragging, setDragging] = useState(false);
 
-  const sensors = useSensors(
-    useSensor(PointerSensor, {
-      activationConstraint: {
-        distance: 6,
-      },
-    }),
-  );
+  const { setNodeRef: setDockDropRef } = useDroppable({
+    id: 'zone:dock-bar',
+    data: { zone: 'dock-bar' },
+  });
+
+  const isDraggingDockCompatible =
+    Boolean(activeDrag?.canMoveToDock) && activeDrag?.zone !== 'dock';
+  const isDraggingFromDock = activeDrag?.zone === 'dock';
 
   // Place vertical divider before the first system/tool item when preceded by links
   const dividerIndex = useMemo(() => {
@@ -134,11 +139,15 @@ export const DockBar: React.FC = () => {
     return hasLinkBefore ? firstSystemIdx : -1;
   }, [dock, dockSettings.showDivider]);
 
-  if (!dockSettings.visible || dock.length === 0) return null;
+  const dockSortableIds = useMemo(() => dock.map((d) => `dock:${d.id}`), [dock]);
+
+  if (!dockSettings.visible || (dock.length === 0 && !isDraggingDockCompatible)) {
+    return null;
+  }
 
   const isDark =
     theme === 'dark' ||
-    (theme === 'auto' &&
+    ((theme === 'auto' || theme === 'sunset') &&
       typeof document !== 'undefined' &&
       document.documentElement.classList.contains('dark'));
 
@@ -148,18 +157,10 @@ export const DockBar: React.FC = () => {
 
   const dockIconRadius = Math.max(8, Math.round((iconRadius / 64) * dockSettings.iconSize));
 
-  const handleDragEnd = (event: DragEndEvent) => {
-    setDragging(false);
-    const { active, over } = event;
-    if (!over || active.id === over.id) return;
-    const fromIndex = dock.findIndex((d) => d.id === String(active.id));
-    const toIndex = dock.findIndex((d) => d.id === String(over.id));
-    if (fromIndex !== -1 && toIndex !== -1) {
-      reorderDockItems(fromIndex, toIndex);
-    }
-  };
-
   const handleDockContextMenu = (e: React.MouseEvent, item: DockItem) => {
+    if (e.altKey || e.ctrlKey) {
+      return;
+    }
     e.preventDefault();
     e.stopPropagation();
     openContextMenu(e.clientX, e.clientY, {
@@ -168,7 +169,8 @@ export const DockBar: React.FC = () => {
     });
   };
 
-  const isRevealed = !dockSettings.autoHide || hovered || dragging;
+  const isRevealed =
+    !dockSettings.autoHide || hovered || isDraggingDockCompatible || isDraggingFromDock;
 
   return (
     <>
@@ -188,22 +190,26 @@ export const DockBar: React.FC = () => {
           transform: `translate(-50%, ${isRevealed ? '0' : 'calc(100% + 16px)'})`,
         }}
       >
-        <DndContext
-          sensors={sensors}
-          collisionDetection={closestCenter}
-          onDragStart={() => setDragging(true)}
-          onDragEnd={handleDragEnd}
-          onDragCancel={() => setDragging(false)}
-        >
-          <SortableContext items={dock.map((d) => d.id)} strategy={horizontalListSortingStrategy}>
-            <div
-              className="glass-dock flex max-w-[95vw] items-center gap-3.5 rounded-[16px] px-3 py-2"
-              style={{
-                backgroundColor: dockBg,
-                minHeight: `${dockSettings.iconSize + 16}px`,
-              }}
-            >
-              {dock.map((item, idx) => (
+        <SortableContext items={dockSortableIds} strategy={horizontalListSortingStrategy}>
+          <div
+            ref={setDockDropRef}
+            className={`glass-dock flex max-w-[95vw] items-center gap-3.5 rounded-[16px] px-3 py-2 transition-all duration-150 ${
+              isDockDropActive
+                ? 'scale-[1.03] ring-2 ring-sky-400 shadow-[0_0_24px_rgba(56,189,248,0.45)]'
+                : ''
+            }`}
+            style={{
+              backgroundColor: dockBg,
+              minHeight: `${dockSettings.iconSize + 16}px`,
+              minWidth: dock.length === 0 ? `${dockSettings.iconSize + 48}px` : undefined,
+            }}
+          >
+            {dock.length === 0 ? (
+              <span className="px-3 text-xs font-medium text-white/85">
+                拖入此处固定到 Dock
+              </span>
+            ) : (
+              dock.map((item, idx) => (
                 <React.Fragment key={item.id}>
                   {idx === dividerIndex && (
                     <div
@@ -213,6 +219,7 @@ export const DockBar: React.FC = () => {
                   )}
                   <SortableDockItem
                     item={item}
+                    index={idx}
                     iconSize={dockSettings.iconSize}
                     iconRadius={dockIconRadius}
                     showLabels={dockSettings.showLabels}
@@ -220,10 +227,10 @@ export const DockBar: React.FC = () => {
                     onContextMenu={handleDockContextMenu}
                   />
                 </React.Fragment>
-              ))}
-            </div>
-          </SortableContext>
-        </DndContext>
+              ))
+            )}
+          </div>
+        </SortableContext>
       </div>
     </>
   );

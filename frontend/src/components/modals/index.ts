@@ -1,4 +1,7 @@
 export { ModalHost } from './ModalHost';
+export { SchemaConfigForm } from './SchemaConfigForm';
+export { IconifyPicker, rasterizeIconifySvgToDataUri } from './IconifyPicker';
+export { IframeModal } from './IframeModal';
 export type { SettingsModalProps } from './SettingsModal';
 export type { WallpaperModalProps } from './WallpaperModal';
 export type { AddIconModalProps } from './AddIconModal';
@@ -8,3 +11,6 @@ export type { BookmarksModalProps } from './BookmarksModal';
 export type { ExtensionManagerModalProps } from './ExtensionManagerModal';
 export type { GuideModalProps } from './GuideModal';
 export type { EditItemModalProps } from './EditItemModal';
+export type { SchemaConfigFormProps } from './SchemaConfigForm';
+export type { IconifyPickerProps, IconifySelectionResult } from './IconifyPicker';
+export type { IframeModalProps } from './IframeModal';

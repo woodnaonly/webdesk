@@ -9,22 +9,40 @@ import {
   QrCode,
   Sparkles,
   Languages,
+  Puzzle,
   AppWindow,
 } from 'lucide-react';
+import { useIdbAssetUrl } from '@/hooks/useIdbAssetUrl';
+import { executeRegisteredTool, getToolRegistryEntry } from '@/registry/toolRegistry';
 import { useModalStore } from '@/store/useModalStore';
 import type { SystemAction } from '@/types';
 import { resolveAssetUrl } from '@/utils/extensionBridge';
 import { getFallbackColor, getFallbackIconText, getFaviconUrl } from '@/utils/layout';
-import { sanitizeHttpUrl } from '@/utils/urlSafety';
+import { isIdbAssetUrl, sanitizeHttpUrl } from '@/utils/urlSafety';
+
+type LucideGlyph = React.ComponentType<{
+  className?: string;
+  strokeWidth?: number;
+  style?: React.CSSProperties;
+}>;
 
 interface SystemIconSpec {
-  icon: React.ComponentType<{
-    className?: string;
-    strokeWidth?: number;
-    style?: React.CSSProperties;
-  }>;
+  icon: LucideGlyph;
   gradient: string;
 }
+
+const LUCIDE_ICON_BY_NAME: Record<string, LucideGlyph> = {
+  Settings,
+  Image: ImageIcon,
+  Plus,
+  BookOpen,
+  Bookmark,
+  Braces,
+  QrCode,
+  Sparkles,
+  Languages,
+  Puzzle,
+};
 
 const SYSTEM_ICON_MAP: Record<SystemAction, SystemIconSpec> = {
   settings: {
@@ -47,6 +65,10 @@ const SYSTEM_ICON_MAP: Record<SystemAction, SystemIconSpec> = {
     icon: Bookmark,
     gradient: 'linear-gradient(145deg, #fbbf24 0%, #ea580c 100%)',
   },
+  extensions: {
+    icon: Puzzle,
+    gradient: 'linear-gradient(145deg, #a855f7 0%, #6d28d9 100%)',
+  },
   'json-tool': {
     icon: Braces,
     gradient: 'linear-gradient(145deg, #34d399 0%, #059669 100%)',
@@ -65,7 +87,13 @@ const SYSTEM_ICON_MAP: Record<SystemAction, SystemIconSpec> = {
   },
 };
 
-export function triggerSystemAction(action?: SystemAction): void {
+export function triggerSystemAction(action?: SystemAction, toolId?: string): void {
+  if (toolId && executeRegisteredTool(toolId)) {
+    return;
+  }
+  if (action && executeRegisteredTool(action)) {
+    return;
+  }
   if (!action) return;
   const openModal = useModalStore.getState().openModal;
   switch (action) {
@@ -80,6 +108,9 @@ export function triggerSystemAction(action?: SystemAction): void {
       break;
     case 'bookmarks':
       openModal('bookmarks');
+      break;
+    case 'extensions':
+      openModal('extensions');
       break;
     case 'guide':
       openModal('guide');
@@ -108,146 +139,159 @@ export interface TileIconVisualProps {
   iconText?: string;
   bgColor?: string;
   action?: SystemAction;
+  toolId?: string;
   size: number;
   borderRadius: number;
   mini?: boolean;
 }
 
-export const TileIconVisual: React.FC<TileIconVisualProps> = React.memo(({
-  id,
-  type,
-  name,
-  url,
-  icon,
-  iconText,
-  bgColor,
-  action,
-  size,
-  borderRadius,
-  mini = false,
-}) => {
-  const [imgStage, setImgStage] = useState<'primary' | 'favicon' | 'fallback'>('primary');
-  const [imgLoaded, setImgLoaded] = useState(false);
+export const TileIconVisual: React.FC<TileIconVisualProps> = React.memo(
+  ({
+    id,
+    type,
+    name,
+    url,
+    icon,
+    iconText,
+    bgColor,
+    action,
+    toolId,
+    size,
+    borderRadius,
+    mini = false,
+  }) => {
+    const [imgStage, setImgStage] = useState<'primary' | 'favicon' | 'fallback'>('primary');
+    const [imgLoaded, setImgLoaded] = useState(false);
 
-  const primarySrc = sanitizeHttpUrl(resolveAssetUrl(icon), true);
-  const faviconSrc = !primarySrc && url ? sanitizeHttpUrl(getFaviconUrl(url), true) : '';
+    const rawIcon = resolveAssetUrl(icon);
+    const isPendingIdb = isIdbAssetUrl(rawIcon);
+    const resolvedIconUrl = useIdbAssetUrl(rawIcon);
 
-  useEffect(() => {
-    setImgStage('primary');
-    setImgLoaded(false);
-  }, [primarySrc, url]);
+    const primarySrc = resolvedIconUrl ? sanitizeHttpUrl(resolvedIconUrl, true) : '';
+    const faviconSrc = !primarySrc && !isPendingIdb && url ? sanitizeHttpUrl(getFaviconUrl(url), true) : '';
 
-  const clampedRadius = Math.min(borderRadius, Math.round(size / 2));
+    useEffect(() => {
+      setImgStage('primary');
+      setImgLoaded(false);
+    }, [primarySrc, rawIcon, url]);
 
-  // Built-in system / tool squircle with Lucide glyph
-  if ((type === 'system' || type === 'tool') && !primarySrc) {
-    const spec = action ? SYSTEM_ICON_MAP[action] : undefined;
-    const Glyph = spec?.icon ?? AppWindow;
-    const background =
-      spec?.gradient ||
-      (bgColor && bgColor !== 'transparent' ? bgColor : getFallbackColor(id || name));
-    const glyphSize = Math.max(12, Math.round(size * (mini ? 0.56 : 0.48)));
+    const clampedRadius = Math.min(borderRadius, Math.round(size / 2));
+
+    // Built-in system / tool squircle with Lucide glyph (aligned with toolRegistry & SYSTEM_ICON_MAP)
+    if ((type === 'system' || type === 'tool') && !primarySrc && !isPendingIdb) {
+      const regEntry = getToolRegistryEntry(toolId || action);
+      const spec = action ? SYSTEM_ICON_MAP[action] : undefined;
+      const Glyph =
+        (regEntry ? LUCIDE_ICON_BY_NAME[regEntry.iconName] : undefined) ??
+        spec?.icon ??
+        AppWindow;
+      const background =
+        (bgColor && bgColor !== 'transparent' ? undefined : regEntry?.gradient || spec?.gradient) ||
+        (bgColor && bgColor !== 'transparent'
+          ? bgColor
+          : regEntry?.gradient || spec?.gradient || getFallbackColor(id || name));
+      const glyphSize = Math.max(12, Math.round(size * (mini ? 0.56 : 0.48)));
+
+      return (
+        <div
+          className="flex shrink-0 items-center justify-center overflow-hidden text-white shadow-[0_4px_14px_rgba(0,0,0,0.22),inset_0_1px_1px_rgba(255,255,255,0.35)]"
+          style={{
+            width: size,
+            height: size,
+            borderRadius: clampedRadius,
+            background,
+          }}
+        >
+          <Glyph
+            className="drop-shadow-[0_1px_2px_rgba(0,0,0,0.25)]"
+            strokeWidth={mini ? 2.2 : 1.9}
+            style={{ width: glyphSize, height: glyphSize }}
+          />
+        </div>
+      );
+    }
+
+    // Determine active image URL with clean fallback stage
+    const currentImgSrc =
+      imgStage === 'primary'
+        ? primarySrc || faviconSrc
+        : imgStage === 'favicon' && primarySrc && url
+          ? sanitizeHttpUrl(getFaviconUrl(url), true)
+          : '';
+
+    const fallbackBg =
+      bgColor && bgColor !== 'transparent' ? bgColor : getFallbackColor(id || name || url || '');
+    const labelText = (iconText?.trim() || getFallbackIconText(name, url)).slice(0, mini ? 1 : 3);
+
+    const handleImgError = () => {
+      setImgLoaded(false);
+      if (imgStage === 'primary' && primarySrc && url) {
+        const alt = sanitizeHttpUrl(getFaviconUrl(url), true);
+        if (alt && alt !== primarySrc) {
+          setImgStage('favicon');
+          return;
+        }
+      }
+      setImgStage('fallback');
+    };
+
+    const fontSize = mini
+      ? Math.max(8, Math.round(size * 0.45))
+      : labelText.length >= 3
+        ? Math.max(11, Math.round(size * 0.26))
+        : labelText.length === 2
+          ? Math.max(13, Math.round(size * 0.32))
+          : Math.max(16, Math.round(size * 0.42));
+
+    const shouldTryImage = Boolean(currentImgSrc) && imgStage !== 'fallback';
+    const showImage = shouldTryImage && imgLoaded;
+    const isTransparentBg = bgColor === 'transparent';
 
     return (
       <div
-        className="flex shrink-0 items-center justify-center overflow-hidden text-white shadow-[0_4px_14px_rgba(0,0,0,0.22),inset_0_1px_1px_rgba(255,255,255,0.35)]"
+        className="relative flex shrink-0 items-center justify-center overflow-hidden font-semibold tracking-tight text-white shadow-[0_4px_14px_rgba(0,0,0,0.22),inset_0_1px_1px_rgba(255,255,255,0.28)] select-none"
         style={{
           width: size,
           height: size,
           borderRadius: clampedRadius,
-          background,
+          backgroundColor: showImage
+            ? isTransparentBg
+              ? 'rgba(255,255,255,0.88)'
+              : '#ffffff'
+            : fallbackBg,
+          fontSize: `${fontSize}px`,
         }}
       >
-        <Glyph
-          className="drop-shadow-[0_1px_2px_rgba(0,0,0,0.25)]"
-          strokeWidth={mini ? 2.2 : 1.9}
-          style={{ width: glyphSize, height: glyphSize }}
-        />
+        {!showImage && (
+          <span className="leading-none drop-shadow-[0_1px_2px_rgba(0,0,0,0.28)]">{labelText}</span>
+        )}
+        {shouldTryImage && (
+          <img
+            src={currentImgSrc}
+            alt={name}
+            loading="lazy"
+            draggable={false}
+            onLoad={(e) => {
+              if (e.currentTarget.naturalWidth > 0) {
+                setImgLoaded(true);
+              } else {
+                handleImgError();
+              }
+            }}
+            onError={handleImgError}
+            className={`object-contain transition-opacity duration-150 ${
+              showImage ? 'opacity-100' : 'pointer-events-none absolute opacity-0'
+            }`}
+            style={{
+              width: mini ? '74%' : '66%',
+              height: mini ? '74%' : '66%',
+              borderRadius: Math.max(2, Math.round(clampedRadius * 0.4)),
+            }}
+          />
+        )}
       </div>
     );
-  }
-
-  // Determine active image URL with clean fallback stage
-  const currentImgSrc =
-    imgStage === 'primary'
-      ? primarySrc || faviconSrc
-      : imgStage === 'favicon' && primarySrc && url
-        ? getFaviconUrl(url)
-        : '';
-
-  const fallbackBg =
-    bgColor && bgColor !== 'transparent' ? bgColor : getFallbackColor(id || name || url || '');
-  const labelText = (iconText?.trim() || getFallbackIconText(name, url)).slice(0, mini ? 1 : 3);
-
-  const handleImgError = () => {
-    setImgLoaded(false);
-    if (imgStage === 'primary' && primarySrc && url) {
-      const alt = getFaviconUrl(url);
-      if (alt && alt !== primarySrc) {
-        setImgStage('favicon');
-        return;
-      }
-    }
-    setImgStage('fallback');
-  };
-
-  // Crisp letter-badge fallback (always shown until image successfully loads with naturalWidth > 0)
-  const fontSize = mini
-    ? Math.max(8, Math.round(size * 0.45))
-    : labelText.length >= 3
-      ? Math.max(11, Math.round(size * 0.26))
-      : labelText.length === 2
-        ? Math.max(13, Math.round(size * 0.32))
-        : Math.max(16, Math.round(size * 0.42));
-
-  const shouldTryImage = Boolean(currentImgSrc) && imgStage !== 'fallback';
-  const showImage = shouldTryImage && imgLoaded;
-  const isTransparentBg = bgColor === 'transparent';
-
-  return (
-    <div
-      className="relative flex shrink-0 items-center justify-center overflow-hidden font-semibold tracking-tight text-white shadow-[0_4px_14px_rgba(0,0,0,0.22),inset_0_1px_1px_rgba(255,255,255,0.28)] select-none"
-      style={{
-        width: size,
-        height: size,
-        borderRadius: clampedRadius,
-        backgroundColor: showImage
-          ? isTransparentBg
-            ? 'rgba(255,255,255,0.88)'
-            : '#ffffff'
-          : fallbackBg,
-        fontSize: `${fontSize}px`,
-      }}
-    >
-      {!showImage && (
-        <span className="leading-none drop-shadow-[0_1px_2px_rgba(0,0,0,0.28)]">{labelText}</span>
-      )}
-      {shouldTryImage && (
-        <img
-          src={currentImgSrc}
-          alt={name}
-          loading="lazy"
-          draggable={false}
-          onLoad={(e) => {
-            if (e.currentTarget.naturalWidth > 0) {
-              setImgLoaded(true);
-            } else {
-              handleImgError();
-            }
-          }}
-          onError={handleImgError}
-          className={`object-contain transition-opacity duration-150 ${
-            showImage ? 'opacity-100' : 'pointer-events-none absolute opacity-0'
-          }`}
-          style={{
-            width: mini ? '74%' : '66%',
-            height: mini ? '74%' : '66%',
-            borderRadius: Math.max(2, Math.round(clampedRadius * 0.4)),
-          }}
-        />
-      )}
-    </div>
-  );
-});
+  },
+);
 
 TileIconVisual.displayName = 'TileIconVisual';

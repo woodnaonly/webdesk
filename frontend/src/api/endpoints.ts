@@ -6,14 +6,21 @@ import type {
   AuthResponse,
   BackupListResponse,
   BackupRecord,
+  CheckEmbedResponse,
   CreateBackupRequest,
+  CreateShareRequest,
+  CreateShareResponse,
   DirectoryCategoriesResponse,
   DirectoryLinksResponse,
   DirectoryPresetsResponse,
   FetchIconResponse,
+  GetShareResponse,
   HealthData,
+  HotListResponse,
+  HotSourceId,
   LatestBackupTimeResponse,
   LoginRequest,
+  QuoteResponse,
   RegisterRequest,
   ResetConfigResponse,
   SaveConfigRequest,
@@ -130,6 +137,8 @@ export const directoryApi = {
   getPresets: () => apiRequest<DirectoryPresetsResponse>('/directory/presets'),
   fetchIcon: (url: string) =>
     apiRequest<FetchIconResponse>('/directory/fetch-icon', { query: { url } }),
+  checkEmbed: (url: string) =>
+    apiRequest<CheckEmbedResponse>('/directory/check-embed', { query: { url } }),
 };
 
 // ============================================================================
@@ -176,7 +185,7 @@ export const uploadApi = {
 };
 
 // ============================================================================
-// Widgets (Weather)
+// Widgets (Weather, Hot List, Quote)
 // ============================================================================
 
 export const widgetApi = {
@@ -195,6 +204,36 @@ export const widgetApi = {
     apiRequest<WeatherCitiesResponse>('/widgets/weather/cities', {
       query: { q },
     }),
+  hot: (source: HotSourceId, refresh?: boolean) =>
+    apiRequest<HotListResponse>('/widgets/hot', {
+      query: {
+        source,
+        refresh: refresh ? 'true' : undefined,
+      },
+    }),
+  quote: (category?: string, refresh?: boolean) =>
+    apiRequest<QuoteResponse>('/widgets/quote', {
+      query: {
+        category,
+        refresh: refresh ? 'true' : undefined,
+      },
+    }),
+};
+
+export const widgetsApi = widgetApi;
+
+// ============================================================================
+// Short-Code Desktop Share (Anonymous Gzip Cache)
+// ============================================================================
+
+export const shareApi = {
+  create: (payload: CreateShareRequest) =>
+    apiRequest<CreateShareResponse>('/share', {
+      method: 'POST',
+      body: payload,
+    }),
+  get: (code: string) =>
+    apiRequest<GetShareResponse>(`/share/${encodeURIComponent(code.trim())}`),
 };
 
 // ============================================================================

@@ -103,6 +103,18 @@ pub async fn cache_get(pool: &SqlitePool, key: &str) -> Option<String> {
     .flatten()
 }
 
+/// Fetch a JSON entry from SQLite `cache_entries` even if expired (used as emergency stale fallback when upstream APIs are down).
+pub async fn cache_get_allow_stale(pool: &SqlitePool, key: &str) -> Option<String> {
+    sqlx::query_scalar::<_, String>(
+        "SELECT value_json FROM cache_entries WHERE cache_key = ?1",
+    )
+    .bind(key)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten()
+}
+
 /// Upsert a JSON entry into SQLite `cache_entries` with TTL in seconds.
 pub async fn cache_set(
     pool: &SqlitePool,

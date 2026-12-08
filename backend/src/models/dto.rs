@@ -153,6 +153,10 @@ pub struct DesktopItem {
     pub widget_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<serde_json::Value>,
 }
 
 fn default_item_size() -> String {
@@ -166,6 +170,8 @@ pub struct DesktopPage {
     pub name: String,
     #[serde(default)]
     pub items: Vec<DesktopItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -269,6 +275,10 @@ pub struct SearchBarSettings {
     pub enable_translate: bool,
     pub auto_clear_input: bool,
     pub placeholder: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_translate_engine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_search_first: Option<bool>,
 }
 
 impl Default for SearchBarSettings {
@@ -283,6 +293,8 @@ impl Default for SearchBarSettings {
             enable_translate: true,
             auto_clear_input: false,
             placeholder: "输入搜索内容...".to_string(),
+            preferred_translate_engine: None,
+            local_search_first: None,
         }
     }
 }
@@ -362,6 +374,12 @@ pub struct ClockSettings {
     #[serde(deserialize_with = "deserialize_lenient_u32")]
     pub font_weight: u32,
     pub color: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_greeting: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub greeting_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_natural_weather: Option<bool>,
 }
 
 impl Default for ClockSettings {
@@ -376,6 +394,9 @@ impl Default for ClockSettings {
             font_size: 56,
             font_weight: 500,
             color: "#ffffff".to_string(),
+            show_greeting: None,
+            greeting_name: None,
+            show_natural_weather: None,
         }
     }
 }
@@ -407,6 +428,8 @@ impl Default for WallpaperSettings {
     }
 }
 
+pub const MAX_CUSTOM_CSS_CHARS: usize = 65_536;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LayoutSettings {
@@ -414,6 +437,16 @@ pub struct LayoutSettings {
     pub theme: String,
     pub scroll_switch_page: bool,
     pub show_page_indicator: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_advanced_settings: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub potato_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_font_family: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_font_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_css: Option<String>,
 }
 
 impl Default for LayoutSettings {
@@ -423,6 +456,11 @@ impl Default for LayoutSettings {
             theme: "auto".to_string(),
             scroll_switch_page: true,
             show_page_indicator: true,
+            show_advanced_settings: None,
+            potato_mode: None,
+            custom_font_family: None,
+            custom_font_url: None,
+            custom_css: None,
         }
     }
 }
@@ -465,7 +503,23 @@ pub struct NoteItem {
     pub content: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme: Option<String>,
     pub updated_at: String,
+}
+
+fn deserialize_optional_daily_history<'de, D>(
+    deserializer: D,
+) -> Result<Option<std::collections::HashMap<String, u32>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(transparent)]
+    struct LenientU32(#[serde(deserialize_with = "deserialize_lenient_u32")] u32);
+
+    let raw = Option::<std::collections::HashMap<String, LenientU32>>::deserialize(deserializer)?;
+    Ok(raw.map(|map| map.into_iter().map(|(k, v)| (k, v.0)).collect()))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -479,6 +533,12 @@ pub struct PomodoroState {
     pub long_break_minutes: u32,
     #[serde(deserialize_with = "deserialize_lenient_u32")]
     pub completed_count: u32,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_daily_history"
+    )]
+    pub daily_history: Option<std::collections::HashMap<String, u32>>,
 }
 
 impl Default for PomodoroState {
@@ -488,6 +548,7 @@ impl Default for PomodoroState {
             short_break_minutes: 5,
             long_break_minutes: 15,
             completed_count: 0,
+            daily_history: None,
         }
     }
 }
@@ -549,6 +610,54 @@ pub struct DesktopConfig {
     pub favorite_wallpapers: Vec<String>,
     #[serde(default)]
     pub widget_data: WidgetData,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra: Option<serde_json::Value>,
+}
+
+impl DesktopConfig {
+    /// Validate incoming user config fields while remaining 100% forward/backward compatible.
+    pub fn validate(&self) -> Result<(), String> {
+        let theme = self.settings.layout.theme.trim();
+        if !theme.is_empty() && !matches!(theme, "light" | "dark" | "auto" | "sunset") {
+            return Err("主题模式仅支持 light、dark、auto 或 sunset".to_string());
+        }
+
+        if let Some(ref css) = self.settings.layout.custom_css {
+            if css.chars().count() > MAX_CUSTOM_CSS_CHARS {
+                return Err(format!(
+                    "自定义 CSS 长度不能超过 {} 个字符",
+                    MAX_CUSTOM_CSS_CHARS
+                ));
+            }
+        }
+
+        if let Some(ref font_family) = self.settings.layout.custom_font_family {
+            if font_family.chars().count() > 256 {
+                return Err("自定义字体名称长度不能超过 256 个字符".to_string());
+            }
+        }
+
+        if let Some(ref font_url) = self.settings.layout.custom_font_url {
+            if font_url.len() > 2048 {
+                return Err("自定义字体链接长度不能超过 2048 个字符".to_string());
+            }
+        }
+
+        if let Some(ref potato) = self.settings.layout.potato_mode {
+            let p = potato.trim();
+            if !p.is_empty() && !matches!(p, "auto" | "on" | "off") {
+                return Err("低配性能模式仅支持 auto、on 或 off".to_string());
+            }
+        }
+
+        if let Some(ref greeting_name) = self.settings.clock.greeting_name {
+            if greeting_name.chars().count() > 64 {
+                return Err("问候语昵称长度不能超过 64 个字符".to_string());
+            }
+        }
+
+        Ok(())
+    }
 }
 
 pub(crate) fn default_active_engine_id() -> String {
@@ -797,4 +906,197 @@ pub struct UpdateAiSettingsRequest {
     pub model: String,
     #[serde(default)]
     pub api_key: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    #[test]
+    fn legacy_desktop_config_deserializes_cleanly_without_new_optional_fields() {
+        let legacy_json = json!({
+            "pages": [{
+                "id": "page-1",
+                "name": "主页",
+                "items": [{
+                    "id": "w-weather",
+                    "type": "widget",
+                    "name": "天气",
+                    "size": "2x2",
+                    "widgetType": "weather"
+                }]
+            }],
+            "dock": [],
+            "searchEngines": [],
+            "activeEngineId": "baidu",
+            "searchHistory": ["rust"],
+            "settings": {
+                "openMode": { "iconOpenInNewTab": true, "searchOpenInNewTab": true },
+                "searchBar": {
+                    "visible": true, "height": 46, "borderRadius": 23, "opacity": 0.85,
+                    "showHistory": true, "showSuggestions": true, "enableTranslate": true,
+                    "autoClearInput": false, "placeholder": "搜索..."
+                },
+                "dock": {
+                    "visible": true, "autoHide": false, "iconSize": 48, "opacity": 0.72,
+                    "showDivider": true, "showLabels": true
+                },
+                "icon": {
+                    "size": 64, "borderRadius": 16, "opacity": 1.0, "gapX": 24, "gapY": 22,
+                    "showName": true, "nameFontSize": 12, "nameColor": "#ffffff", "maxWidth": 1200
+                },
+                "clock": {
+                    "visible": true, "format24h": true, "showSeconds": false, "showDate": true,
+                    "showWeekday": true, "showLunar": true, "fontSize": 56, "fontWeight": 500,
+                    "color": "#ffffff"
+                },
+                "wallpaper": {
+                    "type": "solid", "value": "#1e293b", "blur": 0, "maskOpacity": 0.15,
+                    "autoRotateBing": false
+                },
+                "layout": {
+                    "mode": "widget", "theme": "auto", "scrollSwitchPage": true, "showPageIndicator": true
+                }
+            },
+            "favoriteWallpapers": [],
+            "widgetData": {
+                "todos": [],
+                "notes": [{
+                    "id": "n1", "title": "旧便签", "content": "内容", "updatedAt": "2026-12-01T00:00:00Z"
+                }],
+                "weatherCity": "北京",
+                "pomodoro": {
+                    "focusMinutes": 25, "shortBreakMinutes": 5, "longBreakMinutes": 15, "completedCount": 3
+                }
+            }
+        });
+
+        let parsed: DesktopConfig =
+            serde_json::from_value(legacy_json).expect("legacy DesktopConfig must deserialize");
+        assert!(parsed.validate().is_ok());
+        assert!(parsed.extra.is_none());
+        assert!(parsed.pages[0].pinned.is_none());
+        assert!(parsed.pages[0].items[0].config.is_none());
+        assert!(parsed.pages[0].items[0].shell.is_none());
+        assert!(parsed.widget_data.notes[0].theme.is_none());
+        assert!(parsed.widget_data.pomodoro.daily_history.is_none());
+
+        // Re-serializing legacy config omits None optional fields cleanly
+        let reserialized: Value = serde_json::to_value(&parsed).unwrap();
+        assert!(reserialized.get("extra").is_none());
+        assert!(reserialized["pages"][0].get("pinned").is_none());
+        assert!(reserialized["pages"][0]["items"][0].get("config").is_none());
+    }
+
+    #[test]
+    fn extended_desktop_config_roundtrips_sunset_theme_new_widgets_and_validates_css_limit() {
+        let extended_json = json!({
+            "pages": [{
+                "id": "page-pinned",
+                "name": "置顶工作台",
+                "pinned": true,
+                "items": [
+                    {
+                        "id": "w-countdown",
+                        "type": "widget",
+                        "name": "发版倒数日",
+                        "size": "2x1",
+                        "widgetType": "countdown",
+                        "config": { "targetDate": "2026-12-31", "lunar": false },
+                        "shell": { "opacity": 0.9, "borderRadius": 20, "glass": true, "frameless": false }
+                    },
+                    {
+                        "id": "w-hot",
+                        "type": "widget",
+                        "name": "全网热榜",
+                        "size": "2x2",
+                        "widgetType": "hotlist",
+                        "config": { "sources": ["github", "hackernews", "v2ex"] }
+                    },
+                    {
+                        "id": "w-quotes",
+                        "type": "widget",
+                        "name": "每日一言",
+                        "size": "2x1",
+                        "widgetType": "quotes",
+                        "shell": { "frameless": true }
+                    }
+                ]
+            }],
+            "settings": {
+                "searchBar": {
+                    "visible": true, "height": 46, "borderRadius": 23, "opacity": 0.85,
+                    "showHistory": true, "showSuggestions": true, "enableTranslate": true,
+                    "autoClearInput": false, "placeholder": "搜索...",
+                    "preferredTranslateEngine": "deepl",
+                    "localSearchFirst": true
+                },
+                "clock": {
+                    "visible": true, "format24h": true, "showSeconds": false, "showDate": true,
+                    "showWeekday": true, "showLunar": true, "fontSize": 56, "fontWeight": 500,
+                    "color": "#ffffff",
+                    "showGreeting": true,
+                    "greetingName": "Wood",
+                    "showNaturalWeather": true
+                },
+                "layout": {
+                    "mode": "widget",
+                    "theme": "sunset",
+                    "scrollSwitchPage": true,
+                    "showPageIndicator": true,
+                    "showAdvancedSettings": true,
+                    "potatoMode": "auto",
+                    "customFontFamily": "LXGW WenKai",
+                    "customFontUrl": "https://cdn.example.com/lxgw.woff2",
+                    "customCss": ".clock-title { letter-spacing: 0.04em; }"
+                }
+            },
+            "widgetData": {
+                "notes": [{
+                    "id": "n1", "title": "灵感", "content": "架构解耦", "theme": "emerald",
+                    "updatedAt": "2026-12-08T00:00:00Z"
+                }],
+                "pomodoro": {
+                    "focusMinutes": 25, "shortBreakMinutes": 5, "longBreakMinutes": 15,
+                    "completedCount": 8,
+                    "dailyHistory": { "2026-12-07": 3, "2026-12-08": 5.0 }
+                }
+            },
+            "extra": { "schemaRev": 2, "customPluginState": { "enabled": true } }
+        });
+
+        let mut cfg: DesktopConfig =
+            serde_json::from_value(extended_json).expect("extended DesktopConfig must deserialize");
+        assert!(cfg.validate().is_ok());
+
+        let roundtrip: Value = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(roundtrip["pages"][0]["pinned"], json!(true));
+        assert_eq!(roundtrip["pages"][0]["items"][0]["widgetType"], "countdown");
+        assert_eq!(roundtrip["pages"][0]["items"][0]["config"]["targetDate"], "2026-12-31");
+        assert_eq!(roundtrip["pages"][0]["items"][0]["shell"]["borderRadius"], 20);
+        assert_eq!(roundtrip["pages"][0]["items"][1]["widgetType"], "hotlist");
+        assert_eq!(roundtrip["pages"][0]["items"][2]["widgetType"], "quotes");
+        assert_eq!(roundtrip["settings"]["searchBar"]["preferredTranslateEngine"], "deepl");
+        assert_eq!(roundtrip["settings"]["searchBar"]["localSearchFirst"], true);
+        assert_eq!(roundtrip["settings"]["clock"]["showGreeting"], true);
+        assert_eq!(roundtrip["settings"]["clock"]["greetingName"], "Wood");
+        assert_eq!(roundtrip["settings"]["clock"]["showNaturalWeather"], true);
+        assert_eq!(roundtrip["settings"]["layout"]["theme"], "sunset");
+        assert_eq!(roundtrip["settings"]["layout"]["showAdvancedSettings"], true);
+        assert_eq!(roundtrip["settings"]["layout"]["potatoMode"], "auto");
+        assert_eq!(roundtrip["settings"]["layout"]["customFontFamily"], "LXGW WenKai");
+        assert_eq!(roundtrip["widgetData"]["notes"][0]["theme"], "emerald");
+        assert_eq!(roundtrip["widgetData"]["pomodoro"]["dailyHistory"]["2026-12-08"], 5);
+        assert_eq!(roundtrip["extra"]["schemaRev"], 2);
+
+        // Oversized custom_css (> 65536 chars) fails validation
+        cfg.settings.layout.custom_css = Some("a".repeat(MAX_CUSTOM_CSS_CHARS + 1));
+        assert!(cfg.validate().is_err());
+
+        // Invalid theme mode fails validation
+        cfg.settings.layout.custom_css = None;
+        cfg.settings.layout.theme = "unknown-theme".to_string();
+        assert!(cfg.validate().is_err());
+    }
 }

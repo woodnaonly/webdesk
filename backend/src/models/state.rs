@@ -20,6 +20,8 @@ const LOGIN_WINDOW: Duration = Duration::from_secs(300);
 const MAX_LOGIN_FAILURES_PER_WINDOW: usize = 10;
 const REGISTER_WINDOW: Duration = Duration::from_secs(60);
 const MAX_REGISTERS_PER_WINDOW: usize = 15;
+pub const SHARE_WINDOW: Duration = Duration::from_secs(3600);
+pub const MAX_SHARES_PER_WINDOW: usize = 10;
 
 #[derive(Debug, Default)]
 pub struct AuthRateLimiter {
@@ -102,6 +104,50 @@ impl AuthRateLimiter {
     }
 }
 
+#[derive(Debug, Default)]
+pub struct ShareRateLimiter {
+    attempts: HashMap<String, Vec<Instant>>,
+}
+
+impl ShareRateLimiter {
+    pub fn check_and_record_with_window(
+        &mut self,
+        key: String,
+        window: Duration,
+        max_attempts: usize,
+    ) -> bool {
+        let now = Instant::now();
+        if !self.attempts.contains_key(&key) && self.attempts.len() >= MAX_RATE_LIMIT_KEYS {
+            self.attempts.retain(|_, list| {
+                list.retain(|&t| now.duration_since(t) < window);
+                !list.is_empty()
+            });
+            if self.attempts.len() >= MAX_RATE_LIMIT_KEYS {
+                if let Some(oldest_key) = self
+                    .attempts
+                    .iter()
+                    .min_by_key(|(_, list)| list.last().copied().unwrap_or(now))
+                    .map(|(k, _)| k.clone())
+                {
+                    self.attempts.remove(&oldest_key);
+                }
+            }
+        }
+
+        let list = self.attempts.entry(key).or_default();
+        list.retain(|&t| now.duration_since(t) < window);
+        if list.len() >= max_attempts {
+            return false;
+        }
+        list.push(now);
+        true
+    }
+
+    pub fn check_and_record(&mut self, key: String) -> bool {
+        self.check_and_record_with_window(key, SHARE_WINDOW, MAX_SHARES_PER_WINDOW)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct MemoryCacheEntry {
     pub value: serde_json::Value,
@@ -115,8 +161,10 @@ pub struct AppState {
     pub http_client: reqwest::Client,
     pub icon_http_client: reqwest::Client,
     pub ai_http_client: reqwest::Client,
+    pub daily_hot_http_client: reqwest::Client,
     pub memory_cache: RwLock<HashMap<String, MemoryCacheEntry>>,
     pub auth_rate_limiter: Mutex<AuthRateLimiter>,
+    pub share_rate_limiter: Mutex<ShareRateLimiter>,
 }
 
 impl AppState {
@@ -134,6 +182,7 @@ impl AppState {
         let http_client = net_guard::build_general_http_client();
         let icon_http_client = net_guard::build_icon_http_client(5);
         let ai_http_client = net_guard::build_ai_http_client(config.ai_allow_local_base_url);
+        let daily_hot_http_client = net_guard::build_ai_http_client(true);
 
         Self {
             db,
@@ -142,8 +191,10 @@ impl AppState {
             http_client,
             icon_http_client,
             ai_http_client,
+            daily_hot_http_client,
             memory_cache: RwLock::new(HashMap::new()),
             auth_rate_limiter: Mutex::new(AuthRateLimiter::default()),
+            share_rate_limiter: Mutex::new(ShareRateLimiter::default()),
         }
     }
 

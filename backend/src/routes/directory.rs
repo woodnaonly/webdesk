@@ -3,6 +3,7 @@ use std::sync::{Arc, OnceLock};
 use axum::{extract::State, routing::get, Json, Router};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use sqlx::{QueryBuilder, Sqlite};
 use url::Url;
 
@@ -22,6 +23,8 @@ pub use crate::net_guard::{is_disallowed_ip, validate_public_http_url};
 const FETCH_ICON_MAX_BYTES: usize = 512 * 1024;
 const FETCH_ICON_CACHE_TTL_OK: i64 = 24 * 3600;
 const FETCH_ICON_CACHE_TTL_FALLBACK: i64 = 10 * 60;
+const CHECK_EMBED_CACHE_TTL_SECS: i64 = 24 * 3600;
+const CHECK_EMBED_ERR_CACHE_TTL_SECS: i64 = 5 * 60;
 
 const FALLBACK_COLORS: &[&str] = &[
     "#3B82F6", "#6366F1", "#8B5CF6", "#EC4899", "#EF4444", "#F97316", "#F59E0B", "#10B981",
@@ -34,6 +37,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/directory/links", get(get_links))
         .route("/directory/presets", get(get_presets))
         .route("/directory/fetch-icon", get(fetch_icon))
+        .route("/directory/check-embed", get(check_embed))
 }
 
 async fn get_categories(
@@ -487,5 +491,339 @@ fn make_icon_text(title: &str, domain: &str) -> String {
             .take(2)
             .collect::<String>()
             .to_ascii_uppercase()
+    }
+}
+
+// ============================================================================
+// Iframe Embed Security Header Preflight (`GET /api/v1/directory/check-embed`)
+// ============================================================================
+
+#[derive(Debug, Deserialize)]
+struct CheckEmbedQuery {
+    url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckEmbedResponse {
+    pub embeddable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Evaluate `Content-Security-Policy` (`frame-ancestors`) and `X-Frame-Options` response headers
+/// to determine whether a third-party URL allows embedding inside an `<iframe>`.
+pub fn evaluate_embed_headers(headers: &axum::http::HeaderMap) -> CheckEmbedResponse {
+    let mut saw_permissive_frame_ancestors = false;
+
+    for csp_val in headers.get_all(axum::http::header::CONTENT_SECURITY_POLICY) {
+        let Ok(csp_str) = csp_val.to_str() else {
+            continue;
+        };
+        for directive in csp_str.split(';') {
+            let mut tokens = directive.split_whitespace();
+            let Some(name) = tokens.next() else {
+                continue;
+            };
+            if !name.eq_ignore_ascii_case("frame-ancestors") {
+                continue;
+            }
+
+            let ancestors: Vec<&str> = tokens.collect();
+            if ancestors.is_empty()
+                || ancestors
+                    .iter()
+                    .any(|t| t.eq_ignore_ascii_case("'none'") || t.eq_ignore_ascii_case("none"))
+            {
+                return CheckEmbedResponse {
+                    embeddable: false,
+                    reason: Some("目标站点 CSP frame-ancestors 设为 'none'，禁止被嵌入".to_string()),
+                };
+            }
+
+            let allows_broad = ancestors.iter().any(|t| {
+                matches!(
+                    t.to_ascii_lowercase().as_str(),
+                    "*" | "https:" | "https://*" | "http:" | "http://*"
+                )
+            });
+
+            if !allows_broad {
+                return CheckEmbedResponse {
+                    embeddable: false,
+                    reason: Some(format!(
+                        "目标站点 CSP frame-ancestors 限制了允许嵌入的来源 ({})",
+                        ancestors.join(" ")
+                    )),
+                };
+            }
+
+            saw_permissive_frame_ancestors = true;
+        }
+    }
+
+    // Per W3C CSP Level 2/3, an explicit permissive `frame-ancestors` overrides legacy `X-Frame-Options`.
+    if !saw_permissive_frame_ancestors {
+        for xfo_val in headers.get_all("x-frame-options") {
+            let Ok(xfo_str) = xfo_val.to_str() else {
+                continue;
+            };
+            for part in xfo_str.split(',') {
+                let token = part.trim();
+                if token.is_empty() {
+                    continue;
+                }
+                let upper = token.to_ascii_uppercase();
+                if upper == "DENY" {
+                    return CheckEmbedResponse {
+                        embeddable: false,
+                        reason: Some(
+                            "目标站点设置了 X-Frame-Options: DENY，禁止在页内小窗中嵌入".to_string(),
+                        ),
+                    };
+                }
+                if upper == "SAMEORIGIN" {
+                    return CheckEmbedResponse {
+                        embeddable: false,
+                        reason: Some(
+                            "目标站点设置了 X-Frame-Options: SAMEORIGIN，仅允许同源页面嵌入"
+                                .to_string(),
+                        ),
+                    };
+                }
+                if upper.starts_with("ALLOW-FROM") {
+                    return CheckEmbedResponse {
+                        embeddable: false,
+                        reason: Some(
+                            "目标站点设置了 X-Frame-Options: ALLOW-FROM，限制了嵌入来源"
+                                .to_string(),
+                        ),
+                    };
+                }
+            }
+        }
+    }
+
+    CheckEmbedResponse {
+        embeddable: true,
+        reason: None,
+    }
+}
+
+async fn check_embed(
+    State(state): State<Arc<AppState>>,
+    AppQuery(params): AppQuery<CheckEmbedQuery>,
+) -> AppResult<Json<ApiResponse<CheckEmbedResponse>>> {
+    let raw_url = params.url.trim();
+    if raw_url.is_empty() {
+        return Err(AppError::BadRequest("url 参数不能为空".to_string()));
+    }
+
+    let parsed = Url::parse(raw_url)
+        .map_err(|_| AppError::BadRequest("无效的 URL，仅支持 http:// 或 https://".to_string()))?;
+
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(AppError::BadRequest(
+            "仅支持 http:// 或 https:// 协议".to_string(),
+        ));
+    }
+
+    if parsed.host_str().is_none() {
+        return Err(AppError::BadRequest("URL 缺少有效域名".to_string()));
+    }
+
+    // SSRF static check: gracefully return `embeddable: false` with reason instead of throwing 500
+    if let Err(ssrf_err) = validate_public_http_url(&parsed) {
+        return Ok(ApiResponse::ok(CheckEmbedResponse {
+            embeddable: false,
+            reason: Some(ssrf_err.to_string()),
+        }));
+    }
+
+    let normalized_url = parsed.to_string();
+    let mut hasher = Sha256::new();
+    hasher.update(normalized_url.as_bytes());
+    let cache_key = format!("embed:v1:{:x}", hasher.finalize());
+
+    if let Some(cached) = state.mem_cache_get(&cache_key).await {
+        if let Ok(resp) = serde_json::from_value::<CheckEmbedResponse>(cached) {
+            return Ok(ApiResponse::ok(resp));
+        }
+    }
+    if let Some(cached_str) = db::cache_get(&state.db, &cache_key).await {
+        if let Ok(resp) = serde_json::from_str::<CheckEmbedResponse>(&cached_str) {
+            if let Ok(val) = serde_json::to_value(&resp) {
+                state
+                    .mem_cache_set(cache_key, val, CHECK_EMBED_CACHE_TTL_SECS)
+                    .await;
+            }
+            return Ok(ApiResponse::ok(resp));
+        }
+    }
+
+    // Step 1: Send HEAD request via SSRF-guarded `icon_http_client` to inspect headers without body transfer.
+    // Step 2: If server rejects HEAD (e.g. 405 / 501 / 403 without framing headers), send GET and drop body immediately.
+    let head_attempt = state.icon_http_client.head(parsed.clone()).send().await;
+
+    let (result, ttl) = match head_attempt {
+        Ok(resp)
+            if !matches!(resp.status().as_u16(), 405 | 501)
+                && (resp.status().is_success()
+                    || resp.headers().contains_key("x-frame-options")
+                    || resp
+                        .headers()
+                        .contains_key(axum::http::header::CONTENT_SECURITY_POLICY)) =>
+        {
+            (evaluate_embed_headers(resp.headers()), CHECK_EMBED_CACHE_TTL_SECS)
+        }
+        Ok(_) => {
+            match state
+                .icon_http_client
+                .get(parsed)
+                .header(
+                    reqwest::header::ACCEPT,
+                    "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+                )
+                .send()
+                .await
+            {
+                Ok(get_resp) => {
+                    let evaluated = evaluate_embed_headers(get_resp.headers());
+                    // Drop `get_resp` right here without reading body chunks
+                    drop(get_resp);
+                    (evaluated, CHECK_EMBED_CACHE_TTL_SECS)
+                }
+                Err(err) => (classify_embed_fetch_error(&err), CHECK_EMBED_ERR_CACHE_TTL_SECS),
+            }
+        }
+        Err(err) => {
+            if let Some(ssrf_err) = net_guard::classify_ssrf_or_dns_error(&err) {
+                (
+                    CheckEmbedResponse {
+                        embeddable: false,
+                        reason: Some(ssrf_err.to_string()),
+                    },
+                    CHECK_EMBED_ERR_CACHE_TTL_SECS,
+                )
+            } else {
+                // Retry once with GET in case target server drops HEAD connections at TCP level
+                match state
+                    .icon_http_client
+                    .get(parsed)
+                    .header(
+                        reqwest::header::ACCEPT,
+                        "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+                    )
+                    .send()
+                    .await
+                {
+                    Ok(get_resp) => {
+                        let evaluated = evaluate_embed_headers(get_resp.headers());
+                        drop(get_resp);
+                        (evaluated, CHECK_EMBED_CACHE_TTL_SECS)
+                    }
+                    Err(get_err) => (
+                        classify_embed_fetch_error(&get_err),
+                        CHECK_EMBED_ERR_CACHE_TTL_SECS,
+                    ),
+                }
+            }
+        }
+    };
+
+    if let Ok(json_str) = serde_json::to_string(&result) {
+        let _ = db::cache_set(&state.db, &cache_key, &json_str, ttl).await;
+    }
+    if let Ok(val) = serde_json::to_value(&result) {
+        state.mem_cache_set(cache_key, val, ttl).await;
+    }
+
+    Ok(ApiResponse::ok(result))
+}
+
+fn classify_embed_fetch_error(err: &reqwest::Error) -> CheckEmbedResponse {
+    if let Some(ssrf_or_dns) = net_guard::classify_ssrf_or_dns_error(err) {
+        return CheckEmbedResponse {
+            embeddable: false,
+            reason: Some(ssrf_or_dns.to_string()),
+        };
+    }
+    if err.is_timeout() {
+        return CheckEmbedResponse {
+            embeddable: false,
+            reason: Some("目标站点响应超时，建议在新标签页中打开".to_string()),
+        };
+    }
+    CheckEmbedResponse {
+        embeddable: false,
+        reason: Some("目标站点网络不可达或拒绝连接".to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::{header, HeaderMap, HeaderValue};
+
+    #[test]
+    fn evaluate_embed_headers_handles_xfo_and_csp_frame_ancestors() {
+        // 1. Clean headers -> embeddable: true
+        let empty = HeaderMap::new();
+        assert_eq!(
+            evaluate_embed_headers(&empty),
+            CheckEmbedResponse {
+                embeddable: true,
+                reason: None
+            }
+        );
+
+        // 2. X-Frame-Options: DENY -> false
+        let mut xfo_deny = HeaderMap::new();
+        xfo_deny.insert("x-frame-options", HeaderValue::from_static("DENY"));
+        let res_deny = evaluate_embed_headers(&xfo_deny);
+        assert!(!res_deny.embeddable);
+        assert!(res_deny.reason.unwrap().contains("DENY"));
+
+        // 3. X-Frame-Options: sameorigin -> false
+        let mut xfo_same = HeaderMap::new();
+        xfo_same.insert("x-frame-options", HeaderValue::from_static("sameorigin"));
+        let res_same = evaluate_embed_headers(&xfo_same);
+        assert!(!res_same.embeddable);
+        assert!(res_same.reason.unwrap().contains("SAMEORIGIN"));
+
+        // 4. CSP without frame-ancestors -> embeddable: true
+        let mut csp_other = HeaderMap::new();
+        csp_other.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("default-src 'self'; img-src *"),
+        );
+        assert!(evaluate_embed_headers(&csp_other).embeddable);
+
+        // 5. CSP frame-ancestors 'none' -> false
+        let mut csp_none = HeaderMap::new();
+        csp_none.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("default-src 'self'; frame-ancestors 'none'"),
+        );
+        let res_csp_none = evaluate_embed_headers(&csp_none);
+        assert!(!res_csp_none.embeddable);
+        assert!(res_csp_none.reason.unwrap().contains("frame-ancestors"));
+
+        // 6. CSP frame-ancestors 'self' https://example.com -> false
+        let mut csp_self = HeaderMap::new();
+        csp_self.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("frame-ancestors 'self' https://example.com"),
+        );
+        assert!(!evaluate_embed_headers(&csp_self).embeddable);
+
+        // 7. CSP frame-ancestors * (or https:) overrides legacy X-Frame-Options: SAMEORIGIN -> true
+        let mut csp_wildcard = HeaderMap::new();
+        csp_wildcard.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("frame-ancestors *"),
+        );
+        csp_wildcard.insert("x-frame-options", HeaderValue::from_static("SAMEORIGIN"));
+        assert!(evaluate_embed_headers(&csp_wildcard).embeddable);
     }
 }

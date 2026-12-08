@@ -23,6 +23,9 @@ const ExtensionManagerModal = lazy(() =>
 const GuideModal = lazy(() =>
   import('./GuideModal').then((m) => ({ default: m.GuideModal })),
 );
+const IframeModal = lazy(() =>
+  import('./IframeModal').then((m) => ({ default: m.IframeModal })),
+);
 const SearchEngineModal = lazy(() =>
   import('./SearchEngineModal').then((m) => ({ default: m.SearchEngineModal })),
 );
@@ -36,9 +39,12 @@ const WallpaperModal = lazy(() =>
 export const ModalHost: React.FC = () => {
   const activeModal = useModalStore((s) => s.activeModal);
   const closeModal = useModalStore((s) => s.closeModal);
+  const iframePreview = useModalStore((s) => s.iframePreview);
+  const closeIframePreview = useModalStore((s) => s.closeIframePreview);
   const pendingMerge = useAuthStore((s) => s.pendingMerge);
 
-  const isSettingsOpen = activeModal === 'settings' || activeModal === 'backup';
+  const isSettingsOpen =
+    activeModal === 'settings' || activeModal === 'backup' || activeModal === 'share';
   const hasActiveBusinessModal =
     isSettingsOpen ||
     activeModal === 'wallpaper' ||
@@ -50,7 +56,7 @@ export const ModalHost: React.FC = () => {
     activeModal === 'guide' ||
     activeModal === 'editItem';
 
-  if (!hasActiveBusinessModal && !pendingMerge) {
+  if (!hasActiveBusinessModal && !pendingMerge && !iframePreview) {
     return null;
   }
 
@@ -60,7 +66,9 @@ export const ModalHost: React.FC = () => {
         <SettingsModal
           open
           onClose={closeModal}
-          initialTab={activeModal === 'backup' ? 'backup' : undefined}
+          initialTab={
+            activeModal === 'backup' || activeModal === 'share' ? 'backup' : undefined
+          }
         />
       )}
       {activeModal === 'wallpaper' && <WallpaperModal open onClose={closeModal} />}
@@ -71,6 +79,7 @@ export const ModalHost: React.FC = () => {
       {activeModal === 'extensions' && <ExtensionManagerModal open onClose={closeModal} />}
       {activeModal === 'guide' && <GuideModal open onClose={closeModal} />}
       {activeModal === 'editItem' && <EditItemModal open onClose={closeModal} />}
+      {iframePreview && <IframeModal target={iframePreview} onClose={closeIframePreview} />}
       {pendingMerge && <ConfigMergeModal />}
     </Suspense>
   );

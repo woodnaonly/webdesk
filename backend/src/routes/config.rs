@@ -151,6 +151,7 @@ async fn save_config(
     auth: AuthUser,
     AppJson(req): AppJson<SaveConfigRequest>,
 ) -> AppResult<Json<ApiResponse<SaveConfigResponse>>> {
+    req.config.validate().map_err(AppError::BadRequest)?;
     let config_json = serde_json::to_string(&req.config)
         .map_err(|e| AppError::BadRequest(format!("配置序列化失败: {e}")))?;
 
@@ -364,6 +365,7 @@ async fn create_backup(
     let current_version = current_row.as_ref().map(|(_, v)| *v).unwrap_or(0);
 
     let config_json = if let Some(cfg) = req.config {
+        cfg.validate().map_err(AppError::BadRequest)?;
         serde_json::to_string(&cfg)
             .map_err(|e| AppError::BadRequest(format!("配置序列化失败: {e}")))?
     } else if let Some((existing_json, _)) = current_row {

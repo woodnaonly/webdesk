@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 import { ApiError, buildApiUrl } from '@/api/client';
-import { configApi } from '@/api/endpoints';
+import { configApi, shareApi } from '@/api/endpoints';
 import { toast } from '@/components/desktop/ToastContainer';
 import {
   createDefaultDesktopConfig,
@@ -8,6 +8,7 @@ import {
   createDefaultPages,
   createDefaultSettings,
 } from '@/data/defaultPresets';
+import { useModalStore } from '@/store/useModalStore';
 import type {
   ApiResponse,
   DesktopConfig,
@@ -16,6 +17,7 @@ import type {
   DockItem,
   ItemSize,
   NoteItem,
+  NoteThemeId,
   PomodoroState,
   SaveConfigRequest,
   SaveConfigResponse,
@@ -27,28 +29,55 @@ import type {
   WidgetData,
 } from '@/types';
 import {
+  isValidNoteTheme,
+  normalizePinnedPages,
+  parseConfigFromJson,
+  sanitizeDailyHistory,
+  sanitizeNoteItem,
+  sanitizePlainRecord,
+  sanitizeTileShell,
+} from '@/utils/bookmarks';
+import { applyCustomCssToDom, sanitizeCustomCss } from '@/utils/cssSafety';
+import {
+  getAuthToken,
+  syncExtensionMetadata,
+  type PendingExtensionBookmark,
+} from '@/utils/extensionBridge';
+import { applyCustomFont } from '@/utils/fontLoader';
+import {
   createId,
   getFallbackColor,
   getFallbackIconText,
   getFaviconUrl,
   normalizeUrl,
 } from '@/utils/layout';
+import { applyPotatoMode } from '@/utils/potatoMode';
 import {
-  getAuthToken,
-  syncExtensionMetadata,
-  type PendingExtensionBookmark,
-} from '@/utils/extensionBridge';
+  clearPreviewSessionConfig,
+  getPreviewPresetById,
+  parsePreviewQuery,
+  readPreviewSessionConfig,
+  removePreviewQueryFromLocation,
+  writePreviewSessionConfig,
+} from '@/utils/previewSandbox';
 import { applyDomThemeTokens } from '@/utils/themeTokens';
 
 export const GUEST_CONFIG_STORAGE_KEY = 'webdesk_guest_config_v1';
 export const GUEST_DIRTY_STORAGE_KEY = 'webdesk_guest_dirty';
 export const CLOUD_DIRTY_STORAGE_KEY = 'webdesk_cloud_dirty';
+const LEGACY_NOTE_COLORS_KEY = 'webdesk_note_colors_v1';
 
 export type SyncStatus = 'idle' | 'syncing' | 'synced' | 'error' | 'offline';
 
 export type PartialUserSettings = {
   [K in keyof UserSettings]?: Partial<UserSettings[K]>;
 };
+
+export interface PreviewSourceMeta {
+  kind: 'preset' | 'share';
+  id: string;
+  label: string;
+}
 
 export interface ConfigConflictPayload {
   remoteConfig: DesktopConfig;
@@ -72,6 +101,14 @@ let lastKeepaliveFlushSeq = -1;
 let lastKeepaliveFlushAt = 0;
 let lastQuotaToastAt = 0;
 
+/** Stashed cloud config when app boots in `?preview=` mode while user is logged in */
+let stashedAuthenticatedRemote: {
+  config: DesktopConfig;
+  version?: number;
+  updatedAt?: string;
+} | null = null;
+let stashedCloudSyncIntent = false;
+
 const UNDO_DELETE_DURATION_MS = 6000;
 
 interface DeletedDesktopSnapshot {
@@ -88,6 +125,8 @@ let lastDeletedSnapshot: DeletedDesktopSnapshot | null = null;
 function cloneItemTreeSnapshot(item: DesktopItem): DesktopItem {
   return {
     ...item,
+    config: item.config ? { ...item.config } : undefined,
+    shell: item.shell ? { ...item.shell } : undefined,
     children: item.children ? item.children.map(cloneItemTreeSnapshot) : undefined,
   };
 }
@@ -101,6 +140,16 @@ function clonePagesSnapshot(pages: DesktopPage[]): DesktopPage[] {
 
 function cloneDockSnapshot(dock: DockItem[]): DockItem[] {
   return dock.map((d) => ({ ...d }));
+}
+
+function cloneItemTreeWithFreshIds(item: DesktopItem): DesktopItem {
+  return {
+    ...item,
+    id: createId(item.type),
+    config: item.config ? { ...item.config } : undefined,
+    shell: item.shell ? { ...item.shell } : undefined,
+    children: item.children ? item.children.map(cloneItemTreeWithFreshIds) : undefined,
+  };
 }
 
 function findItemByIdInPages(
@@ -121,6 +170,13 @@ function findItemByIdInPages(
   return null;
 }
 
+function formatLocalTodayKey(date = new Date()): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
 function clampInt(value: unknown, min: number, max: number, fallback: number): number {
   const num = typeof value === 'number' ? value : Number(value);
   if (!Number.isFinite(num)) return fallback;
@@ -134,10 +190,55 @@ function clampRatio(value: unknown, min: number, max: number, fallback: number):
   return Math.round(clamped * 100) / 100;
 }
 
+function normalizeDesktopItemMetadata(item: DesktopItem): DesktopItem {
+  return {
+    ...item,
+    config: sanitizePlainRecord(item.config),
+    shell: sanitizeTileShell(item.shell),
+    children: Array.isArray(item.children)
+      ? item.children.map(normalizeDesktopItemMetadata)
+      : undefined,
+  };
+}
+
+function normalizeDesktopPages(pages: DesktopPage[]): DesktopPage[] {
+  const cleaned = pages.map((page, idx) => ({
+    ...page,
+    id: page.id || `page-${idx + 1}`,
+    name: page.name || `第 ${idx + 1} 页`,
+    pinned: page.pinned === true ? true : undefined,
+    items: Array.isArray(page.items) ? page.items.map(normalizeDesktopItemMetadata) : [],
+  }));
+  return normalizePinnedPages(cleaned);
+}
+
+function readLegacyNoteColorsMap(): Record<string, NoteThemeId> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(LEGACY_NOTE_COLORS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const out: Record<string, NoteThemeId> = {};
+    for (const [id, theme] of Object.entries(parsed)) {
+      if (isValidNoteTheme(theme)) {
+        out[id] = theme;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
 export function sanitizeUserSettingsNumbers(
   settings: UserSettings,
   defaults: UserSettings = createDefaultSettings(),
 ): UserSettings {
+  const sanitizedCustomCss =
+    typeof settings.layout.customCss === 'string' && settings.layout.customCss.trim()
+      ? sanitizeCustomCss(settings.layout.customCss)
+      : undefined;
+
   return {
     ...settings,
     searchBar: {
@@ -181,30 +282,56 @@ export function sanitizeUserSettingsNumbers(
         defaults.wallpaper.maskOpacity,
       ),
     },
+    layout: {
+      ...settings.layout,
+      customCss: sanitizedCustomCss || undefined,
+    },
   };
 }
 
 export function sanitizePomodoroNumbers(pomodoro: PomodoroState): PomodoroState {
+  const dailyHistory = sanitizeDailyHistory(pomodoro.dailyHistory);
   return {
     focusMinutes: clampInt(pomodoro.focusMinutes, 1, 240, 25),
     shortBreakMinutes: clampInt(pomodoro.shortBreakMinutes, 1, 120, 5),
     longBreakMinutes: clampInt(pomodoro.longBreakMinutes, 1, 180, 15),
     completedCount: clampInt(pomodoro.completedCount, 0, 1_000_000, 0),
+    ...(dailyHistory ? { dailyHistory } : {}),
   };
 }
 
 export function sanitizeDesktopConfigNumbers(config: DesktopConfig): DesktopConfig {
+  const extra = sanitizePlainRecord(config.extra);
   return {
     ...config,
+    pages: normalizeDesktopPages(config.pages),
     settings: sanitizeUserSettingsNumbers(config.settings),
     widgetData: {
       ...config.widgetData,
+      notes: config.widgetData.notes
+        .map((n) => sanitizeNoteItem(n))
+        .filter((n): n is NoteItem => n !== null),
       pomodoro: sanitizePomodoroNumbers(config.widgetData.pomodoro),
     },
+    ...(extra ? { extra } : {}),
   };
 }
 
-// Shared DOM token helper imported from @/utils/themeTokens
+function applyAllDomAppearanceEffects(
+  settings: UserSettings,
+  allowCustomCss: boolean,
+): void {
+  applyDomThemeTokens(settings);
+  if (settings.layout.theme === 'sunset' && typeof document !== 'undefined') {
+    const hour = new Date().getHours();
+    const isNight = hour >= 18 || hour < 6;
+    document.documentElement.classList.toggle('dark', isNight);
+    document.documentElement.setAttribute('data-theme', isNight ? 'dark' : 'light');
+  }
+  applyPotatoMode(settings.layout.potatoMode ?? 'auto');
+  applyCustomFont(settings.layout.customFontFamily, settings.layout.customFontUrl);
+  applyCustomCssToDom(settings.layout.customCss, allowCustomCss);
+}
 
 function mergeWithDefaults(candidate: Partial<DesktopConfig> | null | undefined): DesktopConfig {
   const defaults = createDefaultDesktopConfig();
@@ -227,11 +354,30 @@ function mergeWithDefaults(candidate: Partial<DesktopConfig> | null | undefined)
     ...(candidate.widgetData?.pomodoro ?? {}),
   };
 
+  const legacyColors = readLegacyNoteColorsMap();
+  const rawNotesSource = Array.isArray(candidate.widgetData?.notes)
+    ? candidate.widgetData.notes
+    : defaults.widgetData.notes;
+
+  const mergedNotes = rawNotesSource
+    .map((note) => {
+      const legacyTheme = note?.id ? legacyColors[note.id] : undefined;
+      return sanitizeNoteItem({
+        ...note,
+        theme: note?.theme ?? legacyTheme,
+      });
+    })
+    .filter((n): n is NoteItem => n !== null);
+
+  const mergedPages =
+    Array.isArray(candidate.pages) && candidate.pages.length > 0
+      ? normalizeDesktopPages(candidate.pages)
+      : defaults.pages;
+
+  const extra = sanitizePlainRecord(candidate.extra);
+
   return {
-    pages:
-      Array.isArray(candidate.pages) && candidate.pages.length > 0
-        ? candidate.pages
-        : defaults.pages,
+    pages: mergedPages,
     dock: Array.isArray(candidate.dock) ? candidate.dock : defaults.dock,
     searchEngines:
       Array.isArray(candidate.searchEngines) && candidate.searchEngines.length > 0
@@ -250,17 +396,16 @@ function mergeWithDefaults(candidate: Partial<DesktopConfig> | null | undefined)
       todos: Array.isArray(candidate.widgetData?.todos)
         ? candidate.widgetData.todos
         : defaults.widgetData.todos,
-      notes: Array.isArray(candidate.widgetData?.notes)
-        ? candidate.widgetData.notes
-        : defaults.widgetData.notes,
+      notes: mergedNotes,
       weatherCity: candidate.widgetData?.weatherCity || defaults.widgetData.weatherCity,
       weatherCoords: candidate.widgetData?.weatherCoords ?? defaults.widgetData.weatherCoords,
       pomodoro: sanitizePomodoroNumbers(rawPomodoro),
     },
+    ...(extra ? { extra } : {}),
   };
 }
 
-function loadInitialConfig(): DesktopConfig {
+function loadRealLocalConfig(): DesktopConfig {
   if (typeof window === 'undefined') {
     return createDefaultDesktopConfig();
   }
@@ -272,6 +417,58 @@ function loadInitialConfig(): DesktopConfig {
   } catch {
     return createDefaultDesktopConfig();
   }
+}
+
+interface BootContext {
+  config: DesktopConfig;
+  isPreviewMode: boolean;
+  previewSource: PreviewSourceMeta | null;
+  previewShareCodeToFetch: string | null;
+}
+
+function resolveInitialBootContext(): BootContext {
+  const previewQuery = parsePreviewQuery();
+  if (!previewQuery) {
+    return {
+      config: loadRealLocalConfig(),
+      isPreviewMode: false,
+      previewSource: null,
+      previewShareCodeToFetch: null,
+    };
+  }
+
+  if (previewQuery.kind === 'preset' && previewQuery.presetId) {
+    const preset = getPreviewPresetById(previewQuery.presetId);
+    const config = mergeWithDefaults(preset ? preset.buildConfig() : createDefaultDesktopConfig());
+    writePreviewSessionConfig(config);
+    return {
+      config,
+      isPreviewMode: true,
+      previewSource: {
+        kind: 'preset',
+        id: previewQuery.presetId,
+        label: previewQuery.label,
+      },
+      previewShareCodeToFetch: null,
+    };
+  }
+
+  const shareCode = previewQuery.shareCode ?? previewQuery.raw.toUpperCase();
+  const existingSession = readPreviewSessionConfig();
+  const initialPreviewConfig = existingSession
+    ? mergeWithDefaults(existingSession)
+    : createDefaultDesktopConfig();
+
+  return {
+    config: initialPreviewConfig,
+    isPreviewMode: true,
+    previewSource: {
+      kind: 'share',
+      id: shareCode,
+      label: previewQuery.label,
+    },
+    previewShareCodeToFetch: shareCode,
+  };
 }
 
 function isQuotaExceededError(err: unknown): boolean {
@@ -349,6 +546,14 @@ export function clearCloudDirtyFlag(): void {
   }
 }
 
+function closeOpenFolderIfAutoDestroyed(destroyedFolderIds: Set<string>): void {
+  if (destroyedFolderIds.size === 0) return;
+  const openFolderId = useModalStore.getState().openFolderId;
+  if (openFolderId && destroyedFolderIds.has(openFolderId)) {
+    useModalStore.getState().closeFolder();
+  }
+}
+
 export interface DesktopStoreState {
   pages: DesktopPage[];
   currentPage: number;
@@ -359,6 +564,7 @@ export interface DesktopStoreState {
   settings: UserSettings;
   favoriteWallpapers: string[];
   widgetData: WidgetData;
+  extra?: Record<string, unknown>;
 
   cloudSyncEnabled: boolean;
   configVersion: number;
@@ -366,6 +572,14 @@ export interface DesktopStoreState {
   syncStatus: SyncStatus;
   syncError: string | null;
   isDirty: boolean;
+
+  // Transient UI / Sandbox Preview State (never serialized into DesktopConfig)
+  isEditMode: boolean;
+  isPreviewMode: boolean;
+  previewSource: PreviewSourceMeta | null;
+  previewLoading: boolean;
+  previewError: string | null;
+  previewCustomCssApproved: boolean;
 
   // Helpers & Sync
   getDesktopConfig: () => DesktopConfig;
@@ -376,27 +590,49 @@ export interface DesktopStoreState {
   importConfig: (config: DesktopConfig) => void;
   applyPendingExtensionBookmark: (entry: PendingExtensionBookmark) => void;
 
-  // Page Navigation
+  // Transient Edit Mode & Preview Sandbox Controls
+  setEditMode: (enabled: boolean) => void;
+  toggleEditMode: () => void;
+  approvePreviewCustomCss: () => void;
+  applyPreviewToMyDesktop: () => void;
+  exitPreviewMode: () => void;
+  enterPreviewWithConfig: (config: DesktopConfig, source: PreviewSourceMeta) => void;
+
+  // Page Navigation & Page Management
   setCurrentPage: (index: number) => void;
   addPage: (name?: string) => number;
   renamePage: (pageIndex: number, name: string) => void;
   removeEmptyPages: () => void;
+  togglePinPage: (pageId: string) => void;
+  reorderPages: (fromIndex: number, toIndex: number) => void;
+  clonePage: (pageIndex: number) => number;
+  deletePage: (pageIndex: number, strategy?: 'merge' | 'delete') => void;
 
-  // Desktop Item CRUD
-  addItemToDesktop: (item: Omit<DesktopItem, 'id'> & { id?: string }, pageIndex?: number) => DesktopItem;
+  // Desktop Item, Folder & Cross-Zone CRUD
+  addItemToDesktop: (
+    item: Omit<DesktopItem, 'id'> & { id?: string },
+    pageIndex?: number,
+  ) => DesktopItem;
   addItemsToDesktop: (items: DesktopItem[], targetPageIndex?: number) => void;
   updateItem: (itemId: string, patch: Partial<DesktopItem>, pageIndex?: number) => void;
   removeItem: (itemId: string, pageIndex?: number) => void;
   undoLastDelete: () => boolean;
   resizeItem: (itemId: string, size: ItemSize, pageIndex?: number) => void;
   reorderItems: (pageIndex: number, fromIndex: number, toIndex: number) => void;
-  moveItemToPage: (itemId: string, fromPageIndex: number, toPageIndex: number) => void;
+  moveItemToPage: {
+    (itemId: string, targetPageIndex: number): void;
+    (itemId: string, fromPageIndex: number, toPageIndex: number): void;
+  };
   mergeItemsIntoFolder: (
     pageIndex: number,
     sourceId: string,
     targetId: string,
     folderName?: string,
   ) => void;
+  mergeItemsToFolder: {
+    (sourceId: string, targetId: string, folderName?: string): void;
+    (pageIndex: number, sourceId: string, targetId: string, folderName?: string): void;
+  };
   addItemToFolder: (
     folderId: string,
     item: Omit<DesktopItem, 'id'> & { id?: string },
@@ -407,6 +643,13 @@ export interface DesktopStoreState {
     childId: string,
     moveToDesktop?: boolean,
     pageIndex?: number,
+  ) => void;
+  reorderFolderChildren: (folderId: string, activeId: string, overId: string) => void;
+  moveItemOutOfFolder: (folderId: string, childId: string, targetPageIndex?: number) => void;
+  moveItemBetweenGridAndDock: (
+    itemId: string,
+    direction: 'toDock' | 'toGrid',
+    targetIndex?: number,
   ) => void;
   dissolveFolder: (folderId: string, pageIndex?: number) => void;
   createEmptyFolder: (name?: string, pageIndex?: number) => DesktopItem;
@@ -439,17 +682,28 @@ export interface DesktopStoreState {
   toggleTodo: (id: string) => void;
   deleteTodo: (id: string) => void;
   updateTodo: (id: string, patch: Partial<TodoItem>) => void;
-  addNote: (title?: string, content?: string, color?: string) => NoteItem;
-  updateNote: (id: string, patch: Partial<Pick<NoteItem, 'title' | 'content' | 'color'>>) => void;
+  addNote: (
+    title?: string,
+    content?: string,
+    colorOrTheme?: string,
+    theme?: NoteThemeId,
+  ) => NoteItem;
+  updateNote: (
+    id: string,
+    patch: Partial<Pick<NoteItem, 'title' | 'content' | 'color' | 'theme'>>,
+  ) => void;
   deleteNote: (id: string) => void;
   setWeatherCity: (city: string, coords?: WeatherCoords) => void;
   updatePomodoroConfig: (patch: Partial<PomodoroState>) => void;
   incrementPomodoroCount: () => void;
+  recordPomodoroCompletion: () => void;
 }
 
-const initialConfig = loadInitialConfig();
-applyDomThemeTokens(initialConfig.settings);
-syncExtensionMetadata(initialConfig.pages);
+const boot = resolveInitialBootContext();
+applyAllDomAppearanceEffects(boot.config.settings, !boot.isPreviewMode);
+if (!boot.isPreviewMode) {
+  syncExtensionMetadata(boot.config.pages);
+}
 
 export const useDesktopStore = create<DesktopStoreState>((set, get) => {
   const extractConfig = (state: DesktopStoreState): DesktopConfig =>
@@ -462,41 +716,55 @@ export const useDesktopStore = create<DesktopStoreState>((set, get) => {
       settings: state.settings,
       favoriteWallpapers: state.favoriteWallpapers,
       widgetData: state.widgetData,
+      ...(state.extra ? { extra: state.extra } : {}),
     });
 
   const handleVersionConflict = async () => {
-    // Pause auto-sync while user chooses conflict resolution strategy
     setCloudDirtyFlag();
     set({
       cloudSyncEnabled: false,
       syncStatus: 'error',
-      syncError: '检测到多端配置版本冲突，请选择合并策略',
+      syncError: '检测到多端配置版本冲突，正在拉取最新云端版本',
       isDirty: true,
     });
 
     try {
       const latest = await configApi.get();
-      configConflictHandler?.({
-        remoteConfig: latest.config,
-        remoteVersion: latest.version,
-        remoteUpdatedAt: latest.updatedAt,
-      });
+      if (configConflictHandler) {
+        configConflictHandler({
+          remoteConfig: latest.config,
+          remoteVersion: latest.version,
+          remoteUpdatedAt: latest.updatedAt,
+        });
+        toast.info('检测到云端配置已在其他设备更新，请选择冲突合并策略');
+      } else {
+        get().applyRemoteConfig(latest.config, latest.version, latest.updatedAt);
+        set({ cloudSyncEnabled: true, syncStatus: 'synced' });
+        toast.info('检测到云端配置有新版本，已自动同步最新配置');
+      }
     } catch {
       toast.error('检测到云端版本冲突，但拉取最新云端配置失败，请稍后重试');
     }
   };
 
   const persistAndScheduleSync = () => {
-    mutationSeq += 1;
     const state = get();
     const config = extractConfig(state);
-    applyDomThemeTokens(config.settings);
+    const allowCss = !state.isPreviewMode || state.previewCustomCssApproved;
+    applyAllDomAppearanceEffects(config.settings, allowCss);
+
+    // Sandbox isolation: in preview mode, write ONLY to sessionStorage; never touch localStorage, cloud, or extensionBridge
+    if (state.isPreviewMode) {
+      writePreviewSessionConfig(config);
+      return;
+    }
+
+    mutationSeq += 1;
     saveLocalConfig(config, !state.cloudSyncEnabled);
     syncExtensionMetadata(config.pages);
 
     if (!state.cloudSyncEnabled) {
       if (getAuthToken()) {
-        // Authenticated user whose cloud sync is temporarily paused (e.g. pending merge)
         setCloudDirtyFlag();
       }
       set({ isDirty: true, syncStatus: 'idle' });
@@ -514,27 +782,115 @@ export const useDesktopStore = create<DesktopStoreState>((set, get) => {
     }, 800);
   };
 
+  const performMergeItems = (
+    pageIndex: number,
+    sourceId: string,
+    targetId: string,
+    folderName = '新建文件夹',
+  ) => {
+    if (sourceId === targetId) return;
+    set((state) => {
+      const page = state.pages[pageIndex];
+      if (!page) return state;
+      const source = page.items.find((i) => i.id === sourceId);
+      const target = page.items.find((i) => i.id === targetId);
+      if (!source || !target) return state;
+      // Widgets cannot be placed inside folders
+      if (source.type === 'widget' || target.type === 'widget') {
+        return state;
+      }
+
+      let nextItems: DesktopItem[];
+
+      if (source.type === 'folder' && target.type === 'folder') {
+        // Dual-folder merge (folder -> folder): append all source children into target folder
+        const mergedChildren = [
+          ...(target.children ?? []),
+          ...(source.children ?? []).map((c) => ({ ...c, size: '1x1' as ItemSize })),
+        ];
+        const updatedTarget: DesktopItem = {
+          ...target,
+          children: mergedChildren,
+        };
+        nextItems = page.items
+          .filter((i) => i.id !== sourceId)
+          .map((i) => (i.id === targetId ? updatedTarget : i));
+      } else if (source.type === 'folder' && target.type !== 'folder') {
+        // Folder dragged onto a single item: fold target into source folder at target's slot
+        const updatedFolder: DesktopItem = {
+          ...source,
+          children: [{ ...target, size: '1x1' }, ...(source.children ?? [])],
+        };
+        nextItems = page.items
+          .filter((i) => i.id !== sourceId)
+          .map((i) => (i.id === targetId ? updatedFolder : i));
+      } else if (target.type === 'folder') {
+        // Item dragged onto folder
+        const updatedFolder: DesktopItem = {
+          ...target,
+          children: [...(target.children ?? []), { ...source, size: '1x1' }],
+        };
+        nextItems = page.items
+          .filter((i) => i.id !== sourceId)
+          .map((i) => (i.id === targetId ? updatedFolder : i));
+      } else {
+        // Two regular items -> create new folder
+        const newFolder: DesktopItem = {
+          id: createId('folder'),
+          type: 'folder',
+          name: folderName,
+          size: '1x1',
+          children: [
+            { ...target, size: '1x1' },
+            { ...source, size: '1x1' },
+          ],
+        };
+        nextItems = page.items
+          .filter((i) => i.id !== sourceId)
+          .map((i) => (i.id === targetId ? newFolder : i));
+      }
+
+      const pages = state.pages.map((p, idx) =>
+        idx === pageIndex ? { ...p, items: nextItems } : p,
+      );
+      return { pages };
+    });
+    persistAndScheduleSync();
+  };
+
   return {
-    pages: initialConfig.pages,
+    pages: boot.config.pages,
     currentPage: 0,
-    dock: initialConfig.dock,
-    searchEngines: initialConfig.searchEngines,
-    activeEngineId: initialConfig.activeEngineId,
-    searchHistory: initialConfig.searchHistory,
-    settings: initialConfig.settings,
-    favoriteWallpapers: initialConfig.favoriteWallpapers,
-    widgetData: initialConfig.widgetData,
+    dock: boot.config.dock,
+    searchEngines: boot.config.searchEngines,
+    activeEngineId: boot.config.activeEngineId,
+    searchHistory: boot.config.searchHistory,
+    settings: boot.config.settings,
+    favoriteWallpapers: boot.config.favoriteWallpapers,
+    widgetData: boot.config.widgetData,
+    extra: boot.config.extra,
 
     cloudSyncEnabled: false,
     configVersion: 0,
     lastSyncedAt: null,
     syncStatus: 'idle',
     syncError: null,
-    isDirty: isGuestConfigDirty() || isCloudConfigDirty(),
+    isDirty: boot.isPreviewMode ? false : isGuestConfigDirty() || isCloudConfigDirty(),
+
+    isEditMode: false,
+    isPreviewMode: boot.isPreviewMode,
+    previewSource: boot.previewSource,
+    previewLoading: Boolean(boot.previewShareCodeToFetch),
+    previewError: null,
+    previewCustomCssApproved: false,
 
     getDesktopConfig: () => extractConfig(get()),
 
     setCloudSyncEnabled: (enabled) => {
+      if (get().isPreviewMode) {
+        stashedCloudSyncIntent = enabled;
+        return;
+      }
       if (!enabled && syncDebounceTimer) {
         clearTimeout(syncDebounceTimer);
         syncDebounceTimer = null;
@@ -550,7 +906,7 @@ export const useDesktopStore = create<DesktopStoreState>((set, get) => {
     },
 
     syncNow: async () => {
-      if (!get().cloudSyncEnabled) return;
+      if (get().isPreviewMode || !get().cloudSyncEnabled) return;
       if (syncDebounceTimer) {
         clearTimeout(syncDebounceTimer);
         syncDebounceTimer = null;
@@ -558,18 +914,20 @@ export const useDesktopStore = create<DesktopStoreState>((set, get) => {
 
       if (inFlightSyncPromise) {
         await inFlightSyncPromise;
-        // If new mutations remain unsynced after the in-flight request settled and sync wasn't paused, trigger again
-        if (get().cloudSyncEnabled && mutationSeq > syncedSeq) {
+        if (!get().isPreviewMode && get().cloudSyncEnabled && mutationSeq > syncedSeq) {
           return get().syncNow();
         }
         return;
       }
 
       const runSyncLoop = async () => {
-        // Ensure explicit manual sync also executes at least once even if mutationSeq === syncedSeq
         let firstIteration = true;
 
-        while (get().cloudSyncEnabled && (firstIteration || mutationSeq > syncedSeq)) {
+        while (
+          !get().isPreviewMode &&
+          get().cloudSyncEnabled &&
+          (firstIteration || mutationSeq > syncedSeq)
+        ) {
           firstIteration = false;
           if (syncDebounceTimer) {
             clearTimeout(syncDebounceTimer);
@@ -605,7 +963,6 @@ export const useDesktopStore = create<DesktopStoreState>((set, get) => {
               });
               break;
             } else {
-              // Concurrent edits happened during flight; update version and loop immediately
               setCloudDirtyFlag();
               set({
                 configVersion: res.version,
@@ -637,6 +994,14 @@ export const useDesktopStore = create<DesktopStoreState>((set, get) => {
     },
 
     applyRemoteConfig: (remote, version, updatedAt) => {
+      if (get().isPreviewMode) {
+        stashedAuthenticatedRemote = { config: remote, version, updatedAt };
+        if (version !== undefined) {
+          set({ configVersion: version });
+        }
+        return;
+      }
+
       if (syncDebounceTimer) {
         clearTimeout(syncDebounceTimer);
         syncDebounceTimer = null;
@@ -644,7 +1009,7 @@ export const useDesktopStore = create<DesktopStoreState>((set, get) => {
       const merged = mergeWithDefaults(remote);
       lastDeletedSnapshot = null;
       syncedSeq = mutationSeq;
-      applyDomThemeTokens(merged.settings);
+      applyAllDomAppearanceEffects(merged.settings, true);
       saveLocalConfig(merged, false);
       clearGuestDirtyFlag();
       clearCloudDirtyFlag();
@@ -659,6 +1024,7 @@ export const useDesktopStore = create<DesktopStoreState>((set, get) => {
         settings: merged.settings,
         favoriteWallpapers: merged.favoriteWallpapers,
         widgetData: merged.widgetData,
+        extra: merged.extra,
         configVersion: version ?? state.configVersion,
         lastSyncedAt: updatedAt ?? new Date().toISOString(),
         syncStatus: state.cloudSyncEnabled ? 'synced' : 'idle',
@@ -680,11 +1046,13 @@ export const useDesktopStore = create<DesktopStoreState>((set, get) => {
         settings: merged.settings,
         favoriteWallpapers: merged.favoriteWallpapers,
         widgetData: merged.widgetData,
+        extra: merged.extra,
       });
       persistAndScheduleSync();
     },
 
     applyPendingExtensionBookmark: (entry) => {
+      if (get().isPreviewMode) return;
       const url = normalizeUrl(entry.url);
       if (!url) return;
       const name = entry.title?.trim() || url;
@@ -747,7 +1115,130 @@ export const useDesktopStore = create<DesktopStoreState>((set, get) => {
     },
 
     // =========================================================================
-    // Page Navigation
+    // Transient Edit Mode & Sandbox Preview Controls
+    // =========================================================================
+
+    setEditMode: (enabled) => {
+      set({ isEditMode: enabled });
+      if (useModalStore.getState().isEditMode !== enabled) {
+        useModalStore.getState().setEditMode(enabled);
+      }
+    },
+
+    toggleEditMode: () => {
+      const next = !get().isEditMode;
+      set({ isEditMode: next });
+      if (useModalStore.getState().isEditMode !== next) {
+        useModalStore.getState().setEditMode(next);
+      }
+    },
+
+    approvePreviewCustomCss: () => {
+      set({ previewCustomCssApproved: true });
+      applyCustomCssToDom(get().settings.layout.customCss, true);
+    },
+
+    applyPreviewToMyDesktop: () => {
+      const state = get();
+      if (!state.isPreviewMode) return;
+      clearPreviewSessionConfig();
+      removePreviewQueryFromLocation();
+      stashedAuthenticatedRemote = null;
+
+      const shouldEnableCloud = stashedCloudSyncIntent || Boolean(getAuthToken());
+      stashedCloudSyncIntent = false;
+
+      set({
+        isPreviewMode: false,
+        previewSource: null,
+        previewLoading: false,
+        previewError: null,
+        previewCustomCssApproved: true,
+        cloudSyncEnabled: shouldEnableCloud,
+      });
+
+      persistAndScheduleSync();
+      toast.success('已将该预览主题应用到您的桌面');
+    },
+
+    exitPreviewMode: () => {
+      if (!get().isPreviewMode) return;
+      clearPreviewSessionConfig();
+      removePreviewQueryFromLocation();
+
+      const stashedRemote = stashedAuthenticatedRemote;
+      const shouldEnableCloud = stashedCloudSyncIntent;
+      stashedAuthenticatedRemote = null;
+      stashedCloudSyncIntent = false;
+
+      set({
+        isPreviewMode: false,
+        previewSource: null,
+        previewLoading: false,
+        previewError: null,
+        previewCustomCssApproved: false,
+        cloudSyncEnabled: shouldEnableCloud,
+      });
+
+      if (stashedRemote) {
+        get().applyRemoteConfig(
+          stashedRemote.config,
+          stashedRemote.version,
+          stashedRemote.updatedAt,
+        );
+      } else {
+        const realLocal = loadRealLocalConfig();
+        applyAllDomAppearanceEffects(realLocal.settings, true);
+        syncExtensionMetadata(realLocal.pages);
+        set({
+          pages: realLocal.pages,
+          currentPage: 0,
+          dock: realLocal.dock,
+          searchEngines: realLocal.searchEngines,
+          activeEngineId: realLocal.activeEngineId,
+          searchHistory: realLocal.searchHistory,
+          settings: realLocal.settings,
+          favoriteWallpapers: realLocal.favoriteWallpapers,
+          widgetData: realLocal.widgetData,
+          extra: realLocal.extra,
+          isDirty: isGuestConfigDirty() || isCloudConfigDirty(),
+        });
+      }
+    },
+
+    enterPreviewWithConfig: (rawConfig, source) => {
+      if (syncDebounceTimer) {
+        clearTimeout(syncDebounceTimer);
+        syncDebounceTimer = null;
+      }
+      if (get().cloudSyncEnabled) {
+        stashedCloudSyncIntent = true;
+      }
+      const sanitized = mergeWithDefaults(parseConfigFromJson(JSON.stringify(rawConfig)));
+      writePreviewSessionConfig(sanitized);
+      applyAllDomAppearanceEffects(sanitized.settings, false);
+      set({
+        pages: sanitized.pages,
+        currentPage: 0,
+        dock: sanitized.dock,
+        searchEngines: sanitized.searchEngines,
+        activeEngineId: sanitized.activeEngineId,
+        searchHistory: sanitized.searchHistory,
+        settings: sanitized.settings,
+        favoriteWallpapers: sanitized.favoriteWallpapers,
+        widgetData: sanitized.widgetData,
+        extra: sanitized.extra,
+        cloudSyncEnabled: false,
+        isPreviewMode: true,
+        previewSource: source,
+        previewLoading: false,
+        previewError: null,
+        previewCustomCssApproved: false,
+      });
+    },
+
+    // =========================================================================
+    // Page Navigation & Management
     // =========================================================================
 
     setCurrentPage: (index) => {
@@ -784,7 +1275,9 @@ export const useDesktopStore = create<DesktopStoreState>((set, get) => {
     removeEmptyPages: () => {
       set((state) => {
         if (state.pages.length <= 1) return state;
-        const filtered = state.pages.filter((p, idx) => idx === 0 || p.items.length > 0);
+        const filtered = state.pages.filter(
+          (p, idx) => idx === 0 || p.pinned === true || p.items.length > 0,
+        );
         const safePages = filtered.length > 0 ? filtered : [state.pages[0]];
         return {
           pages: safePages,
@@ -794,16 +1287,161 @@ export const useDesktopStore = create<DesktopStoreState>((set, get) => {
       persistAndScheduleSync();
     },
 
+    togglePinPage: (pageId) => {
+      set((state) => {
+        const targetIdx = state.pages.findIndex((p) => p.id === pageId);
+        if (targetIdx === -1) return state;
+
+        const targetPage = state.pages[targetIdx];
+        if (targetPage.pinned) {
+          return {
+            pages: state.pages.map((p) =>
+              p.id === pageId ? { ...p, pinned: undefined } : p,
+            ),
+          };
+        }
+
+        const pinnedPage: DesktopPage = {
+          ...targetPage,
+          pinned: true,
+        };
+        const others = state.pages
+          .filter((p) => p.id !== pageId)
+          .map((p) => (p.pinned ? { ...p, pinned: undefined } : p));
+
+        return {
+          pages: [pinnedPage, ...others],
+          currentPage: 0,
+        };
+      });
+      persistAndScheduleSync();
+    },
+
+    reorderPages: (fromIndex, toIndex) => {
+      if (fromIndex === toIndex) return;
+      set((state) => {
+        const total = state.pages.length;
+        if (fromIndex < 0 || fromIndex >= total || toIndex < 0 || toIndex >= total) {
+          return state;
+        }
+
+        const hasPinnedHome = state.pages[0]?.pinned === true;
+        // Locked pinned page at index 0 cannot be moved away, nor can another page displace index 0
+        if (hasPinnedHome && fromIndex === 0) {
+          return state;
+        }
+        const effectiveTo = hasPinnedHome ? Math.max(1, toIndex) : toIndex;
+        if (fromIndex === effectiveTo) return state;
+
+        const activePageId = state.pages[state.currentPage]?.id;
+        const nextPages = [...state.pages];
+        const [moved] = nextPages.splice(fromIndex, 1);
+        nextPages.splice(effectiveTo, 0, moved);
+
+        const normalized = normalizePinnedPages(nextPages);
+        const nextCurrent = activePageId
+          ? Math.max(
+              0,
+              normalized.findIndex((p) => p.id === activePageId),
+            )
+          : Math.min(state.currentPage, normalized.length - 1);
+
+        return {
+          pages: normalized,
+          currentPage: nextCurrent,
+        };
+      });
+      persistAndScheduleSync();
+    },
+
+    clonePage: (pageIndex) => {
+      const state = get();
+      const sourcePage = state.pages[pageIndex];
+      if (!sourcePage) return state.currentPage;
+
+      const clonedPage: DesktopPage = {
+        id: createId('page'),
+        name: `${sourcePage.name} 副本`,
+        pinned: undefined,
+        items: sourcePage.items.map(cloneItemTreeWithFreshIds),
+      };
+
+      const insertAt = pageIndex + 1;
+      set((prev) => {
+        const nextPages = [...prev.pages];
+        nextPages.splice(insertAt, 0, clonedPage);
+        return {
+          pages: normalizePinnedPages(nextPages),
+          currentPage: insertAt,
+        };
+      });
+      persistAndScheduleSync();
+      return insertAt;
+    },
+
+    deletePage: (pageIndex, strategy = 'delete') => {
+      const prevState = get();
+      if (prevState.pages.length <= 1) {
+        toast.info('至少需要保留一个桌面分页');
+        return;
+      }
+      const targetPage = prevState.pages[pageIndex];
+      if (!targetPage) return;
+      if (targetPage.pinned) {
+        toast.info('首屏锁定主页不可直接删除，请先取消锁定');
+        return;
+      }
+
+      lastDeletedSnapshot = {
+        itemName: targetPage.name,
+        isFolder: false,
+        pages: clonePagesSnapshot(prevState.pages),
+        dock: cloneDockSnapshot(prevState.dock),
+        currentPage: prevState.currentPage,
+        createdAt: Date.now(),
+      };
+
+      set((state) => {
+        if (state.pages.length <= 1) return state;
+        const pageToDelete = state.pages[pageIndex];
+        if (!pageToDelete || pageToDelete.pinned) return state;
+
+        const remaining = state.pages.filter((_, idx) => idx !== pageIndex);
+        if (strategy === 'merge' && pageToDelete.items.length > 0 && remaining.length > 0) {
+          const mergeTargetIdx = Math.max(0, Math.min(pageIndex - 1, remaining.length - 1));
+          remaining[mergeTargetIdx] = {
+            ...remaining[mergeTargetIdx],
+            items: [...remaining[mergeTargetIdx].items, ...pageToDelete.items],
+          };
+        }
+
+        const normalized = normalizePinnedPages(remaining);
+        const nextCurrent = Math.max(
+          0,
+          Math.min(
+            state.currentPage > pageIndex ? state.currentPage - 1 : state.currentPage,
+            normalized.length - 1,
+          ),
+        );
+
+        return {
+          pages: normalized,
+          currentPage: nextCurrent,
+        };
+      });
+      persistAndScheduleSync();
+    },
+
     // =========================================================================
-    // Desktop Item CRUD
+    // Desktop Item, Folder & Cross-Zone CRUD
     // =========================================================================
 
     addItemToDesktop: (item, pageIndex) => {
       const targetIdx = pageIndex ?? get().currentPage;
-      const created: DesktopItem = {
+      const created: DesktopItem = normalizeDesktopItemMetadata({
         ...item,
         id: item.id || createId(item.type),
-      };
+      });
       set((state) => {
         const safeIdx = Math.max(0, Math.min(targetIdx, state.pages.length - 1));
         const pages = state.pages.map((page, idx) =>
@@ -818,11 +1456,13 @@ export const useDesktopStore = create<DesktopStoreState>((set, get) => {
     addItemsToDesktop: (items, targetPageIndex) => {
       if (!Array.isArray(items) || items.length === 0) return;
       const targetIdx = targetPageIndex ?? get().currentPage;
-      const prepared: DesktopItem[] = items.map((item) => ({
-        ...item,
-        id: item.id || createId(item.type),
-        size: item.size || '1x1',
-      }));
+      const prepared: DesktopItem[] = items.map((item) =>
+        normalizeDesktopItemMetadata({
+          ...item,
+          id: item.id || createId(item.type),
+          size: item.size || '1x1',
+        }),
+      );
 
       set((state) => {
         const safeIdx = Math.max(0, Math.min(targetIdx, state.pages.length - 1));
@@ -839,7 +1479,7 @@ export const useDesktopStore = create<DesktopStoreState>((set, get) => {
         const updateList = (items: DesktopItem[]): DesktopItem[] =>
           items.map((item) => {
             if (item.id === itemId) {
-              return { ...item, ...patch };
+              return normalizeDesktopItemMetadata({ ...item, ...patch });
             }
             if (item.type === 'folder' && item.children) {
               return { ...item, children: updateList(item.children) };
@@ -871,15 +1511,41 @@ export const useDesktopStore = create<DesktopStoreState>((set, get) => {
         createdAt: Date.now(),
       };
 
+      const destroyedFolders = new Set<string>();
+
       set((state) => {
         const filterList = (items: DesktopItem[]): DesktopItem[] =>
           items
             .filter((item) => item.id !== itemId)
-            .map((item) =>
-              item.type === 'folder' && item.children
-                ? { ...item, children: item.children.filter((c) => c.id !== itemId) }
-                : item,
-            );
+            .map((item) => {
+              if (item.type === 'folder' && item.children) {
+                const nextChildren = item.children.filter((c) => c.id !== itemId);
+                return { ...item, children: nextChildren };
+              }
+              return item;
+            })
+            .filter((item) => {
+              // Auto-destroy folder if deleting its child made it empty
+              if (
+                item.type === 'folder' &&
+                Array.isArray(item.children) &&
+                item.children.length === 0 &&
+                targetItem.id !== item.id
+              ) {
+                // Only auto-destroy folders that previously had children and just became empty
+                const hadChild = state.pages.some((p) =>
+                  p.items.some(
+                    (orig) =>
+                      orig.id === item.id && (orig.children?.length ?? 0) > 0,
+                  ),
+                );
+                if (hadChild) {
+                  destroyedFolders.add(item.id);
+                  return false;
+                }
+              }
+              return true;
+            });
 
         const pages = state.pages.map((page, idx) =>
           pageIndex === undefined || idx === pageIndex
@@ -888,6 +1554,7 @@ export const useDesktopStore = create<DesktopStoreState>((set, get) => {
         );
         return { pages };
       });
+      closeOpenFolderIfAutoDestroyed(destroyedFolders);
       persistAndScheduleSync();
 
       const childCount = targetItem.type === 'folder' ? (targetItem.children?.length ?? 0) : 0;
@@ -950,80 +1617,121 @@ export const useDesktopStore = create<DesktopStoreState>((set, get) => {
       persistAndScheduleSync();
     },
 
-    moveItemToPage: (itemId, fromPageIndex, toPageIndex) => {
-      if (fromPageIndex === toPageIndex) return;
+    moveItemToPage: (
+      itemId: string,
+      pageOrFromIndex: number,
+      maybeToPageIndex?: number,
+    ) => {
+      const destroyedFolders = new Set<string>();
+
       set((state) => {
-        const fromPage = state.pages[fromPageIndex];
-        const toPage = state.pages[toPageIndex];
-        if (!fromPage || !toPage) return state;
-        const moving = fromPage.items.find((it) => it.id === itemId);
-        if (!moving) return state;
+        let fromPageIndex = -1;
+        let sourceFolderId: string | null = null;
+        let movingItem: DesktopItem | null = null;
+        const toPageIndex =
+          maybeToPageIndex !== undefined ? maybeToPageIndex : pageOrFromIndex;
+
+        if (toPageIndex < 0 || toPageIndex >= state.pages.length) {
+          return state;
+        }
+
+        const searchPages =
+          maybeToPageIndex !== undefined ? [pageOrFromIndex] : state.pages.map((_, i) => i);
+
+        for (const pIdx of searchPages) {
+          const p = state.pages[pIdx];
+          if (!p) continue;
+          const topHit = p.items.find((it) => it.id === itemId);
+          if (topHit) {
+            fromPageIndex = pIdx;
+            movingItem = topHit;
+            break;
+          }
+          for (const it of p.items) {
+            if (it.type === 'folder' && it.children) {
+              const childHit = it.children.find((c) => c.id === itemId);
+              if (childHit) {
+                fromPageIndex = pIdx;
+                sourceFolderId = it.id;
+                movingItem = { ...childHit, size: '1x1' };
+                break;
+              }
+            }
+          }
+          if (movingItem) break;
+        }
+
+        if (!movingItem || fromPageIndex === -1) return state;
+        if (fromPageIndex === toPageIndex && !sourceFolderId) return state;
 
         const pages = state.pages.map((p, idx) => {
+          let nextItems = p.items;
+
           if (idx === fromPageIndex) {
-            return { ...p, items: p.items.filter((it) => it.id !== itemId) };
+            if (sourceFolderId) {
+              nextItems = nextItems
+                .map((it) => {
+                  if (it.id === sourceFolderId && it.type === 'folder') {
+                    const remaining = (it.children ?? []).filter((c) => c.id !== itemId);
+                    if (remaining.length === 0) {
+                      destroyedFolders.add(it.id);
+                    }
+                    return { ...it, children: remaining };
+                  }
+                  return it;
+                })
+                .filter((it) => !destroyedFolders.has(it.id));
+            } else {
+              nextItems = nextItems.filter((it) => it.id !== itemId);
+            }
           }
+
           if (idx === toPageIndex) {
-            return { ...p, items: [...p.items, moving] };
+            nextItems = [...nextItems, movingItem];
           }
-          return p;
+
+          return nextItems === p.items ? p : { ...p, items: nextItems };
         });
+
         return { pages, currentPage: toPageIndex };
       });
+
+      closeOpenFolderIfAutoDestroyed(destroyedFolders);
       persistAndScheduleSync();
     },
 
     mergeItemsIntoFolder: (pageIndex, sourceId, targetId, folderName = '新建文件夹') => {
-      if (sourceId === targetId) return;
-      set((state) => {
-        const page = state.pages[pageIndex];
-        if (!page) return state;
-        const source = page.items.find((i) => i.id === sourceId);
-        const target = page.items.find((i) => i.id === targetId);
-        if (!source || !target) return state;
-        if (source.type === 'folder' || source.type === 'widget' || target.type === 'widget') {
-          return state;
-        }
+      performMergeItems(pageIndex, sourceId, targetId, folderName);
+    },
 
-        let nextItems: DesktopItem[];
-        if (target.type === 'folder') {
-          const updatedFolder: DesktopItem = {
-            ...target,
-            children: [...(target.children ?? []), { ...source, size: '1x1' }],
-          };
-          nextItems = page.items
-            .filter((i) => i.id !== sourceId)
-            .map((i) => (i.id === targetId ? updatedFolder : i));
-        } else {
-          const newFolder: DesktopItem = {
-            id: createId('folder'),
-            type: 'folder',
-            name: folderName,
-            size: '1x1',
-            children: [
-              { ...target, size: '1x1' },
-              { ...source, size: '1x1' },
-            ],
-          };
-          nextItems = page.items
-            .filter((i) => i.id !== sourceId)
-            .map((i) => (i.id === targetId ? newFolder : i));
-        }
-
-        const pages = state.pages.map((p, idx) =>
-          idx === pageIndex ? { ...p, items: nextItems } : p,
+    mergeItemsToFolder: (
+      arg0: number | string,
+      arg1: string,
+      arg2?: string,
+      arg3?: string,
+    ) => {
+      if (typeof arg0 === 'number') {
+        performMergeItems(arg0, arg1, arg2 ?? '', arg3 ?? '新建文件夹');
+      } else {
+        const pages = get().pages;
+        const detectedPageIdx = pages.findIndex((p) =>
+          p.items.some((it) => it.id === arg0 || it.id === arg1),
         );
-        return { pages };
-      });
-      persistAndScheduleSync();
+        performMergeItems(
+          detectedPageIdx >= 0 ? detectedPageIdx : get().currentPage,
+          arg0,
+          arg1,
+          arg2 ?? '新建文件夹',
+        );
+      }
     },
 
     addItemToFolder: (folderId, item, pageIndex) => {
-      const child: DesktopItem = {
+      const child: DesktopItem = normalizeDesktopItemMetadata({
         ...item,
         id: item.id || createId(item.type),
         size: '1x1',
-      };
+      });
       set((state) => {
         const pages = state.pages.map((page, idx) => {
           if (pageIndex !== undefined && idx !== pageIndex) return page;
@@ -1067,6 +1775,8 @@ export const useDesktopStore = create<DesktopStoreState>((set, get) => {
         };
       }
 
+      const destroyedFolders = new Set<string>();
+
       set((state) => {
         const pages = state.pages.map((page, idx) => {
           if (pageIndex !== undefined && idx !== pageIndex) return page;
@@ -1075,16 +1785,26 @@ export const useDesktopStore = create<DesktopStoreState>((set, get) => {
           const extracted = folder.children?.find((c) => c.id === childId);
           const remainingChildren = (folder.children ?? []).filter((c) => c.id !== childId);
 
-          const nextItems = page.items.map((it) =>
-            it.id === folderId ? { ...it, children: remainingChildren } : it,
-          );
+          let nextItems: DesktopItem[];
+          if (remainingChildren.length === 0) {
+            // Auto-destroy empty folder!
+            destroyedFolders.add(folderId);
+            nextItems = page.items.filter((it) => it.id !== folderId);
+          } else {
+            nextItems = page.items.map((it) =>
+              it.id === folderId ? { ...it, children: remainingChildren } : it,
+            );
+          }
+
           if (moveToDesktop && extracted) {
-            nextItems.push({ ...extracted, size: '1x1' });
+            nextItems = [...nextItems, { ...extracted, size: '1x1' }];
           }
           return { ...page, items: nextItems };
         });
         return { pages };
       });
+
+      closeOpenFolderIfAutoDestroyed(destroyedFolders);
       persistAndScheduleSync();
 
       if (!moveToDesktop) {
@@ -1100,7 +1820,222 @@ export const useDesktopStore = create<DesktopStoreState>((set, get) => {
       }
     },
 
+    reorderFolderChildren: (folderId, activeId, overId) => {
+      if (!activeId || !overId || activeId === overId) return;
+      set((state) => {
+        let changed = false;
+        const pages = state.pages.map((page) => {
+          const folderIdx = page.items.findIndex(
+            (it) => it.id === folderId && it.type === 'folder',
+          );
+          if (folderIdx === -1) return page;
+
+          const folder = page.items[folderIdx];
+          const children = folder.children ?? [];
+          const fromIdx = children.findIndex((c) => c.id === activeId);
+          const toIdx = children.findIndex((c) => c.id === overId);
+          if (fromIdx === -1 || toIdx === -1 || fromIdx === toIdx) return page;
+
+          changed = true;
+          const nextChildren = [...children];
+          const [moved] = nextChildren.splice(fromIdx, 1);
+          nextChildren.splice(toIdx, 0, moved);
+
+          const nextItems = page.items.map((it, i) =>
+            i === folderIdx ? { ...it, children: nextChildren } : it,
+          );
+          return { ...page, items: nextItems };
+        });
+        return changed ? { pages } : state;
+      });
+      persistAndScheduleSync();
+    },
+
+    moveItemOutOfFolder: (folderId, childId, targetPageIndex) => {
+      const destroyedFolders = new Set<string>();
+
+      set((state) => {
+        let folderPageIdx = -1;
+        let extractedChild: DesktopItem | undefined;
+
+        for (let i = 0; i < state.pages.length; i += 1) {
+          const folder = state.pages[i].items.find(
+            (it) => it.id === folderId && it.type === 'folder',
+          );
+          if (folder) {
+            extractedChild = folder.children?.find((c) => c.id === childId);
+            if (extractedChild) {
+              folderPageIdx = i;
+              break;
+            }
+          }
+        }
+
+        if (!extractedChild || folderPageIdx === -1) return state;
+
+        const destPageIdx =
+          targetPageIndex !== undefined
+            ? Math.max(0, Math.min(targetPageIndex, state.pages.length - 1))
+            : folderPageIdx;
+
+        const pages = state.pages.map((page, idx) => {
+          let nextItems = page.items;
+
+          if (idx === folderPageIdx) {
+            const folder = nextItems.find((it) => it.id === folderId && it.type === 'folder');
+            if (folder) {
+              const remaining = (folder.children ?? []).filter((c) => c.id !== childId);
+              if (remaining.length === 0) {
+                destroyedFolders.add(folderId);
+                nextItems = nextItems.filter((it) => it.id !== folderId);
+              } else {
+                nextItems = nextItems.map((it) =>
+                  it.id === folderId ? { ...it, children: remaining } : it,
+                );
+              }
+            }
+          }
+
+          if (idx === destPageIdx) {
+            nextItems = [...nextItems, { ...extractedChild, size: '1x1' as ItemSize }];
+          }
+
+          return nextItems === page.items ? page : { ...page, items: nextItems };
+        });
+
+        return { pages };
+      });
+
+      closeOpenFolderIfAutoDestroyed(destroyedFolders);
+      persistAndScheduleSync();
+    },
+
+    moveItemBetweenGridAndDock: (itemId, direction, targetIndex) => {
+      const destroyedFolders = new Set<string>();
+
+      set((state) => {
+        if (direction === 'toDock') {
+          let sourceItem: DesktopItem | null = null;
+          let sourcePageIdx = -1;
+          let sourceFolderId: string | null = null;
+
+          for (let pIdx = 0; pIdx < state.pages.length; pIdx += 1) {
+            const page = state.pages[pIdx];
+            const top = page.items.find((it) => it.id === itemId);
+            if (top) {
+              sourceItem = top;
+              sourcePageIdx = pIdx;
+              break;
+            }
+            for (const it of page.items) {
+              if (it.type === 'folder' && it.children) {
+                const child = it.children.find((c) => c.id === itemId);
+                if (child) {
+                  sourceItem = child;
+                  sourcePageIdx = pIdx;
+                  sourceFolderId = it.id;
+                  break;
+                }
+              }
+            }
+            if (sourceItem) break;
+          }
+
+          if (
+            !sourceItem ||
+            sourcePageIdx === -1 ||
+            (sourceItem.type !== 'link' &&
+              sourceItem.type !== 'system' &&
+              sourceItem.type !== 'tool')
+          ) {
+            return state;
+          }
+
+          const newDockItem: DockItem = {
+            id: sourceItem.id,
+            type: sourceItem.type,
+            name: sourceItem.name,
+            url: sourceItem.url,
+            icon: sourceItem.icon,
+            iconText: sourceItem.iconText,
+            bgColor: sourceItem.bgColor,
+            action: sourceItem.action,
+          };
+
+          const pages = state.pages.map((p, idx) => {
+            if (idx !== sourcePageIdx) return p;
+            if (sourceFolderId) {
+              const nextItems = p.items
+                .map((it) => {
+                  if (it.id === sourceFolderId && it.type === 'folder') {
+                    const remaining = (it.children ?? []).filter((c) => c.id !== itemId);
+                    if (remaining.length === 0) {
+                      destroyedFolders.add(it.id);
+                    }
+                    return { ...it, children: remaining };
+                  }
+                  return it;
+                })
+                .filter((it) => !destroyedFolders.has(it.id));
+              return { ...p, items: nextItems };
+            }
+            return { ...p, items: p.items.filter((it) => it.id !== itemId) };
+          });
+
+          const filteredDock = state.dock.filter((d) => d.id !== newDockItem.id);
+          const nextDock = [...filteredDock];
+          if (targetIndex !== undefined && Number.isFinite(targetIndex)) {
+            const insertIdx = Math.max(0, Math.min(Math.round(targetIndex), nextDock.length));
+            nextDock.splice(insertIdx, 0, newDockItem);
+          } else {
+            nextDock.push(newDockItem);
+          }
+
+          return { pages, dock: nextDock };
+        }
+
+        // direction === 'toGrid'
+        const dockItem = state.dock.find((d) => d.id === itemId);
+        if (!dockItem) return state;
+
+        const gridItem: DesktopItem = {
+          id: dockItem.id,
+          type: dockItem.type,
+          name: dockItem.name,
+          size: '1x1',
+          url: dockItem.url,
+          icon: dockItem.icon,
+          iconText: dockItem.iconText,
+          bgColor: dockItem.bgColor,
+          action: dockItem.action,
+        };
+
+        const safePageIdx = Math.max(0, Math.min(state.currentPage, state.pages.length - 1));
+        const pages = state.pages.map((p, idx) => {
+          if (idx !== safePageIdx) return p;
+          const withoutDup = p.items.filter((it) => it.id !== gridItem.id);
+          const nextItems = [...withoutDup];
+          if (targetIndex !== undefined && Number.isFinite(targetIndex)) {
+            const insertIdx = Math.max(0, Math.min(Math.round(targetIndex), nextItems.length));
+            nextItems.splice(insertIdx, 0, gridItem);
+          } else {
+            nextItems.push(gridItem);
+          }
+          return { ...p, items: nextItems };
+        });
+
+        return {
+          pages,
+          dock: state.dock.filter((d) => d.id !== itemId),
+        };
+      });
+
+      closeOpenFolderIfAutoDestroyed(destroyedFolders);
+      persistAndScheduleSync();
+    },
+
     dissolveFolder: (folderId, pageIndex) => {
+      const destroyedFolders = new Set<string>([folderId]);
       set((state) => {
         const pages = state.pages.map((page, idx) => {
           if (pageIndex !== undefined && idx !== pageIndex) return page;
@@ -1116,6 +2051,7 @@ export const useDesktopStore = create<DesktopStoreState>((set, get) => {
         });
         return { pages };
       });
+      closeOpenFolderIfAutoDestroyed(destroyedFolders);
       persistAndScheduleSync();
     },
 
@@ -1306,7 +2242,7 @@ export const useDesktopStore = create<DesktopStoreState>((set, get) => {
     },
 
     resetSettings: async () => {
-      if (get().cloudSyncEnabled) {
+      if (!get().isPreviewMode && get().cloudSyncEnabled) {
         try {
           const res = await configApi.resetSettings();
           get().applyRemoteConfig(res.config, res.version, res.updatedAt);
@@ -1320,7 +2256,7 @@ export const useDesktopStore = create<DesktopStoreState>((set, get) => {
     },
 
     resetIcons: async () => {
-      if (get().cloudSyncEnabled) {
+      if (!get().isPreviewMode && get().cloudSyncEnabled) {
         try {
           const res = await configApi.resetIcons();
           get().applyRemoteConfig(res.config, res.version, res.updatedAt);
@@ -1391,12 +2327,15 @@ export const useDesktopStore = create<DesktopStoreState>((set, get) => {
       persistAndScheduleSync();
     },
 
-    addNote: (title = '新建便签', content = '', color = 'amber') => {
+    addNote: (title = '新建便签', content = '', color = 'amber', theme) => {
+      const resolvedTheme: NoteThemeId =
+        theme ?? (isValidNoteTheme(color) ? color : 'amber');
       const note: NoteItem = {
         id: createId('note'),
         title,
         content,
         color,
+        theme: resolvedTheme,
         updatedAt: new Date().toISOString(),
       };
       set((state) => ({
@@ -1413,9 +2352,20 @@ export const useDesktopStore = create<DesktopStoreState>((set, get) => {
       set((state) => ({
         widgetData: {
           ...state.widgetData,
-          notes: state.widgetData.notes.map((n) =>
-            n.id === id ? { ...n, ...patch, updatedAt: new Date().toISOString() } : n,
-          ),
+          notes: state.widgetData.notes.map((n) => {
+            if (n.id !== id) return n;
+            const nextTheme: NoteThemeId | undefined =
+              patch.theme ??
+              (isValidNoteTheme(patch.color) ? patch.color : n.theme);
+            const nextColor = patch.color ?? (patch.theme ? patch.theme : n.color);
+            return {
+              ...n,
+              ...patch,
+              color: nextColor,
+              theme: nextTheme,
+              updatedAt: new Date().toISOString(),
+            };
+          }),
         },
       }));
       persistAndScheduleSync();
@@ -1458,19 +2408,81 @@ export const useDesktopStore = create<DesktopStoreState>((set, get) => {
     },
 
     incrementPomodoroCount: () => {
-      set((state) => ({
-        widgetData: {
-          ...state.widgetData,
-          pomodoro: sanitizePomodoroNumbers({
-            ...state.widgetData.pomodoro,
-            completedCount: state.widgetData.pomodoro.completedCount + 1,
-          }),
-        },
-      }));
+      get().recordPomodoroCompletion();
+    },
+
+    recordPomodoroCompletion: () => {
+      const todayKey = formatLocalTodayKey();
+      set((state) => {
+        const prev = state.widgetData.pomodoro;
+        const prevDaily = prev.dailyHistory ?? {};
+        const nextDaily: Record<string, number> = {
+          ...prevDaily,
+          [todayKey]: (prevDaily[todayKey] ?? 0) + 1,
+        };
+        return {
+          widgetData: {
+            ...state.widgetData,
+            pomodoro: sanitizePomodoroNumbers({
+              ...prev,
+              completedCount: prev.completedCount + 1,
+              dailyHistory: nextDaily,
+            }),
+          },
+        };
+      });
       persistAndScheduleSync();
     },
   };
 });
+
+// Keep transient `isEditMode` synchronized if toggled from `useModalStore` directly
+useModalStore.subscribe((modalState, prevModalState) => {
+  if (modalState.isEditMode !== prevModalState.isEditMode) {
+    if (useDesktopStore.getState().isEditMode !== modalState.isEditMode) {
+      useDesktopStore.setState({ isEditMode: modalState.isEditMode });
+    }
+  }
+});
+
+// Auto-hydrate `?preview=<shareCode>` asynchronously via shareApi + parseConfigFromJson sanitizer
+if (typeof window !== 'undefined' && boot.isPreviewMode && boot.previewShareCodeToFetch) {
+  const code = boot.previewShareCodeToFetch;
+  void shareApi
+    .get(code)
+    .then((res) => {
+      const state = useDesktopStore.getState();
+      if (!state.isPreviewMode || state.previewSource?.id !== code) return;
+      const sanitized = parseConfigFromJson(JSON.stringify(res.config));
+      writePreviewSessionConfig(sanitized);
+      applyAllDomAppearanceEffects(sanitized.settings, state.previewCustomCssApproved);
+      useDesktopStore.setState({
+        pages: sanitized.pages,
+        currentPage: 0,
+        dock: sanitized.dock,
+        searchEngines: sanitized.searchEngines,
+        activeEngineId: sanitized.activeEngineId,
+        searchHistory: sanitized.searchHistory,
+        settings: sanitized.settings,
+        favoriteWallpapers: sanitized.favoriteWallpapers,
+        widgetData: sanitized.widgetData,
+        extra: sanitized.extra,
+        previewLoading: false,
+        previewError: null,
+      });
+    })
+    .catch((err) => {
+      const state = useDesktopStore.getState();
+      if (!state.isPreviewMode) return;
+      const msg =
+        err instanceof Error ? err.message : '分享桌面短码已过期或不存在';
+      useDesktopStore.setState({
+        previewLoading: false,
+        previewError: msg,
+      });
+      toast.error(msg);
+    });
+}
 
 // ============================================================================
 // Page Lifecycle Keepalive Flush (prevents losing 800ms debounced edits on close)
@@ -1478,6 +2490,7 @@ export const useDesktopStore = create<DesktopStoreState>((set, get) => {
 
 function flushDirtyCloudConfigOnHide(): void {
   const state = useDesktopStore.getState();
+  if (state.isPreviewMode) return;
   const token = getAuthToken();
   if (!state.cloudSyncEnabled || !token) return;
   if (!state.isDirty && !isCloudConfigDirty() && mutationSeq <= syncedSeq) return;

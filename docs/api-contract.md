@@ -1,6 +1,6 @@
 # WebDesk Cloud Desktop — Authoritative API & Data Contract
 
-> **版本**：v1.1  
+> **版本**：v1.2  
 > **适用范围**：`backend/` (Rust: Axum 0.8 + Tokio + SQLx 0.8 + SQLite)、`frontend/` (React 19 + TypeScript + Vite + Tailwind CSS v4 + Zustand + dnd-kit) 与 `extension/` (Chrome / Edge Manifest V3)  
 > **前端类型真源**：`frontend/src/types/index.ts`（与本文档 1:1 严格一致）  
 > **预置数据真源**：`docs/presets.json`（全栈唯一预置真源）
@@ -88,6 +88,7 @@ JWT 使用 **HS256** 签名，Payload 结构包含与 `users.token_version` 绑�
 | `CORS_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173` | 允许跨域访问的 Web 来源白名单（英文逗号分隔） |
 | `ALLOWED_EXTENSION_IDS` | `gcjapfhfjkajhphodmbapdfgafoodajg` | 生产模式下允许跨域访问的 `chrome-extension://` / `moz-extension://` 扩展 ID 白名单（英文逗号分隔） |
 | `AI_ALLOW_LOCAL_BASE_URL` | `false` | 是否允许 AI 代理请求本机/内网地址（默认 `false` 严格阻断内网探测防 SSRF；仅本机连接本地 Ollama / LM Studio 时按需设为 `true`） |
+| `DAILY_HOT_API_URL` | 空（未配置） | 可选外置 `DailyHotApi` 实例地址（例如 `http://localhost:6688`）；配置后 `/api/v1/widgets/hot` 优先请求该实例，未配置或上游不可达时自动回退至 Rust 原生各平台直连抓取 |
 
 ---
 
@@ -106,7 +107,10 @@ export type WidgetType =
   | 'pomodoro'
   | 'translate'
   | 'ai'
-  | 'clock';
+  | 'clock'
+  | 'countdown'
+  | 'hotlist'
+  | 'quotes';
 export type SystemAction =
   | 'settings'
   | 'wallpaper'
@@ -117,6 +121,14 @@ export type SystemAction =
   | 'qrcode-tool'
   | 'ai-chat'
   | 'translate-tool';
+
+export interface TileShellStyle {
+  opacity?: number;
+  borderRadius?: number;
+  glass?: boolean;
+  bgTint?: string;
+  frameless?: boolean;
+}
 
 export interface DesktopItem {
   id: string;
@@ -129,14 +141,17 @@ export interface DesktopItem {
   bgColor?: string;
   description?: string;
   children?: DesktopItem[]; // 仅 type === 'folder' 时有效
-  widgetType?: WidgetType;  // 仅 type === 'widget' 时有效
+  widgetType?: WidgetType;  // 仅 type === 'widget' 时有效（后端使用开放式 Option<String> 无损兼容扩展组件）
   action?: SystemAction;    // 仅 type === 'system' | 'tool' 时有效
+  config?: Record<string, unknown>; // 实例级小组件/图标扩展配置槽（前后端 100% 无损往返）
+  shell?: TileShellStyle;   // 实例级卡片容器外观覆盖槽
 }
 
 export interface DesktopPage {
   id: string;
   name: string;
   items: DesktopItem[];
+  pinned?: boolean;         // 是否锁定为首屏常驻主页
 }
 
 export interface DockItem {
@@ -190,6 +205,8 @@ export interface UserSettings {
     enableTranslate: boolean;
     autoClearInput: boolean;
     placeholder: string;
+    preferredTranslateEngine?: string; // 'auto' | 'google' | 'mymemory' | 'baidu' | 'deepl'
+    localSearchFirst?: boolean;        // 是否优先展示本地书签/工具混合检索结果
   };
   dock: {
     visible: boolean;
@@ -220,6 +237,9 @@ export interface UserSettings {
     fontSize: number;        // 36 ~ 96 (px)
     fontWeight: number;      // 300 | 400 | 500 | 600 | 700
     color: string;
+    showGreeting?: boolean;        // 是否显示五时段人文问候语
+    greetingName?: string;         // 个性化问候称呼（最长 64 字符）
+    showNaturalWeather?: boolean;  // 是否在时钟下方显示跨日自然语言天气摘要
   };
   wallpaper: {
     type: 'image' | 'solid' | 'gradient' | 'bing';
@@ -231,9 +251,14 @@ export interface UserSettings {
   };
   layout: {
     mode: 'widget' | 'minimal';
-    theme: 'light' | 'dark' | 'auto';
+    theme: 'light' | 'dark' | 'auto' | 'sunset';
     scrollSwitchPage: boolean;
     showPageIndicator: boolean;
+    showAdvancedSettings?: boolean;
+    potatoMode?: 'auto' | 'on' | 'off';
+    customFontFamily?: string;     // 最长 256 字符
+    customFontUrl?: string;        // 最长 2048 字符
+    customCss?: string;            // 最长 65536 字符（前端经 cssSafety.ts 消毒注入）
   };
 }
 ```
@@ -253,6 +278,7 @@ export interface NoteItem {
   title: string;
   content: string;
   color?: string;            // 便签背景色（随桌面配置同步到云端）
+  theme?: 'amber' | 'sky' | 'emerald' | 'rose' | 'slate'; // 便签预设语义主题
   updatedAt: string;
 }
 
@@ -261,6 +287,7 @@ export interface PomodoroState {
   shortBreakMinutes: number; // 默认 5
   longBreakMinutes: number;  // 默认 15
   completedCount: number;
+  dailyHistory?: Record<string, number>; // 按 YYYY-MM-DD 记录每日完成番茄数
 }
 
 export interface WidgetData {
@@ -280,6 +307,7 @@ export interface DesktopConfig {
   settings: UserSettings;
   favoriteWallpapers: string[];
   widgetData: WidgetData;
+  extra?: Record<string, unknown>; // 顶层扩展字段（前后端 100% 无损往返保存）
 }
 ```
 
@@ -559,6 +587,19 @@ export interface DesktopConfig {
 }
 ```
 
+#### 5) 页内小窗嵌入响应头安全预检 `GET /api/v1/directory/check-embed?url=...`（公开）
+- 校验合法的 `http://` 或 `https://` URL（空参或非法协议返回 HTTP `400`）。
+- 复用防 SSRF `state.icon_http_client` 仅预检目标站点响应头（优先 `HEAD`，遇到 `405`/`501` 自动回退 `GET` 并立即丢弃响应体流，绝不下载大响应体）。
+- 解析 `Content-Security-Policy` 中的 `frame-ancestors` 指令与 `X-Frame-Options`（`DENY` / `SAMEORIGIN` / `ALLOW-FROM` 判为不可嵌入）；结果按 `embed:v1:{sha256}` 写入内存 + SQLite 双层缓存 24 小时。
+- 若命中内网/本地地址 SSRF 拦截或目标网站超时不可达，优雅返回 HTTP `200`（`embeddable: false` 及具体 `reason`），绝不抛 `500`。
+- 响应 `data`：
+```json
+{
+  "embeddable": false,
+  "reason": "目标站点设置了 X-Frame-Options: SAMEORIGIN，仅允许同源页面嵌入"
+}
+```
+
 ---
 
 ### 3.5 搜索与翻译代理（Search & Translate）
@@ -724,7 +765,9 @@ export interface DesktopConfig {
       "tempMax": 14.0,
       "tempMin": 3.0,
       "weatherCode": 1,
-      "conditionText": "晴间多云"
+      "conditionText": "晴间多云",
+      "sunrise": "2026-12-07T07:22",
+      "sunset": "2026-12-07T16:50"
     }
   ],
   "updatedAt": "2026-12-07T09:00:00Z",
@@ -750,6 +793,46 @@ export interface DesktopConfig {
       "lon": 112.9388
     }
   ]
+}
+```
+
+#### 3) 多源热榜双轨代理 `GET /api/v1/widgets/hot`（公开）
+- Query 参数：
+  - `source`：可选，默认 `'github'`；支持 8 个内置源：`'github' | 'hackernews' | 'v2ex' | 'bilibili' | 'juejin' | 'sspai' | 'weibo' | 'zhihu'`（非法源返回 HTTP `400`）。
+  - `refresh`：可选布尔值（`true` / `false`，默认 `false`）。
+- **双轨抓取与多级容灾缓存**：
+  1. 若配置了环境变量 `DAILY_HOT_API_URL`（如 `http://localhost:6688`），优先请求 `{DAILY_HOT_API_URL}/{mapped_route}`；
+  2. 未配置或请求失败时，自动切换至 Rust 原生各平台公开接口直连抓取（`net_guard` 防 SSRF，6s 超时，最多归一化输出 **30 条**）；
+  3. 接入 `mem_cache`（15 分钟）+ SQLite `cache_entries`（`cache_key = "hot:v1:{source}"`，30 分钟）双层缓存；若外部站点临时风控或离线，优先回退返回 SQLite 旧缓存条目，冷启动离线时返回空列表 `items: []`，绝不抛未捕获 `500`。
+- 响应 `data`：
+```json
+{
+  "source": "github",
+  "sourceName": "GitHub Trending",
+  "updatedAt": "2026-12-08T04:00:00Z",
+  "items": [
+    {
+      "id": "123456",
+      "title": "tokio-rs/axum",
+      "url": "https://github.com/tokio-rs/axum",
+      "hot": "★ 20.5k · Rust",
+      "desc": "Ergonomic and modular web framework built with Tokio, Tower, and Hyper"
+    }
+  ]
+}
+```
+
+#### 4) 每日名言 / 一言代理 `GET /api/v1/widgets/quote`（公开）
+- Query 参数：
+  - `category`：可选，支持 Hitokoto 分类码（`a`~`l`）或语义别名（`'poetry' | 'philosophy' | 'literature' | 'movie' | 'original' | 'all'`）。
+  - `refresh`：可选布尔值（`true` / `false`，默认 `false`）。
+- 走防 SSRF `state.http_client` 拉取 `https://v1.hitokoto.cn/`（3s 超时 + 2 分钟内存缓存），并内置 **48 条**精选中文古典诗词、先秦诸子哲思与世界名言静态兜底库，离线或上游超时时 100% 稳定返回。
+- 响应 `data`：
+```json
+{
+  "text": "莫听穿林打叶声，何妨吟啸且徐行。",
+  "from": "定风波",
+  "author": "苏轼"
 }
 ```
 
@@ -824,6 +907,47 @@ export interface DesktopConfig {
 #### 4) 清除云端 AI 配置与加密 Key `DELETE /api/v1/ai/settings`（需登录）
 - 删除当前用户的 `ai_user_settings` 记录。
 - 响应 `data`：`{ "deleted": true }`。
+
+---
+
+### 3.10 免登录 6 位短码桌面快传与分享（Quick Share）
+
+- **公开免登录策略**：无需携带 JWT，直接复用 SQLite `cache_entries` 表（`cache_key = "share:v1:{CODE}"`），自动享受后端每 10 分钟一次的过期缓存清理任务。
+- **限流保护**：`POST /api/v1/share` 按客户端单 IP 实行 1 小时滑动窗口限流（每 IP 每小时最多创建 **10 次**，超限返回 HTTP `429`）。
+
+#### 1) 创建桌面分享短码 `POST /api/v1/share`（公开）
+- 请求体：
+```json
+{
+  "config": { "...DesktopConfig..." },
+  "ttl": "24h",
+  "includeNotesTodos": false
+}
+```
+  - `ttl`：可选，`'15m' | '24h' | '7d'`，默认 `'24h'`（对应 900s / 86400s / 604800s；非法值返回 HTTP `400`）。
+  - `includeNotesTodos`：可选布尔值，默认 `false`。
+  - **服务端强制隐私剥离与体积校验**：服务端强制清空 `config.searchHistory`；当 `includeNotesTodos !== true` 时强制清空 `config.widgetData.notes` 与 `config.widgetData.todos`；脱敏序列化后的 JSON 体积必须 **<= 256KB**（超出返回 HTTP `413`）。
+  - 生成无歧义 6 位大写短码（32 字符集 `ABCDEFGHJKLMNPQRSTUVWXYZ23456789`，排除 `I/O/0/1`，支持原子防碰撞重试）。
+- 响应 `data`：
+```json
+{
+  "code": "K7M9P2",
+  "expiresAt": "2026-12-09T05:00:00Z",
+  "ttl": "24h"
+}
+```
+
+#### 2) 拉取分享桌面配置 `GET /api/v1/share/{code}`（公开）
+- 路径参数 `code` 大小写不敏感（服务端自动转为大写并校验字符集）。
+- 若短码不存在或已过期，返回 HTTP `404`（`{ "code": 404, "message": "分享码不存在或已过期" }`）。
+- 响应 `data`：
+```json
+{
+  "code": "K7M9P2",
+  "config": { "...DesktopConfig..." },
+  "expiresAt": "2026-12-09T05:00:00Z"
+}
+```
 
 ---
 

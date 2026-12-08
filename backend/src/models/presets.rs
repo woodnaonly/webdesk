@@ -85,6 +85,7 @@ pub fn default_desktop_config_from_presets(presets: &PresetsFile) -> DesktopConf
         settings: presets.default_settings.clone().unwrap_or_default(),
         favorite_wallpapers: Vec::new(),
         widget_data: presets.default_widget_data.clone().unwrap_or_default(),
+        extra: None,
     }
 }
 
@@ -131,6 +132,7 @@ fn fallback_default_pages() -> Vec<DesktopPage> {
     vec![DesktopPage {
         id: "page-1".to_string(),
         name: "主页".to_string(),
+        pinned: None,
         items: vec![
             DesktopItem {
                 id: "item-bilibili".to_string(),
@@ -145,6 +147,8 @@ fn fallback_default_pages() -> Vec<DesktopPage> {
                 children: None,
                 widget_type: None,
                 action: None,
+                config: None,
+                shell: None,
             },
             DesktopItem {
                 id: "item-zhihu".to_string(),
@@ -159,6 +163,8 @@ fn fallback_default_pages() -> Vec<DesktopPage> {
                 children: None,
                 widget_type: None,
                 action: None,
+                config: None,
+                shell: None,
             },
             DesktopItem {
                 id: "item-ai-chat".to_string(),
@@ -173,6 +179,8 @@ fn fallback_default_pages() -> Vec<DesktopPage> {
                 children: None,
                 widget_type: None,
                 action: Some("ai-chat".to_string()),
+                config: None,
+                shell: None,
             },
             DesktopItem {
                 id: "item-settings".to_string(),
@@ -187,6 +195,8 @@ fn fallback_default_pages() -> Vec<DesktopPage> {
                 children: None,
                 widget_type: None,
                 action: Some("settings".to_string()),
+                config: None,
+                shell: None,
             },
             DesktopItem {
                 id: "item-add-icon".to_string(),
@@ -201,6 +211,8 @@ fn fallback_default_pages() -> Vec<DesktopPage> {
                 children: None,
                 widget_type: None,
                 action: Some("add-icon".to_string()),
+                config: None,
+                shell: None,
             },
         ],
     }]

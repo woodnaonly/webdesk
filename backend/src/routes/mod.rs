@@ -10,6 +10,7 @@ pub mod auth;
 pub mod config;
 pub mod directory;
 pub mod search;
+pub mod share;
 pub mod upload;
 pub mod wallpaper;
 pub mod widgets;
@@ -33,4 +34,5 @@ pub fn api_router() -> Router<Arc<AppState>> {
         .merge(wallpaper::router())
         .merge(widgets::router())
         .merge(ai::router())
+        .merge(share::router())
 }

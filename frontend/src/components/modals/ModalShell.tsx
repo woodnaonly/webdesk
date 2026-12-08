@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { X, Check } from 'lucide-react';
+import { useIdbAssetUrl } from '@/hooks/useIdbAssetUrl';
 import { resolveAssetUrl } from '@/utils/extensionBridge';
 import { getFallbackColor, getFallbackIconText } from '@/utils/layout';
 import { sanitizeHttpUrl } from '@/utils/urlSafety';
@@ -269,7 +270,9 @@ export const FaviconBadge: React.FC<FaviconBadgeProps> = ({
   roundedClass = 'rounded-xl',
   textClass = 'text-xs font-semibold',
 }) => {
-  const resolvedSrc = sanitizeHttpUrl(resolveAssetUrl(src), true);
+  const rawAssetUrl = resolveAssetUrl(src);
+  const idbResolvedUrl = useIdbAssetUrl(rawAssetUrl);
+  const resolvedSrc = sanitizeHttpUrl(idbResolvedUrl, true);
   const [failed, setFailed] = useState(false);
   const [loaded, setLoaded] = useState(false);
 

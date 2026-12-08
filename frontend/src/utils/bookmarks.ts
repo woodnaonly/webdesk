@@ -1,6 +1,25 @@
 import { createDefaultDesktopConfig } from '../data/defaultPresets.ts';
-import type { DesktopConfig, DesktopItem, DesktopPage, DockItem, SearchEngine } from '../types/index.ts';
-import { createId, getFallbackColor, getFallbackIconText, getFaviconUrl, normalizeUrl } from './layout.ts';
+import type {
+  DesktopConfig,
+  DesktopItem,
+  DesktopPage,
+  DockItem,
+  NoteItem,
+  NoteThemeId,
+  PotatoModePref,
+  SearchEngine,
+  ThemeMode,
+  TileShellStyle,
+  TranslateEngine,
+} from '../types/index.ts';
+import { sanitizeCustomCss } from './cssSafety.ts';
+import {
+  createId,
+  getFallbackColor,
+  getFallbackIconText,
+  getFaviconUrl,
+  normalizeUrl,
+} from './layout.ts';
 import { sanitizeHttpUrl } from './urlSafety.ts';
 
 type RawBookmarkNode =
@@ -246,6 +265,126 @@ export function exportConfigToJson(config: DesktopConfig): string {
   );
 }
 
+export function isSafeColorOrGradient(val: string): boolean {
+  const trimmed = val.trim();
+  if (!trimmed || /[\u0000-\u001F\u007F]/.test(trimmed)) return false;
+  if (/url\s*\(|javascript:|expression\s*\(|;|<|>/i.test(trimmed)) return false;
+  return true;
+}
+
+export function sanitizeTileShell(rawShell: unknown): TileShellStyle | undefined {
+  if (!rawShell || typeof rawShell !== 'object' || Array.isArray(rawShell)) {
+    return undefined;
+  }
+  const s = rawShell as Record<string, unknown>;
+  const out: TileShellStyle = {};
+
+  if (typeof s.opacity === 'number' && Number.isFinite(s.opacity)) {
+    out.opacity = Math.round(Math.min(1, Math.max(0, s.opacity)) * 100) / 100;
+  }
+  if (typeof s.borderRadius === 'number' && Number.isFinite(s.borderRadius)) {
+    out.borderRadius = Math.round(Math.min(80, Math.max(0, s.borderRadius)));
+  }
+  if (typeof s.glass === 'boolean') {
+    out.glass = s.glass;
+  }
+  if (typeof s.frameless === 'boolean') {
+    out.frameless = s.frameless;
+  }
+  if (typeof s.bgTint === 'string' && s.bgTint.trim() && isSafeColorOrGradient(s.bgTint)) {
+    out.bgTint = s.bgTint.trim();
+  }
+
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+export function sanitizePlainRecord(raw: unknown): Record<string, unknown> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return undefined;
+  }
+  return { ...(raw as Record<string, unknown>) };
+}
+
+export function isValidNoteTheme(val: unknown): val is NoteThemeId {
+  return (
+    val === 'amber' ||
+    val === 'sky' ||
+    val === 'emerald' ||
+    val === 'rose' ||
+    val === 'slate'
+  );
+}
+
+export function sanitizeNoteItem(raw: NoteItem): NoteItem | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const resolvedTheme: NoteThemeId | undefined = isValidNoteTheme(raw.theme)
+    ? raw.theme
+    : isValidNoteTheme(raw.color)
+      ? raw.color
+      : undefined;
+  const safeColor =
+    typeof raw.color === 'string' && raw.color.trim() && isSafeColorOrGradient(raw.color)
+      ? raw.color.trim()
+      : resolvedTheme;
+
+  return {
+    id: typeof raw.id === 'string' && raw.id ? raw.id : createId('note'),
+    title: typeof raw.title === 'string' ? raw.title : '便签',
+    content: typeof raw.content === 'string' ? raw.content : '',
+    color: safeColor,
+    theme: resolvedTheme,
+    updatedAt:
+      typeof raw.updatedAt === 'string' && raw.updatedAt
+        ? raw.updatedAt
+        : new Date().toISOString(),
+  };
+}
+
+export function sanitizeDailyHistory(raw: unknown): Record<string, number> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return undefined;
+  }
+  const entries = Object.entries(raw as Record<string, unknown>)
+    .filter(
+      ([dateKey, count]) =>
+        /^\d{4}-\d{2}-\d{2}$/.test(dateKey) &&
+        typeof count === 'number' &&
+        Number.isFinite(count) &&
+        count >= 0,
+    )
+    .sort(([a], [b]) => b.localeCompare(a))
+    .slice(0, 120);
+
+  if (entries.length === 0) return undefined;
+
+  const out: Record<string, number> = {};
+  for (const [dateKey, count] of entries) {
+    out[dateKey] = Math.min(10_000, Math.round(count as number));
+  }
+  return out;
+}
+
+/**
+ * Enforce single primary pinned home page invariant:
+ * At most one page may have `pinned: true`, and if present, it is locked at `pages[0]`.
+ */
+export function normalizePinnedPages(pages: DesktopPage[]): DesktopPage[] {
+  if (pages.length === 0) return pages;
+  const firstPinnedIdx = pages.findIndex((p) => p.pinned === true);
+  if (firstPinnedIdx === -1) {
+    return pages;
+  }
+  const normalized = pages.map((page, idx) => ({
+    ...page,
+    pinned: idx === firstPinnedIdx ? true : undefined,
+  }));
+  if (firstPinnedIdx === 0) {
+    return normalized;
+  }
+  const pinnedPage = normalized[firstPinnedIdx];
+  return [pinnedPage, ...normalized.filter((_, idx) => idx !== firstPinnedIdx)];
+}
+
 function sanitizeImportedItem(item: DesktopItem): DesktopItem | null {
   if (!item || typeof item !== 'object') return null;
   const safeUrl = item.url !== undefined ? sanitizeHttpUrl(item.url, false) : undefined;
@@ -253,6 +392,10 @@ function sanitizeImportedItem(item: DesktopItem): DesktopItem | null {
     return null;
   }
   const safeIcon = item.icon !== undefined ? sanitizeHttpUrl(item.icon, true) : undefined;
+  const safeBgColor =
+    typeof item.bgColor === 'string' && isSafeColorOrGradient(item.bgColor)
+      ? item.bgColor.trim()
+      : undefined;
   const safeChildren = Array.isArray(item.children)
     ? item.children
         .map((child) => sanitizeImportedItem(child))
@@ -263,7 +406,10 @@ function sanitizeImportedItem(item: DesktopItem): DesktopItem | null {
     ...item,
     url: safeUrl || undefined,
     icon: safeIcon || undefined,
+    bgColor: safeBgColor,
     children: safeChildren,
+    config: sanitizePlainRecord(item.config),
+    shell: sanitizeTileShell(item.shell),
   };
 }
 
@@ -274,10 +420,15 @@ function sanitizeImportedDockItem(item: DockItem): DockItem | null {
     return null;
   }
   const safeIcon = item.icon !== undefined ? sanitizeHttpUrl(item.icon, true) : undefined;
+  const safeBgColor =
+    typeof item.bgColor === 'string' && isSafeColorOrGradient(item.bgColor)
+      ? item.bgColor.trim()
+      : undefined;
   return {
     ...item,
     url: safeUrl || undefined,
     icon: safeIcon || undefined,
+    bgColor: safeBgColor,
   };
 }
 
@@ -295,15 +446,38 @@ function sanitizeImportedSearchEngine(engine: SearchEngine): SearchEngine | null
   };
 }
 
-function isSafeColorOrGradient(val: string): boolean {
-  const trimmed = val.trim();
-  if (!trimmed || /[\u0000-\u001F\u007F]/.test(trimmed)) return false;
-  if (/url\s*\(|javascript:|expression\s*\(/i.test(trimmed)) return false;
-  return true;
+function sanitizeTranslateEngine(val: unknown): TranslateEngine | undefined {
+  if (val === 'google' || val === 'mymemory' || val === 'baidu' || val === 'deepl') {
+    return val;
+  }
+  return undefined;
+}
+
+function sanitizeThemeMode(val: unknown, fallback: ThemeMode): ThemeMode {
+  if (val === 'light' || val === 'dark' || val === 'auto' || val === 'sunset') {
+    return val;
+  }
+  return fallback;
+}
+
+function sanitizePotatoPref(val: unknown): PotatoModePref | undefined {
+  if (val === 'auto' || val === 'on' || val === 'off') {
+    return val;
+  }
+  return undefined;
+}
+
+function sanitizeHttpsOnlyUrl(val: unknown): string | undefined {
+  if (typeof val !== 'string' || !val.trim()) return undefined;
+  const safe = sanitizeHttpUrl(val, false);
+  return safe.startsWith('https://') ? safe : undefined;
 }
 
 /**
  * Safely parse and merge an imported JSON backup into a valid DesktopConfig.
+ * Preserves all extended slots (`extra`, `page.pinned`, `item.config`, `item.shell`,
+ * `NoteItem.theme`, `PomodoroState.dailyHistory`, and all extended `settings` fields)
+ * while strictly sanitizing URLs, colors, and custom CSS.
  */
 export function parseConfigFromJson(jsonText: string): DesktopConfig {
   const raw = JSON.parse(jsonText) as Record<string, unknown>;
@@ -318,11 +492,12 @@ export function parseConfigFromJson(jsonText: string): DesktopConfig {
     throw new Error('无效的配置文件格式');
   }
 
-  const sanitizedPages: DesktopPage[] =
+  const rawPages: DesktopPage[] =
     Array.isArray(candidate.pages) && candidate.pages.length > 0
       ? candidate.pages.map((page, idx) => ({
           id: typeof page?.id === 'string' && page.id ? page.id : `page-${idx + 1}`,
           name: typeof page?.name === 'string' && page.name ? page.name : `第 ${idx + 1} 页`,
+          pinned: page?.pinned === true ? true : undefined,
           items: Array.isArray(page?.items)
             ? page.items
                 .map((it) => sanitizeImportedItem(it))
@@ -330,6 +505,8 @@ export function parseConfigFromJson(jsonText: string): DesktopConfig {
             : [],
         }))
       : defaults.pages;
+
+  const sanitizedPages = normalizePinnedPages(rawPages);
 
   const sanitizedDock: DockItem[] = Array.isArray(candidate.dock)
     ? candidate.dock
@@ -379,6 +556,29 @@ export function parseConfigFromJson(jsonText: string): DesktopConfig {
       })
     : [];
 
+  const rawSearchBar = candidate.settings?.searchBar;
+  const rawClock = candidate.settings?.clock;
+  const rawLayout = candidate.settings?.layout;
+
+  const sanitizedCustomCss =
+    typeof rawLayout?.customCss === 'string' && rawLayout.customCss.trim()
+      ? sanitizeCustomCss(rawLayout.customCss)
+      : undefined;
+
+  const sanitizedFontFamily =
+    typeof rawLayout?.customFontFamily === 'string'
+      ? rawLayout.customFontFamily.replace(/[\u0000-\u001F\u007F"';{}<>\\]/g, '').trim() ||
+        undefined
+      : undefined;
+
+  const sanitizedNotes: NoteItem[] = Array.isArray(candidate.widgetData?.notes)
+    ? candidate.widgetData.notes
+        .map((n) => sanitizeNoteItem(n))
+        .filter((n): n is NoteItem => n !== null)
+    : defaults.widgetData.notes;
+
+  const sanitizedExtra = sanitizePlainRecord(candidate.extra);
+
   return {
     pages: sanitizedPages,
     dock: sanitizedDock,
@@ -392,28 +592,63 @@ export function parseConfigFromJson(jsonText: string): DesktopConfig {
       : [],
     settings: {
       openMode: { ...defaults.settings.openMode, ...(candidate.settings?.openMode ?? {}) },
-      searchBar: { ...defaults.settings.searchBar, ...(candidate.settings?.searchBar ?? {}) },
+      searchBar: {
+        ...defaults.settings.searchBar,
+        ...(rawSearchBar ?? {}),
+        preferredTranslateEngine: sanitizeTranslateEngine(rawSearchBar?.preferredTranslateEngine),
+        localSearchFirst:
+          typeof rawSearchBar?.localSearchFirst === 'boolean'
+            ? rawSearchBar.localSearchFirst
+            : defaults.settings.searchBar.localSearchFirst,
+      },
       dock: { ...defaults.settings.dock, ...(candidate.settings?.dock ?? {}) },
       icon: { ...defaults.settings.icon, ...(candidate.settings?.icon ?? {}) },
-      clock: { ...defaults.settings.clock, ...(candidate.settings?.clock ?? {}) },
+      clock: {
+        ...defaults.settings.clock,
+        ...(rawClock ?? {}),
+        showGreeting:
+          typeof rawClock?.showGreeting === 'boolean'
+            ? rawClock.showGreeting
+            : defaults.settings.clock.showGreeting,
+        greetingName:
+          typeof rawClock?.greetingName === 'string'
+            ? rawClock.greetingName.trim().slice(0, 64)
+            : defaults.settings.clock.greetingName,
+        showNaturalWeather:
+          typeof rawClock?.showNaturalWeather === 'boolean'
+            ? rawClock.showNaturalWeather
+            : defaults.settings.clock.showNaturalWeather,
+      },
       wallpaper: mergedWallpaper,
-      layout: { ...defaults.settings.layout, ...(candidate.settings?.layout ?? {}) },
+      layout: {
+        ...defaults.settings.layout,
+        ...(rawLayout ?? {}),
+        theme: sanitizeThemeMode(rawLayout?.theme, defaults.settings.layout.theme),
+        showAdvancedSettings:
+          typeof rawLayout?.showAdvancedSettings === 'boolean'
+            ? rawLayout.showAdvancedSettings
+            : undefined,
+        potatoMode: sanitizePotatoPref(rawLayout?.potatoMode),
+        customFontFamily: sanitizedFontFamily,
+        customFontUrl: sanitizeHttpsOnlyUrl(rawLayout?.customFontUrl),
+        customCss: sanitizedCustomCss || undefined,
+      },
     },
     favoriteWallpapers: sanitizedFavorites,
     widgetData: {
       todos: Array.isArray(candidate.widgetData?.todos)
         ? candidate.widgetData.todos
         : defaults.widgetData.todos,
-      notes: Array.isArray(candidate.widgetData?.notes)
-        ? candidate.widgetData.notes
-        : defaults.widgetData.notes,
+      notes: sanitizedNotes,
       weatherCity: candidate.widgetData?.weatherCity || defaults.widgetData.weatherCity,
       weatherCoords: candidate.widgetData?.weatherCoords ?? defaults.widgetData.weatherCoords,
       pomodoro: {
         ...defaults.widgetData.pomodoro,
         ...(candidate.widgetData?.pomodoro ?? {}),
+        dailyHistory: sanitizeDailyHistory(candidate.widgetData?.pomodoro?.dailyHistory),
       },
     },
+    ...(sanitizedExtra ? { extra: sanitizedExtra } : {}),
   };
 }
 

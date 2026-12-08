@@ -1,0 +1,106 @@
+import React from 'react';
+import {
+  AlertTriangle,
+  Check,
+  Code2,
+  FlaskConical,
+  Loader2,
+  LogOut,
+  ShieldAlert,
+} from 'lucide-react';
+import { useDesktopStore } from '@/store/useDesktopStore';
+
+export const PreviewBanner: React.FC = () => {
+  const isPreviewMode = useDesktopStore((s) => s.isPreviewMode);
+  const previewSource = useDesktopStore((s) => s.previewSource);
+  const previewLoading = useDesktopStore((s) => s.previewLoading);
+  const previewError = useDesktopStore((s) => s.previewError);
+  const previewCustomCssApproved = useDesktopStore((s) => s.previewCustomCssApproved);
+  const customCss = useDesktopStore((s) => s.settings.layout.customCss);
+
+  const approvePreviewCustomCss = useDesktopStore((s) => s.approvePreviewCustomCss);
+  const applyPreviewToMyDesktop = useDesktopStore((s) => s.applyPreviewToMyDesktop);
+  const exitPreviewMode = useDesktopStore((s) => s.exitPreviewMode);
+
+  if (!isPreviewMode) return null;
+
+  const hasCustomCss = Boolean(customCss && customCss.trim().length > 0);
+
+  return (
+    <aside
+      aria-label="沙箱预览试玩模式提示"
+      onContextMenu={(e) => e.stopPropagation()}
+      className="animate-modal-in fixed top-3 left-3.5 z-[45] flex max-w-[calc(100vw-28px)] flex-wrap items-center gap-2 rounded-2xl border border-amber-300/45 bg-zinc-900/86 px-3.5 py-2 text-xs text-white shadow-[0_10px_30px_rgba(0,0,0,0.36)] backdrop-blur-xl select-none lg:max-w-[calc(100vw-440px)]"
+    >
+      <div className="flex min-w-0 items-center gap-2">
+        <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-amber-500/22 text-amber-300">
+          {previewLoading ? (
+            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+          ) : previewError ? (
+            <AlertTriangle className="h-3.5 w-3.5 text-rose-300" />
+          ) : (
+            <FlaskConical className="h-3.5 w-3.5" />
+          )}
+        </span>
+
+        <div className="min-w-0">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="font-semibold text-amber-200">零污染沙箱试玩</span>
+            {previewSource?.label && (
+              <span className="truncate rounded-full bg-white/12 px-2 py-0.5 text-[11px] font-medium text-white/95">
+                {previewSource.label}
+              </span>
+            )}
+          </div>
+          <p className="mt-0.5 truncate text-[11px] text-white/70">
+            {previewLoading
+              ? '正在安全拉取并消毒分享桌面配置...'
+              : previewError
+                ? `加载失败：${previewError}`
+                : '所有试玩操作仅存于当前会话，不会覆盖您的本地或云端桌面'}
+          </p>
+        </div>
+      </div>
+
+      <div className="ml-auto flex flex-wrap items-center gap-1.5">
+        {hasCustomCss && !previewCustomCssApproved && (
+          <button
+            type="button"
+            onClick={approvePreviewCustomCss}
+            title="为防 UI 伪装钓鱼，沙箱默认拦截分享者的自定义 CSS；确认信任后可手动启用"
+            className="flex items-center gap-1 rounded-full border border-amber-400/45 bg-amber-500/20 px-2.5 py-1 text-[11px] font-medium text-amber-200 transition-colors hover:bg-amber-500/35"
+          >
+            <ShieldAlert className="h-3 w-3" />
+            <span>启用此主题自定义 CSS</span>
+          </button>
+        )}
+
+        {hasCustomCss && previewCustomCssApproved && (
+          <span className="flex items-center gap-1 rounded-full bg-emerald-500/20 px-2.5 py-1 text-[11px] font-medium text-emerald-200">
+            <Code2 className="h-3 w-3" />
+            <span>自定义 CSS 已启用</span>
+          </span>
+        )}
+
+        <button
+          type="button"
+          disabled={previewLoading || Boolean(previewError)}
+          onClick={applyPreviewToMyDesktop}
+          className="flex items-center gap-1 rounded-full bg-[#1890ff] px-3 py-1 text-[11px] font-semibold text-white shadow transition-colors hover:bg-[#1677ff] disabled:cursor-not-allowed disabled:opacity-45"
+        >
+          <Check className="h-3 w-3" />
+          <span>应用到我的桌面</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={exitPreviewMode}
+          className="flex items-center gap-1 rounded-full bg-white/14 px-2.5 py-1 text-[11px] font-medium text-white/90 transition-colors hover:bg-white/25 hover:text-white"
+        >
+          <LogOut className="h-3 w-3" />
+          <span>退出预览</span>
+        </button>
+      </div>
+    </aside>
+  );
+};

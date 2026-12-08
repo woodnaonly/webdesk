@@ -1,8 +1,8 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { createPortal } from 'react-dom';
-import { ChevronLeft, ChevronRight, Plus, StickyNote, Trash2, X } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { ChevronLeft, ChevronRight, Pin, Plus, StickyNote, Trash2, X } from 'lucide-react';
 import { useDesktopStore } from '@/store/useDesktopStore';
-import type { DesktopItem, NoteItem } from '@/types';
+import type { DesktopItem, NoteItem, NoteThemeId } from '@/types';
+import { ActionPopover } from './ActionPopover';
 
 export interface NotesWidgetProps {
   item: DesktopItem;
@@ -10,14 +10,11 @@ export interface NotesWidgetProps {
   height: number;
 }
 
-type NoteThemeId = 'amber' | 'sky' | 'emerald' | 'rose' | 'slate';
-
 interface NoteTheme {
   id: NoteThemeId;
   label: string;
   swatch: string;
   bgClass: string;
-  accentText: string;
 }
 
 const NOTE_THEMES: readonly NoteTheme[] = [
@@ -26,41 +23,36 @@ const NOTE_THEMES: readonly NoteTheme[] = [
     label: '暖黄',
     swatch: '#f59e0b',
     bgClass: 'bg-gradient-to-br from-amber-500/75 via-amber-600/72 to-orange-700/78',
-    accentText: 'text-amber-100',
   },
   {
     id: 'sky',
     label: '天蓝',
     swatch: '#0ea5e9',
     bgClass: 'bg-gradient-to-br from-sky-500/75 via-blue-600/72 to-indigo-700/78',
-    accentText: 'text-sky-100',
   },
   {
     id: 'emerald',
     label: '薄荷',
     swatch: '#10b981',
     bgClass: 'bg-gradient-to-br from-emerald-500/75 via-teal-600/72 to-cyan-700/78',
-    accentText: 'text-emerald-100',
   },
   {
     id: 'rose',
     label: '樱粉',
     swatch: '#f43f5e',
     bgClass: 'bg-gradient-to-br from-rose-500/75 via-pink-600/72 to-fuchsia-700/78',
-    accentText: 'text-rose-100',
   },
   {
     id: 'slate',
     label: '墨灰',
     swatch: '#64748b',
     bgClass: 'bg-slate-900/68',
-    accentText: 'text-slate-200',
   },
 ];
 
-const NOTE_COLORS_STORAGE_KEY = 'webdesk_note_colors_v1';
+const LEGACY_NOTE_COLORS_KEY = 'webdesk_note_colors_v1';
 
-function isValidNoteThemeId(value?: string): value is NoteThemeId {
+function isValidNoteThemeId(value: unknown): value is NoteThemeId {
   return (
     value === 'amber' ||
     value === 'sky' ||
@@ -70,38 +62,14 @@ function isValidNoteThemeId(value?: string): value is NoteThemeId {
   );
 }
 
-function loadLegacyNoteColors(): Record<string, NoteThemeId> {
-  if (typeof window === 'undefined') return {};
-  try {
-    const raw = window.localStorage.getItem(NOTE_COLORS_STORAGE_KEY);
-    return raw ? (JSON.parse(raw) as Record<string, NoteThemeId>) : {};
-  } catch {
-    return {};
-  }
-}
-
-function saveLegacyNoteColors(map: Record<string, NoteThemeId>): void {
-  if (typeof window === 'undefined') return;
-  try {
-    if (Object.keys(map).length === 0) {
-      window.localStorage.removeItem(NOTE_COLORS_STORAGE_KEY);
-    } else {
-      window.localStorage.setItem(NOTE_COLORS_STORAGE_KEY, JSON.stringify(map));
-    }
-  } catch {
-    // ignore storage errors
-  }
-}
-
 function resolveNoteThemeId(
   note: NoteItem | null | undefined,
-  legacyMap: Record<string, NoteThemeId>,
+  fallbackTheme: NoteThemeId,
 ): NoteThemeId {
-  if (!note) return 'amber';
+  if (!note) return fallbackTheme;
+  if (isValidNoteThemeId(note.theme)) return note.theme;
   if (isValidNoteThemeId(note.color)) return note.color;
-  const legacy = legacyMap[note.id];
-  if (isValidNoteThemeId(legacy)) return legacy;
-  return 'amber';
+  return fallbackTheme;
 }
 
 function formatShortTime(iso: string): string {
@@ -126,36 +94,71 @@ export const NotesWidget: React.FC<NotesWidgetProps> = ({ item }) => {
   const addNote = useDesktopStore((s) => s.addNote);
   const updateNote = useDesktopStore((s) => s.updateNote);
   const deleteNote = useDesktopStore((s) => s.deleteNote);
+  const updateItem = useDesktopStore((s) => s.updateItem);
 
-  const [activeId, setActiveId] = useState<string>(() => notes[0]?.id ?? '');
-  const [legacyColors, setLegacyColors] = useState<Record<string, NoteThemeId>>(() =>
-    loadLegacyNoteColors(),
-  );
+  const defaultTheme: NoteThemeId = isValidNoteThemeId(item.config?.defaultTheme)
+    ? item.config.defaultTheme
+    : 'amber';
+  const pinnedNoteId =
+    typeof item.config?.pinnedNoteId === 'string' ? item.config.pinnedNoteId.trim() : '';
+
+  const [activeId, setActiveId] = useState<string>(() => {
+    if (pinnedNoteId && notes.some((n) => n.id === pinnedNoteId)) {
+      return pinnedNoteId;
+    }
+    return notes[0]?.id ?? '';
+  });
   const [popoverOpen, setPopoverOpen] = useState(false);
+  const cardRef = useRef<HTMLDivElement | null>(null);
 
-  // Smoothly migrate any legacy localStorage note colors into synced note.color
+  // One-time migration of legacy localStorage['webdesk_note_colors_v1'] -> NoteItem.theme & orphan cleanup
   useEffect(() => {
-    const unmigrated = notes.filter(
-      (n) => !isValidNoteThemeId(n.color) && isValidNoteThemeId(legacyColors[n.id]),
-    );
-    if (unmigrated.length === 0) return;
-
-    const nextLegacy = { ...legacyColors };
-    for (const n of unmigrated) {
-      const migrated = nextLegacy[n.id];
-      if (isValidNoteThemeId(migrated)) {
-        updateNote(n.id, { color: migrated });
-        delete nextLegacy[n.id];
+    if (typeof window === 'undefined') return;
+    try {
+      const raw = window.localStorage.getItem(LEGACY_NOTE_COLORS_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (parsed && typeof parsed === 'object') {
+        const currentNotes = useDesktopStore.getState().widgetData.notes;
+        for (const note of currentNotes) {
+          const legacyVal = parsed[note.id];
+          if (
+            isValidNoteThemeId(legacyVal) &&
+            !isValidNoteThemeId(note.theme) &&
+            !isValidNoteThemeId(note.color)
+          ) {
+            updateNote(note.id, { theme: legacyVal, color: legacyVal });
+          } else if (isValidNoteThemeId(note.color) && !isValidNoteThemeId(note.theme)) {
+            updateNote(note.id, { theme: note.color });
+          }
+        }
+      }
+      // Clean up legacy isolated storage permanently so themes sync exclusively via cloud & JSON backup
+      window.localStorage.removeItem(LEGACY_NOTE_COLORS_KEY);
+    } catch {
+      try {
+        window.localStorage.removeItem(LEGACY_NOTE_COLORS_KEY);
+      } catch {
+        // Ignore storage errors
       }
     }
-    setLegacyColors(nextLegacy);
-    saveLegacyNoteColors(nextLegacy);
-  }, [notes, legacyColors, updateNote]);
+  }, [updateNote]);
+
+  // Keep card synced when pinnedNoteId changes from config
+  useEffect(() => {
+    if (pinnedNoteId && notes.some((n) => n.id === pinnedNoteId)) {
+      setActiveId(pinnedNoteId);
+    }
+  }, [pinnedNoteId, notes]);
 
   const activeIndex = useMemo(() => {
+    if (pinnedNoteId) {
+      const pIdx = notes.findIndex((n) => n.id === pinnedNoteId);
+      if (pIdx >= 0 && activeId === pinnedNoteId) return pIdx;
+    }
     const idx = notes.findIndex((n) => n.id === activeId);
     return idx >= 0 ? idx : 0;
-  }, [notes, activeId]);
+  }, [notes, activeId, pinnedNoteId]);
 
   const activeNote = notes[activeIndex] ?? null;
 
@@ -165,38 +168,42 @@ export const NotesWidget: React.FC<NotesWidgetProps> = ({ item }) => {
     }
   }, [activeNote, activeId]);
 
-  useEffect(() => {
-    if (!popoverOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setPopoverOpen(false);
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [popoverOpen]);
-
   const currentTheme = useMemo(() => {
-    const id = resolveNoteThemeId(activeNote, legacyColors);
+    const id = resolveNoteThemeId(activeNote, defaultTheme);
     return NOTE_THEMES.find((t) => t.id === id) ?? NOTE_THEMES[0];
-  }, [activeNote, legacyColors]);
+  }, [activeNote, defaultTheme]);
 
   const setNoteTheme = (noteId: string, themeId: NoteThemeId) => {
-    updateNote(noteId, { color: themeId });
-    if (noteId in legacyColors) {
-      setLegacyColors((prev) => {
-        const next = { ...prev };
-        delete next[noteId];
-        saveLegacyNoteColors(next);
-        return next;
-      });
+    updateNote(noteId, { theme: themeId, color: themeId });
+  };
+
+  const togglePinNoteToCard = (noteId: string) => {
+    const nextPinned = pinnedNoteId === noteId ? '' : noteId;
+    updateItem(item.id, {
+      config: {
+        ...(item.config ?? {}),
+        pinnedNoteId: nextPinned,
+      },
+    });
+    if (nextPinned) {
+      setActiveId(nextPinned);
     }
   };
 
   const handleAddNote = () => {
-    const created = addNote(`便签 ${notes.length + 1}`, '', 'amber');
+    const created = addNote(`便签 ${notes.length + 1}`, '', defaultTheme, defaultTheme);
     setActiveId(created.id);
   };
 
   const handleDeleteNote = (id: string) => {
+    if (pinnedNoteId === id) {
+      updateItem(item.id, {
+        config: {
+          ...(item.config ?? {}),
+          pinnedNoteId: '',
+        },
+      });
+    }
     deleteNote(id);
     const remaining = notes.filter((n) => n.id !== id);
     setActiveId(remaining[0]?.id ?? '');
@@ -214,50 +221,51 @@ export const NotesWidget: React.FC<NotesWidgetProps> = ({ item }) => {
     setActiveId(notes[nextIdx].id);
   };
 
-  const renderEditorPopover = () => {
-    if (!popoverOpen || typeof document === 'undefined') return null;
-    return createPortal(
-      <div
-        className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 backdrop-blur-[3px] p-4"
-        onClick={() => setPopoverOpen(false)}
-        onPointerDown={stopPointer}
-      >
-        <div
-          className="w-[540px] max-w-[94vw] h-[420px] max-h-[82vh] rounded-2xl bg-slate-900/90 backdrop-blur-2xl border border-white/20 text-white shadow-2xl flex overflow-hidden animate-modal-in"
-          onClick={(e) => e.stopPropagation()}
-        >
-          {/* Sidebar list */}
-          <div className="w-[160px] shrink-0 border-r border-white/12 bg-black/20 flex flex-col">
-            <div className="flex items-center justify-between px-3 py-2.5 border-b border-white/10">
-              <span className="text-xs font-semibold flex items-center gap-1.5">
-                <StickyNote className="w-3.5 h-3.5 text-amber-400" />
-                便签 ({notes.length})
-              </span>
-              <button
-                type="button"
-                onClick={handleAddNote}
-                className="p-1 rounded-md bg-white/12 hover:bg-white/22 transition cursor-pointer"
-                title="新建便签"
-              >
-                <Plus className="w-3.5 h-3.5" />
-              </button>
-            </div>
-            <div className="flex-1 overflow-y-auto mac-scrollbar p-1.5 space-y-1">
-              {notes.map((n) => {
-                const isSelected = activeNote?.id === n.id;
-                const dotColor =
-                  NOTE_THEMES.find((t) => t.id === resolveNoteThemeId(n, legacyColors))?.swatch ??
-                  '#f59e0b';
-                return (
-                  <button
-                    key={n.id}
-                    type="button"
-                    onClick={() => setActiveId(n.id)}
-                    className={`w-full text-left px-2 py-1.5 rounded-lg transition cursor-pointer ${
-                      isSelected ? 'bg-white/18 text-white' : 'text-white/70 hover:bg-white/8'
-                    }`}
-                  >
-                    <div className="flex items-center gap-1.5">
+  const isActivePinned = Boolean(activeNote && pinnedNoteId === activeNote.id);
+
+  const renderEditorPopover = () => (
+    <ActionPopover
+      open={popoverOpen}
+      onClose={() => setPopoverOpen(false)}
+      anchorEl={cardRef.current}
+      width={540}
+      maxHeight={430}
+    >
+      <div className="flex flex-1 min-h-[360px] max-h-[430px] overflow-hidden">
+        {/* Sidebar list */}
+        <div className="w-[164px] shrink-0 border-r border-white/12 bg-black/22 flex flex-col">
+          <div className="flex items-center justify-between px-3 py-2.5 border-b border-white/10">
+            <span className="text-xs font-semibold flex items-center gap-1.5">
+              <StickyNote className="w-3.5 h-3.5 text-amber-400" />
+              便签 ({notes.length})
+            </span>
+            <button
+              type="button"
+              onClick={handleAddNote}
+              className="p-1 rounded-md bg-white/12 hover:bg-white/22 transition cursor-pointer"
+              title="新建便签"
+            >
+              <Plus className="w-3.5 h-3.5" />
+            </button>
+          </div>
+          <div className="flex-1 overflow-y-auto mac-scrollbar p-1.5 space-y-1">
+            {notes.map((n) => {
+              const isSelected = activeNote?.id === n.id;
+              const isPinned = pinnedNoteId === n.id;
+              const dotColor =
+                NOTE_THEMES.find((t) => t.id === resolveNoteThemeId(n, defaultTheme))?.swatch ??
+                '#f59e0b';
+              return (
+                <button
+                  key={n.id}
+                  type="button"
+                  onClick={() => setActiveId(n.id)}
+                  className={`w-full text-left px-2 py-1.5 rounded-lg transition cursor-pointer ${
+                    isSelected ? 'bg-white/18 text-white' : 'text-white/70 hover:bg-white/8'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-1">
+                    <div className="flex items-center gap-1.5 min-w-0">
                       <span
                         className="w-2 h-2 rounded-full shrink-0"
                         style={{ backgroundColor: dotColor }}
@@ -266,36 +274,52 @@ export const NotesWidget: React.FC<NotesWidgetProps> = ({ item }) => {
                         {n.title || '无标题便签'}
                       </span>
                     </div>
-                    <p className="text-[10px] text-white/50 truncate mt-0.5">
-                      {n.content || '空白内容'}
-                    </p>
-                  </button>
-                );
-              })}
-            </div>
+                    {isPinned && <Pin className="w-2.5 h-2.5 text-amber-300 shrink-0" />}
+                  </div>
+                  <p className="text-[10px] text-white/50 truncate mt-0.5">
+                    {n.content || '空白内容'}
+                  </p>
+                </button>
+              );
+            })}
           </div>
+        </div>
 
-          {/* Right editor */}
-          <div className={`flex-1 flex flex-col ${currentTheme.bgClass}`}>
-            <div className="flex items-center justify-between px-3.5 py-2.5 border-b border-white/15">
-              <div className="flex items-center gap-1.5">
-                {NOTE_THEMES.map((t) => (
+        {/* Right editor */}
+        <div className={`flex-1 flex flex-col min-w-0 ${currentTheme.bgClass}`}>
+          <div className="flex items-center justify-between px-3.5 py-2.5 border-b border-white/15 shrink-0">
+            <div className="flex items-center gap-1.5">
+              {NOTE_THEMES.map((t) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => activeNote && setNoteTheme(activeNote.id, t.id)}
+                  title={t.label}
+                  className={`w-3.5 h-3.5 rounded-full border transition cursor-pointer ${
+                    currentTheme.id === t.id
+                      ? 'border-white scale-110'
+                      : 'border-white/30 opacity-75 hover:opacity-100'
+                  }`}
+                  style={{ backgroundColor: t.swatch }}
+                />
+              ))}
+            </div>
+            <div className="flex items-center gap-1.5">
+              {activeNote && (
+                <>
                   <button
-                    key={t.id}
                     type="button"
-                    onClick={() => activeNote && setNoteTheme(activeNote.id, t.id)}
-                    title={t.label}
-                    className={`w-3.5 h-3.5 rounded-full border transition cursor-pointer ${
-                      currentTheme.id === t.id
-                        ? 'border-white scale-110'
-                        : 'border-white/30 opacity-75 hover:opacity-100'
+                    onClick={() => togglePinNoteToCard(activeNote.id)}
+                    className={`flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] transition cursor-pointer ${
+                      isActivePinned
+                        ? 'bg-white/25 text-white font-medium'
+                        : 'bg-black/15 hover:bg-black/25 text-white/80'
                     }`}
-                    style={{ backgroundColor: t.swatch }}
-                  />
-                ))}
-              </div>
-              <div className="flex items-center gap-2">
-                {activeNote && (
+                    title="将此便签固定绑定到当前桌面便签卡片"
+                  >
+                    <Pin className="w-3 h-3" />
+                    <span>{isActivePinned ? '已置顶此卡' : '置顶此卡'}</span>
+                  </button>
                   <button
                     type="button"
                     onClick={() => handleDeleteNote(activeNote.id)}
@@ -304,64 +328,71 @@ export const NotesWidget: React.FC<NotesWidgetProps> = ({ item }) => {
                   >
                     <Trash2 className="w-3.5 h-3.5" />
                   </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => setPopoverOpen(false)}
-                  className="mac-traffic-close"
-                  aria-label="关闭便签"
-                >
-                  <X className="w-2.5 h-2.5" />
-                </button>
+                </>
+              )}
+              <button
+                type="button"
+                onClick={() => setPopoverOpen(false)}
+                className="mac-traffic-close ml-0.5"
+                aria-label="关闭便签"
+              >
+                <X className="w-2.5 h-2.5" />
+              </button>
+            </div>
+          </div>
+
+          {activeNote ? (
+            <div className="flex-1 flex flex-col p-3.5 gap-2 min-h-0">
+              <input
+                type="text"
+                value={activeNote.title}
+                onChange={(e) => updateNote(activeNote.id, { title: e.target.value })}
+                placeholder="便签标题..."
+                className="w-full bg-transparent text-sm font-semibold text-white placeholder:text-white/55 focus:outline-none border-b border-white/15 pb-1.5"
+              />
+              <textarea
+                value={activeNote.content}
+                onChange={(e) => updateNote(activeNote.id, { content: e.target.value })}
+                placeholder="随手记录灵感、备忘或草稿，配色与内容自动云同步..."
+                className="flex-1 w-full resize-none bg-transparent text-xs leading-relaxed text-white/95 placeholder:text-white/55 focus:outline-none mac-scrollbar"
+              />
+              <div className="text-[10px] text-white/65 text-right">
+                更新于 {formatShortTime(activeNote.updatedAt)}
               </div>
             </div>
-
-            {activeNote ? (
-              <div className="flex-1 flex flex-col p-3.5 gap-2 min-h-0">
-                <input
-                  type="text"
-                  value={activeNote.title}
-                  onChange={(e) => updateNote(activeNote.id, { title: e.target.value })}
-                  placeholder="便签标题..."
-                  className="w-full bg-transparent text-sm font-semibold text-white placeholder:text-white/55 focus:outline-none border-b border-white/15 pb-1.5"
-                />
-                <textarea
-                  value={activeNote.content}
-                  onChange={(e) => updateNote(activeNote.id, { content: e.target.value })}
-                  placeholder="随手记录灵感、备忘或草稿，自动保存..."
-                  className="flex-1 w-full resize-none bg-transparent text-xs leading-relaxed text-white/95 placeholder:text-white/55 focus:outline-none mac-scrollbar"
-                />
-                <div className="text-[10px] text-white/65 text-right">
-                  更新于 {formatShortTime(activeNote.updatedAt)}
-                </div>
-              </div>
-            ) : (
-              <div className="flex-1 flex flex-col items-center justify-center gap-2 text-xs text-white/80">
-                <span>还没有便签</span>
-                <button
-                  type="button"
-                  onClick={handleAddNote}
-                  className="px-3 py-1.5 rounded-lg bg-white/20 hover:bg-white/30 transition cursor-pointer"
-                >
-                  + 新建便签
-                </button>
-              </div>
-            )}
-          </div>
+          ) : (
+            <div className="flex-1 flex flex-col items-center justify-center gap-2 text-xs text-white/80">
+              <span>还没有便签</span>
+              <button
+                type="button"
+                onClick={handleAddNote}
+                className="px-3 py-1.5 rounded-lg bg-white/20 hover:bg-white/30 transition cursor-pointer"
+              >
+                + 新建便签
+              </button>
+            </div>
+          )}
         </div>
-      </div>,
-      document.body,
-    );
-  };
+      </div>
+    </ActionPopover>
+  );
 
-  // 1x1: Compact sticky icon -> click opens editor popover
+  // 1x1: Compact sticky icon -> click opens origin-growing ActionPopover
   if (item.size === '1x1') {
     return (
       <>
-        <button
-          type="button"
+        <div
+          ref={cardRef}
+          role="button"
+          tabIndex={0}
           onPointerDown={stopPointer}
           onClick={() => setPopoverOpen(true)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              setPopoverOpen(true);
+            }
+          }}
           className={`w-full h-full flex flex-col items-center justify-center gap-0.5 text-white hover:brightness-110 transition cursor-pointer p-1.5 ${currentTheme.bgClass}`}
           title={activeNote ? `${activeNote.title}：${activeNote.content}` : '便签'}
         >
@@ -376,7 +407,7 @@ export const NotesWidget: React.FC<NotesWidgetProps> = ({ item }) => {
           <span className="text-[10px] font-medium text-white/95 truncate max-w-full">
             {activeNote?.title?.slice(0, 4) || '便签'}
           </span>
-        </button>
+        </div>
         {renderEditorPopover()}
       </>
     );
@@ -387,6 +418,7 @@ export const NotesWidget: React.FC<NotesWidgetProps> = ({ item }) => {
     return (
       <>
         <div
+          ref={cardRef}
           className={`w-full h-full flex flex-col justify-between text-white px-2.5 py-2 select-none ${currentTheme.bgClass}`}
         >
           <div className="flex items-center justify-between gap-1">
@@ -398,6 +430,7 @@ export const NotesWidget: React.FC<NotesWidgetProps> = ({ item }) => {
             >
               <StickyNote className="w-3.5 h-3.5 shrink-0" />
               <span className="truncate">{activeNote?.title || '便签'}</span>
+              {isActivePinned && <Pin className="w-2.5 h-2.5 shrink-0 opacity-85" />}
             </button>
             <div className="flex items-center gap-0.5 shrink-0" onPointerDown={stopPointer}>
               {notes.length > 1 && (
@@ -426,7 +459,7 @@ export const NotesWidget: React.FC<NotesWidgetProps> = ({ item }) => {
             onClick={() => setPopoverOpen(true)}
             className="text-left text-[11px] leading-snug text-white/88 line-clamp-2 cursor-pointer"
           >
-            {activeNote?.content || '点击记录灵感或备忘...'}
+            {activeNote?.content || '点击原位展开记录灵感或备忘...'}
           </button>
         </div>
         {renderEditorPopover()}
@@ -439,6 +472,7 @@ export const NotesWidget: React.FC<NotesWidgetProps> = ({ item }) => {
     return (
       <>
         <div
+          ref={cardRef}
           className={`w-full h-full flex flex-col justify-between text-white p-2 select-none ${currentTheme.bgClass}`}
         >
           <div className="flex items-center justify-between border-b border-white/15 pb-1">
@@ -449,7 +483,7 @@ export const NotesWidget: React.FC<NotesWidgetProps> = ({ item }) => {
               onClick={() => setPopoverOpen(true)}
               className="text-[10px] px-1 py-0.5 rounded bg-black/20 hover:bg-black/30 cursor-pointer"
             >
-              编辑
+              展开
             </button>
           </div>
           <button
@@ -484,10 +518,12 @@ export const NotesWidget: React.FC<NotesWidgetProps> = ({ item }) => {
   // 4x2: Two-column mini Notes studio
   if (item.size === '4x2') {
     return (
-      <div className="w-full h-full flex bg-slate-900/65 text-white select-none overflow-hidden">
-        {/* Left note list */}
+      <div
+        ref={cardRef}
+        className="w-full h-full flex bg-slate-900/65 text-white select-none overflow-hidden"
+      >
         <div
-          className="w-[118px] shrink-0 border-r border-white/12 bg-black/20 flex flex-col"
+          className="w-[122px] shrink-0 border-r border-white/12 bg-black/20 flex flex-col"
           onPointerDown={stopPointer}
         >
           <div className="flex items-center justify-between px-2 py-1.5 border-b border-white/10">
@@ -507,7 +543,7 @@ export const NotesWidget: React.FC<NotesWidgetProps> = ({ item }) => {
           <div className="flex-1 overflow-y-auto mac-scrollbar p-1 space-y-0.5">
             {notes.map((n) => {
               const dot =
-                NOTE_THEMES.find((t) => t.id === resolveNoteThemeId(n, legacyColors))?.swatch ??
+                NOTE_THEMES.find((t) => t.id === resolveNoteThemeId(n, defaultTheme))?.swatch ??
                 '#f59e0b';
               const active = activeNote?.id === n.id;
               return (
@@ -519,14 +555,19 @@ export const NotesWidget: React.FC<NotesWidgetProps> = ({ item }) => {
                     active ? 'bg-white/18 text-white' : 'text-white/70 hover:bg-white/8'
                   }`}
                 >
-                  <div className="flex items-center gap-1">
-                    <span
-                      className="w-1.5 h-1.5 rounded-full shrink-0"
-                      style={{ backgroundColor: dot }}
-                    />
-                    <span className="text-[11px] font-medium truncate">
-                      {n.title || '无标题'}
-                    </span>
+                  <div className="flex items-center justify-between gap-1">
+                    <div className="flex items-center gap-1 min-w-0">
+                      <span
+                        className="w-1.5 h-1.5 rounded-full shrink-0"
+                        style={{ backgroundColor: dot }}
+                      />
+                      <span className="text-[11px] font-medium truncate">
+                        {n.title || '无标题'}
+                      </span>
+                    </div>
+                    {pinnedNoteId === n.id && (
+                      <Pin className="w-2.5 h-2.5 text-amber-300 shrink-0" />
+                    )}
                   </div>
                 </button>
               );
@@ -534,7 +575,6 @@ export const NotesWidget: React.FC<NotesWidgetProps> = ({ item }) => {
           </div>
         </div>
 
-        {/* Right editor */}
         <div className={`flex-1 flex flex-col min-w-0 p-2.5 ${currentTheme.bgClass}`}>
           {activeNote ? (
             <>
@@ -564,8 +604,20 @@ export const NotesWidget: React.FC<NotesWidgetProps> = ({ item }) => {
                   ))}
                   <button
                     type="button"
+                    onClick={() => togglePinNoteToCard(activeNote.id)}
+                    className={`ml-0.5 p-0.5 rounded transition cursor-pointer ${
+                      isActivePinned
+                        ? 'bg-white/25 text-white'
+                        : 'hover:bg-black/20 text-white/70 hover:text-white'
+                    }`}
+                    title={isActivePinned ? '取消在此卡片置顶' : '置顶固定到此卡片'}
+                  >
+                    <Pin className="w-3 h-3" />
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => handleDeleteNote(activeNote.id)}
-                    className="ml-0.5 p-0.5 rounded hover:bg-black/20 text-white/75 hover:text-white cursor-pointer"
+                    className="p-0.5 rounded hover:bg-black/20 text-white/75 hover:text-white cursor-pointer"
                     title="删除便签"
                   >
                     <Trash2 className="w-3 h-3" />
@@ -597,12 +649,12 @@ export const NotesWidget: React.FC<NotesWidgetProps> = ({ item }) => {
     );
   }
 
-  // 2x2: Instant sticky note card with switcher + color picker
+  // 2x2: Instant sticky note card with switcher + pin + color picker
   return (
     <div
+      ref={cardRef}
       className={`w-full h-full flex flex-col text-white p-2.5 select-none ${currentTheme.bgClass}`}
     >
-      {/* Header (draggable area outside buttons) */}
       <div className="flex items-center justify-between gap-1 mb-1.5 shrink-0">
         <div className="flex items-center gap-1 min-w-0">
           <StickyNote className="w-3.5 h-3.5 shrink-0" />
@@ -631,6 +683,18 @@ export const NotesWidget: React.FC<NotesWidgetProps> = ({ item }) => {
                 <ChevronRight className="w-3 h-3" />
               </button>
             </>
+          )}
+          {activeNote && (
+            <button
+              type="button"
+              onClick={() => togglePinNoteToCard(activeNote.id)}
+              className={`p-0.5 rounded cursor-pointer ${
+                isActivePinned ? 'bg-white/25 text-white' : 'hover:bg-black/20 text-white/80'
+              }`}
+              title={isActivePinned ? '取消在此卡片置顶' : '置顶固定到此卡片'}
+            >
+              <Pin className="w-3 h-3" />
+            </button>
           )}
           <button
             type="button"
@@ -711,3 +775,5 @@ export const NotesWidget: React.FC<NotesWidgetProps> = ({ item }) => {
     </div>
   );
 };
+
+export default NotesWidget;

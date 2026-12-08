@@ -81,18 +81,30 @@ export type WidgetType =
   | 'pomodoro'
   | 'translate'
   | 'ai'
-  | 'clock';
+  | 'clock'
+  | 'countdown'
+  | 'hotlist'
+  | 'quotes';
 
 export type SystemAction =
   | 'settings'
   | 'wallpaper'
   | 'add-icon'
   | 'bookmarks'
+  | 'extensions'
   | 'guide'
   | 'json-tool'
   | 'qrcode-tool'
   | 'ai-chat'
   | 'translate-tool';
+
+export interface TileShellStyle {
+  opacity?: number;
+  borderRadius?: number;
+  glass?: boolean;
+  bgTint?: string;
+  frameless?: boolean;
+}
 
 export interface DesktopItem {
   id: string;
@@ -110,12 +122,18 @@ export interface DesktopItem {
   widgetType?: WidgetType;
   /** Built-in modal/app action when type === 'system' | 'tool' */
   action?: SystemAction;
+  /** Instance-level configuration for multi-instance widgets & custom behaviors */
+  config?: Record<string, unknown>;
+  /** Instance-level tile shell style overrides */
+  shell?: TileShellStyle;
 }
 
 export interface DesktopPage {
   id: string;
   name: string;
   items: DesktopItem[];
+  /** Locked as primary home page at index 0 */
+  pinned?: boolean;
 }
 
 export interface DockItem {
@@ -171,6 +189,8 @@ export interface SearchBarSettings {
   enableTranslate: boolean;
   autoClearInput: boolean;
   placeholder: string;
+  preferredTranslateEngine?: TranslateEngine;
+  localSearchFirst?: boolean;
 }
 
 export interface DockSettings {
@@ -204,6 +224,9 @@ export interface ClockSettings {
   fontSize: number;
   fontWeight: number;
   color: string;
+  showGreeting?: boolean;
+  greetingName?: string;
+  showNaturalWeather?: boolean;
 }
 
 export type WallpaperType = 'image' | 'solid' | 'gradient' | 'bing';
@@ -218,13 +241,19 @@ export interface WallpaperSettings {
 }
 
 export type LayoutMode = 'widget' | 'minimal';
-export type ThemeMode = 'light' | 'dark' | 'auto';
+export type ThemeMode = 'light' | 'dark' | 'auto' | 'sunset';
+export type PotatoModePref = 'auto' | 'on' | 'off';
 
 export interface LayoutSettings {
   mode: LayoutMode;
   theme: ThemeMode;
   scrollSwitchPage: boolean;
   showPageIndicator: boolean;
+  showAdvancedSettings?: boolean;
+  potatoMode?: PotatoModePref;
+  customFontFamily?: string;
+  customFontUrl?: string;
+  customCss?: string;
 }
 
 export interface UserSettings {
@@ -249,11 +278,14 @@ export interface TodoItem {
   createdAt: string;
 }
 
+export type NoteThemeId = 'amber' | 'sky' | 'emerald' | 'rose' | 'slate';
+
 export interface NoteItem {
   id: string;
   title: string;
   content: string;
   color?: string;
+  theme?: NoteThemeId;
   updatedAt: string;
 }
 
@@ -262,6 +294,7 @@ export interface PomodoroState {
   shortBreakMinutes: number;
   longBreakMinutes: number;
   completedCount: number;
+  dailyHistory?: Record<string, number>;
 }
 
 export interface WeatherCoords {
@@ -286,6 +319,7 @@ export interface DesktopConfig {
   settings: UserSettings;
   favoriteWallpapers: string[];
   widgetData: WidgetData;
+  extra?: Record<string, unknown>;
 }
 
 // ============================================================================
@@ -400,6 +434,11 @@ export interface FetchIconResponse {
   fallbackColor: string;
   iconText: string;
   fetched: boolean;
+}
+
+export interface CheckEmbedResponse {
+  embeddable: boolean;
+  reason?: string;
 }
 
 // ============================================================================
@@ -519,6 +558,8 @@ export interface WeatherDailyItem {
   tempMin: number;
   weatherCode: number;
   conditionText: string;
+  sunrise?: string;
+  sunset?: string;
 }
 
 export interface WeatherCityCandidate {
@@ -623,4 +664,73 @@ export interface PresetsFile {
   defaultWidgetData: WidgetData;
   solidWallpapers: WallpaperItem[];
   curatedWallpapers: WallpaperItem[];
+}
+
+// ============================================================================
+// 13. Hot List, Daily Quote & Short-Code Desktop Share
+// ============================================================================
+
+export type HotSourceId =
+  | 'github'
+  | 'hackernews'
+  | 'v2ex'
+  | 'bilibili'
+  | 'juejin'
+  | 'sspai'
+  | 'weibo'
+  | 'zhihu';
+
+export interface HotListItem {
+  id: string;
+  title: string;
+  url: string;
+  hot?: string | number;
+  desc?: string;
+}
+
+export interface HotListResponse {
+  source: HotSourceId;
+  sourceName: string;
+  updatedAt: string;
+  items: HotListItem[];
+}
+
+export interface QuoteResponse {
+  text: string;
+  from?: string | null;
+  author?: string | null;
+}
+
+export type ShareTtl = '15m' | '24h' | '7d';
+
+export interface CreateShareRequest {
+  config: DesktopConfig;
+  ttl?: ShareTtl;
+  includeNotesTodos?: boolean;
+}
+
+export interface CreateShareResponse {
+  code: string;
+  expiresAt: number | string;
+  ttl: string;
+}
+
+export interface GetShareResponse {
+  code: string;
+  config: DesktopConfig;
+  expiresAt: number | string;
+}
+
+// ============================================================================
+// 14. Chrome MV3 Early Preload Global Declaration
+// ============================================================================
+
+export interface WebDeskPreloadPayload {
+  webdesk_server_url?: string;
+  webdesk_auth_token?: string;
+  webdesk_pending_adds?: unknown[];
+}
+
+declare global {
+  var __WEBDESK_PRELOAD__: Promise<WebDeskPreloadPayload> | undefined;
 }

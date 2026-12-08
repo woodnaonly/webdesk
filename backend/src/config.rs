@@ -21,6 +21,7 @@ pub struct AppConfig {
     pub cors_origins: Vec<String>,
     pub allowed_extension_ids: Vec<String>,
     pub ai_allow_local_base_url: bool,
+    pub daily_hot_api_url: Option<String>,
 }
 
 fn parse_bool_env(name: &str, default_val: bool) -> bool {
@@ -147,6 +148,11 @@ impl AppConfig {
 
         let ai_allow_local_base_url = parse_bool_env("AI_ALLOW_LOCAL_BASE_URL", false);
 
+        let daily_hot_api_url = env::var("DAILY_HOT_API_URL")
+            .ok()
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty());
+
         let webdesk_env = env::var("WEBDESK_ENV").unwrap_or_default();
         let is_prod_env = matches!(
             webdesk_env.trim().to_ascii_lowercase().as_str(),
@@ -168,6 +174,7 @@ impl AppConfig {
             cors_origins,
             allowed_extension_ids,
             ai_allow_local_base_url,
+            daily_hot_api_url,
         };
 
         if !cfg!(test) {
@@ -252,6 +259,7 @@ impl Default for AppConfig {
             ],
             allowed_extension_ids: vec![DEFAULT_EXTENSION_ID.to_string()],
             ai_allow_local_base_url: false,
+            daily_hot_api_url: None,
         }
     }
 }

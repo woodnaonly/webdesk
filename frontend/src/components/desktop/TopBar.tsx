@@ -24,6 +24,7 @@ export const TopBar: React.FC = () => {
   const isAuthenticated = useAuthStore((s) => s.isAuthenticated);
 
   const syncStatus = useDesktopStore((s) => s.syncStatus);
+  const isPreviewMode = useDesktopStore((s) => s.isPreviewMode);
   const syncError = useDesktopStore((s) => s.syncError);
   const lastSyncedAt = useDesktopStore((s) => s.lastSyncedAt);
   const syncNow = useDesktopStore((s) => s.syncNow);
@@ -72,7 +73,11 @@ export const TopBar: React.FC = () => {
           : '点击立即云端同步';
 
   return (
-    <header className="fixed top-3 right-3.5 z-40 flex items-center gap-2 select-none">
+    <header
+      className={`fixed right-3.5 z-40 flex items-center gap-2 transition-all select-none ${
+        isPreviewMode ? 'top-[76px] lg:top-3' : 'top-3'
+      }`}
+    >
       {/* Cloud Sync Indicator Badge (when logged in) */}
       {isAuthenticated && (
         <button

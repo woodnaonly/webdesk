@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import QRCode from 'qrcode';
 import {
   ExternalLink,
   Search,
@@ -21,6 +22,7 @@ import {
   Sun,
   Moon,
   Monitor,
+  Sunrise,
   BookOpen,
   Sparkles,
   Check,
@@ -30,19 +32,39 @@ import {
   Server,
   Puzzle,
   Wifi,
+  Share2,
+  Copy,
+  Eye,
+  QrCode,
+  Palette,
+  Type,
+  Code2,
+  Cpu,
+  ShieldCheck,
+  LifeBuoy,
 } from 'lucide-react';
 import { type ServerConnectionTestResult, testServerConnection } from '@/api/client';
-import { backupApi } from '@/api/endpoints';
+import { backupApi, shareApi } from '@/api/endpoints';
 import { TEXT_COLOR_SWATCHES } from '@/data/defaultPresets';
+import { useIdbAssetUrl } from '@/hooks/useIdbAssetUrl';
 import { useAuthStore } from '@/store/useAuthStore';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
-import type { BackupRecord, SettingsTabId, ThemeMode } from '@/types';
+import type {
+  BackupRecord,
+  CreateShareResponse,
+  PotatoModePref,
+  SettingsTabId,
+  ShareTtl,
+  ThemeMode,
+  TranslateEngine,
+} from '@/types';
 import {
   downloadTextFile,
   exportConfigToJson,
   parseConfigFromJson,
 } from '@/utils/bookmarks';
+import { MAX_CUSTOM_CSS_LENGTH, sanitizeCustomCss } from '@/utils/cssSafety';
 import {
   DEFAULT_EXT_SERVER_URL,
   ensureExtensionHostPermission,
@@ -52,6 +74,12 @@ import {
   resolveAssetUrl,
   setServerBaseUrl,
 } from '@/utils/extensionBridge';
+import {
+  detectAvailableLocalFonts,
+  type DetectedFontOption,
+} from '@/utils/fontLoader';
+import { detectSoftwareRenderer } from '@/utils/potatoMode';
+import { PREVIEW_PRESETS, type PreviewPresetDefinition } from '@/utils/previewSandbox';
 import { escapeCssUrl, sanitizeHttpUrl } from '@/utils/urlSafety';
 import {
   MacCloseButton,
@@ -65,10 +93,8 @@ import {
 
 const TRANSLATE_ENGINE_STORAGE_KEY = 'webdesk_translate_engine';
 
-type PreferredTranslateEngineId = 'google' | 'mymemory' | 'baidu' | 'deepl';
-
 type TranslateEngineOption = {
-  id: PreferredTranslateEngineId;
+  id: TranslateEngine;
   label: string;
   tag: string;
 };
@@ -80,6 +106,31 @@ const TRANSLATE_ENGINES: TranslateEngineOption[] = [
   { id: 'deepl', label: 'DeepL 翻译', tag: '外部跳转' },
 ];
 
+const SHARE_TTL_OPTIONS: ReadonlyArray<{ id: ShareTtl; label: string; desc: string }> = [
+  { id: '15m', label: '15 分钟快传', desc: '临时跨设备投屏' },
+  { id: '24h', label: '24 小时', desc: '日常好友分享' },
+  { id: '7d', label: '7 天长效', desc: '社区桌面展示' },
+];
+
+const POTATO_OPTIONS: ReadonlyArray<{ id: PotatoModePref; label: string; desc: string }> = [
+  { id: 'auto', label: '智能检测', desc: '软渲染时自动降级' },
+  { id: 'on', label: '强制开启', desc: '省电与极致流畅' },
+  { id: 'off', label: '始终关闭', desc: '完整毛玻璃动效' },
+];
+
+function readLegacyTranslateEngine(): TranslateEngine {
+  if (typeof window === 'undefined') return 'google';
+  try {
+    const saved = window.localStorage.getItem(TRANSLATE_ENGINE_STORAGE_KEY);
+    if (saved === 'google' || saved === 'mymemory' || saved === 'baidu' || saved === 'deepl') {
+      return saved;
+    }
+  } catch {
+    // ignore
+  }
+  return 'google';
+}
+
 function extractOriginSafe(rawUrl: string): string {
   const trimmed = rawUrl.trim();
   if (!trimmed) {
@@ -90,6 +141,33 @@ function extractOriginSafe(rawUrl: string): string {
   } catch {
     return trimmed;
   }
+}
+
+function buildSharePreviewUrl(code: string, inExtension: boolean): string {
+  const encoded = encodeURIComponent(code.trim().toUpperCase());
+  if (
+    !inExtension &&
+    typeof window !== 'undefined' &&
+    /^https?:$/i.test(window.location.protocol)
+  ) {
+    const base = `${window.location.origin}${window.location.pathname}`;
+    return `${base}?preview=${encoded}`;
+  }
+  const serverBase = normalizeServerBaseUrl(getServerBaseUrl()) || DEFAULT_EXT_SERVER_URL;
+  return `${serverBase}/?preview=${encoded}`;
+}
+
+function formatShareExpiry(expiresAt: number | string): string {
+  if (typeof expiresAt === 'number') {
+    const ms = expiresAt < 1e12 ? expiresAt * 1000 : expiresAt;
+    return formatDateTime(new Date(ms).toISOString());
+  }
+  const numeric = Number(expiresAt);
+  if (Number.isFinite(numeric) && numeric > 0) {
+    const ms = numeric < 1e12 ? numeric * 1000 : numeric;
+    return formatDateTime(new Date(ms).toISOString());
+  }
+  return formatDateTime(String(expiresAt));
 }
 
 interface NavCategory {
@@ -106,8 +184,8 @@ const CATEGORIES: NavCategory[] = [
   { id: 'icon', label: '图标', icon: LayoutGrid, badgeBg: 'bg-violet-500' },
   { id: 'clock', label: '时间日期', icon: Clock, badgeBg: 'bg-rose-500' },
   { id: 'wallpaper', label: '主题壁纸', icon: ImageIcon, badgeBg: 'bg-emerald-500' },
-  { id: 'layout', label: '布局', icon: Layers, badgeBg: 'bg-amber-500' },
-  { id: 'backup', label: '备份/恢复', icon: CloudUpload, badgeBg: 'bg-cyan-600' },
+  { id: 'layout', label: '布局与定制', icon: Layers, badgeBg: 'bg-amber-500' },
+  { id: 'backup', label: '备份与分享', icon: CloudUpload, badgeBg: 'bg-cyan-600' },
   { id: 'reset', label: '重置', icon: RotateCcw, badgeBg: 'bg-orange-500' },
   { id: 'about', label: '关于', icon: Info, badgeBg: 'bg-slate-500' },
 ];
@@ -160,11 +238,22 @@ const SliderRow: React.FC<{
   </div>
 );
 
-const CardGroup: React.FC<{ title?: string; children: React.ReactNode }> = ({ title, children }) => (
+const CardGroup: React.FC<{
+  title?: string;
+  action?: React.ReactNode;
+  children: React.ReactNode;
+}> = ({ title, action, children }) => (
   <div className="space-y-1.5">
-    {title && (
-      <div className="px-1 text-[11px] font-semibold tracking-wide text-[var(--mac-text-secondary)] uppercase">
-        {title}
+    {(title || action) && (
+      <div className="px-1 flex items-center justify-between gap-2">
+        {title ? (
+          <span className="text-[11px] font-semibold tracking-wide text-[var(--mac-text-secondary)] uppercase">
+            {title}
+          </span>
+        ) : (
+          <span />
+        )}
+        {action}
       </div>
     )}
     <div className="bg-mac divide-y divide-[var(--mac-divider)] overflow-hidden">{children}</div>
@@ -188,6 +277,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose, ini
   const getDesktopConfig = useDesktopStore((s) => s.getDesktopConfig);
   const importConfig = useDesktopStore((s) => s.importConfig);
   const applyRemoteConfig = useDesktopStore((s) => s.applyRemoteConfig);
+  const enterPreviewWithConfig = useDesktopStore((s) => s.enterPreviewWithConfig);
 
   const user = useAuthStore((s) => s.user);
   const isAuthenticated = useAuthStore((s) => s.isAuthenticated);
@@ -195,8 +285,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose, ini
   const settingsTab = useModalStore((s) => s.settingsTab);
   const setSettingsTab = useModalStore((s) => s.setSettingsTab);
   const openModal = useModalStore((s) => s.openModal);
+  const setRescueModalOpen = useModalStore((s) => s.setRescueModalOpen);
 
   const activeTab: SettingsTabId = settingsTab;
+  const showAdvanced = Boolean(settings.layout.showAdvancedSettings);
+
+  // Resolve current wallpaper thumbnail (supports idb://wp-*)
+  const resolvedWpThumb = useIdbAssetUrl(
+    resolveAssetUrl(settings.wallpaper.thumbnail || settings.wallpaper.value),
+    true,
+  );
 
   useEffect(() => {
     if (open && initialTab) {
@@ -204,18 +302,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose, ini
     }
   }, [open, initialTab, setSettingsTab]);
 
-  // Translate default engine (stored locally and synced with SearchBar & QuickTranslateWidget)
-  const [translateEngine, setTranslateEngine] = useState<PreferredTranslateEngineId>(() => {
-    if (typeof window === 'undefined') return 'google';
-    const saved = window.localStorage.getItem(TRANSLATE_ENGINE_STORAGE_KEY);
-    if (saved === 'google' || saved === 'mymemory' || saved === 'baidu' || saved === 'deepl') {
-      return saved;
-    }
-    return 'google';
-  });
+  // Unified preferredTranslateEngine stored in settings.searchBar.preferredTranslateEngine (with legacy localStorage mirror)
+  const activeTranslateEngine: TranslateEngine =
+    settings.searchBar.preferredTranslateEngine ?? readLegacyTranslateEngine();
 
-  const handleTranslateEngineChange = (engineId: PreferredTranslateEngineId) => {
-    setTranslateEngine(engineId);
+  const handleTranslateEngineChange = (engineId: TranslateEngine) => {
+    updateSettings({ searchBar: { preferredTranslateEngine: engineId } });
     try {
       window.localStorage.setItem(TRANSLATE_ENGINE_STORAGE_KEY, engineId);
       window.dispatchEvent(
@@ -225,6 +317,84 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose, ini
       // ignore storage errors
     }
   };
+
+  // Advanced Settings: Local Font Sniffer & Custom CSS Draft
+  const [detectedFonts, setDetectedFonts] = useState<DetectedFontOption[]>([]);
+  const [isSoftwareGpu, setIsSoftwareGpu] = useState(false);
+  const [cssDraft, setCssDraft] = useState<string>(() => settings.layout.customCss ?? '');
+  const [cssSavedHint, setCssSavedHint] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (open) {
+      setCssDraft(settings.layout.customCss ?? '');
+      setCssSavedHint(null);
+    }
+  }, [open, settings.layout.customCss]);
+
+  useEffect(() => {
+    if (!open || !showAdvanced) return;
+    setDetectedFonts(detectAvailableLocalFonts(false));
+    setIsSoftwareGpu(detectSoftwareRenderer(false));
+  }, [open, showAdvanced]);
+
+  const handleApplyCustomCss = (rawInput: string) => {
+    const trimmed = rawInput.trim();
+    const sanitized = trimmed ? sanitizeCustomCss(trimmed) : '';
+    updateSettings({ layout: { customCss: sanitized || undefined } });
+    setCssDraft(sanitized);
+    setCssSavedHint(
+      trimmed
+        ? sanitized !== trimmed
+          ? '已应用并自动过滤不安全规则（如 @import 或非法外链）'
+          : '安全自定义 CSS 已即时生效'
+        : '已清空自定义 CSS',
+    );
+  };
+
+  // Short-Code Quick Share & Pull state
+  const inExtension = isChromeExtension();
+  const [shareTtl, setShareTtl] = useState<ShareTtl>('24h');
+  const [includeNotesTodos, setIncludeNotesTodos] = useState(false);
+  const [shareCreating, setShareCreating] = useState(false);
+  const [shareResult, setShareResult] = useState<CreateShareResponse | null>(null);
+  const [shareQrDataUrl, setShareQrDataUrl] = useState<string>('');
+  const [copiedShareField, setCopiedShareField] = useState<'code' | 'link' | null>(null);
+
+  const [pullCodeInput, setPullCodeInput] = useState('');
+  const [pullBusyMode, setPullBusyMode] = useState<'preview' | 'apply' | null>(null);
+  const [confirmApplyPresetId, setConfirmApplyPresetId] = useState<string | null>(null);
+
+  const sharePreviewUrl = useMemo(
+    () => (shareResult ? buildSharePreviewUrl(shareResult.code, inExtension) : ''),
+    [shareResult, inExtension],
+  );
+
+  useEffect(() => {
+    if (!sharePreviewUrl) {
+      setShareQrDataUrl('');
+      return;
+    }
+    let cancelled = false;
+    QRCode.toDataURL(sharePreviewUrl, {
+      width: 184,
+      margin: 1,
+      errorCorrectionLevel: 'M',
+      color: {
+        dark: '#0f172a',
+        light: '#ffffff',
+      },
+    })
+      .then((url) => {
+        if (!cancelled) setShareQrDataUrl(url);
+      })
+      .catch(() => {
+        if (!cancelled) setShareQrDataUrl('');
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [sharePreviewUrl]);
 
   // Backup state
   const [backups, setBackups] = useState<BackupRecord[]>([]);
@@ -241,8 +411,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose, ini
   );
   const jsonFileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Server Base URL state (for Chrome Extension or custom self-hosted backend)
-  const inExtension = isChromeExtension();
+  // Server Base URL state
   const [serverUrlInput, setServerUrlInput] = useState<string>(() => getServerBaseUrl());
   const [testingServer, setTestingServer] = useState(false);
   const [serverTestResult, setServerTestResult] = useState<ServerConnectionTestResult | null>(null);
@@ -257,6 +426,108 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose, ini
       setServerErrorMsg(null);
     }
   }, [open]);
+
+  const handleGenerateShareCode = async () => {
+    setShareCreating(true);
+    setBackupMessage(null);
+    try {
+      const rawConfig = getDesktopConfig();
+      const sharePayloadConfig = {
+        ...rawConfig,
+        searchHistory: [],
+        widgetData: includeNotesTodos
+          ? rawConfig.widgetData
+          : {
+              ...rawConfig.widgetData,
+              todos: [],
+              notes: [],
+            },
+      };
+
+      const created = await shareApi.create({
+        config: sharePayloadConfig,
+        ttl: shareTtl,
+        includeNotesTodos,
+      });
+      setShareResult(created);
+      setBackupMessage({
+        type: 'ok',
+        text: `已生成 6 位桌面分享短码 #${created.code}`,
+      });
+    } catch (err) {
+      setBackupMessage({
+        type: 'err',
+        text: err instanceof Error ? err.message : '生成分享短码失败，请确认后端服务连接正常',
+      });
+    } finally {
+      setShareCreating(false);
+    }
+  };
+
+  const handleCopyText = async (text: string, field: 'code' | 'link') => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedShareField(field);
+      window.setTimeout(() => setCopiedShareField(null), 1800);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handlePullSharedDesktop = async (mode: 'preview' | 'apply') => {
+    const cleanCode = pullCodeInput.trim().toUpperCase();
+    if (!/^[A-Z0-9_-]{4,12}$/.test(cleanCode)) {
+      setBackupMessage({ type: 'err', text: '请输入有效的 6 位桌面分享短码' });
+      return;
+    }
+
+    setPullBusyMode(mode);
+    setBackupMessage(null);
+    try {
+      const res = await shareApi.get(cleanCode);
+      if (mode === 'preview') {
+        enterPreviewWithConfig(res.config, {
+          kind: 'share',
+          id: res.code,
+          label: `分享桌面 · #${res.code}`,
+        });
+        onClose();
+      } else {
+        importConfig(res.config);
+        setPullCodeInput('');
+        setBackupMessage({
+          type: 'ok',
+          text: `已成功将分享短码 #${res.code} 的桌面配置应用到当前桌面`,
+        });
+      }
+    } catch (err) {
+      setBackupMessage({
+        type: 'err',
+        text: err instanceof Error ? err.message : '短码不存在或已过期，请核对后重试',
+      });
+    } finally {
+      setPullBusyMode(null);
+    }
+  };
+
+  const handlePreviewPreset = (preset: PreviewPresetDefinition) => {
+    const config = preset.buildConfig();
+    enterPreviewWithConfig(config, {
+      kind: 'preset',
+      id: preset.id,
+      label: `预设主题 · ${preset.name}`,
+    });
+    onClose();
+  };
+
+  const handleApplyPresetDirectly = (preset: PreviewPresetDefinition) => {
+    importConfig(preset.buildConfig());
+    setConfirmApplyPresetId(null);
+    setBackupMessage({
+      type: 'ok',
+      text: `已成功应用「${preset.name}」预设桌面主题`,
+    });
+  };
 
   const handleSaveServerUrl = async () => {
     setServerErrorMsg(null);
@@ -497,6 +768,318 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose, ini
 
   const currentCategory = CATEGORIES.find((c) => c.id === activeTab) ?? CATEGORIES[0];
 
+  const themeOptions: Array<{
+    id: ThemeMode;
+    label: string;
+    icon: React.ComponentType<{ className?: string }>;
+  }> = [
+    { id: 'auto', label: '跟随系统', icon: Monitor },
+    { id: 'sunset', label: '日出日落', icon: Sunrise },
+    { id: 'light', label: '浅色', icon: Sun },
+    { id: 'dark', label: '深色', icon: Moon },
+  ];
+
+  const renderAdvancedCustomizationCards = () => {
+    if (!showAdvanced) {
+      return (
+        <div className="bg-mac p-4 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-9 h-9 rounded-xl bg-[#1890ff]/12 text-[#1890ff] flex items-center justify-center shrink-0">
+              <SlidersHorizontal className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <div className="text-xs font-semibold text-[var(--mac-text-primary)]">
+                极客高级定制已折叠
+              </div>
+              <div className="text-[11px] text-[var(--mac-text-secondary)] truncate">
+                开启后可配置低配流畅模式、本机与 WebFont 自定义字体、以及安全自定义 CSS
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => updateSettings({ layout: { showAdvancedSettings: true } })}
+            className="px-3 py-1.5 rounded-lg text-xs font-medium bg-[#1890ff] hover:bg-[#1677ff] text-white cursor-pointer shrink-0"
+          >
+            展开高级设置
+          </button>
+        </div>
+      );
+    }
+
+    const currentPotato = settings.layout.potatoMode ?? 'auto';
+    const currentFontFamily = settings.layout.customFontFamily ?? '';
+    const currentFontUrl = settings.layout.customFontUrl ?? '';
+    const isHttpsFontUrlValid =
+      !currentFontUrl.trim() || /^https:\/\/\S+/i.test(currentFontUrl.trim());
+
+    return (
+      <div className="space-y-4">
+        {/* 1. Potato Mode / Hardware Performance */}
+        <CardGroup title="高级性能 · 低配流畅模式 (Potato Mode)">
+          <div className="p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Cpu className="w-4 h-4 text-[#1890ff]" />
+                <span className="text-[13px] font-medium text-[var(--mac-text-primary)]">
+                  软渲染与核显流畅降级策略
+                </span>
+              </div>
+              <span
+                className={`px-2 py-0.5 rounded-full text-[10px] font-medium ${
+                  isSoftwareGpu
+                    ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                    : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                }`}
+              >
+                {isSoftwareGpu ? '检测到软渲染环境 · 建议开启' : 'GPU 硬件加速正常'}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              {POTATO_OPTIONS.map((opt) => {
+                const active = currentPotato === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => updateSettings({ layout: { potatoMode: opt.id } })}
+                    className={`p-2.5 rounded-xl border text-left transition-all cursor-pointer ${
+                      active
+                        ? 'bg-[#1890ff] text-white border-[#1890ff] shadow-sm'
+                        : 'bg-white/60 dark:bg-white/8 text-[var(--mac-text-primary)] border-[var(--mac-card-border)] hover:border-[#1890ff]/50'
+                    }`}
+                  >
+                    <div className="text-xs font-semibold">{opt.label}</div>
+                    <div
+                      className={`text-[10px] mt-0.5 ${
+                        active ? 'text-white/80' : 'text-[var(--mac-text-secondary)]'
+                      }`}
+                    >
+                      {opt.desc}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </CardGroup>
+
+        {/* 2. Custom Font Selector */}
+        <CardGroup
+          title="高级排版 · 自定义全局字体"
+          action={
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setDetectedFonts(detectAvailableLocalFonts(true))}
+                className="inline-flex items-center gap-1 text-[11px] text-[#1890ff] hover:underline cursor-pointer"
+              >
+                <RefreshCw className="w-3 h-3" />
+                重新嗅探本机字体
+              </button>
+              {(currentFontFamily || currentFontUrl) && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    updateSettings({
+                      layout: { customFontFamily: undefined, customFontUrl: undefined },
+                    })
+                  }
+                  className="text-[11px] text-amber-600 dark:text-amber-300 hover:underline cursor-pointer"
+                >
+                  恢复系统默认
+                </button>
+              )}
+            </div>
+          }
+        >
+          <div className="p-4 space-y-3.5">
+            <div className="space-y-1.5">
+              <div className="flex items-center gap-1.5 text-xs font-medium text-[var(--mac-text-primary)]">
+                <Type className="w-3.5 h-3.5 text-[#1890ff]" />
+                <span>一键选用本机已安装的精选字体（零权限离线嗅探）</span>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                <button
+                  type="button"
+                  onClick={() =>
+                    updateSettings({
+                      layout: { customFontFamily: undefined, customFontUrl: undefined },
+                    })
+                  }
+                  className={`px-2.5 py-1 rounded-lg text-xs font-medium border transition-colors cursor-pointer ${
+                    !currentFontFamily && !currentFontUrl
+                      ? 'bg-[#1890ff] text-white border-[#1890ff]'
+                      : 'bg-white/70 dark:bg-white/8 text-[var(--mac-text-primary)] border-[var(--mac-card-border)]'
+                  }`}
+                >
+                  系统默认字体栈
+                </button>
+                {detectedFonts.map((font) => {
+                  const active =
+                    currentFontFamily.toLowerCase() === font.matchedFamily.toLowerCase() ||
+                    currentFontFamily.toLowerCase() === font.family.toLowerCase();
+                  return (
+                    <button
+                      key={font.id}
+                      type="button"
+                      onClick={() =>
+                        updateSettings({ layout: { customFontFamily: font.matchedFamily } })
+                      }
+                      style={{ fontFamily: `"${font.matchedFamily}", sans-serif` }}
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium border transition-all cursor-pointer ${
+                        active
+                          ? 'bg-[#1890ff] text-white border-[#1890ff] shadow-sm'
+                          : font.available
+                            ? 'bg-white/80 dark:bg-white/10 text-[var(--mac-text-primary)] border-emerald-500/35 hover:border-[#1890ff]'
+                            : 'bg-black/4 dark:bg-white/5 text-[var(--mac-text-secondary)] border-[var(--mac-card-border)] opacity-75'
+                      }`}
+                    >
+                      <span>{font.label}</span>
+                      {font.available && (
+                        <span
+                          className={`px-1 py-0.2 rounded text-[9px] font-sans ${
+                            active
+                              ? 'bg-white/25 text-white'
+                              : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                          }`}
+                        >
+                          已安装
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+              <div className="space-y-1">
+                <label className="text-xs font-medium text-[var(--mac-text-primary)]">
+                  自定义 Font-Family 名称
+                </label>
+                <input
+                  type="text"
+                  value={currentFontFamily}
+                  onChange={(e) =>
+                    updateSettings({
+                      layout: { customFontFamily: e.target.value || undefined },
+                    })
+                  }
+                  placeholder="例如：LXGW WenKai / JetBrains Mono"
+                  className="w-full px-3 py-1.5 rounded-lg text-xs bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[#1890ff]/50"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-xs font-medium text-[var(--mac-text-primary)]">
+                  HTTPS WebFont 样式表或 .woff2 地址（可选）
+                </label>
+                <input
+                  type="url"
+                  value={currentFontUrl}
+                  onChange={(e) =>
+                    updateSettings({
+                      layout: { customFontUrl: e.target.value || undefined },
+                    })
+                  }
+                  placeholder="https://.../font.woff2 或 Google Fonts CSS"
+                  className={`w-full px-3 py-1.5 rounded-lg text-xs bg-white/80 dark:bg-white/10 border text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[#1890ff]/50 ${
+                    isHttpsFontUrlValid ? 'border-[var(--mac-card-border)]' : 'border-red-500'
+                  }`}
+                />
+                {!isHttpsFontUrlValid && (
+                  <div className="text-[10px] text-red-500">
+                    仅允许安全的 https:// 字体资源地址
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        </CardGroup>
+
+        {/* 3. Safe Custom CSS Editor */}
+        <CardGroup title="高级样式 · 安全自定义 CSS 注入">
+          <div className="p-4 space-y-3">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div className="space-y-1 max-w-[520px]">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--mac-text-primary)]">
+                  <Code2 className="w-4 h-4 text-[#1890ff]" />
+                  <span>自定义桌面 CSS（MV3 CSP 零脚本沙箱保护）</span>
+                </div>
+                <div className="text-[11px] text-[var(--mac-text-secondary)] leading-relaxed flex items-start gap-1.5">
+                  <ShieldCheck className="w-3.5 h-3.5 text-emerald-500 shrink-0 mt-0.5" />
+                  <span>
+                    已启用自动消毒过滤：严禁并自动剥离 <code>@import</code> 外链样式与危险{' '}
+                    <code>url(...)</code> 数据外带，上限 64KB。
+                  </span>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setRescueModalOpen(true)}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-medium bg-amber-500/12 text-amber-700 dark:text-amber-300 border border-amber-500/25 hover:bg-amber-500/20 cursor-pointer shrink-0"
+              >
+                <LifeBuoy className="w-3.5 h-3.5" />
+                紧急自救面板 (Ctrl+Shift+?)
+              </button>
+            </div>
+
+            <textarea
+              value={cssDraft}
+              onChange={(e) => {
+                setCssDraft(e.target.value);
+                setCssSavedHint(null);
+              }}
+              rows={5}
+              maxLength={MAX_CUSTOM_CSS_LENGTH}
+              placeholder={`/* 示例：自定义时钟阴影或搜索框细节 */\n.clock-tabular {\n  letter-spacing: 0.04em;\n}`}
+              className="w-full resize-y rounded-xl p-3 font-mono text-xs leading-relaxed bg-slate-900/90 text-emerald-200 placeholder:text-slate-500 border border-white/15 focus:outline-none focus:ring-2 focus:ring-[#1890ff]/60 mac-scrollbar"
+            />
+
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-[11px] text-[var(--mac-text-secondary)]">
+                {cssSavedHint ? (
+                  <span className="text-emerald-600 dark:text-emerald-300 font-medium">
+                    {cssSavedHint}
+                  </span>
+                ) : (
+                  <span>
+                    提示：若自定义 CSS 误遮挡界面，随时按{' '}
+                    <kbd className="px-1.5 py-0.5 rounded bg-black/8 dark:bg-white/10 font-mono text-[10px]">
+                      Ctrl + Shift + ?
+                    </kbd>{' '}
+                    一键禁用自救
+                  </span>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2">
+                {cssDraft.trim() && (
+                  <button
+                    type="button"
+                    onClick={() => handleApplyCustomCss('')}
+                    className="px-3 py-1.5 rounded-lg text-xs font-medium bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] hover:text-red-500 text-[var(--mac-text-primary)] cursor-pointer"
+                  >
+                    清空样式
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => handleApplyCustomCss(cssDraft)}
+                  className="px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-[#1890ff] hover:bg-[#1677ff] text-white shadow-sm cursor-pointer"
+                >
+                  应用安全 CSS
+                </button>
+              </div>
+            </div>
+          </div>
+        </CardGroup>
+      </div>
+    );
+  };
+
   const renderContent = () => {
     switch (activeTab) {
       case 'openMode':
@@ -571,12 +1154,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose, ini
                     updateSettings({ searchBar: { placeholder: e.target.value } })
                   }
                   placeholder="请输入搜索内容"
-                  className="w-48 px-2.5 py-1.5 text-xs rounded-lg bg-white/70 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[#1890ff]/50"
+                  className="w-52 px-2.5 py-1.5 text-xs rounded-lg bg-white/70 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[#1890ff]/50"
                 />
               </Row>
             </CardGroup>
 
-            <CardGroup title="搜索体验与快捷翻译">
+            <CardGroup title="混合检索与快捷翻译">
+              <Row
+                label="回车优先打开本地命中项"
+                desc="输入关键词命中桌面书签、文件夹、便签、工具或设置项时，按回车优先直达首条本地结果"
+              >
+                <MacSwitch
+                  checked={Boolean(settings.searchBar.localSearchFirst)}
+                  onChange={(val) => updateSettings({ searchBar: { localSearchFirst: val } })}
+                  ariaLabel="回车优先打开本地命中项"
+                />
+              </Row>
               <Row label="显示搜索历史" desc="聚焦搜索框时自动列出最近搜索词条">
                 <MacSwitch
                   checked={settings.searchBar.showHistory}
@@ -605,7 +1198,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose, ini
                 <div className="px-4 py-3 space-y-2">
                   <div>
                     <div className="text-[13px] font-medium text-[var(--mac-text-primary)]">
-                      默认翻译引擎
+                      默认翻译引擎（已支持多端云同步）
                     </div>
                     <div className="text-[11px] text-[var(--mac-text-secondary)] mt-0.5">
                       Google 与 MyMemory 支持桌面内直接返回译文；百度与 DeepL 作为首选外部跳转引擎
@@ -613,7 +1206,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose, ini
                   </div>
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                     {TRANSLATE_ENGINES.map((eng) => {
-                      const active = translateEngine === eng.id;
+                      const active = activeTranslateEngine === eng.id;
                       return (
                         <button
                           key={eng.id}
@@ -777,7 +1370,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose, ini
                           className={`inline-block w-3.5 h-3.5 border-2 ${
                             active ? 'border-white' : 'border-current'
                           }`}
-                          style={{ borderRadius: p.radius >= 30 ? '9999px' : `${Math.round(p.radius / 3)}px` }}
+                          style={{
+                            borderRadius: p.radius >= 30 ? '9999px' : `${Math.round(p.radius / 3)}px`,
+                          }}
                         />
                         {p.label}
                       </button>
@@ -829,15 +1424,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose, ini
                 unit="px"
                 onChange={(val) => updateSettings({ icon: { gapY: val } })}
               />
-              <SliderRow
-                label="图标区最大宽度"
-                value={settings.icon.maxWidth}
-                min={960}
-                max={1600}
-                step={10}
-                unit="px"
-                onChange={(val) => updateSettings({ icon: { maxWidth: val } })}
-              />
+              {showAdvanced && (
+                <SliderRow
+                  label="图标区最大宽度"
+                  value={settings.icon.maxWidth}
+                  min={960}
+                  max={1600}
+                  step={10}
+                  unit="px"
+                  onChange={(val) => updateSettings({ icon: { maxWidth: val } })}
+                />
+              )}
             </CardGroup>
 
             <CardGroup title="图标名称">
@@ -924,7 +1521,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose, ini
         return (
           <div className="space-y-4">
             <CardGroup title="显示开关">
-              <Row label="显示桌面时钟与日期" desc="提示：双击桌面时钟可快速在组件模式与极简模式间切换">
+              <Row
+                label="显示桌面时钟与日期"
+                desc="提示：单击主时钟可展开月历与待办速览，双击可切换极简模式"
+              >
                 <MacSwitch
                   checked={settings.clock.visible}
                   onChange={(val) => updateSettings({ clock: { visible: val } })}
@@ -951,6 +1551,45 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose, ini
                   ))}
                 </div>
               </div>
+            </CardGroup>
+
+            <CardGroup title="人文问候与自然天气">
+              <Row
+                label="五时段人文问候语"
+                desc="根据清晨、上午、午后、傍晚与深夜自动呈现温润问候与节日彩蛋"
+              >
+                <MacSwitch
+                  checked={Boolean(settings.clock.showGreeting)}
+                  onChange={(val) => updateSettings({ clock: { showGreeting: val } })}
+                  ariaLabel="显示五时段人文问候语"
+                />
+              </Row>
+              {settings.clock.showGreeting && (
+                <Row label="专属问候称呼" desc="留空使用自然问候，填写后如「早安，Alex」">
+                  <input
+                    type="text"
+                    maxLength={24}
+                    value={settings.clock.greetingName ?? ''}
+                    onChange={(e) =>
+                      updateSettings({
+                        clock: { greetingName: e.target.value || undefined },
+                      })
+                    }
+                    placeholder="如：Alex / 旅人（可选）"
+                    className="w-48 px-2.5 py-1.5 text-xs rounded-lg bg-white/75 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[#1890ff]/50"
+                  />
+                </Row>
+              )}
+              <Row
+                label="一句话自然语言跨日天气"
+                desc="结合当地日出日落时间，在时钟区展示今日或明日简明天气提示"
+              >
+                <MacSwitch
+                  checked={Boolean(settings.clock.showNaturalWeather)}
+                  onChange={(val) => updateSettings({ clock: { showNaturalWeather: val } })}
+                  ariaLabel="显示一句话自然语言跨日天气"
+                />
+              </Row>
             </CardGroup>
 
             <CardGroup title="字体样式">
@@ -1000,7 +1639,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose, ini
 
       case 'wallpaper': {
         const wp = settings.wallpaper;
-        const safeWpThumbCss = escapeCssUrl(resolveAssetUrl(wp.thumbnail || wp.value));
+        const safeWpThumbCss = escapeCssUrl(resolvedWpThumb);
         const previewBg: React.CSSProperties =
           wp.type === 'solid' || wp.type === 'gradient'
             ? { background: wp.value }
@@ -1010,22 +1649,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose, ini
                 backgroundPosition: 'center',
               };
 
-        const themes: Array<{
-          id: ThemeMode;
-          label: string;
-          icon: React.ComponentType<{ className?: string }>;
-        }> = [
-          { id: 'auto', label: '跟随系统', icon: Monitor },
-          { id: 'light', label: '浅色', icon: Sun },
-          { id: 'dark', label: '深色', icon: Moon },
-        ];
-
         return (
           <div className="space-y-4">
             <CardGroup title="当前壁纸">
               <div className="p-4 flex items-center gap-4">
                 <div
-                  className="relative w-40 h-24 rounded-xl overflow-hidden shrink-0 border border-black/15 shadow-sm"
+                  className="relative w-40 h-24 rounded-xl overflow-hidden shrink-0 border border-black/15 shadow-sm bg-slate-800"
                   style={previewBg}
                 >
                   <div
@@ -1044,7 +1673,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose, ini
                         ? '纯色壁纸'
                         : wp.type === 'gradient'
                           ? '渐变壁纸'
-                          : '精选 / 自定义图片壁纸'}
+                          : '精选 / 本地自定义图片壁纸'}
                   </div>
                   <div className="text-xs text-[var(--mac-text-secondary)] truncate">
                     {wp.value}
@@ -1061,9 +1690,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose, ini
               </div>
             </CardGroup>
 
-            <CardGroup title="界面主题模式">
-              <div className="p-3.5 grid grid-cols-3 gap-2.5">
-                {themes.map((t) => {
+            <CardGroup title="界面主题模式（支持日出日落自动昼夜）">
+              <div className="p-3.5 grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                {themeOptions.map((t) => {
                   const Icon = t.icon;
                   const active = settings.layout.theme === t.id;
                   return (
@@ -1077,12 +1706,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose, ini
                           : 'bg-white/60 dark:bg-white/8 text-[var(--mac-text-primary)] border-[var(--mac-card-border)] hover:border-[#1890ff]/50'
                       }`}
                     >
-                      <Icon className="w-4 h-4" />
-                      {t.label}
+                      <Icon className="w-4 h-4 shrink-0" />
+                      <span>{t.label}</span>
                     </button>
                   );
                 })}
               </div>
+              {settings.layout.theme === 'sunset' && (
+                <div className="px-4 py-2.5 text-[11px] text-[var(--mac-text-secondary)]">
+                  日出日落模式已开启：白天自动采用通透浅色外观，日落后自动切换深色护眼主题。
+                </div>
+              )}
             </CardGroup>
 
             <CardGroup title="遮罩与景深">
@@ -1098,7 +1732,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose, ini
               />
               <SliderRow
                 label="背景模糊程度"
-                desc="为桌面背景添加柔和毛玻璃景深效果"
+                desc="模糊度 >= 15px 时自动切换低分辨率轻量纹理，大幅降低 GPU 功耗"
                 value={wp.blur}
                 min={0}
                 max={50}
@@ -1189,26 +1823,38 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose, ini
               </div>
             </CardGroup>
 
-            <CardGroup title="分页交互">
+            <CardGroup title="分页与渐进式复杂度">
               <Row label="鼠标滚轮切换桌面分页" desc="在桌面空白区域滚动鼠标滚轮快速翻页">
                 <MacSwitch
                   checked={settings.layout.scrollSwitchPage}
                   onChange={(val) => updateSettings({ layout: { scrollSwitchPage: val } })}
                 />
               </Row>
-              <Row label="显示底部分页指示器" desc="在 Dock 上方展示多页切换小圆点">
+              <Row label="显示底部分页指示器" desc="在 Dock 上方展示多页切换与管理圆点">
                 <MacSwitch
                   checked={settings.layout.showPageIndicator}
                   onChange={(val) => updateSettings({ layout: { showPageIndicator: val } })}
                 />
               </Row>
+              <Row
+                label="显示高级极客设置"
+                desc="展开低配流畅降级、本机与 WebFont 字体定制、安全自定义 CSS 编辑器及自托管服务器配置"
+              >
+                <MacSwitch
+                  checked={showAdvanced}
+                  onChange={(val) => updateSettings({ layout: { showAdvancedSettings: val } })}
+                  ariaLabel="显示高级极客设置"
+                />
+              </Row>
             </CardGroup>
+
+            {renderAdvancedCustomizationCards()}
           </div>
         );
 
       case 'backup': {
         const syncLabel = !isAuthenticated
-          ? '访客本地模式（仅保存在当前浏览器）'
+          ? '访客本地模式（免登录可使用下方 6 位短码快传与本地 JSON 备份）'
           : syncStatus === 'syncing'
             ? '正在同步至云端...'
             : syncStatus === 'synced'
@@ -1218,7 +1864,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose, ini
                 : '云端同步已就绪';
 
         return (
-          <div className="space-y-4">
+          <div className="space-y-5">
             {backupMessage && (
               <div
                 className={`px-3.5 py-2.5 rounded-xl text-xs font-medium flex items-center justify-between gap-2 ${
@@ -1238,7 +1884,266 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose, ini
               </div>
             )}
 
-            <CardGroup title="云端同步状态">
+            {/* 1. 6-Char Short-Code Quick Share & QR Transfer (Guest & Logged-in) */}
+            <CardGroup title="6 位短码免登录快传 & 桌面分享卡">
+              <div className="p-4 space-y-4">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="space-y-0.5">
+                    <div className="text-[13px] font-semibold text-[var(--mac-text-primary)] flex items-center gap-1.5">
+                      <Share2 className="w-4 h-4 text-[#1890ff]" />
+                      <span>生成当前桌面 6 位分享短码（游客与登录用户均可用）</span>
+                    </div>
+                    <div className="text-[11px] text-[var(--mac-text-secondary)]">
+                      默认自动剥离便签、待办与搜索历史等私密内容，支持扫码或凭短码在任意设备沙箱试玩
+                    </div>
+                  </div>
+                </div>
+
+                {/* TTL 3-tier selector + Privacy checkbox + Generate button */}
+                <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-center">
+                  <div className="md:col-span-7 grid grid-cols-3 gap-1.5">
+                    {SHARE_TTL_OPTIONS.map((opt) => {
+                      const active = shareTtl === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setShareTtl(opt.id)}
+                          className={`px-2.5 py-2 rounded-xl border text-center transition-all cursor-pointer ${
+                            active
+                              ? 'bg-[#1890ff] text-white border-[#1890ff] shadow-sm'
+                              : 'bg-white/70 dark:bg-white/8 text-[var(--mac-text-primary)] border-[var(--mac-card-border)] hover:border-[#1890ff]/50'
+                          }`}
+                        >
+                          <div className="text-xs font-semibold leading-tight">{opt.label}</div>
+                          <div
+                            className={`text-[10px] mt-0.5 ${
+                              active ? 'text-white/80' : 'text-[var(--mac-text-secondary)]'
+                            }`}
+                          >
+                            {opt.desc}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="md:col-span-5 flex items-center justify-between md:justify-end gap-3">
+                    <label className="inline-flex items-center gap-1.5 text-xs text-[var(--mac-text-primary)] cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={includeNotesTodos}
+                        onChange={(e) => setIncludeNotesTodos(e.target.checked)}
+                        className="rounded accent-[#1890ff] cursor-pointer"
+                      />
+                      <span>附带便签与待办</span>
+                    </label>
+
+                    <button
+                      type="button"
+                      disabled={shareCreating}
+                      onClick={() => void handleGenerateShareCode()}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold bg-[#1890ff] hover:bg-[#1677ff] text-white shadow-sm transition-colors cursor-pointer disabled:opacity-60 shrink-0"
+                    >
+                      {shareCreating ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <QrCode className="w-3.5 h-3.5" />
+                      )}
+                      生成分享短码
+                    </button>
+                  </div>
+                </div>
+
+                {/* Generated Share Card with Big 6-char Code + Copy Preview URL + QR Code */}
+                {shareResult && (
+                  <div className="rounded-2xl p-4 bg-gradient-to-br from-[#1890ff]/10 via-indigo-500/8 to-cyan-500/10 border border-[#1890ff]/30 flex flex-col sm:flex-row items-center justify-between gap-4">
+                    <div className="flex-1 min-w-0 space-y-2.5 text-center sm:text-left">
+                      <div className="text-[11px] font-medium text-[var(--mac-text-secondary)]">
+                        6 位桌面快传短码 · 有效期至 {formatShareExpiry(shareResult.expiresAt)}
+                      </div>
+                      <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2.5">
+                        <span className="text-3xl font-extrabold font-mono tracking-[0.22em] text-[#1890ff] select-all">
+                          {shareResult.code}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyText(shareResult.code, 'code')}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium bg-white/85 dark:bg-white/12 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] hover:border-[#1890ff] cursor-pointer"
+                        >
+                          {copiedShareField === 'code' ? (
+                            <>
+                              <Check className="w-3.5 h-3.5 text-emerald-500" />
+                              已复制短码
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="w-3.5 h-3.5" />
+                              复制短码
+                            </>
+                          )}
+                        </button>
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 pt-0.5">
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyText(sharePreviewUrl, 'link')}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-[#1890ff] hover:bg-[#1677ff] text-white shadow-sm cursor-pointer"
+                        >
+                          {copiedShareField === 'link' ? (
+                            <>
+                              <Check className="w-3.5 h-3.5" />
+                              已复制试玩链接
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="w-3.5 h-3.5" />
+                              复制 ?preview={shareResult.code} 在线试玩链接
+                            </>
+                          )}
+                        </button>
+                      </div>
+                      <div className="text-[11px] font-mono text-[var(--mac-text-secondary)] truncate">
+                        {sharePreviewUrl}
+                      </div>
+                    </div>
+
+                    {shareQrDataUrl && (
+                      <div className="shrink-0 flex flex-col items-center gap-1.5">
+                        <div className="p-2 rounded-xl bg-white shadow-md border border-black/10">
+                          <img
+                            src={shareQrDataUrl}
+                            alt={`扫码预览桌面 ${shareResult.code}`}
+                            className="w-28 h-28 block rounded"
+                          />
+                        </div>
+                        <span className="text-[10px] text-[var(--mac-text-secondary)]">
+                          手机或平板扫码即刻预览
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Pull Shared Desktop by 6-char Short Code */}
+                <div className="pt-3 border-t border-[var(--mac-divider)] flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                  <input
+                    type="text"
+                    maxLength={12}
+                    value={pullCodeInput}
+                    onChange={(e) => setPullCodeInput(e.target.value.toUpperCase())}
+                    placeholder="输入他人分享的 6 位短码（如 A8K2F9）"
+                    className="flex-1 px-3 py-2 rounded-lg text-xs font-mono tracking-wider uppercase bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] placeholder:normal-case placeholder:tracking-normal placeholder:font-sans focus:outline-none focus:ring-2 focus:ring-[#1890ff]/50"
+                  />
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      disabled={pullBusyMode !== null || !pullCodeInput.trim()}
+                      onClick={() => void handlePullSharedDesktop('preview')}
+                      className="flex-1 sm:flex-none inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-[#1890ff] hover:bg-[#1677ff] text-white shadow-sm cursor-pointer disabled:opacity-50"
+                    >
+                      {pullBusyMode === 'preview' ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Eye className="w-3.5 h-3.5" />
+                      )}
+                      沙箱预览试玩
+                    </button>
+                    <button
+                      type="button"
+                      disabled={pullBusyMode !== null || !pullCodeInput.trim()}
+                      onClick={() => void handlePullSharedDesktop('apply')}
+                      className="flex-1 sm:flex-none inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] hover:border-[#1890ff] text-[var(--mac-text-primary)] cursor-pointer disabled:opacity-50"
+                    >
+                      {pullBusyMode === 'apply' ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Download className="w-3.5 h-3.5" />
+                      )}
+                      直接应用到桌面
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </CardGroup>
+
+            {/* 2. Curated Out-of-the-Box Preset Theme Gallery (4 Presets) */}
+            <CardGroup title="精选开箱预设主题画廊（零风险沙箱试玩）">
+              <div className="p-4 grid grid-cols-1 sm:grid-cols-2 gap-3">
+                {PREVIEW_PRESETS.map((preset) => {
+                  const confirming = confirmApplyPresetId === preset.id;
+                  return (
+                    <div
+                      key={preset.id}
+                      className="rounded-xl p-3.5 bg-white/65 dark:bg-white/6 border border-[var(--mac-card-border)] flex flex-col justify-between gap-3"
+                    >
+                      <div className="flex items-start gap-3">
+                        <div
+                          className="w-11 h-11 rounded-xl text-white flex items-center justify-center shadow shrink-0"
+                          style={{ background: preset.accentGradient }}
+                        >
+                          <Palette className="w-5 h-5" />
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <div className="text-xs font-semibold text-[var(--mac-text-primary)]">
+                            {preset.name}
+                          </div>
+                          <div className="text-[11px] text-[var(--mac-text-secondary)] mt-0.5 leading-snug">
+                            {preset.tagline}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center justify-end gap-2 pt-1 border-t border-[var(--mac-divider)]">
+                        {confirming ? (
+                          <>
+                            <span className="text-[11px] text-amber-600 dark:text-amber-300 mr-auto">
+                              覆盖当前桌面？
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmApplyPresetId(null)}
+                              className="px-2.5 py-1 rounded-lg text-[11px] bg-black/8 dark:bg-white/10 text-[var(--mac-text-primary)] cursor-pointer"
+                            >
+                              取消
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleApplyPresetDirectly(preset)}
+                              className="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-[#1890ff] text-white cursor-pointer"
+                            >
+                              确认应用
+                            </button>
+                          </>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => handlePreviewPreset(preset)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-medium bg-[#1890ff]/12 text-[#1890ff] hover:bg-[#1890ff]/20 cursor-pointer"
+                            >
+                              <Eye className="w-3 h-3" />
+                              沙箱预览试玩
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmApplyPresetId(preset.id)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-medium bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] hover:border-[#1890ff] text-[var(--mac-text-primary)] cursor-pointer"
+                            >
+                              应用主题
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </CardGroup>
+
+            {/* 3. Cloud Sync Status & Cloud Snapshots */}
+            <CardGroup title="账号云端同步与历史快照">
               <div className="px-4 py-3.5 flex flex-wrap items-center justify-between gap-3">
                 <div className="space-y-0.5">
                   <div className="text-[13px] font-semibold text-[var(--mac-text-primary)] flex items-center gap-2">
@@ -1283,10 +2188,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose, ini
                   </button>
                 )}
               </div>
-            </CardGroup>
 
-            <CardGroup title="云端快照备份">
-              {isAuthenticated ? (
+              {isAuthenticated && (
                 <>
                   <div className="p-4 flex flex-col sm:flex-row gap-2.5">
                     <input
@@ -1311,14 +2214,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose, ini
                     </button>
                   </div>
 
-                  <div className="p-3 space-y-2 max-h-[210px] overflow-y-auto mac-scrollbar">
+                  <div className="p-3 space-y-2 max-h-[200px] overflow-y-auto mac-scrollbar">
                     {backupLoading ? (
-                      <div className="py-6 flex items-center justify-center gap-2 text-xs text-[var(--mac-text-secondary)]">
+                      <div className="py-5 flex items-center justify-center gap-2 text-xs text-[var(--mac-text-secondary)]">
                         <Loader2 className="w-4 h-4 animate-spin" />
                         正在加载历史快照...
                       </div>
                     ) : backups.length === 0 ? (
-                      <div className="py-6 text-center text-xs text-[var(--mac-text-secondary)]">
+                      <div className="py-5 text-center text-xs text-[var(--mac-text-secondary)]">
                         暂无云端历史快照，点击上方「立即备份」即可保存当前桌面。
                       </div>
                     ) : (
@@ -1390,22 +2293,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose, ini
                     )}
                   </div>
                 </>
-              ) : (
-                <div className="p-5 text-center space-y-2.5">
-                  <div className="text-xs text-[var(--mac-text-secondary)]">
-                    登录后可享受多端自动同步与最多 30 份云端历史快照回滚保护。
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => openModal('auth')}
-                    className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg text-xs font-medium bg-[#1890ff] hover:bg-[#1677ff] text-white cursor-pointer"
-                  >
-                    立即登录 / 注册
-                  </button>
-                </div>
               )}
             </CardGroup>
 
+            {/* 4. Local JSON Export / Import */}
             <CardGroup title="本地 JSON 备份与迁移">
               <div className="p-4 flex flex-wrap items-center justify-between gap-3">
                 <div className="flex items-center gap-2.5">
@@ -1415,7 +2306,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose, ini
                       本地配置文件导入 / 导出
                     </div>
                     <div className="text-[11px] text-[var(--mac-text-secondary)]">
-                      包含所有桌面分页、文件夹、Dock、搜索引擎、主题壁纸与小组件数据
+                      包含所有桌面分页、文件夹、Dock、搜索引擎、小组件配置与安全过滤后的外观样式
                     </div>
                   </div>
                 </div>
@@ -1447,120 +2338,124 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose, ini
               </div>
             </CardGroup>
 
-            {/* Backend Server URL Configuration */}
-            <div className="space-y-1.5">
-              <div className="px-1 flex items-center justify-between">
-                <span className="text-[11px] font-semibold tracking-wide text-[var(--mac-text-secondary)] uppercase">
-                  后端服务器地址
-                </span>
-                {inExtension && (
-                  <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-[#1890ff]/15 text-[#1890ff]">
-                    Chrome 扩展模式
+            {/* 5. Backend Server URL Configuration (always shown in extension or when advanced settings enabled) */}
+            {(inExtension || showAdvanced) && (
+              <div className="space-y-1.5">
+                <div className="px-1 flex items-center justify-between">
+                  <span className="text-[11px] font-semibold tracking-wide text-[var(--mac-text-secondary)] uppercase">
+                    后端服务器地址
                   </span>
-                )}
-              </div>
-              <div
-                className={`bg-mac p-4 space-y-3 ${
-                  inExtension ? 'ring-1 ring-[#1890ff]/40' : ''
-                }`}
-              >
-                <div className="flex items-start gap-2.5">
-                  <Server className="w-4 h-4 text-[#1890ff] shrink-0 mt-0.5" />
-                  <div className="min-w-0 flex-1">
-                    <div className="text-[13px] font-medium text-[var(--mac-text-primary)]">
-                      WebDesk Rust 云后端地址
-                    </div>
-                    <div className="text-[11px] text-[var(--mac-text-secondary)] mt-0.5">
-                      {inExtension
-                        ? `扩展模式默认连接 ${DEFAULT_EXT_SERVER_URL}，也可指向任意自托管 HTTPS 域名。`
-                        : '默认留空使用当前站点同源接口；若需连接独立的自托管 Rust 服务可在此覆盖。'}
-                    </div>
-                  </div>
-                </div>
-
-                <div className="flex flex-col sm:flex-row gap-2">
-                  <input
-                    type="url"
-                    value={serverUrlInput}
-                    onChange={(e) => {
-                      setServerUrlInput(e.target.value);
-                      setServerSavedMsg(null);
-                      setServerErrorMsg(null);
-                    }}
-                    placeholder={
-                      inExtension ? DEFAULT_EXT_SERVER_URL : '留空使用当前站点（如 http://127.0.0.1:3000）'
-                    }
-                    className="flex-1 px-3 py-2 text-xs font-mono rounded-lg bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[#1890ff]/50"
-                  />
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    <button
-                      type="button"
-                      disabled={testingServer}
-                      onClick={() => void handleTestServerUrl()}
-                      className="inline-flex items-center gap-1 px-3 py-2 rounded-lg text-xs font-medium bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] hover:border-[#1890ff] text-[var(--mac-text-primary)] cursor-pointer disabled:opacity-50"
-                    >
-                      {testingServer ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      ) : (
-                        <Wifi className="w-3.5 h-3.5" />
-                      )}
-                      测试连接
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void handleSaveServerUrl()}
-                      className="px-3 py-2 rounded-lg text-xs font-medium bg-[#1890ff] hover:bg-[#1677ff] text-white cursor-pointer"
-                    >
-                      保存
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleResetServerUrl}
-                      className="px-2.5 py-2 rounded-lg text-xs font-medium bg-black/6 dark:bg-white/10 text-[var(--mac-text-secondary)] hover:text-[var(--mac-text-primary)] cursor-pointer"
-                    >
-                      恢复默认
-                    </button>
-                  </div>
-                </div>
-
-                {serverTestResult && (
-                  <div
-                    className={`px-3 py-2 rounded-lg text-xs font-medium flex items-center gap-2 ${
-                      serverTestResult.ok
-                        ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/25'
-                        : 'bg-red-500/15 text-red-600 dark:text-red-300 border border-red-500/25'
-                    }`}
-                  >
-                    <span
-                      className={`w-2 h-2 rounded-full shrink-0 ${
-                        serverTestResult.ok ? 'bg-emerald-500' : 'bg-red-500'
-                      }`}
-                    />
-                    <span>
-                      {serverTestResult.ok
-                        ? `连接正常 · 延迟 ${serverTestResult.latencyMs}ms${
-                            serverTestResult.version ? ` · 服务端 v${serverTestResult.version}` : ''
-                          }`
-                        : serverTestResult.error || '无法连接到后端服务器'}
+                  {inExtension && (
+                    <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-[#1890ff]/15 text-[#1890ff]">
+                      Chrome 扩展模式
                     </span>
+                  )}
+                </div>
+                <div
+                  className={`bg-mac p-4 space-y-3 ${
+                    inExtension ? 'ring-1 ring-[#1890ff]/40' : ''
+                  }`}
+                >
+                  <div className="flex items-start gap-2.5">
+                    <Server className="w-4 h-4 text-[#1890ff] shrink-0 mt-0.5" />
+                    <div className="min-w-0 flex-1">
+                      <div className="text-[13px] font-medium text-[var(--mac-text-primary)]">
+                        WebDesk Rust 云后端地址
+                      </div>
+                      <div className="text-[11px] text-[var(--mac-text-secondary)] mt-0.5">
+                        {inExtension
+                          ? `扩展模式默认连接 ${DEFAULT_EXT_SERVER_URL}，也可指向任意自托管 HTTPS 域名。`
+                          : '默认留空使用当前站点同源接口；若需连接独立的自托管 Rust 服务可在此覆盖。'}
+                      </div>
+                    </div>
                   </div>
-                )}
 
-                {serverErrorMsg && (
-                  <div className="px-3 py-2 rounded-lg text-xs font-medium bg-red-500/15 text-red-600 dark:text-red-300 border border-red-500/25 flex items-center gap-1.5">
-                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                    <span>{serverErrorMsg}</span>
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <input
+                      type="url"
+                      value={serverUrlInput}
+                      onChange={(e) => {
+                        setServerUrlInput(e.target.value);
+                        setServerSavedMsg(null);
+                        setServerErrorMsg(null);
+                      }}
+                      placeholder={
+                        inExtension
+                          ? DEFAULT_EXT_SERVER_URL
+                          : '留空使用当前站点（如 http://127.0.0.1:3000）'
+                      }
+                      className="flex-1 px-3 py-2 text-xs font-mono rounded-lg bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[#1890ff]/50"
+                    />
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        disabled={testingServer}
+                        onClick={() => void handleTestServerUrl()}
+                        className="inline-flex items-center gap-1 px-3 py-2 rounded-lg text-xs font-medium bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] hover:border-[#1890ff] text-[var(--mac-text-primary)] cursor-pointer disabled:opacity-50"
+                      >
+                        {testingServer ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Wifi className="w-3.5 h-3.5" />
+                        )}
+                        测试连接
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleSaveServerUrl()}
+                        className="px-3 py-2 rounded-lg text-xs font-medium bg-[#1890ff] hover:bg-[#1677ff] text-white cursor-pointer"
+                      >
+                        保存
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleResetServerUrl}
+                        className="px-2.5 py-2 rounded-lg text-xs font-medium bg-black/6 dark:bg-white/10 text-[var(--mac-text-secondary)] hover:text-[var(--mac-text-primary)] cursor-pointer"
+                      >
+                        恢复默认
+                      </button>
+                    </div>
                   </div>
-                )}
 
-                {serverSavedMsg && (
-                  <div className="text-xs text-emerald-700 dark:text-emerald-300 flex items-center gap-1.5">
-                    <Check className="w-3.5 h-3.5 shrink-0" />
-                    <span>{serverSavedMsg}</span>
-                  </div>
-                )}
+                  {serverTestResult && (
+                    <div
+                      className={`px-3 py-2 rounded-lg text-xs font-medium flex items-center gap-2 ${
+                        serverTestResult.ok
+                          ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/25'
+                          : 'bg-red-500/15 text-red-600 dark:text-red-300 border border-red-500/25'
+                      }`}
+                    >
+                      <span
+                        className={`w-2 h-2 rounded-full shrink-0 ${
+                          serverTestResult.ok ? 'bg-emerald-500' : 'bg-red-500'
+                        }`}
+                      />
+                      <span>
+                        {serverTestResult.ok
+                          ? `连接正常 · 延迟 ${serverTestResult.latencyMs}ms${
+                              serverTestResult.version ? ` · 服务端 v${serverTestResult.version}` : ''
+                            }`
+                          : serverTestResult.error || '无法连接到后端服务器'}
+                      </span>
+                    </div>
+                  )}
+
+                  {serverErrorMsg && (
+                    <div className="px-3 py-2 rounded-lg text-xs font-medium bg-red-500/15 text-red-600 dark:text-red-300 border border-red-500/25 flex items-center gap-1.5">
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                      <span>{serverErrorMsg}</span>
+                    </div>
+                  )}
+
+                  {serverSavedMsg && (
+                    <div className="text-xs text-emerald-700 dark:text-emerald-300 flex items-center gap-1.5">
+                      <Check className="w-3.5 h-3.5 shrink-0" />
+                      <span>{serverSavedMsg}</span>
+                    </div>
+                  )}
+                </div>
               </div>
-            </div>
+            )}
           </div>
         );
       }
@@ -1583,7 +2478,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose, ini
                   </div>
                   <div className="text-xs text-[var(--mac-text-secondary)] mt-1">
                     仅恢复搜索栏、Dock、图标尺寸、时钟、壁纸与主题等设置项为默认值，
-                    <strong className="text-[var(--mac-text-primary)]">保留所有桌面图标与文件夹</strong>。
+                    <strong className="text-[var(--mac-text-primary)]">
+                      保留所有桌面图标与文件夹
+                    </strong>
+                    。
                   </div>
                 </div>
                 <button
@@ -1634,7 +2532,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose, ini
                     </div>
                     <div className="text-xs text-[var(--mac-text-secondary)]">
                       {confirmResetTarget === 'settings'
-                        ? '您的自定义壁纸、图标大小与颜色配置将被恢复为默认值（建议先在「备份/恢复」中创建快照）。'
+                        ? '您的自定义壁纸、图标大小、字体与自定义 CSS 将恢复为默认值（建议先在「备份与分享」中创建快照）。'
                         : '您手动添加的网站图标、文件夹及排序将被默认布局替换，无法直接撤销。'}
                     </div>
                   </div>
@@ -1675,12 +2573,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose, ini
                     WebDesk Cloud
                   </h3>
                   <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-[#1890ff]/15 text-[#1890ff]">
-                    v1.0.0
+                    v1.2.0
                   </span>
                 </div>
                 <p className="text-xs text-[var(--mac-text-secondary)] mt-1 leading-relaxed">
                   高质感 macOS 毛玻璃风格云端桌面起始页，基于 Rust (Axum + SQLite) 与 React 19 +
-                  TypeScript 构建，支持多端实时同步、多尺寸磁贴、效率小组件与 AI 流式助手。
+                  TypeScript 构建，融合多实例小组件生态、同屏混合检索、6 位短码免登录快传与零白屏离线缓存。
                 </p>
               </div>
             </div>
@@ -1688,12 +2586,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose, ini
             <CardGroup title="核心特性">
               <div className="p-4 grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs text-[var(--mac-text-primary)]">
                 {[
-                  '多尺寸自由拖拽排序与自动合并文件夹',
-                  '19 款搜索引擎切换 + 实时联想与快捷翻译',
-                  '待办清单、便签、天气、番茄钟实用小组件',
-                  'AI 流式对话工作台 + AES 加密云端密钥同步',
-                  '必应每日 4K 壁纸 + 精选图库 + 自定义上传',
-                  'Chrome / Edge / Firefox HTML 书签一键导入导出',
+                  '5 档尺寸自由跨区拖拽、建夹与 10 款多实例微件',
+                  '19 款搜索引擎 + 同屏本地书签/便签/工具混合直达',
+                  'Iconify 20万+ 在线矢量图标着色与 2x 安全光栅化',
+                  '6 位短码免登录 Gzip 快传、扫码试玩与 4 套预设画廊',
+                  '日出日落自动主题 + IndexedDB 0ms 本地高清壁纸缓存',
+                  '本机字体零权限嗅探 + MV3 合规安全自定义 CSS',
                 ].map((feat) => (
                   <div key={feat} className="flex items-center gap-2">
                     <CheckCircle2 className="w-3.5 h-3.5 text-[#1890ff] shrink-0" />
@@ -1706,11 +2604,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose, ini
             <CardGroup title="常用快捷键与交互">
               <div className="divide-y divide-[var(--mac-divider)] text-xs">
                 {[
-                  { key: '双击时钟', desc: '在「组件模式」与「极简模式」间一键切换' },
-                  { key: '鼠标滚轮 / ← →', desc: '快速切换桌面分页' },
-                  { key: '/', desc: '聚焦主搜索框（非输入状态下）' },
-                  { key: '右键桌面 / 图标', desc: '呼出上下文菜单调整尺寸、编辑或固定到 Dock' },
-                  { key: 'Esc', desc: '关闭当前弹窗、文件夹或右键菜单' },
+                  { key: '单击 / 双击时钟', desc: '单击呼出月历待办浮层；双击切换「极简模式」' },
+                  { key: '/ · Tab / Shift+Tab', desc: '聚焦主搜索框，正反向循环切换搜索引擎' },
+                  { key: 'Alt + 1 ~ 9', desc: '秒开当前桌面页前 9 个常用网站磁贴' },
+                  { key: '右键桌面 / 时钟 / 图标', desc: '上下文感知菜单（按住 Alt/Ctrl+右键呼出原生菜单）' },
+                  { key: 'Ctrl/Cmd + Shift + ?', desc: '唤起自定义 CSS 紧急自救与原始配置抢救面板' },
                 ].map((item) => (
                   <div key={item.key} className="px-4 py-2.5 flex items-center justify-between gap-4">
                     <span className="text-[var(--mac-text-secondary)]">{item.desc}</span>
@@ -1753,10 +2651,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose, ini
       open={open}
       onClose={onClose}
       ariaLabel="系统设置"
-      className="w-[924px] max-w-[95vw] h-[657px] max-h-[88vh] flex"
+      className="w-[940px] max-w-[95vw] h-[660px] max-h-[89vh] flex"
     >
       {/* Left macOS Sidebar */}
-      <aside className="w-[208px] shrink-0 mac-sidebar border-r border-[var(--mac-divider)] flex flex-col">
+      <aside className="w-[212px] shrink-0 mac-sidebar border-r border-[var(--mac-divider)] flex flex-col">
         {/* User Account Card */}
         <div className="p-3 border-b border-[var(--mac-divider)]">
           <button
@@ -1830,11 +2728,24 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose, ini
 
       {/* Right Main Pane */}
       <div className="flex-1 min-w-0 mac-window-content flex flex-col">
-        <header className="h-12 shrink-0 px-5 border-b border-[var(--mac-divider)] flex items-center justify-between">
-          <h2 className="text-[15px] font-semibold text-[var(--mac-text-primary)]">
+        <header className="h-12 shrink-0 px-5 border-b border-[var(--mac-divider)] flex items-center justify-between gap-3">
+          <h2 className="text-[15px] font-semibold text-[var(--mac-text-primary)] truncate">
             {currentCategory.label}
           </h2>
-          <MacCloseButton onClick={onClose} />
+
+          <div className="flex items-center gap-3.5 shrink-0">
+            <label className="inline-flex items-center gap-2 text-xs text-[var(--mac-text-secondary)] cursor-pointer select-none">
+              <span className="hidden sm:inline font-medium text-[var(--mac-text-primary)]">
+                高级设置
+              </span>
+              <MacSwitch
+                checked={showAdvanced}
+                onChange={(val) => updateSettings({ layout: { showAdvancedSettings: val } })}
+                ariaLabel="显示高级设置"
+              />
+            </label>
+            <MacCloseButton onClick={onClose} />
+          </div>
         </header>
 
         <div className="flex-1 overflow-y-auto mac-scrollbar p-5">{renderContent()}</div>

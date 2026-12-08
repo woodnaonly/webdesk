@@ -15,11 +15,12 @@ export type ModalId =
   | 'backup'
   | 'editItem'
   | 'extensions'
+  | 'share'
   | null;
 
 export type ModalType = ModalId;
 
-export type AddIconTabId = 'directory' | 'widgets' | 'custom';
+export type AddIconTabId = 'directory' | 'widgets' | 'tools' | 'custom';
 
 export interface EditingItemTarget {
   item: DesktopItem;
@@ -27,10 +28,18 @@ export interface EditingItemTarget {
   folderId?: string | null;
 }
 
+export interface IframePreviewTarget {
+  url: string;
+  title: string;
+}
+
 export type ContextMenuTarget =
   | { type: 'desktop'; pageIndex: number }
   | { type: 'item'; item: DesktopItem; pageIndex: number; folderId?: string | null }
-  | { type: 'dock'; item: DockItem };
+  | { type: 'dock'; item: DockItem }
+  | { type: 'clock' }
+  | { type: 'searchBar' }
+  | { type: 'pageDot'; pageIndex: number; pageId?: string };
 
 export interface ContextMenuState {
   x: number;
@@ -47,11 +56,23 @@ export interface ModalStoreState {
   editingItem: EditingItemTarget | null;
   contextMenu: ContextMenuState | null;
 
-  openModal: (modal: Exclude<ModalId, null>, options?: {
-    settingsTab?: SettingsTabId;
-    wallpaperTab?: string;
-    addIconTab?: AddIconTabId;
-  }) => void;
+  /** Transient desktop organization / batch edit mode (never persisted to DesktopConfig) */
+  isEditMode: boolean;
+  /** In-page iframe quick preview modal state */
+  iframePreview: IframePreviewTarget | null;
+  /** Emergency custom CSS / config rescue modal (`Ctrl/Cmd + Shift + ?`) */
+  rescueModalOpen: boolean;
+  /** Transient item ID highlighted after Omni-Search `Ctrl+Enter` jump */
+  highlightedItemId: string | null;
+
+  openModal: (
+    modal: Exclude<ModalId, null>,
+    options?: {
+      settingsTab?: SettingsTabId;
+      wallpaperTab?: string;
+      addIconTab?: AddIconTabId;
+    },
+  ) => void;
   closeModal: () => void;
   setSettingsTab: (tab: SettingsTabId) => void;
   setWallpaperTab: (tab: string) => void;
@@ -62,7 +83,18 @@ export interface ModalStoreState {
   closeEditItem: () => void;
   openContextMenu: (x: number, y: number, target: ContextMenuTarget) => void;
   closeContextMenu: () => void;
+
+  setEditMode: (enabled: boolean) => void;
+  toggleEditMode: () => void;
+
+  openIframePreview: (urlOrTarget: string | IframePreviewTarget, title?: string) => void;
+  closeIframePreview: () => void;
+
+  setRescueModalOpen: (open: boolean) => void;
+  flashHighlightItem: (id: string | null, durationMs?: number) => void;
 }
+
+let highlightClearTimer: ReturnType<typeof setTimeout> | null = null;
 
 export const useModalStore = create<ModalStoreState>((set) => ({
   activeModal: null,
@@ -72,6 +104,11 @@ export const useModalStore = create<ModalStoreState>((set) => ({
   openFolderId: null,
   editingItem: null,
   contextMenu: null,
+
+  isEditMode: false,
+  iframePreview: null,
+  rescueModalOpen: false,
+  highlightedItemId: null,
 
   openModal: (modal, options) =>
     set((state) => ({
@@ -119,4 +156,45 @@ export const useModalStore = create<ModalStoreState>((set) => ({
     }),
 
   closeContextMenu: () => set({ contextMenu: null }),
+
+  setEditMode: (isEditMode) =>
+    set({
+      isEditMode,
+      contextMenu: null,
+    }),
+
+  toggleEditMode: () =>
+    set((state) => ({
+      isEditMode: !state.isEditMode,
+      contextMenu: null,
+    })),
+
+  openIframePreview: (urlOrTarget, title) => {
+    const target: IframePreviewTarget =
+      typeof urlOrTarget === 'string'
+        ? { url: urlOrTarget, title: title?.trim() || urlOrTarget }
+        : urlOrTarget;
+    set({
+      iframePreview: target,
+      contextMenu: null,
+    });
+  },
+
+  closeIframePreview: () => set({ iframePreview: null }),
+
+  setRescueModalOpen: (rescueModalOpen) => set({ rescueModalOpen }),
+
+  flashHighlightItem: (id, durationMs = 2400) => {
+    if (highlightClearTimer !== null) {
+      clearTimeout(highlightClearTimer);
+      highlightClearTimer = null;
+    }
+    set({ highlightedItemId: id });
+    if (id) {
+      highlightClearTimer = setTimeout(() => {
+        highlightClearTimer = null;
+        set((state) => (state.highlightedItemId === id ? { highlightedItemId: null } : state));
+      }, Math.max(300, durationMs));
+    }
+  },
 }));

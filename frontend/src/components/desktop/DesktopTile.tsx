@@ -1,16 +1,23 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { MoveDiagonal2, X } from 'lucide-react';
 import { WidgetTile } from '@/components/widgets';
+import { getWidgetRegistryEntry } from '@/registry/widgetRegistry';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
-import type { DesktopItem } from '@/types';
+import type { DesktopItem, ItemSize } from '@/types';
+import { isSafeColorOrGradient } from '@/utils/bookmarks';
 import {
+  ITEM_SIZES,
   extractDomain,
   getEffectiveRowGap,
   getFolderPreviewLayout,
   getTileDimensions,
+  normalizeUrl,
   openUrl,
 } from '@/utils/layout';
+import { sanitizeHttpUrl } from '@/utils/urlSafety';
 import { TileIconVisual, triggerSystemAction } from './TileVisual';
+import { toast } from './ToastContainer';
 
 export interface DesktopTileProps {
   item: DesktopItem;
@@ -18,16 +25,94 @@ export interface DesktopTileProps {
   isDragging?: boolean;
   isMergeTarget?: boolean;
   isOverlay?: boolean;
+  shortcutBadge?: number;
+}
+
+const LONG_PRESS_EDIT_MS = 550;
+
+function snapColsRowsToValidSize(
+  cols: number,
+  rows: number,
+  allowedSizes: readonly ItemSize[],
+): ItemSize {
+  let candidate: ItemSize = '1x1';
+  if (cols >= 3) {
+    candidate = '4x2';
+  } else if (cols >= 2 && rows >= 2) {
+    candidate = '2x2';
+  } else if (cols >= 2) {
+    candidate = '2x1';
+  } else if (rows >= 2) {
+    candidate = '1x2';
+  } else {
+    candidate = '1x1';
+  }
+  if (allowedSizes.includes(candidate)) {
+    return candidate;
+  }
+  return allowedSizes[0] ?? '1x1';
+}
+
+function isInteractiveInnerTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  return Boolean(
+    target.closest('input, textarea, select, [contenteditable="true"], a[href]'),
+  );
 }
 
 export const DesktopTile: React.FC<DesktopTileProps> = React.memo(
-  ({ item, pageIndex, isDragging = false, isMergeTarget = false, isOverlay = false }) => {
+  ({
+    item,
+    pageIndex,
+    isDragging = false,
+    isMergeTarget = false,
+    isOverlay = false,
+    shortcutBadge,
+  }) => {
     const iconSettings = useDesktopStore((s) => s.settings.icon);
     const openInNewTab = useDesktopStore((s) => s.settings.openMode.iconOpenInNewTab);
+    const isEditMode = useDesktopStore((s) => s.isEditMode);
+    const setEditMode = useDesktopStore((s) => s.setEditMode);
+    const removeItem = useDesktopStore((s) => s.removeItem);
+    const resizeItem = useDesktopStore((s) => s.resizeItem);
+
     const openFolder = useModalStore((s) => s.openFolder);
     const openContextMenu = useModalStore((s) => s.openContextMenu);
+    const isHighlighted = useModalStore(
+      (s) => !isOverlay && s.highlightedItemId === item.id,
+    );
 
     const [isHovered, setIsHovered] = useState(false);
+    const [isResizing, setIsResizing] = useState(false);
+
+    const tileRootRef = useRef<HTMLDivElement>(null);
+    const longPressTimerRef = useRef<number | null>(null);
+    const pressOriginRef = useRef<{ x: number; y: number } | null>(null);
+    const suppressNextClickRef = useRef(false);
+
+    const clearLongPress = useCallback(() => {
+      if (longPressTimerRef.current !== null) {
+        window.clearTimeout(longPressTimerRef.current);
+        longPressTimerRef.current = null;
+      }
+      pressOriginRef.current = null;
+    }, []);
+
+    useEffect(() => {
+      if (isDragging) {
+        clearLongPress();
+      }
+    }, [clearLongPress, isDragging]);
+
+    useEffect(() => {
+      return () => clearLongPress();
+    }, [clearLongPress]);
+
+    useEffect(() => {
+      if (isHighlighted && tileRootRef.current) {
+        tileRootRef.current.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      }
+    }, [isHighlighted]);
 
     const effectiveGapY = getEffectiveRowGap(
       iconSettings.gapY,
@@ -50,17 +135,115 @@ export const DesktopTile: React.FC<DesktopTileProps> = React.memo(
       Math.round(Math.min(dims.width, dims.height) / 2),
     );
 
+    const toolId = typeof item.config?.toolId === 'string' ? item.config.toolId : undefined;
+    const shell = item.shell;
+    const isFrameless = shell?.frameless === true;
+    const widgetRadius = isFrameless
+      ? 0
+      : typeof shell?.borderRadius === 'number' && Number.isFinite(shell.borderRadius)
+        ? Math.max(0, Math.min(80, shell.borderRadius))
+        : Math.min(iconSettings.borderRadius, 24);
+    const folderRadius = isFrameless
+      ? 0
+      : typeof shell?.borderRadius === 'number' && Number.isFinite(shell.borderRadius)
+        ? Math.max(
+            0,
+            Math.min(Math.round(Math.min(dims.width, dims.height) / 2), shell.borderRadius),
+          )
+        : tileRadius;
+
+    const openAllFolderUrlsInBackground = useCallback(() => {
+      if (item.type !== 'folder') return;
+      const urls = (item.children ?? [])
+        .filter((c) => c.type === 'link' && Boolean(c.url))
+        .map((c) => sanitizeHttpUrl(normalizeUrl(c.url!)))
+        .filter((u): u is string => Boolean(u));
+
+      if (urls.length === 0) {
+        toast.info(`「${item.name}」内暂无可批量打开的网址`);
+        return;
+      }
+
+      if (
+        urls.length > 10 &&
+        !window.confirm(`确定要在后台一次性打开「${item.name}」内的全部 ${urls.length} 个网页吗？`)
+      ) {
+        return;
+      }
+
+      const chromeTabsCreate = (
+        globalThis as {
+          chrome?: {
+            tabs?: {
+              create?: (createProperties: { url: string; active?: boolean }) => void;
+            };
+          };
+        }
+      ).chrome?.tabs?.create;
+
+      if (typeof chromeTabsCreate === 'function') {
+        for (const url of urls) {
+          chromeTabsCreate({ url, active: false });
+        }
+      } else {
+        for (const url of urls) {
+          window.open(url, '_blank', 'noopener,noreferrer');
+        }
+      }
+
+      toast.success(`已在后台打开「${item.name}」中的 ${urls.length} 个网页`);
+    }, [item]);
+
+    const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+      if (isOverlay || isEditMode || e.button !== 0) return;
+      if (isInteractiveInnerTarget(e.target)) return;
+
+      clearLongPress();
+      pressOriginRef.current = { x: e.clientX, y: e.clientY };
+      longPressTimerRef.current = window.setTimeout(() => {
+        longPressTimerRef.current = null;
+        pressOriginRef.current = null;
+        suppressNextClickRef.current = true;
+        setEditMode(true);
+      }, LONG_PRESS_EDIT_MS);
+    };
+
+    const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+      if (!pressOriginRef.current) return;
+      const dist = Math.hypot(
+        e.clientX - pressOriginRef.current.x,
+        e.clientY - pressOriginRef.current.y,
+      );
+      if (dist > 5) {
+        clearLongPress();
+      }
+    };
+
     const handleClick = (e: React.MouseEvent) => {
       if (isOverlay) return;
       e.stopPropagation();
 
+      if (suppressNextClickRef.current) {
+        suppressNextClickRef.current = false;
+        return;
+      }
+
       if (item.type === 'folder') {
+        if (e.ctrlKey || e.metaKey) {
+          e.preventDefault();
+          openAllFolderUrlsInBackground();
+          return;
+        }
         openFolder(item.id);
         return;
       }
 
+      if (isEditMode && item.type !== 'widget') {
+        return;
+      }
+
       if (item.type === 'system' || item.type === 'tool') {
-        triggerSystemAction(item.action);
+        triggerSystemAction(item.action, toolId);
         return;
       }
 
@@ -69,10 +252,30 @@ export const DesktopTile: React.FC<DesktopTileProps> = React.memo(
       }
     };
 
+    const handleMouseDown = (e: React.MouseEvent) => {
+      if (!isOverlay && item.type === 'folder' && e.button === 1) {
+        // Prevent browser middle-click autoscroll cursor
+        e.preventDefault();
+      }
+    };
+
+    const handleAuxClick = (e: React.MouseEvent) => {
+      if (isOverlay) return;
+      if (item.type === 'folder' && e.button === 1) {
+        e.preventDefault();
+        e.stopPropagation();
+        openAllFolderUrlsInBackground();
+      }
+    };
+
     const handleContextMenu = (e: React.MouseEvent) => {
       if (isOverlay) return;
+      if (e.altKey || e.ctrlKey) {
+        return;
+      }
       e.preventDefault();
       e.stopPropagation();
+      clearLongPress();
       openContextMenu(e.clientX, e.clientY, {
         type: 'item',
         item,
@@ -80,10 +283,69 @@ export const DesktopTile: React.FC<DesktopTileProps> = React.memo(
       });
     };
 
+    const handleResizeHandlePointerDown = (e: React.PointerEvent<HTMLButtonElement>) => {
+      e.stopPropagation();
+      e.preventDefault();
+
+      const allowedSizes =
+        item.type === 'widget'
+          ? (getWidgetRegistryEntry(item.widgetType)?.supportedSizes ?? ITEM_SIZES)
+          : ITEM_SIZES;
+
+      const startX = e.clientX;
+      const startY = e.clientY;
+      const baseW = dims.width;
+      const baseH = dims.height;
+      const stepX = Math.max(36, iconSettings.size + iconSettings.gapX);
+      const stepY = Math.max(36, iconSettings.size + effectiveGapY);
+      let moved = false;
+      let latestSize: ItemSize = item.size;
+
+      setIsResizing(true);
+
+      const onMove = (ev: PointerEvent) => {
+        const dx = ev.clientX - startX;
+        const dy = ev.clientY - startY;
+        if (!moved && Math.hypot(dx, dy) < 8) {
+          return;
+        }
+        moved = true;
+
+        const targetW = Math.max(iconSettings.size * 0.6, baseW + dx);
+        const targetH = Math.max(iconSettings.size * 0.6, baseH + dy);
+        const estCols = Math.max(1, Math.min(4, Math.round((targetW + iconSettings.gapX) / stepX)));
+        const estRows = Math.max(1, Math.min(2, Math.round((targetH + effectiveGapY) / stepY)));
+
+        const snapped = snapColsRowsToValidSize(estCols, estRows, allowedSizes);
+        if (snapped !== latestSize) {
+          latestSize = snapped;
+          resizeItem(item.id, snapped, pageIndex);
+        }
+      };
+
+      const onUp = () => {
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', onUp);
+        setIsResizing(false);
+
+        if (!moved) {
+          // Simple click on resize handle cycles through allowed sizes
+          const currIdx = allowedSizes.indexOf(item.size);
+          const nextSize = allowedSizes[(currIdx + 1) % allowedSizes.length] ?? '1x1';
+          resizeItem(item.id, nextSize, pageIndex);
+        }
+      };
+
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onUp);
+    };
+
     const labelWidth = dims.width + Math.min(iconSettings.gapX, 24);
 
     const renderTileBody = () => {
-      // 1. Live Desktop Widget
+      // 1. Live Desktop Widget (opacity & shell are applied inside WidgetTile to avoid double-multiplication)
       if (item.type === 'widget') {
         return (
           <div
@@ -91,8 +353,7 @@ export const DesktopTile: React.FC<DesktopTileProps> = React.memo(
             style={{
               width: dims.width,
               height: dims.height,
-              borderRadius: Math.min(iconSettings.borderRadius, 24),
-              opacity: iconSettings.opacity,
+              borderRadius: widgetRadius,
             }}
           >
             <WidgetTile item={item} width={dims.width} height={dims.height} />
@@ -100,13 +361,12 @@ export const DesktopTile: React.FC<DesktopTileProps> = React.memo(
         );
       }
 
-      // 2. Folder Tile with Adaptive Miniature Thumbnail Grid
+      // 2. Folder Tile with Adaptive Miniature Thumbnail Grid & item.shell overrides
       if (item.type === 'folder') {
         const layout = getFolderPreviewLayout(item.size);
         const children = (item.children ?? []).slice(0, layout.maxCount);
         const miniRadius = Math.max(4, Math.round(iconSettings.borderRadius / 2));
 
-        // Compute clean miniature icon pixel size from folder inner box
         const padPx = item.size === '1x1' ? 12 : item.size === '4x2' ? 32 : 20;
         const gapPx = item.size === '1x1' ? 4 : item.size === '4x2' ? 12 : 8;
         const availW = dims.width - padPx - gapPx * (layout.cols - 1);
@@ -116,14 +376,34 @@ export const DesktopTile: React.FC<DesktopTileProps> = React.memo(
           Math.floor(Math.min(availW / layout.cols, availH / layout.rows)),
         );
 
+        const folderOpacity =
+          typeof shell?.opacity === 'number' && Number.isFinite(shell.opacity)
+            ? Math.max(0.05, Math.min(1, shell.opacity))
+            : iconSettings.opacity;
+        const folderUseGlass = shell?.glass !== false;
+        const folderSafeBgTint =
+          !isFrameless &&
+          typeof shell?.bgTint === 'string' &&
+          shell.bgTint.trim() &&
+          isSafeColorOrGradient(shell.bgTint)
+            ? shell.bgTint.trim()
+            : '';
+
+        const folderSurfaceClass = isFrameless
+          ? 'bg-transparent border-none shadow-none'
+          : folderUseGlass
+            ? 'glass-folder-tile'
+            : 'bg-slate-900/72 border border-white/15 shadow-[0_6px_18px_rgba(0,0,0,0.22)] transition-shadow duration-150 hover:shadow-[0_0_15px_rgba(0,0,0,0.3)]';
+
         return (
           <div
-            className={`glass-folder-tile grid place-items-center overflow-hidden ${layout.gridClass} ${layout.paddingClass} ${layout.gapClass}`}
+            className={`${folderSurfaceClass} grid place-items-center overflow-hidden ${layout.gridClass} ${layout.paddingClass} ${layout.gapClass}`}
             style={{
               width: dims.width,
               height: dims.height,
-              borderRadius: tileRadius,
-              opacity: iconSettings.opacity,
+              borderRadius: folderRadius,
+              opacity: folderOpacity,
+              ...(folderSafeBgTint ? { background: folderSafeBgTint } : {}),
             }}
           >
             {children.length === 0 ? (
@@ -142,6 +422,7 @@ export const DesktopTile: React.FC<DesktopTileProps> = React.memo(
                   iconText={child.iconText}
                   bgColor={child.bgColor}
                   action={child.action}
+                  toolId={typeof child.config?.toolId === 'string' ? child.config.toolId : undefined}
                   size={miniSize}
                   borderRadius={miniRadius}
                   mini
@@ -186,6 +467,7 @@ export const DesktopTile: React.FC<DesktopTileProps> = React.memo(
               iconText={item.iconText}
               bgColor={item.bgColor}
               action={item.action}
+              toolId={toolId}
               size={innerIconSize}
               borderRadius={Math.max(10, Math.round(iconSettings.borderRadius * 0.75))}
             />
@@ -218,6 +500,7 @@ export const DesktopTile: React.FC<DesktopTileProps> = React.memo(
             iconText={item.iconText}
             bgColor={item.bgColor}
             action={item.action}
+            toolId={toolId}
             size={iconSettings.size}
             borderRadius={iconSettings.borderRadius}
           />
@@ -226,52 +509,124 @@ export const DesktopTile: React.FC<DesktopTileProps> = React.memo(
     };
 
     const showHoverTooltip =
-      !iconSettings.showName && shouldShowExternalLabel && isHovered && !isDragging && !isOverlay;
+      !iconSettings.showName &&
+      shouldShowExternalLabel &&
+      isHovered &&
+      !isDragging &&
+      !isOverlay &&
+      !isEditMode;
+
+    const cardRadius = isFrameless
+      ? 0
+      : item.type === 'folder'
+        ? folderRadius
+        : item.type === 'widget' || isMultiSize
+          ? widgetRadius
+          : tileRadius;
 
     return (
       <div
+        ref={tileRootRef}
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={clearLongPress}
+        onPointerCancel={clearLongPress}
+        onMouseDown={handleMouseDown}
+        onAuxClick={handleAuxClick}
         onClick={handleClick}
         onContextMenu={handleContextMenu}
         onMouseEnter={() => {
           if (!iconSettings.showName && !isOverlay) setIsHovered(true);
         }}
         onMouseLeave={() => {
+          clearLongPress();
           if (isHovered) setIsHovered(false);
         }}
         title={
-          iconSettings.showName || !shouldShowExternalLabel
-            ? item.description
-              ? `${item.name} — ${item.description}`
-              : item.name
-            : item.description || undefined
+          item.type === 'folder'
+            ? `${item.name}（中键或 Ctrl+单击后台打开全部网址）`
+            : iconSettings.showName || !shouldShowExternalLabel
+              ? item.description
+                ? `${item.name} — ${item.description}`
+                : item.name
+              : item.description || undefined
         }
         className={`group relative flex flex-col items-center select-none ${
-          item.type === 'widget' ? 'cursor-default' : 'cursor-pointer'
+          isEditMode ? 'cursor-grab active:cursor-grabbing' : item.type === 'widget' ? 'cursor-default' : 'cursor-pointer'
         } ${isDragging ? 'opacity-30' : 'opacity-100'}`}
         style={{
           width: dims.width,
           height: dims.height,
         }}
       >
-        {/* Merge-into-folder visual cue */}
+        {/* Merge / Highlight / Edit-Mode Visual Ring Container */}
         <div
           className={`relative rounded-[inherit] transition-all duration-150 ${
             isMergeTarget
               ? 'scale-[1.07] ring-[3px] ring-white/95 shadow-[0_0_24px_rgba(255,255,255,0.55)]'
-              : ''
+              : isHighlighted
+                ? 'tile-highlight-pulse'
+                : isEditMode && !isOverlay
+                  ? 'tile-edit-ring'
+                  : ''
           }`}
           style={{
-            borderRadius:
-              item.type === 'widget' || isMultiSize
-                ? Math.min(iconSettings.borderRadius, 24)
-                : tileRadius,
+            borderRadius: cardRadius,
           }}
         >
           {renderTileBody()}
+
           {isMergeTarget && (
             <div className="pointer-events-none absolute -top-6 left-1/2 z-20 -translate-x-1/2 rounded-full bg-zinc-900/90 px-2 py-0.5 text-[10px] font-medium whitespace-nowrap text-white shadow">
-              {item.type === 'folder' ? '移入文件夹' : '合并文件夹'}
+              {item.type === 'folder' ? '移入 / 合并文件夹' : '合并文件夹'}
             </div>
+          )}
+
+          {/* Alt + 1~9 Numeric Shortcut Badge */}
+          {shortcutBadge !== undefined && !isOverlay && !isEditMode && (
+            <span
+              aria-hidden="true"
+              className="animate-modal-in pointer-events-none absolute -top-2 -right-2 z-30 flex h-5 min-w-5 items-center justify-center rounded-full border border-white/65 bg-[#1890ff] px-1 text-[11px] font-bold text-white shadow-[0_3px_10px_rgba(0,0,0,0.35)]"
+            >
+              {shortcutBadge}
+            </span>
+          )}
+
+          {/* Edit Mode Controls (ONLY rendered when isEditMode === true) */}
+          {isEditMode && !isOverlay && (
+            <>
+              {/* Top-Right Quick Delete Badge */}
+              <button
+                type="button"
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  removeItem(item.id, pageIndex);
+                }}
+                title={`删除「${item.name}」`}
+                aria-label={`删除 ${item.name}`}
+                className="animate-modal-in absolute -top-2 -right-2 z-30 flex h-5 w-5 items-center justify-center rounded-full border border-white/60 bg-rose-500 text-white shadow-md transition-transform hover:scale-110 hover:bg-rose-600 active:scale-95"
+              >
+                <X className="h-3 w-3 stroke-[2.6]" />
+              </button>
+
+              {/* Bottom-Right Drag / Click-Cycle Resize Handle */}
+              <button
+                type="button"
+                onPointerDown={handleResizeHandlePointerDown}
+                onClick={(e) => e.stopPropagation()}
+                title={`当前尺寸 ${item.size}（拖拽自由缩放，或单击循环切换 1x1~4x2）`}
+                aria-label={`调整 ${item.name} 尺寸（当前 ${item.size}）`}
+                className={`animate-modal-in absolute -right-2 -bottom-2 z-30 flex h-5 items-center gap-0.5 rounded-full border border-white/60 px-1.5 text-[10px] font-bold text-white shadow-md transition-transform hover:scale-110 ${
+                  isResizing
+                    ? 'scale-110 cursor-nwse-resize bg-[#1677ff]'
+                    : 'cursor-nwse-resize bg-zinc-900/88 hover:bg-[#1890ff]'
+                }`}
+              >
+                <span>{item.size}</span>
+                <MoveDiagonal2 className="h-2.5 w-2.5 rotate-90" />
+              </button>
+            </>
           )}
         </div>
 
@@ -289,9 +644,9 @@ export const DesktopTile: React.FC<DesktopTileProps> = React.memo(
           </div>
         )}
 
-        {/* Lightweight Hover Tooltip (mounted on hover only, no backdrop-filter compositor cost) */}
+        {/* Lightweight Hover Tooltip */}
         {showHoverTooltip && (
-          <div className="animate-modal-in pointer-events-none absolute top-full left-1/2 z-40 mt-2 -translate-x-1/2 whitespace-nowrap rounded-[10px] border border-black/10 bg-[#f5f5f7]/95 px-2.5 py-1 text-[11px] font-medium text-[#1f2937] shadow-lg dark:border-white/15 dark:bg-zinc-900/95 dark:text-zinc-100">
+          <div className="animate-modal-in pointer-events-none absolute top-full left-1/2 z-40 mt-2 -translate-x-1/2 rounded-[10px] border border-black/10 bg-[#f5f5f7]/95 px-2.5 py-1 text-[11px] font-medium whitespace-nowrap text-[#1f2937] shadow-lg dark:border-white/15 dark:bg-zinc-900/95 dark:text-zinc-100">
             {item.name}
           </div>
         )}

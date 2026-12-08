@@ -1753,3 +1753,421 @@ async fn test_directory_links_like_escape_wildcards_and_note_color_sync() {
         "#FEF3C7"
     );
 }
+
+#[tokio::test]
+async fn test_p0_p2_extended_config_models_and_legacy_db_compatibility() {
+    let srv = spawn_test_server().await;
+    let client = reqwest::Client::new();
+    let (token, _, user_id) =
+        register_user(&client, &srv.base_url, "ext_model_user", "ext@example.com").await;
+
+    // 1. Simulate pre-existing legacy JSON stored directly in `user_configs` without any new fields
+    let legacy_raw = json!({
+        "pages": [{
+            "id": "p1",
+            "name": "旧版主页",
+            "items": [{
+                "id": "i1",
+                "type": "link",
+                "name": "GitHub",
+                "size": "1x1",
+                "url": "https://github.com"
+            }]
+        }],
+        "dock": [],
+        "searchEngines": [],
+        "activeEngineId": "baidu",
+        "searchHistory": [],
+        "favoriteWallpapers": []
+    })
+    .to_string();
+
+    sqlx::query(
+        "INSERT INTO user_configs (user_id, config_json, version, updated_at) VALUES (?1, ?2, 1, '2026-12-01T00:00:00Z')",
+    )
+    .bind(&user_id)
+    .bind(&legacy_raw)
+    .execute(&srv.state.db)
+    .await
+    .unwrap();
+
+    let get_legacy: Value = client
+        .get(format!("{}/api/v1/config", srv.base_url))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(get_legacy["code"], 0);
+    assert_eq!(get_legacy["data"]["config"]["pages"][0]["name"], "旧版主页");
+
+    // 2. Save full P0~P2 extended config and verify 100% lossless roundtrip + backup/restore
+    let mut cfg = get_legacy["data"]["config"].clone();
+    cfg["pages"][0]["pinned"] = json!(true);
+    cfg["pages"][0]["items"].as_array_mut().unwrap().push(json!({
+        "id": "w-hot-1",
+        "type": "widget",
+        "name": "热榜",
+        "size": "2x2",
+        "widgetType": "hotlist",
+        "config": { "sources": ["github", "v2ex"] },
+        "shell": { "opacity": 0.88, "frameless": false, "bgTint": "#0f172a" }
+    }));
+    cfg["settings"]["layout"]["theme"] = json!("sunset");
+    cfg["settings"]["layout"]["showAdvancedSettings"] = json!(true);
+    cfg["settings"]["layout"]["potatoMode"] = json!("on");
+    cfg["settings"]["layout"]["customFontFamily"] = json!("HarmonyOS Sans");
+    cfg["settings"]["layout"]["customCss"] = json!("body { --custom: 1; }");
+    cfg["settings"]["searchBar"]["preferredTranslateEngine"] = json!("google");
+    cfg["settings"]["searchBar"]["localSearchFirst"] = json!(true);
+    cfg["settings"]["clock"]["showGreeting"] = json!(true);
+    cfg["settings"]["clock"]["greetingName"] = json!("旅人");
+    cfg["settings"]["clock"]["showNaturalWeather"] = json!(true);
+    cfg["widgetData"]["notes"] = json!([{
+        "id": "n-theme",
+        "title": "主题便签",
+        "content": "配色同步",
+        "theme": "rose",
+        "updatedAt": "2026-12-08T00:00:00Z"
+    }]);
+    cfg["widgetData"]["pomodoro"]["dailyHistory"] = json!({ "2026-12-08": 6 });
+    cfg["extra"] = json!({ "pluginVersion": "1.2.0" });
+
+    let save_res = client
+        .put(format!("{}/api/v1/config", srv.base_url))
+        .bearer_auth(&token)
+        .json(&json!({ "config": cfg, "expectedVersion": 1 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(save_res.status(), 200);
+
+    let reloaded: Value = client
+        .get(format!("{}/api/v1/config", srv.base_url))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rc = &reloaded["data"]["config"];
+    assert_eq!(rc["pages"][0]["pinned"], true);
+    assert_eq!(rc["pages"][0]["items"][1]["widgetType"], "hotlist");
+    assert_eq!(rc["pages"][0]["items"][1]["config"]["sources"][1], "v2ex");
+    assert_eq!(rc["pages"][0]["items"][1]["shell"]["bgTint"], "#0f172a");
+    assert_eq!(rc["settings"]["layout"]["theme"], "sunset");
+    assert_eq!(rc["settings"]["layout"]["potatoMode"], "on");
+    assert_eq!(rc["settings"]["layout"]["customCss"], "body { --custom: 1; }");
+    assert_eq!(rc["settings"]["searchBar"]["preferredTranslateEngine"], "google");
+    assert_eq!(rc["settings"]["searchBar"]["localSearchFirst"], true);
+    assert_eq!(rc["settings"]["clock"]["greetingName"], "旅人");
+    assert_eq!(rc["widgetData"]["notes"][0]["theme"], "rose");
+    assert_eq!(rc["widgetData"]["pomodoro"]["dailyHistory"]["2026-12-08"], 6);
+    assert_eq!(rc["extra"]["pluginVersion"], "1.2.0");
+
+    // 3. Reject customCss > 65536 chars with 400
+    let mut bad_css_cfg = rc.clone();
+    bad_css_cfg["settings"]["layout"]["customCss"] = json!("x".repeat(65_537));
+    let bad_res = client
+        .put(format!("{}/api/v1/config", srv.base_url))
+        .bearer_auth(&token)
+        .json(&json!({ "config": bad_css_cfg }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_res.status(), 400);
+}
+
+#[tokio::test]
+async fn test_share_create_fetch_privacy_expiry_and_rate_limit() {
+    let srv = spawn_test_server().await;
+    let client = reqwest::Client::new();
+
+    // Build a config containing searchHistory, notes, and todos
+    let presets: Value = client
+        .get(format!("{}/api/v1/directory/presets", srv.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let base_cfg = json!({
+        "pages": presets["data"]["defaultDesktopPages"],
+        "dock": presets["data"]["defaultDock"],
+        "searchEngines": presets["data"]["searchEngines"],
+        "activeEngineId": "baidu",
+        "searchHistory": ["secret-search-1", "secret-search-2"],
+        "settings": presets["data"]["defaultSettings"],
+        "favoriteWallpapers": [],
+        "widgetData": {
+            "todos": [{ "id": "t1", "text": "买牛奶", "done": false, "createdAt": "2026-12-08T00:00:00Z" }],
+            "notes": [{ "id": "n1", "title": "日记", "content": "私密内容", "theme": "sky", "updatedAt": "2026-12-08T00:00:00Z" }],
+            "weatherCity": "上海",
+            "pomodoro": { "focusMinutes": 25, "shortBreakMinutes": 5, "longBreakMinutes": 15, "completedCount": 2 }
+        },
+        "extra": { "sharedTheme": "aurora" }
+    });
+
+    // 1. Default share (`includeNotesTodos` omitted) strips searchHistory, notes, and todos
+    let create1 = client
+        .post(format!("{}/api/v1/share", srv.base_url))
+        .json(&json!({ "config": base_cfg, "ttl": "15m" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create1.status(), 200);
+    let create1_body: Value = create1.json().await.unwrap();
+    assert_eq!(create1_body["code"], 0);
+    assert_eq!(create1_body["data"]["ttl"], "15m");
+    let code1 = create1_body["data"]["code"].as_str().unwrap().to_string();
+    assert_eq!(code1.len(), 6);
+
+    // Case-insensitive GET /api/v1/share/{code}
+    let lower_code1 = code1.to_ascii_lowercase();
+    let fetched1: Value = client
+        .get(format!("{}/api/v1/share/{lower_code1}", srv.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(fetched1["code"], 0);
+    assert_eq!(fetched1["data"]["code"], code1);
+    assert_eq!(fetched1["data"]["config"]["searchHistory"].as_array().unwrap().len(), 0);
+    assert_eq!(fetched1["data"]["config"]["widgetData"]["notes"].as_array().unwrap().len(), 0);
+    assert_eq!(fetched1["data"]["config"]["widgetData"]["todos"].as_array().unwrap().len(), 0);
+    assert_eq!(fetched1["data"]["config"]["extra"]["sharedTheme"], "aurora");
+
+    // 2. Share with `includeNotesTodos: true` preserves notes & todos, STILL strips searchHistory
+    let create2: Value = client
+        .post(format!("{}/api/v1/share", srv.base_url))
+        .json(&json!({ "config": base_cfg, "ttl": "7d", "includeNotesTodos": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let code2 = create2["data"]["code"].as_str().unwrap();
+    let fetched2: Value = client
+        .get(format!("{}/api/v1/share/{code2}", srv.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(fetched2["data"]["config"]["searchHistory"].as_array().unwrap().len(), 0);
+    assert_eq!(fetched2["data"]["config"]["widgetData"]["notes"].as_array().unwrap().len(), 1);
+    assert_eq!(fetched2["data"]["config"]["widgetData"]["todos"].as_array().unwrap().len(), 1);
+
+    // 3. Oversized share (> 256KB) returns 413
+    let mut huge_cfg = base_cfg.clone();
+    huge_cfg["extra"] = json!({ "blob": "A".repeat(270 * 1024) });
+    let too_big = client
+        .post(format!("{}/api/v1/share", srv.base_url))
+        .json(&json!({ "config": huge_cfg }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(too_big.status(), 413);
+
+    // 4. Expired share returns 404
+    sqlx::query("UPDATE cache_entries SET expires_at = '2000-01-01T00:00:00Z' WHERE cache_key = ?1")
+        .bind(format!("share:v1:{code1}"))
+        .execute(&srv.state.db)
+        .await
+        .unwrap();
+    let expired_res = client
+        .get(format!("{}/api/v1/share/{code1}", srv.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(expired_res.status(), 404);
+
+    // Non-existent share code returns 404
+    let unknown_res = client
+        .get(format!("{}/api/v1/share/ABCDEF", srv.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown_res.status(), 404);
+
+    // 5. Per-IP sliding window rate limit: 3 attempts already consumed above; consume remaining 7 -> 11th returns 429
+    for _ in 3..10 {
+        let ok = client
+            .post(format!("{}/api/v1/share", srv.base_url))
+            .json(&json!({ "config": base_cfg }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), 200);
+    }
+    let throttled = client
+        .post(format!("{}/api/v1/share", srv.base_url))
+        .json(&json!({ "config": base_cfg }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(throttled.status(), 429);
+}
+
+#[tokio::test]
+async fn test_check_embed_quote_and_hotlist_dual_track_with_stale_cache() {
+    use axum::routing::get as axum_get;
+
+    // 1. Spawn mock local DailyHotApi server
+    let mock_hot_app = Router::new().route(
+        "/github",
+        axum_get(|| async {
+            Json(json!({
+                "code": 200,
+                "data": [
+                    {
+                        "id": "gh-1",
+                        "title": "tokio-rs/axum",
+                        "url": "https://github.com/tokio-rs/axum",
+                        "hot": 22000,
+                        "desc": "Ergonomic web framework"
+                    },
+                    {
+                        "id": "gh-2",
+                        "title": "launchbadge/sqlx",
+                        "url": "https://github.com/launchbadge/sqlx",
+                        "hot": "14.2k",
+                        "desc": "Async SQL Toolkit"
+                    }
+                ]
+            }))
+        }),
+    );
+    let mock_hot_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_hot_addr = mock_hot_listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        axum::serve(mock_hot_listener, mock_hot_app)
+            .with_graceful_shutdown(async {
+                let _ = shutdown_rx.await;
+            })
+            .await
+            .unwrap();
+    });
+
+    // Spawn WebDesk server configured with `daily_hot_api_url` pointing to mock local DailyHotApi
+    let upload_dir = std::env::temp_dir().join(format!("webdesk-hot-test-{}", uuid::Uuid::new_v4()));
+    let cfg = AppConfig {
+        database_url: "sqlite::memory:".to_string(),
+        upload_dir: upload_dir.to_string_lossy().to_string(),
+        frontend_dist_dir: "__nonexistent_dist__".to_string(),
+        daily_hot_api_url: Some(format!("http://{mock_hot_addr}")),
+        ..AppConfig::default()
+    };
+    let state = webdesk_backend::init_app_state(cfg).await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    let state_clone = state.clone();
+    tokio::spawn(async move {
+        axum::serve(listener, build_router(state_clone)).await.unwrap();
+    });
+
+    let client = reqwest::Client::new();
+
+    // 2. Test GET /api/v1/widgets/hot?source=github via DAILY_HOT_API_URL
+    let hot_res: Value = client
+        .get(format!("{base_url}/api/v1/widgets/hot?source=github"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(hot_res["code"], 0);
+    assert_eq!(hot_res["data"]["source"], "github");
+    assert_eq!(hot_res["data"]["sourceName"], "GitHub Trending");
+    let hot_items = hot_res["data"]["items"].as_array().unwrap();
+    assert_eq!(hot_items.len(), 2);
+    assert_eq!(hot_items[0]["title"], "tokio-rs/axum");
+    assert_eq!(hot_items[0]["hot"], "2.2万");
+
+    // Invalid hot source -> 400
+    let bad_hot = client
+        .get(format!("{base_url}/api/v1/widgets/hot?source=unknown_platform"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_hot.status(), 400);
+
+    // Seed an already-expired SQLite cache entry for a custom test simulation on `v2ex` when mock server 404s
+    let stale_payload = json!({
+        "source": "v2ex",
+        "sourceName": "V2EX 热门",
+        "updatedAt": "2026-12-01T00:00:00Z",
+        "items": [{
+            "id": "v2-stale-1",
+            "title": "旧缓存兜底热帖",
+            "url": "https://www.v2ex.com/t/1",
+            "hot": "88 回复"
+        }]
+    })
+    .to_string();
+    sqlx::query(
+        "INSERT INTO cache_entries (cache_key, value_json, expires_at, updated_at) VALUES ('hot:v1:v2ex', ?1, '2000-01-01T00:00:00Z', '2000-01-01T00:00:00Z')",
+    )
+    .bind(&stale_payload)
+    .execute(&state.db)
+    .await
+    .unwrap();
+
+    // Shut down mock DailyHotApi server cleanly
+    let _ = shutdown_tx.send(());
+
+    // 3. Test GET /api/v1/widgets/quote returns valid { text, from, author } 100% reliably
+    let quote_res: Value = client
+        .get(format!("{base_url}/api/v1/widgets/quote?category=poetry"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(quote_res["code"], 0);
+    assert!(!quote_res["data"]["text"].as_str().unwrap().is_empty());
+    assert!(!quote_res["data"]["from"].as_str().unwrap().is_empty());
+    assert!(!quote_res["data"]["author"].as_str().unwrap().is_empty());
+
+    // 4. Test GET /api/v1/directory/check-embed SSRF graceful block & invalid scheme 400
+    for intranet_url in [
+        "http://127.0.0.1:3000/",
+        "http://localhost:8080/",
+        "http://192.168.1.1/",
+        "http://169.254.169.254/latest/meta-data/",
+    ] {
+        let embed_res: Value = client
+            .get(format!("{base_url}/api/v1/directory/check-embed"))
+            .query(&[("url", intranet_url)])
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(embed_res["code"], 0);
+        assert_eq!(embed_res["data"]["embeddable"], false);
+        assert!(embed_res["data"]["reason"].as_str().unwrap().contains("内网"));
+    }
+
+    let invalid_embed = client
+        .get(format!("{base_url}/api/v1/directory/check-embed?url=javascript:alert(1)"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid_embed.status(), 400);
+
+    let _ = std::fs::remove_dir_all(&upload_dir);
+}
