@@ -38,7 +38,7 @@ import {
   type ExtensionMetadata,
 } from '@/utils/extensionBridge';
 import { testServerConnection, type ServerConnectionTestResult } from '@/api/client';
-import { openOrFocusWebDeskTab } from '../shared/extensionUx.ts';
+import { inspectAuthTokenState, openOrFocusWebDeskTab } from '../shared/extensionUx.ts';
 
 const PRESET_SERVERS = [
   { label: '线上 webdesk.dyos.top', url: DEFAULT_OFFICIAL_SERVER_URL },
@@ -369,6 +369,7 @@ export default function OptionsApp() {
   const totalFolders =
     meta?.pages?.reduce((sum, p) => sum + (p.folders?.length ?? 0), 0) ?? 0;
   const isDirty = normalizeServerBaseUrl(serverInput) !== normalizeServerBaseUrl(savedServerUrl);
+  const authState = inspectAuthTokenState(authToken);
 
   return (
     <div className="min-h-screen py-10 px-4 sm:px-6 text-slate-100">
@@ -649,26 +650,36 @@ export default function OptionsApp() {
               <div>
                 <div className="text-[11px] text-slate-400">登录状态</div>
                 <div className="mt-1 text-sm font-semibold text-white">
-                  {authToken
+                  {authState === 'valid'
                     ? `已登录：${meta?.user?.nickname || meta?.user?.username || 'WebDesk 用户'}`
-                    : '未登录'}
+                    : authState === 'expired'
+                      ? `登录已过期：${meta?.user?.nickname || meta?.user?.username || 'WebDesk 用户'}`
+                      : '未登录'}
                 </div>
                 <div className="mt-0.5 text-[11px] text-slate-400">
-                  {authToken
+                  {authState === 'valid'
                     ? meta?.user?.username
                       ? `@${meta.user.username} · Bearer Token 已启用`
                       : 'Bearer Token 已就绪'
-                    : '请在 WebDesk 新标签页右上角登录账号'}
+                    : authState === 'expired'
+                      ? '本地登录凭证已过期，请打开 WebDesk 新标签页重新登录以恢复云同步'
+                      : '请在 WebDesk 新标签页右上角登录账号'}
                 </div>
               </div>
               <span
-                className={`px-2.5 py-1 rounded-full text-[11px] font-medium border ${
-                  authToken
+                className={`shrink-0 px-2.5 py-1 rounded-full text-[11px] font-medium border ${
+                  authState === 'valid'
                     ? 'bg-emerald-500/15 border-emerald-400/30 text-emerald-300'
-                    : 'bg-white/5 border-white/10 text-slate-300'
+                    : authState === 'expired'
+                      ? 'bg-amber-500/15 border-amber-400/35 text-amber-200'
+                      : 'bg-white/5 border-white/10 text-slate-300'
                 }`}
               >
-                {authToken ? '云同步已开启' : '本地模式'}
+                {authState === 'valid'
+                  ? '云同步已开启'
+                  : authState === 'expired'
+                    ? '登录已过期（待重登）'
+                    : '本地模式'}
               </span>
             </div>
 

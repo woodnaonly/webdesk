@@ -36,9 +36,11 @@ import { testServerConnection, type ServerConnectionTestResult } from '@/api/cli
 import {
   getCachedPopupServerHealth,
   hasActiveWebDeskNewTab,
+  inspectAuthTokenState,
   openOrFocusWebDeskTab,
   setCachedPopupServerHealth,
   syncPendingQueueActionBadge,
+  type AuthTokenState,
 } from '../shared/extensionUx.ts';
 import {
   MAX_FAVICON_URL_LENGTH,
@@ -46,6 +48,7 @@ import {
   extractWebHostname,
   sanitizeBookmarkFaviconUrl,
   validateAndNormalizeWebUrl,
+  validateCustomFaviconUrl,
 } from '../shared/urlUtils.ts';
 
 type TargetType = 'page' | 'folder' | 'dock';
@@ -108,7 +111,7 @@ export default function PopupApp() {
     title: string;
     targetLabel: string;
     liveSynced: boolean;
-    hasCloudAuth: boolean;
+    authState: AuthTokenState;
   } | null>(null);
 
   const pages = useMemo<ExtensionMetaPage[]>(() => {
@@ -242,15 +245,27 @@ export default function PopupApp() {
     }
   }, [currentPage, selectedFolderId]);
 
-  const previewTitle = title.trim() || (url.trim() ? extractWebHostname(url) : '网页标题');
-  const previewMonogram = getFallbackIconText(previewTitle, url);
-  const resolvedFavicon = useMemo(
+  const authState = useMemo(() => inspectAuthTokenState(authToken), [authToken]);
+
+  const customIconValidation = useMemo(
     () =>
       isFaviconManuallyEdited
-        ? sanitizePopupFavicon(favicon, url)
-        : sanitizePopupFavicon(favicon, url) || deriveFaviconFromUrl(url),
-    [favicon, isFaviconManuallyEdited, url],
+        ? validateCustomFaviconUrl(favicon)
+        : ({ ok: true as const, sanitized: '' }),
+    [favicon, isFaviconManuallyEdited],
   );
+
+  const previewTitle = title.trim() || (url.trim() ? extractWebHostname(url) : '网页标题');
+  const previewMonogram = getFallbackIconText(previewTitle, url);
+  const resolvedFavicon = useMemo(() => {
+    if (isFaviconManuallyEdited) {
+      if (!customIconValidation.ok) return '';
+      return customIconValidation.sanitized
+        ? sanitizePopupFavicon(customIconValidation.sanitized, url)
+        : deriveFaviconFromUrl(url);
+    }
+    return sanitizePopupFavicon(favicon, url) || deriveFaviconFromUrl(url);
+  }, [customIconValidation, favicon, isFaviconManuallyEdited, url]);
 
   const handleOpenWebDesk = () => {
     void openOrFocusWebDeskTab().finally(() => {
@@ -280,9 +295,18 @@ export default function PopupApp() {
       return;
     }
 
+    if (isFaviconManuallyEdited && !customIconValidation.ok) {
+      setErrorMsg(customIconValidation.error);
+      return;
+    }
+
     const finalTitle = title.trim() || extractWebHostname(normalized);
     const safeIcon = sanitizePopupFavicon(
-      isFaviconManuallyEdited ? favicon : favicon || deriveFaviconFromUrl(normalized),
+      isFaviconManuallyEdited
+        ? customIconValidation.ok
+          ? customIconValidation.sanitized
+          : ''
+        : favicon || deriveFaviconFromUrl(normalized),
       normalized,
     );
 
@@ -323,7 +347,7 @@ export default function PopupApp() {
         title: finalTitle,
         targetLabel,
         liveSynced,
-        hasCloudAuth: Boolean(authToken),
+        authState,
       });
     } catch (err) {
       const detail = err instanceof Error && err.message ? `（${err.message}）` : '';
@@ -333,9 +357,10 @@ export default function PopupApp() {
     }
   };
 
-  const userDisplay = authToken
-    ? meta?.user?.nickname || meta?.user?.username || '已登录用户'
-    : null;
+  const userDisplay =
+    authState === 'valid'
+      ? meta?.user?.nickname || meta?.user?.username || '已登录用户'
+      : null;
 
   return (
     <div className="w-[360px] p-3 text-slate-100 select-none">
@@ -382,14 +407,28 @@ export default function PopupApp() {
 
           <div
             className={`shrink-0 inline-flex items-center gap-1 px-2 py-1 rounded-full text-[11px] border ${
-              userDisplay
+              authState === 'valid'
                 ? 'bg-sky-500/15 border-sky-400/30 text-sky-200'
-                : 'bg-white/5 border-white/10 text-slate-300'
+                : authState === 'expired'
+                  ? 'bg-amber-500/15 border-amber-400/35 text-amber-200'
+                  : 'bg-white/5 border-white/10 text-slate-300'
             }`}
-            title={userDisplay ? `当前登录账号：${userDisplay}` : '未登录，可在 WebDesk 新标签页登录以开启云同步'}
+            title={
+              authState === 'valid'
+                ? `当前登录账号：${userDisplay}`
+                : authState === 'expired'
+                  ? '登录已过期（待重登），请打开 WebDesk 新标签页重新登录以恢复云同步'
+                  : '未登录，可在 WebDesk 新标签页登录以开启云同步'
+            }
           >
             <User className="w-3 h-3 shrink-0" />
-            <span className="max-w-[74px] truncate">{userDisplay ?? '游客模式'}</span>
+            <span className="max-w-[74px] truncate">
+              {authState === 'valid'
+                ? userDisplay
+                : authState === 'expired'
+                  ? '登录已过期'
+                  : '游客模式'}
+            </span>
           </div>
         </header>
 
@@ -407,7 +446,11 @@ export default function PopupApp() {
               {addedInfo.liveSynced
                 ? '已实时推送到打开的 WebDesk 新标签页'
                 : '已加入待同步队列，打开 WebDesk 新标签页将自动落盘'}
-              {addedInfo.hasCloudAuth ? '，并自动触发云端同步。' : '。'}
+              {addedInfo.authState === 'valid'
+                ? '，并自动触发云端同步。'
+                : addedInfo.authState === 'expired'
+                  ? '，但当前登录已过期（待重登），请在新标签页重新登录后同步云端。'
+                  : '。'}
             </div>
             <div className="mt-4 flex items-center gap-2">
               <button
@@ -537,6 +580,7 @@ export default function PopupApp() {
                     onChange={(e) => {
                       const nextIcon = e.target.value;
                       setFaviconError(false);
+                      setErrorMsg(null);
                       if (nextIcon.trim()) {
                         setIsFaviconManuallyEdited(true);
                         setFavicon(nextIcon);
@@ -547,8 +591,17 @@ export default function PopupApp() {
                     }}
                     placeholder={deriveFaviconFromUrl(url) || 'https://example.com/favicon.ico'}
                     maxLength={MAX_FAVICON_URL_LENGTH}
-                    className="ext-input w-full h-8 px-2.5 rounded-lg text-[11px] font-mono"
+                    className={`ext-input w-full h-8 px-2.5 rounded-lg text-[11px] font-mono ${
+                      isFaviconManuallyEdited && !customIconValidation.ok
+                        ? '!border-rose-400/70'
+                        : ''
+                    }`}
                   />
+                  {isFaviconManuallyEdited && !customIconValidation.ok && (
+                    <p className="mt-1 text-[10px] text-rose-300 leading-snug">
+                      {customIconValidation.error}
+                    </p>
+                  )}
                 </div>
               )}
             </div>

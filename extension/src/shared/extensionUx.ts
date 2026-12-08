@@ -20,10 +20,12 @@ export const MENU_PREFIX_ADD_LINK_TARGET = 'webdesk-add-link:page:';
 
 export const POPUP_HEALTH_CACHE_TTL_MS = 45_000;
 export const POPUP_HEALTH_CACHE_KEY = 'webdesk_popup_health_cache_v1';
+export const CONTEXT_MENU_SIGNATURE_SESSION_KEY = 'webdesk_ctx_menu_sig_v1';
 const MAX_CACHED_HEALTH_ORIGINS = 6;
 const MAX_CONTEXT_MENU_PAGES = 20;
 
 export const PENDING_BADGE_BG_COLOR = '#3B82F6';
+const TRANSIENT_FEEDBACK_BADGE_TEXTS = new Set(['✓', '!']);
 
 interface MinimalExtensionContext {
   contextType?: string;
@@ -82,6 +84,10 @@ interface MinimalUxChrome {
     ) => Promise<unknown> | void;
   };
   action?: {
+    getBadgeText?: (
+      details: { tabId?: number },
+      callback?: (result: string) => void,
+    ) => Promise<string> | void;
     setBadgeText?: (
       details: { text: string },
       callback?: () => void,
@@ -800,4 +806,220 @@ export function parseContextMenuClickTarget(
   }
 
   return null;
+}
+
+// ============================================================================
+// 5. SW Lifecycle Persistence: Context Menu Signature, Badge Self-Heal & Full UUID
+// ============================================================================
+
+export function createExtensionBookmarkId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `ext-${crypto.randomUUID()}`;
+  }
+  return `ext-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+export function getPersistedContextMenuSignature(): Promise<string | null> {
+  const api = getUxChrome();
+  const sessionArea = api?.storage?.session;
+  if (!sessionArea?.get) return Promise.resolve(null);
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (sig: string | null) => {
+      if (!settled) {
+        settled = true;
+        resolve(sig);
+      }
+    };
+
+    const extract = (items?: Record<string, unknown>) => {
+      if (api?.runtime?.lastError) {
+        finish(null);
+        return;
+      }
+      const raw = items?.[CONTEXT_MENU_SIGNATURE_SESSION_KEY];
+      finish(typeof raw === 'string' && raw.length > 0 ? raw : null);
+    };
+
+    try {
+      const maybePromise = sessionArea.get(CONTEXT_MENU_SIGNATURE_SESSION_KEY, extract);
+      if (
+        maybePromise &&
+        typeof (maybePromise as Promise<Record<string, unknown>>).then === 'function'
+      ) {
+        (maybePromise as Promise<Record<string, unknown>>).then(extract, () => finish(null));
+      }
+    } catch {
+      finish(null);
+    }
+  });
+}
+
+export function setPersistedContextMenuSignature(signature: string): Promise<void> {
+  const api = getUxChrome();
+  const sessionArea = api?.storage?.session;
+  if (!sessionArea?.set) return Promise.resolve();
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (!settled) {
+        settled = true;
+        resolve();
+      }
+    };
+
+    try {
+      const maybePromise = sessionArea.set(
+        { [CONTEXT_MENU_SIGNATURE_SESSION_KEY]: signature },
+        () => {
+          void api?.runtime?.lastError;
+          finish();
+        },
+      );
+      if (maybePromise && typeof (maybePromise as Promise<void>).then === 'function') {
+        (maybePromise as Promise<void>).then(finish, finish);
+      }
+    } catch {
+      finish();
+    }
+  });
+}
+
+export function isTransientFeedbackBadgeText(text: string | null | undefined): boolean {
+  return typeof text === 'string' && TRANSIENT_FEEDBACK_BADGE_TEXTS.has(text);
+}
+
+function getActionBadgeTextSafe(api: MinimalUxChrome | null): Promise<string | null> {
+  const getFn = api?.action?.getBadgeText;
+  if (typeof getFn !== 'function') return Promise.resolve(null);
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (text: string | null) => {
+      if (!settled) {
+        settled = true;
+        resolve(text);
+      }
+    };
+
+    try {
+      const maybePromise = getFn.call(api?.action, {}, (text) => {
+        if (api?.runtime?.lastError) {
+          finish(null);
+        } else {
+          finish(typeof text === 'string' ? text : '');
+        }
+      });
+      if (maybePromise && typeof (maybePromise as Promise<string>).then === 'function') {
+        (maybePromise as Promise<string>).then(
+          (text) => {
+            if (api?.runtime?.lastError) {
+              finish(null);
+            } else {
+              finish(typeof text === 'string' ? text : '');
+            }
+          },
+          () => finish(null),
+        );
+      }
+    } catch {
+      finish(null);
+    }
+  });
+}
+
+/**
+ * Self-heal stale `'✓'` or `'!'` temporary action feedback badges left behind if the
+ * MV3 Service Worker was suspended before the 2.5s clear timer fired.
+ */
+export async function healStaleActionFeedbackBadge(): Promise<boolean> {
+  const api = getUxChrome();
+  const currentBadge = await getActionBadgeTextSafe(api);
+  if (!isTransientFeedbackBadgeText(currentBadge)) {
+    return false;
+  }
+  await syncPendingQueueActionBadge();
+  return true;
+}
+
+// ============================================================================
+// 6. Zero-Dependency Local JWT Expiration Pre-Check
+// ============================================================================
+
+export type AuthTokenState = 'none' | 'valid' | 'expired';
+
+function decodeBase64UrlToUtf8(segment: string): string | null {
+  if (!segment || !/^[A-Za-z0-9_-]+$/.test(segment)) {
+    return null;
+  }
+  const normalized = segment.replace(/-/g, '+').replace(/_/g, '/');
+  const padLen = (4 - (normalized.length % 4)) % 4;
+  const padded = normalized + '='.repeat(padLen);
+
+  try {
+    if (typeof atob === 'function') {
+      const binary = atob(padded);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i += 1) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+      if (typeof TextDecoder === 'function') {
+        return new TextDecoder('utf-8').decode(bytes);
+      }
+      return binary;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+export function decodeJwtPayload(token: string): Record<string, unknown> | null {
+  if (typeof token !== 'string') return null;
+  const trimmed = token.trim();
+  const parts = trimmed.split('.');
+  if (parts.length !== 3) return null;
+
+  const decodedJson = decodeBase64UrlToUtf8(parts[1]);
+  if (!decodedJson) return null;
+
+  try {
+    const parsed: unknown = JSON.parse(decodedJson);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return null;
+    }
+    return parsed as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+export function getJwtExpiryMs(token: string): number | null {
+  const payload = decodeJwtPayload(token);
+  if (!payload) return null;
+  const exp = payload.exp;
+  if (typeof exp !== 'number' || !Number.isFinite(exp)) {
+    return null;
+  }
+  return exp * 1000;
+}
+
+/**
+ * Inspect local JWT expiration without network round-trips so Popup and Options can
+ * accurately report "登录已过期（待重登）" instead of falsely claiming active cloud sync.
+ */
+export function inspectAuthTokenState(
+  token: string | null | undefined,
+  nowMs: number = Date.now(),
+): AuthTokenState {
+  if (typeof token !== 'string' || !token.trim()) {
+    return 'none';
+  }
+  const expiryMs = getJwtExpiryMs(token);
+  if (expiryMs !== null && nowMs >= expiryMs) {
+    return 'expired';
+  }
+  return 'valid';
 }

@@ -6,10 +6,10 @@ macOS 毛玻璃风格浏览器云桌面配套扩展，无缝复用 `frontend/` �
 - **工具栏快捷收藏弹窗**：基于 `activeTab` 自动识别当前活动标签页标题、网址与图标，一键收藏到指定桌面页面、文件夹或底部 Dock（支持 `1x1` / `2x1` / `2x2` 尺寸与底色选择），并通过 `chrome.runtime.getContexts` 与 `chrome.storage.onChanged` 实时同步已打开的新标签页。
 - **网页右键菜单收藏**：在任意网页空白处或链接上右键，直接收藏到 WebDesk 云桌面并在工具栏图标展示状态徽章反馈。
 - **快捷键直达**：按下 `Alt + Shift + W` 快速打开 WebDesk 云桌面。
-- **按需可选权限（Chrome Web Store 最小权限合规）**：
-  - 默认权限仅保留 `storage`、`unlimitedStorage`、`contextMenus`、`activeTab`；
+- **按需可选权限（Chrome Web Store 最小权限合规，目标平台为 Chromium Chrome / Edge MV3，要求版本 ≥ 116）**：
+  - 默认权限仅保留 `storage`、`contextMenus`、`activeTab`；
   - **Chrome 书签直读（`bookmarks`）**与**内置扩展管理（`management`）**均列为 `optional_permissions`，仅在用户在云桌面内点击对应功能时按需弹窗申请；
-  - 默认 `host_permissions` 仅包含官方服务端 `https://webdesk.dyos.top/*` 与本机开发地址 `http://127.0.0.1/*`、`http://localhost/*`；自定义非默认后端地址通过 `optional_host_permissions` 在保存或测试时按需弹窗授权。
+  - 默认 `host_permissions` 仅包含官方服务端 `https://webdesk.dyos.top/*`；本机开发地址（`http://localhost/*`、`http://127.0.0.1/*`）及自定义自建后端地址均属于 `optional_host_permissions`，在保存或测试连接时按需弹窗授权。
 - **在线服务与可选 Rust 云同步**：默认连接官方服务端 `https://webdesk.dyos.top`（支持在扩展设置页切换为自建 Rust 服务器，切换不同域名时自动清理旧登录会话以隔离凭证），提供天气、全网热榜、每日一言、搜索联想、图标解析、页内小窗预检、翻译、AI 代理、6 位短码桌面分享及登录后的 `Authorization: Bearer` 云同步。
 
 ---

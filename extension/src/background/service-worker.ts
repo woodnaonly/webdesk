@@ -9,25 +9,23 @@ import {
 import {
   buildContextMenuDefinitions,
   computeContextMenuPagesSignature,
+  createExtensionBookmarkId,
   extractValidMetaPages,
+  getPersistedContextMenuSignature,
+  healStaleActionFeedbackBadge,
   openOrFocusWebDeskTab,
   parseContextMenuClickTarget,
+  setPersistedContextMenuSignature,
   syncPendingQueueActionBadge,
 } from '../shared/extensionUx.ts';
 import {
+  deriveLinkFallbackTitle,
   extractWebHostname,
   sanitizeBookmarkFaviconUrl,
   validateAndNormalizeWebUrl,
 } from '../shared/urlUtils.ts';
 
 const COMMAND_OPEN_WEBDESK = 'open-webdesk';
-
-function createBookmarkId(): string {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return `ext-${crypto.randomUUID().slice(0, 8)}`;
-  }
-  return `ext-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
-}
 
 let badgeClearTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -98,8 +96,13 @@ function rebuildContextMenusFromMeta(rawMeta: unknown, force = false): Promise<v
 
     const pages = extractValidMetaPages(rawMeta);
     const signature = computeContextMenuPagesSignature(pages);
-    if (!force && signature === lastAppliedMenuSignature) {
-      return;
+    if (!force) {
+      if (lastAppliedMenuSignature === null) {
+        lastAppliedMenuSignature = await getPersistedContextMenuSignature();
+      }
+      if (signature === lastAppliedMenuSignature) {
+        return;
+      }
     }
 
     await removeAllContextMenusSafe();
@@ -115,6 +118,7 @@ function rebuildContextMenusFromMeta(rawMeta: unknown, force = false): Promise<v
       });
     }
     lastAppliedMenuSignature = signature;
+    await setPersistedContextMenuSignature(signature);
   };
 
   menuRebuildChain = menuRebuildChain.then(nextTask, nextTask);
@@ -129,6 +133,9 @@ async function refreshContextMenusFromStorage(force = false): Promise<void> {
 async function appendPendingBookmark(entry: PendingExtensionBookmark): Promise<void> {
   await enqueuePendingBookmark(entry, QUOTA_LIMITS.MAX_PENDING_BOOKMARKS);
 }
+
+// Self-heal stale `'✓'` / `'!'` transient feedback badge if a previous SW instance suspended before clearing it
+void healStaleActionFeedbackBadge();
 
 chrome.runtime.onInstalled.addListener(() => {
   void syncPendingQueueActionBadge();
@@ -188,7 +195,7 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
   const hostname = extractWebHostname(validUrl);
   const selectedText = info.selectionText?.trim();
   const title = isLinkAction
-    ? selectedText || hostname
+    ? selectedText || deriveLinkFallbackTitle(validUrl)
     : selectedText || tab?.title?.trim() || hostname;
 
   const icon = sanitizeBookmarkFaviconUrl(
@@ -197,7 +204,7 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
   );
 
   const entry: PendingExtensionBookmark = {
-    id: createBookmarkId(),
+    id: createExtensionBookmarkId(),
     title,
     url: validUrl,
     icon: icon || undefined,

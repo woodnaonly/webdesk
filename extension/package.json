@@ -5,7 +5,7 @@
   "type": "module",
   "description": "WebDesk 云桌面 Chrome Manifest V3 配套扩展",
   "scripts": {
-    "dev": "vite",
+    "dev": "node scripts/generate-icons.mjs && vite build --watch",
     "generate:icons": "node scripts/generate-icons.mjs",
     "typecheck": "tsc --noEmit",
     "test": "node --experimental-strip-types --test \"tests/**/*.test.ts\"",

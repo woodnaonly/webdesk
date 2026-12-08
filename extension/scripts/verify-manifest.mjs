@@ -42,6 +42,20 @@ if (manifest.manifest_version !== 3) {
   errors.push(`Expected manifest_version === 3, got ${JSON.stringify(manifest.manifest_version)}`);
 }
 
+// 1b. minimum_chrome_version check (chrome.runtime.getContexts requires Chromium 116+)
+if (typeof manifest.minimum_chrome_version !== 'string' || !/^\d+(?:\.\d+)*$/.test(manifest.minimum_chrome_version.trim())) {
+  errors.push(
+    `Expected numeric string minimum_chrome_version (e.g. "116"), got ${JSON.stringify(manifest.minimum_chrome_version)}`,
+  );
+} else {
+  const majorChrome = Number.parseInt(manifest.minimum_chrome_version.trim().split('.')[0], 10);
+  if (!Number.isFinite(majorChrome) || majorChrome < 116) {
+    errors.push(
+      `Expected minimum_chrome_version >= 116 (required for chrome.runtime.getContexts), got "${manifest.minimum_chrome_version}"`,
+    );
+  }
+}
+
 // 2. Version sync between manifest.json and extension/package.json
 if (!manifest.version || manifest.version !== pkg.version) {
   errors.push(
@@ -225,7 +239,10 @@ if (verifyDist) {
   }
 
   assertNonEmptyDistFile('manifest.json', 'manifest.json');
-  assertNonEmptyDistFile(manifest.background?.service_worker, 'background.service_worker');
+  const backgroundFullPath = assertNonEmptyDistFile(
+    manifest.background?.service_worker,
+    'background.service_worker',
+  );
   const newtabFullPath = assertNonEmptyDistFile(
     manifest.chrome_url_overrides?.newtab,
     'chrome_url_overrides.newtab',
@@ -233,6 +250,60 @@ if (verifyDist) {
   assertNonEmptyDistFile(manifest.action?.default_popup, 'action.default_popup');
 
   assertNonEmptyDistFile(manifest.options_ui?.page, 'options_ui.page');
+
+  // Traverse static ESM import graph of dist/background.js and assert:
+  // 1) every transitively imported chunk exists and is non-empty inside dist/
+  // 2) no file in the Service Worker chunk graph contains uncontrolled `window.` or `document.` references
+  if (backgroundFullPath) {
+    const STATIC_IMPORT_RE =
+      /\b(?:import|export)\s*(?:[\w*{},\s$]+?from\s*)?["'](\.{1,2}\/[^"']+)["']/g;
+    const STRINGS_AND_COMMENTS_RE =
+      /\/\*[\s\S]*?\*\/|\/\/[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`/g;
+    const DOM_GLOBAL_ACCESS_RE = /(?<![.$\w])(?:window|document)\s*\./g;
+
+    const visitedSwFiles = new Set();
+    const swQueue = [backgroundFullPath];
+
+    while (swQueue.length > 0) {
+      const currentFile = swQueue.shift();
+      if (!currentFile || visitedSwFiles.has(currentFile)) continue;
+      visitedSwFiles.add(currentFile);
+
+      const relCurrent = path.relative(distDir, currentFile).split(path.sep).join('/');
+      const source = fs.readFileSync(currentFile, 'utf8');
+
+      // Inspect static relative imports/re-exports
+      STATIC_IMPORT_RE.lastIndex = 0;
+      let match;
+      while ((match = STATIC_IMPORT_RE.exec(source)) !== null) {
+        const specifier = match[1];
+        const resolvedChunk = path.resolve(path.dirname(currentFile), specifier);
+        const relChunk = path.relative(distDir, resolvedChunk).split(path.sep).join('/');
+        const verifiedChunkPath = assertNonEmptyDistFile(
+          relChunk,
+          `background.js static import "${specifier}" from ${relCurrent}`,
+        );
+        if (verifiedChunkPath && !visitedSwFiles.has(verifiedChunkPath)) {
+          swQueue.push(verifiedChunkPath);
+        }
+      }
+
+      // Assert zero uncontrolled `window.` / `document.` references in SW chunk graph
+      const strippedSource = source.replace(STRINGS_AND_COMMENTS_RE, ' ');
+      DOM_GLOBAL_ACCESS_RE.lastIndex = 0;
+      const domHits = [];
+      let domMatch;
+      while ((domMatch = DOM_GLOBAL_ACCESS_RE.exec(strippedSource)) !== null) {
+        domHits.push(domMatch[0].replace(/\s+/g, ''));
+      }
+      if (domHits.length > 0) {
+        const uniqueHits = [...new Set(domHits)];
+        errors.push(
+          `Service Worker bundle "${relCurrent}" contains disallowed DOM global reference(s): ${uniqueHits.join(', ')}`,
+        );
+      }
+    }
+  }
 
   // Top-level icons + action.default_icon
   const iconsMap = manifest.icons;

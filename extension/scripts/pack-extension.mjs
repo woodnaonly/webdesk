@@ -40,15 +40,29 @@ function toDosDateTime(date) {
   return { dosTime, dosDate };
 }
 
+const IGNORED_BASENAMES = new Set(['.ds_store', 'thumbs.db', 'desktop.ini']);
+const STORE_ONLY_EXTENSIONS = new Set(['.png', '.webp', '.jpg', '.jpeg', '.gif', '.avif', '.woff2']);
+
+function shouldIgnoreDistFile(fileName) {
+  const lower = fileName.toLowerCase();
+  return IGNORED_BASENAMES.has(lower) || lower.endsWith('.map');
+}
+
+function shouldStoreUncompressed(filePath) {
+  return STORE_ONLY_EXTENSIONS.has(path.extname(filePath).toLowerCase());
+}
+
 function collectDistFiles(dir, acc = []) {
   const entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) =>
     a.name.localeCompare(b.name),
   );
   for (const entry of entries) {
+    if (entry.name === '__MACOSX') continue;
     const fullPath = path.join(dir, entry.name);
     if (entry.isDirectory()) {
       collectDistFiles(fullPath, acc);
     } else if (entry.isFile()) {
+      if (shouldIgnoreDistFile(entry.name)) continue;
       acc.push(fullPath);
     }
   }
@@ -72,10 +86,15 @@ for (const absFile of files) {
   const stat = fs.statSync(absFile);
   const { dosTime, dosDate } = toDosDateTime(stat.mtime);
   const checksum = zlib.crc32(rawData) >>> 0;
-  const deflated = zlib.deflateRawSync(rawData, { level: 9 });
-  const useDeflate = deflated.length < rawData.length;
-  const payload = useDeflate ? deflated : rawData;
-  const method = useDeflate ? 8 : 0;
+  let payload = rawData;
+  let method = 0;
+  if (!shouldStoreUncompressed(absFile)) {
+    const deflated = zlib.deflateRawSync(rawData, { level: 9 });
+    if (deflated.length < rawData.length) {
+      payload = deflated;
+      method = 8;
+    }
+  }
 
   const localHeader = Buffer.alloc(30);
   localHeader.writeUInt32LE(0x04034b50, 0);

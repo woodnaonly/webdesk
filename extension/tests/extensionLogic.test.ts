@@ -18,6 +18,7 @@ import {
   type PendingExtensionBookmark,
 } from '../src/shared/pendingQueue.ts';
 import {
+  CONTEXT_MENU_SIGNATURE_SESSION_KEY,
   MENU_ID_ADD_LINK,
   MENU_ID_ADD_LINK_DOCK,
   MENU_ID_ADD_LINK_ROOT,
@@ -28,24 +29,35 @@ import {
   POPUP_HEALTH_CACHE_TTL_MS,
   buildContextMenuDefinitions,
   clearCachedPopupServerHealth,
+  computeContextMenuPagesSignature,
+  createExtensionBookmarkId,
+  decodeJwtPayload,
   extractValidMetaPages,
   formatPendingBadgeText,
   getCachedPopupServerHealth,
+  getJwtExpiryMs,
+  getPersistedContextMenuSignature,
+  healStaleActionFeedbackBadge,
+  inspectAuthTokenState,
+  isTransientFeedbackBadgeText,
   openOrFocusWebDeskTab,
   parseContextMenuClickTarget,
   setCachedPopupServerHealth,
+  setPersistedContextMenuSignature,
   syncPendingQueueActionBadge,
 } from '../src/shared/extensionUx.ts';
 import {
   EXT_ICON_FALLBACK_COLORS,
   MAX_FAVICON_URL_LENGTH,
   deriveFaviconFromUrl,
+  deriveLinkFallbackTitle,
   isLoopbackHostname,
   isNonLoopbackHttpUrl,
   pickExtFallbackColor,
   sanitizeBookmarkFaviconUrl,
   sanitizeIconCandidateUrl,
   validateAndNormalizeWebUrl,
+  validateCustomFaviconUrl,
 } from '../src/shared/urlUtils.ts';
 import {
   clearExtensionStoredMetadataUser,
@@ -424,6 +436,10 @@ function installMockChrome(initialOptions: MockChromeOptions = {}): MockChromeCo
       },
     },
     action: {
+      getBadgeText: (_details: { tabId?: number }, cb?: (text: string) => void) => {
+        cb?.(badgeState.text);
+        return Promise.resolve(badgeState.text);
+      },
       setBadgeText: (details: { text: string }, cb?: () => void) => {
         badgeState.text = details.text;
         cb?.();
@@ -1154,6 +1170,157 @@ describe('Extension MV3 Core Reliability, Security Filtering & Protocol Parity',
         targetType: 'dock',
       });
       assert.equal(parseContextMenuClickTarget('unknown-menu-id'), null);
+    });
+  });
+
+  describe('6. SW cold-wakeup menu signature dedup, badge self-heal, JWT expiry precheck, full UUID & link titles', () => {
+    function makeMockJwt(payload: Record<string, unknown>): string {
+      const toBase64Url = (obj: unknown) =>
+        Buffer.from(JSON.stringify(obj), 'utf8')
+          .toString('base64')
+          .replace(/\+/g, '-')
+          .replace(/\//g, '_')
+          .replace(/=+$/g, '');
+      return `${toBase64Url({ alg: 'HS256', typ: 'JWT' })}.${toBase64Url(payload)}.mock_sig`;
+    }
+
+    it('persists context menu signature in chrome.storage.session for SW cold-wakeup deduplication with safe fallback', async () => {
+      const mock = installMockChrome({ enableSessionStorage: true });
+      const pages = extractValidMetaPages({
+        pages: [
+          { id: 'p-home', name: '常用主页' },
+          { id: 'p-dev', name: '开发工具' },
+        ],
+      });
+      const sig = computeContextMenuPagesSignature(pages);
+
+      assert.equal(await getPersistedContextMenuSignature(), null);
+      await setPersistedContextMenuSignature(sig);
+      assert.equal(mock.sessionStore.get(CONTEXT_MENU_SIGNATURE_SESSION_KEY), sig);
+      assert.equal(await getPersistedContextMenuSignature(), sig);
+
+      // Identical pages produce identical signature -> SW cold wakeup skips rebuild
+      const sameSig = computeContextMenuPagesSignature(
+        extractValidMetaPages({
+          pages: [
+            { id: 'p-home', name: '常用主页' },
+            { id: 'p-dev', name: '开发工具' },
+          ],
+        }),
+      );
+      assert.equal(sameSig, sig);
+
+      // Graceful fallback when chrome.storage.session is unavailable
+      installMockChrome({ enableSessionStorage: false });
+      await setPersistedContextMenuSignature(sig);
+      assert.equal(await getPersistedContextMenuSignature(), null);
+    });
+
+    it('self-heals stale transient feedback badges ("✓" / "!") on SW wakeup while preserving normal queue counts', async () => {
+      const mock = installMockChrome({ enableGetKeys: true });
+
+      assert.equal(isTransientFeedbackBadgeText('✓'), true);
+      assert.equal(isTransientFeedbackBadgeText('!'), true);
+      assert.equal(isTransientFeedbackBadgeText('3'), false);
+      assert.equal(isTransientFeedbackBadgeText(''), false);
+
+      // Stale "✓" with empty pending queue -> healed to ""
+      mock.badgeState.text = '✓';
+      const healedEmpty = await healStaleActionFeedbackBadge();
+      assert.equal(healedEmpty, true);
+      assert.equal(mock.badgeState.text, '');
+
+      // Stale "!" with 1 pending bookmark -> healed to "1"
+      await enqueuePendingBookmarkZeroDom({
+        id: 'heal-1',
+        title: 'WebDesk',
+        url: 'https://webdesk.dyos.top',
+        targetType: 'page',
+        createdAt: Date.now(),
+      });
+      mock.badgeState.text = '!';
+      const healedPending = await healStaleActionFeedbackBadge();
+      assert.equal(healedPending, true);
+      assert.equal(mock.badgeState.text, '1');
+
+      // Normal badge "1" is not touched
+      const untouched = await healStaleActionFeedbackBadge();
+      assert.equal(untouched, false);
+      assert.equal(mock.badgeState.text, '1');
+    });
+
+    it('pre-checks local JWT exp via zero-dependency base64url decoding', () => {
+      const nowMs = 1_750_000_000_000;
+      const nowSec = Math.floor(nowMs / 1000);
+
+      assert.equal(inspectAuthTokenState(null, nowMs), 'none');
+      assert.equal(inspectAuthTokenState('', nowMs), 'none');
+      assert.equal(inspectAuthTokenState('   ', nowMs), 'none');
+
+      const validJwt = makeMockJwt({ sub: 'u1', nickname: '测试用户', exp: nowSec + 3600 });
+      const decoded = decodeJwtPayload(validJwt);
+      assert.equal(decoded?.sub, 'u1');
+      assert.equal(decoded?.nickname, '测试用户');
+      assert.equal(getJwtExpiryMs(validJwt), (nowSec + 3600) * 1000);
+      assert.equal(inspectAuthTokenState(validJwt, nowMs), 'valid');
+
+      const expiredJwt = makeMockJwt({ sub: 'u1', exp: nowSec - 10 });
+      assert.equal(inspectAuthTokenState(expiredJwt, nowMs), 'expired');
+
+      const exactBoundaryJwt = makeMockJwt({ sub: 'u1', exp: nowSec });
+      assert.equal(inspectAuthTokenState(exactBoundaryJwt, nowMs), 'expired');
+
+      // Token without exp or opaque token does not false-positive as expired
+      const noExpJwt = makeMockJwt({ sub: 'u1' });
+      assert.equal(getJwtExpiryMs(noExpJwt), null);
+      assert.equal(inspectAuthTokenState(noExpJwt, nowMs), 'valid');
+      assert.equal(inspectAuthTokenState('opaque-token', nowMs), 'valid');
+    });
+
+    it('generates full UUID bookmark IDs without 32-bit truncation', () => {
+      const id1 = createExtensionBookmarkId();
+      const id2 = createExtensionBookmarkId();
+
+      assert.match(
+        id1,
+        /^ext-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
+      );
+      assert.notEqual(id1, id2);
+    });
+
+    it('derives friendly link fallback titles from URL pathname and validates custom favicon inputs', () => {
+      assert.equal(
+        deriveLinkFallbackTitle('https://example.com/docs/getting-started.html'),
+        'getting started',
+      );
+      assert.equal(
+        deriveLinkFallbackTitle('https://github.com/anthropics/claude-code'),
+        'claude code',
+      );
+      assert.equal(
+        deriveLinkFallbackTitle('https://example.com/guide/%E5%BF%AB%E9%80%9F%E5%BC%80%E5%A7%8B'),
+        '快速开始',
+      );
+      assert.equal(deriveLinkFallbackTitle('https://example.com/docs/index.html'), 'docs');
+      assert.equal(deriveLinkFallbackTitle('https://example.com/posts/123456'), 'posts');
+      assert.equal(deriveLinkFallbackTitle('https://www.example.com/'), 'example.com');
+      assert.equal(
+        deriveLinkFallbackTitle('https://www.example.com/550e8400-e29b-41d4-a716-446655440000'),
+        'example.com',
+      );
+
+      // Custom icon validation surfaces explicit errors instead of silently falling back
+      assert.deepEqual(validateCustomFaviconUrl(''), { ok: true, sanitized: '' });
+      assert.deepEqual(validateCustomFaviconUrl('https://cdn.example.com/icon.png'), {
+        ok: true,
+        sanitized: 'https://cdn.example.com/icon.png',
+      });
+      const svgRes = validateCustomFaviconUrl('data:image/svg+xml;base64,PHN2Zz4=');
+      assert.equal(svgRes.ok, false);
+      const jsRes = validateCustomFaviconUrl('javascript:alert(1)');
+      assert.equal(jsRes.ok, false);
+      const longRes = validateCustomFaviconUrl(`https://example.com/${'a'.repeat(MAX_FAVICON_URL_LENGTH)}`);
+      assert.equal(longRes.ok, false);
     });
   });
 });
