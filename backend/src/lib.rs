@@ -1,8 +1,4 @@
-use std::{
-    path::Path,
-    sync::{Arc, Weak},
-    time::Duration,
-};
+use std::{path::Path, sync::Arc};
 
 use axum::{
     extract::{DefaultBodyLimit, Request},
@@ -26,11 +22,16 @@ pub mod models;
 pub mod net_guard;
 pub mod routes;
 pub mod seed;
+pub mod utils;
 
-use crate::{config::AppConfig, error::AppError, models::AppState};
+use crate::{
+    config::AppConfig,
+    error::AppError,
+    middleware::request_id::{request_id_middleware, REQUEST_ID_HEADER},
+    models::{spawn_cache_cleanup_task, AppState},
+};
 
 const JSON_API_BODY_LIMIT_BYTES: usize = 1024 * 1024; // 1 MB default for regular JSON APIs
-const CACHE_CLEANUP_INTERVAL_SECS: u64 = 10 * 60; // Purge expired SQLite cache every 10 minutes
 
 /// Initialize the SQLite database, run migrations, load & cache `PresetsFile`,
 /// seed preset data idempotently, spawn background cache cleanup, and return `Arc<AppState>`.
@@ -45,33 +46,6 @@ pub async fn init_app_state(config: AppConfig) -> Result<Arc<AppState>, AppError
     spawn_cache_cleanup_task(Arc::downgrade(&state));
 
     Ok(state)
-}
-
-fn spawn_cache_cleanup_task(weak_state: Weak<AppState>) {
-    tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(Duration::from_secs(CACHE_CLEANUP_INTERVAL_SECS));
-        // First tick fires immediately; skip since init_app_state already ran an initial purge
-        ticker.tick().await;
-
-        loop {
-            ticker.tick().await;
-            let Some(state) = weak_state.upgrade() else {
-                break;
-            };
-            if state.db.is_closed() {
-                break;
-            };
-            match db::purge_expired_cache(&state.db).await {
-                Ok(removed) if removed > 0 => {
-                    tracing::debug!(removed, "Purged expired SQLite cache_entries");
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    tracing::warn!(error = %err, "Failed to purge expired SQLite cache_entries");
-                }
-            }
-        }
-    });
 }
 
 fn is_valid_extension_id_token(ext_id: &str) -> bool {
@@ -153,7 +127,9 @@ fn build_cors_layer(config: &AppConfig) -> CorsLayer {
             header::ORIGIN,
             header::COOKIE,
             HeaderName::from_static("x-requested-with"),
+            REQUEST_ID_HEADER.clone(),
         ])
+        .expose_headers([REQUEST_ID_HEADER.clone()])
         .allow_credentials(true)
 }
 
@@ -200,7 +176,22 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     router
         .layer(DefaultBodyLimit::max(JSON_API_BODY_LIMIT_BYTES))
         .layer(cors)
-        .layer(TraceLayer::new_for_http())
+        .layer(
+            TraceLayer::new_for_http().make_span_with(|request: &Request<_>| {
+                let request_id = request
+                    .headers()
+                    .get(&REQUEST_ID_HEADER)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("-");
+                tracing::info_span!(
+                    "http_request",
+                    request_id = %request_id,
+                    method = %request.method(),
+                    path = %request.uri().path(),
+                )
+            }),
+        )
+        .layer(axum_middleware::from_fn(request_id_middleware))
         .with_state(state)
 }
 
@@ -215,11 +206,13 @@ mod tests {
             "webdesk-test-uploads-{}",
             uuid::Uuid::new_v4()
         ));
-        let mut cfg = AppConfig::default();
-        cfg.dev_mode = dev_mode;
-        cfg.database_url = "sqlite::memory:".to_string();
-        cfg.upload_dir = upload_dir.to_string_lossy().to_string();
-        cfg.frontend_dist_dir = "__nonexistent_dist__".to_string();
+        let cfg = AppConfig {
+            dev_mode,
+            database_url: "sqlite::memory:".to_string(),
+            upload_dir: upload_dir.to_string_lossy().to_string(),
+            frontend_dist_dir: "__nonexistent_dist__".to_string(),
+            ..AppConfig::default()
+        };
 
         let state = init_app_state(cfg).await.expect("init test state");
         let app = build_router(state);

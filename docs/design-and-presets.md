@@ -9,8 +9,8 @@
 
 ## 1. 全局设计令牌（Design Tokens）
 
-### 1.1 CSS 自定义变量（`:root`）
-源自原站 `:root` 定义并适配本项目的标准变量：
+### 1.1 CSS 自定义变量（`:root`）与布局宽度基线
+与 `frontend/src/index.css` 1:1 严格对齐的标准设计令牌：
 
 ```css
 :root {
@@ -19,14 +19,16 @@
   --p-c-hover: #1677ff;                /* Ant/macOS 悬浮蓝 */
   --p-c-accent: #2874f5;               /* 右键菜单布局尺寸选中蓝 */
 
-  /* 毛玻璃与透明层 */
+  /* 毛玻璃与透明层（浅色模式） */
   --alpha-c: rgba(255, 255, 255, 0.5); /* 浅色毛玻璃通用底色 */
   --ctx-menu-c: rgba(0, 0, 0, 0.4);    /* 深色浮层底色 */
-  --glass-modal-bg: rgba(255, 255, 255, 0.6);
+  --glass-modal-bg: rgba(255, 255, 255, 0.62);
   --glass-folder-bg: rgba(255, 255, 255, 0.3);
   --glass-dock-bg: rgba(255, 255, 255, 0.4);
-  --glass-search-suggest-bg: rgba(255, 255, 255, 0.5);
-  --glass-dark-popover: rgba(12, 12, 12, 0.7); /* #0c0c0cb3 */
+  --glass-search-suggest-bg: rgba(255, 255, 255, 0.68);
+  --glass-dark-popover: rgba(12, 12, 12, 0.72);
+  --glass-widget-bg: rgba(255, 255, 255, 0.22);
+  --glass-widget-border: rgba(255, 255, 255, 0.22);
 
   /* macOS 系统设置窗口材质（浅色模式） */
   --mac-window-content-bg: #eeeeec;    /* 设置/添加图标/壁纸右侧主内容区底色 */
@@ -34,20 +36,27 @@
   --mac-card-border: #d9d9d6;          /* .bg-mac 卡片 1px 描边 */
   --mac-dialog-alt-bg: #eaeae8;        /* 轻量弹窗底色（如改昵称） */
   --mac-form-bg: #f5f5f6;              /* 自定义图标表单底色 */
-  --mac-sidebar-active: #eeeeee;       /* 侧边栏 hover / aria-selected 底色 */
+  --mac-sidebar-active: rgba(255, 255, 255, 0.75); /* 侧边栏选中态底色 */
+  --mac-text-primary: #1f2937;
+  --mac-text-secondary: #6b7280;
+  --mac-divider: rgba(0, 0, 0, 0.08);
 
-  /* 窗口尺寸基线 */
-  --icon-dialog-height: 500px;
-  --icon-dialog-width: 1000px;
+  /* 弹窗尺寸基线 */
+  --icon-dialog-height: 657px;
+  --icon-dialog-width: 1124px;
 
-  /* 动态壁纸与分页指示器变量（运行时由 store 写入） */
+  /* 动态壁纸与分页指示器变量（默认值与 presets.json 一致，运行时由 store 同步） */
   --font-color: 255 255 255;
   --bg-color: 111 114 185;
-  --bg-filter: 10px;                   /* 壁纸模糊半径：0px ~ 30px */
-  --bg-mask: 0.16;                     /* 壁纸遮罩暗度：0 ~ 0.8 */
-  --dots-bottom: 84px;                 /* 分页小圆点距底部高度 */
+  --bg-filter: 4px;                    /* 壁纸默认模糊半径 4px（范围 0px ~ 30px） */
+  --bg-mask: 0.16;                     /* 壁纸默认遮罩暗度 0.16（范围 0 ~ 0.8） */
+  --dots-bottom: 86px;                 /* 分页圆点距底部默认高度（dock.iconSize 50 + 36 = 86px） */
 }
 ```
+
+- **核心容器宽度基线**（对应布局组件与 `defaultSettings` 默认值）：
+  - **桌面图标网格最大宽度**（`settings.icon.maxWidth` / `--desktop-grid-max-width` 语义基线）：默认 **`1350px`**（可调区间 `960px ~ 1600px`，绑定于 `DesktopGrid` 容器 `maxWidth`）。
+  - **顶部聚合搜索栏最大宽度**（`SearchBar` / `--search-max-width` 语义基线）：默认 **`600px`**（`w-[92vw] max-w-[600px]`）。
 
 ### 1.2 色彩系统（Color Palette）
 
@@ -78,15 +87,15 @@
 
 | 元素 | 背景色 | `backdrop-filter` | 圆角 | 边框 / 阴影 |
 | --- | --- | --- | --- | --- |
-| **壁纸遮罩层** `.wallpaper-blur::after` | `rgba(0, 0, 0, var(--bg-mask))` | `blur(var(--bg-filter))` | `0` | 全屏 `fixed inset-0 -z-10` |
+| **壁纸模糊与遮罩层** `.wallpaper-blur` + `.wallpaper-mask` | `rgba(0, 0, 0, var(--bg-mask))` | GPU 静态缓存 `filter: blur(var(--bg-filter))` | `0` | 全屏 `absolute inset-0`（避免全屏 `backdrop-filter` 重绘开销） |
 | **搜索栏本体** | `rgba(255, 255, 255, opacity)`（默认 `0.8`，悬停升至 `0.9`） | `blur(18px)` | `borderRadius`（默认 `24px` / 胶囊） | `0 0 10px 3px rgba(0,0,0,0.1)` |
-| **搜索联想 / 引擎切换浮层** | `rgba(255, 255, 255, 0.55)` | `blur(15px)` | `20px` | `0 8px 32px rgba(0,0,0,0.12)` |
+| **搜索联想 / 引擎切换浮层** | `rgba(255, 255, 255, 0.68)`（深色 `rgba(28,28,32,0.78)`） | `blur(15px)` | `20px` | `0 8px 32px rgba(0,0,0,0.14)` |
 | **桌面文件夹缩略瓷砖** | `rgba(255, 255, 255, 0.3)` | `blur(4px)` (`backdrop-blur-sm`) | `icon.borderRadius`（默认 `16px`） | 悬停 `0 0 15px rgba(0,0,0,0.3)` |
 | **文件夹展开大弹窗** | `rgba(255, 255, 255, 0.3)` | `blur(14px)` | `20px` | 宽 `820px`，顶部浮动可编辑透明标题输入框（`24px` 白色居中） |
-| **桌面小组件卡片（Weather/Todo/Notes/AI/Pomodoro/Translate）** | `rgba(255, 255, 255, 0.22)` ~ `rgba(20, 24, 38, 0.45)` | `blur(16px)` | `icon.borderRadius`（默认 `16px`） | `1px solid rgba(255,255,255,0.18)` + `0 8px 24px rgba(0,0,0,0.18)` |
-| **底部 Dock 栏** | `rgba(255, 255, 255, 0.4)` | `blur(10px)` | `16px` | `1px solid rgba(255,255,255,0.15)` + `0 0 12px 0 rgba(0,0,0,0.25)` |
+| **桌面小组件卡片（Weather/Todo/Notes/AI/Pomodoro/Translate）** | `rgba(255, 255, 255, 0.22)` ~ `rgba(20, 24, 38, 0.48)` | `blur(16px)` | `icon.borderRadius`（默认 `16px`） | `1px solid rgba(255,255,255,0.22)` + `0 8px 24px rgba(0,0,0,0.18)` |
+| **底部 Dock 栏** | `rgba(255, 255, 255, 0.4)` | `blur(12px)` | `16px` | `1px solid rgba(255,255,255,0.18)` + `0 0 14px 0 rgba(0,0,0,0.25)` |
 | **Dock 悬停 Tooltip** | `rgba(238, 229, 230, 0.78)` | `blur(20px)` | `10px` | 文字 `#333` |
-| **右键上下文菜单** | `rgba(255, 255, 255, 0.68)` | `blur(20px)` | `10px` | `min-width: 130px; padding: 12px 10px; animation: scale 0.1s both` |
+| **右键上下文菜单** `.glass-context-menu` | `rgba(255, 255, 255, 0.78)`（深色 `rgba(30,30,34,0.86)`） | `blur(20px)` | `12px` | `width: 212px; padding: 8px; animation: wd-scale-in 0.1s both` |
 | **系统设置 / 壁纸库 / 备份弹窗** | 左侧栏 `rgba(255,255,255,0.6)` + 右侧 `#EEEEEC` | `blur(20px)` | `10px`~`12px` | `0 20px 60px rgba(0,0,0,0.28)` |
 | **添加图标 / 工具大弹窗** | 左侧栏 `rgba(255,255,255,0.6)` + 右侧 `#EEEEEC` | `blur(40px)` | `10px`~`12px` | 宽 `1124px`（高 `657px`） |
 | **壁纸实时调节浮条** | `rgba(255, 255, 255, 0.8)` | `blur(12px)` | `8px` | 宽 `400px`，底部 `bottom: 16px` 居中，入场 `backInUp` |
@@ -287,7 +296,7 @@ font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text",
 
 ### 5.8 备份 / 恢复
 - 展示**上次云端备份时间**（`GET /api/v1/backups/latest-time`）。
-- 操作按钮：**立即云端备份**（支持填写备注）、**管理历史备份**（查看/恢复/删除最近 30 条快照）、**导出本地 JSON 文件**、**从本地 JSON 文件导入恢复**。
+- 操作按钮：**立即云端备份**（支持填写备注，不无锁修改云端乐观锁版本）、**管理历史备份**（手动备份与自动/恢复前安全备份独立保留各自最近 20 条快照）、**导出本地 JSON 文件**、**从本地 JSON 文件导入恢复**（导入时自动执行 URL 安全协议清洗）。
 
 ### 5.9 重置
 - **重置设置**：仅恢复 `settings` 为默认值，保留桌面图标、文件夹、Dock 与小组件数据（需二次确认）。
@@ -300,20 +309,27 @@ font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text",
 
 ## 6. 桌面与元素右键菜单规范
 
-| 触发区域 | 菜单项 |
+与 `frontend/src/components/desktop/ContextMenu.tsx` 1:1 对齐的完整右键菜单项表：
+
+| 触发区域 | 菜单项（按分组顺序，`\|` 表示分隔线） |
 | --- | --- |
-| **桌面空白处** | 添加新图标、新建文件夹、新建分页、更换壁纸、切换极简/组件模式、系统设置 |
-| **网站图标（`link`）** | 在新标签页打开、编辑图标、布局尺寸（`1x1` / `2x1` / `1x2` / `2x2` / `4x2` 胶囊网格）、固定到 Dock、删除 |
-| **文件夹（`folder`）** | 打开文件夹、重命名、布局尺寸（`1x1` / `2x1` / `1x2` / `2x2` / `4x2`）、释放文件夹（将子项展开回桌面）、删除 |
-| **小组件（`widget`）** | 布局尺寸（支持 `2x1` / `2x2` / `4x2` 等）、删除 |
-| **系统/工具图标（`system` / `tool`）** | 打开、布局尺寸、删除 |
-| **Dock 图标** | 打开 / 在新标签页打开、从 Dock 移除（Dock 内不展示布局尺寸切换） |
+| **桌面空白处** | `添加新图标`、`新建文件夹`、`新建分页` \| `更换壁纸`、`切换极简模式 / 切换组件模式`、`隐藏图标名称 / 显示图标名称`、`书签管理`、`扩展管理` \| `设置` |
+| **桌面网站图标（`link`）** | `在新标签页打开`、`编辑` \| `布局`（`1x1` / `2x1` / `1x2` / `2x2` / `4x2` 5 档胶囊网格） \| `固定到 Dock`、`移到下一页`（末页自动新建下一页）、`删除`（触发限时 Toast「撤销」恢复） |
+| **桌面系统/工具图标（`system` / `tool`）** | `打开`、`编辑` \| `布局`（`1x1` / `2x1` / `1x2` / `2x2` / `4x2`） \| `固定到 Dock`、`移到下一页`、`删除`（支持限时「撤销」） |
+| **桌面文件夹（`folder`）** | `打开`、`重命名` \| `布局`（`1x1` / `2x1` / `1x2` / `2x2` / `4x2`） \| `移到下一页`、`释放文件夹`（将子项展开回当前桌面页）、`删除`（支持限时 Toast「撤销」一键恢复整个文件夹及全部子图标） |
+| **文件夹内子图标** | `在新标签页打开`（`link`）/ `打开`（`system` / `tool`）、`编辑`、`移出到桌面` \| `删除` |
+| **桌面小组件（`widget`）** | `布局`（`1x1` / `2x1` / `1x2` / `2x2` / `4x2`） \| `移到下一页`、`删除`（支持限时「撤销」） |
+| **底部 Dock 图标** | `在新标签页打开`（`link`）/ `打开`（`system` / `tool`）、`编辑`（原位切换为内联快速编辑表单，可修改名称与网址并保持原排序位置） \| `从 Dock 移除`（Dock 内不展示布局尺寸切换） |
 
 ---
 
-## 7. `docs/presets.json` 数据结构说明
+## 7. `docs/presets.json` 唯一真源数据结构说明
 
-`C:\UGit\Web\webdesk\docs\presets.json` 为严格 UTF-8（无 BOM）JSON，供 Rust 后端启动时自动灌入 SQLite（`directory_categories`、`directory_links`、`wallpapers`）及提供 `GET /api/v1/directory/presets` 与 `GET /api/v1/search/engines` 默认值，顶层键如下：
+`C:\UGit\Web\webdesk\docs\presets.json` 为严格 UTF-8（无 BOM）JSON，是**全栈唯一的预置数据真源**：
+- **Rust 后端**：编译期通过 `include_str!` 内嵌兜底，并在启动时从 `PRESETS_PATH`（默认 `../docs/presets.json`）幂等灌入 SQLite（`directory_categories`、`directory_links`、`wallpapers`）及驱动 `GET /api/v1/directory/presets` 与 `GET /api/v1/search/engines`；
+- **Web 前端与 Chrome 扩展**：通过 Vite/TypeScript 路径别名直接导入 `docs/presets.json`（构建时拆分为独立的 `presets-data` / `desktop-presets` chunk，消除前端副本重复维护）。
+
+顶层键如下：
 
 | 顶层字段 | 说明 | 数量/内容 |
 | --- | --- | --- |

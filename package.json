@@ -1,0 +1,26 @@
+{
+  "name": "webdesk-monorepo",
+  "private": true,
+  "version": "1.0.0",
+  "description": "WebDesk 云桌面全栈工作区（Rust Backend + React Frontend + Chrome MV3 Extension）",
+  "engines": {
+    "node": ">=22.0.0",
+    "pnpm": ">=10.0.0"
+  },
+  "scripts": {
+    "dev:frontend": "pnpm --dir frontend dev",
+    "dev:extension": "pnpm --dir extension dev",
+    "dev:backend": "cargo run --manifest-path backend/Cargo.toml",
+    "build:frontend": "pnpm --dir frontend build",
+    "build:extension": "pnpm --dir extension build",
+    "build:backend": "cargo build --release --manifest-path backend/Cargo.toml",
+    "build": "pnpm --dir frontend build && pnpm --dir extension build",
+    "typecheck:frontend": "pnpm --dir frontend typecheck",
+    "typecheck:extension": "pnpm --dir extension typecheck",
+    "typecheck": "pnpm --dir frontend typecheck && pnpm --dir extension typecheck",
+    "test:frontend": "pnpm --dir frontend test",
+    "test:backend": "cargo test --manifest-path backend/Cargo.toml",
+    "test": "pnpm --dir frontend test && cargo test --manifest-path backend/Cargo.toml",
+    "lint:backend": "cargo clippy --manifest-path backend/Cargo.toml --all-targets -- -D warnings"
+  }
+}

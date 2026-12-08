@@ -33,11 +33,13 @@ async fn spawn_test_server() -> TestServer {
         uuid::Uuid::new_v4()
     ));
 
-    let mut cfg = AppConfig::default();
-    cfg.database_url = "sqlite::memory:".to_string();
-    cfg.upload_dir = upload_dir.to_string_lossy().to_string();
-    cfg.frontend_dist_dir = "__nonexistent_dist__".to_string();
-    cfg.ai_allow_local_base_url = true;
+    let cfg = AppConfig {
+        database_url: "sqlite::memory:".to_string(),
+        upload_dir: upload_dir.to_string_lossy().to_string(),
+        frontend_dist_dir: "__nonexistent_dist__".to_string(),
+        ai_allow_local_base_url: true,
+        ..AppConfig::default()
+    };
 
     let state = webdesk_backend::init_app_state(cfg)
         .await
@@ -1494,4 +1496,260 @@ async fn test_uniform_json_error_extractors_float_tolerance_and_body_limits() {
     assert_eq!(reloaded["data"]["config"]["settings"]["clock"]["fontSize"], 59);
     assert_eq!(reloaded["data"]["config"]["settings"]["icon"]["size"], 63);
     assert_eq!(reloaded["data"]["config"]["settings"]["wallpaper"]["blur"], 12);
+}
+
+#[tokio::test]
+async fn test_request_id_generation_echo_and_sanitization() {
+    let srv = spawn_test_server().await;
+    let client = reqwest::Client::new();
+
+    // 1. Missing x-request-id -> server generates valid UUIDv4 and returns it in response header
+    let res1 = client
+        .get(format!("{}/api/v1/health", srv.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res1.status(), 200);
+    let id1 = res1
+        .headers()
+        .get("x-request-id")
+        .expect("x-request-id header present")
+        .to_str()
+        .unwrap()
+        .to_string();
+    let parsed1 = uuid::Uuid::parse_str(&id1).expect("auto-generated x-request-id is UUID");
+    assert_eq!(parsed1.get_version_num(), 4);
+
+    let res2 = client
+        .get(format!("{}/api/v1/health", srv.base_url))
+        .send()
+        .await
+        .unwrap();
+    let id2 = res2
+        .headers()
+        .get("x-request-id")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert_ne!(id1, id2, "each request gets a distinct UUIDv4");
+
+    // 2. Valid custom ASCII x-request-id (<= 64 chars) is echoed verbatim on both 200 and error responses
+    let custom_id = "webdesk-trace-2026_abc.123:client";
+    let echo_ok = client
+        .get(format!("{}/api/v1/health", srv.base_url))
+        .header("x-request-id", custom_id)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        echo_ok
+            .headers()
+            .get("x-request-id")
+            .and_then(|v| v.to_str().ok()),
+        Some(custom_id)
+    );
+
+    let echo_unauth = client
+        .get(format!("{}/api/v1/user/me", srv.base_url))
+        .header("x-request-id", custom_id)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(echo_unauth.status(), 401);
+    assert_eq!(
+        echo_unauth
+            .headers()
+            .get("x-request-id")
+            .and_then(|v| v.to_str().ok()),
+        Some(custom_id)
+    );
+
+    // 3. Invalid x-request-id (> 64 chars or containing whitespace) is rejected and replaced with fresh UUIDv4
+    let oversized_id = "r".repeat(80);
+    let sanitized_res = client
+        .get(format!("{}/api/v1/health", srv.base_url))
+        .header("x-request-id", &oversized_id)
+        .send()
+        .await
+        .unwrap();
+    let replaced_id = sanitized_res
+        .headers()
+        .get("x-request-id")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert_ne!(replaced_id, oversized_id);
+    let replaced_uuid = uuid::Uuid::parse_str(replaced_id).expect("replaced with valid UUIDv4");
+    assert_eq!(replaced_uuid.get_version_num(), 4);
+}
+
+#[tokio::test]
+async fn test_weather_cities_search_endpoint() {
+    let srv = spawn_test_server().await;
+    let client = reqwest::Client::new();
+
+    // 1. Empty query returns curated popular default cities (12 items)
+    let default_cities: Value = client
+        .get(format!("{}/api/v1/widgets/weather/cities", srv.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(default_cities["code"], 0);
+    let popular = default_cities["data"]["items"].as_array().unwrap();
+    assert_eq!(popular.len(), 12);
+    assert_eq!(popular[0]["name"], "北京");
+    assert!(popular.iter().any(|c| c["name"] == "上海"));
+    assert!(popular.iter().any(|c| c["name"] == "杭州"));
+
+    // 2. Chinese query with administrative suffix ("杭州市") normalizes and matches "杭州"
+    let hz_res: Value = client
+        .get(format!("{}/api/v1/widgets/weather/cities", srv.base_url))
+        .query(&[("q", "杭州市")])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(hz_res["code"], 0);
+    let hz_items = hz_res["data"]["items"].as_array().unwrap();
+    assert!(!hz_items.is_empty());
+    assert_eq!(hz_items[0]["name"], "杭州");
+    assert_eq!(hz_items[0]["country"], "中国");
+    assert!((hz_items[0]["lat"].as_f64().unwrap() - 30.2741).abs() < 0.05);
+
+    // 3. English alias query ("tokyo") matches "东京"
+    let tokyo_res: Value = client
+        .get(format!("{}/api/v1/widgets/weather/cities", srv.base_url))
+        .query(&[("q", "tokyo")])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(tokyo_res["code"], 0);
+    let tokyo_items = tokyo_res["data"]["items"].as_array().unwrap();
+    assert!(!tokyo_items.is_empty());
+    assert_eq!(tokyo_items[0]["name"], "东京");
+    assert_eq!(tokyo_items[0]["country"], "日本");
+}
+
+#[tokio::test]
+async fn test_directory_links_like_escape_wildcards_and_note_color_sync() {
+    let srv = spawn_test_server().await;
+    let client = reqwest::Client::new();
+
+    // 1. Querying raw SQL LIKE wildcards `%` or `___` must NOT match all 161 seeded links
+    let wildcard_only: Value = client
+        .get(format!("{}/api/v1/directory/links", srv.base_url))
+        .query(&[("q", "___")])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(wildcard_only["code"], 0);
+    assert_eq!(wildcard_only["data"]["total"], 0);
+
+    let percent_only: Value = client
+        .get(format!("{}/api/v1/directory/links", srv.base_url))
+        .query(&[("q", "%")])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(percent_only["code"], 0);
+    assert!(
+        percent_only["data"]["total"].as_i64().unwrap() < 161,
+        "LIKE ESCAPE must prevent `%` from matching every row"
+    );
+
+    // 2. Insert literal `%`, `_`, `\` link vs decoy link and assert exact escaped matching
+    sqlx::query(
+        r#"
+        INSERT INTO directory_links
+            (id, name, url, description, category_id, role_tag, icon, bg_color, icon_text, sort_order)
+        VALUES
+            ('wild-literal', '100% Pure_Rust\Kit', 'https://rust-kit.example.com', 'Literal 100% & _ & \ chars', 'ai', 'dev', NULL, '#3B82F6', 'RK', 9998),
+            ('wild-decoy',   '1000 PureXRustXKit', 'https://decoy-kit.example.com', 'Decoy without special chars', 'ai', 'dev', NULL, '#64748B', 'DK', 9999)
+        "#,
+    )
+    .execute(&srv.state.db)
+    .await
+    .unwrap();
+
+    for literal_query in ["100%", "Pure_Rust", r"Rust\Kit"] {
+        let res: Value = client
+            .get(format!("{}/api/v1/directory/links", srv.base_url))
+            .query(&[("q", literal_query)])
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(res["code"], 0);
+        let items = res["data"]["items"].as_array().unwrap();
+        assert!(
+            items.iter().any(|i| i["id"] == "wild-literal"),
+            "expected literal match for query {literal_query}"
+        );
+        assert!(
+            !items.iter().any(|i| i["id"] == "wild-decoy"),
+            "decoy row must NOT match wildcard characters in query {literal_query}"
+        );
+    }
+
+    // 3. Verify NoteItem optional `color` round-trips cleanly across PUT / GET /api/v1/config
+    let (token, _, _) =
+        register_user(&client, &srv.base_url, "note_color_user", "notecolor@example.com").await;
+    let cfg0: Value = client
+        .get(format!("{}/api/v1/config", srv.base_url))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mut cfg = cfg0["data"]["config"].clone();
+    cfg["widgetData"]["notes"] = json!([
+        {
+            "id": "note-1",
+            "title": "配色同步便签",
+            "content": "支持云端颜色同步",
+            "color": "#FEF3C7",
+            "updatedAt": "2026-12-08T00:00:00Z"
+        }
+    ]);
+
+    let save_res = client
+        .put(format!("{}/api/v1/config", srv.base_url))
+        .bearer_auth(&token)
+        .json(&json!({ "config": cfg, "expectedVersion": 0 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(save_res.status(), 200);
+
+    let loaded: Value = client
+        .get(format!("{}/api/v1/config", srv.base_url))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        loaded["data"]["config"]["widgetData"]["notes"][0]["color"],
+        "#FEF3C7"
+    );
 }

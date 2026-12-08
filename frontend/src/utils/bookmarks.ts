@@ -1,28 +1,124 @@
-import { createDefaultDesktopConfig } from '@/data/defaultPresets';
-import type { DesktopConfig, DesktopItem, DesktopPage, DockItem, SearchEngine } from '@/types';
-import { createId, getFallbackColor, getFallbackIconText, getFaviconUrl, normalizeUrl } from './layout';
-import { sanitizeHttpUrl } from './urlSafety';
+import { createDefaultDesktopConfig } from '../data/defaultPresets.ts';
+import type { DesktopConfig, DesktopItem, DesktopPage, DockItem, SearchEngine } from '../types/index.ts';
+import { createId, getFallbackColor, getFallbackIconText, getFaviconUrl, normalizeUrl } from './layout.ts';
+import { sanitizeHttpUrl } from './urlSafety.ts';
+
+type RawBookmarkNode =
+  | { kind: 'folder'; name: string; children: RawBookmarkNode[] }
+  | { kind: 'link'; href: string; icon?: string; title: string };
+
+function stripInnerTags(raw: string): string {
+  return raw.replace(/<[^>]*>/g, '');
+}
+
+function decodeHtmlEntities(raw: string): string {
+  return raw
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&quot;/gi, '"')
+    .replace(/&apos;|&#39;/gi, "'")
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex: string) => {
+      const cp = Number.parseInt(hex, 16);
+      return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
+    })
+    .replace(/&#(\d+);/g, (_, dec: string) => {
+      const cp = Number.parseInt(dec, 10);
+      return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
+    })
+    .replace(/&amp;/gi, '&');
+}
+
+function extractHtmlAttr(attrChunk: string, attrName: string): string | undefined {
+  const re = new RegExp(
+    `(?:^|\\s)${attrName}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'>/]+))`,
+    'i',
+  );
+  const match = re.exec(attrChunk);
+  if (!match) return undefined;
+  const rawVal = match[1] ?? match[2] ?? match[3] ?? '';
+  return decodeHtmlEntities(rawVal);
+}
+
+function parseNetscapeTree(html: string): RawBookmarkNode[] {
+  const cleaned = html.replace(/<!--[\s\S]*?-->/g, '');
+  if (!/<\s*dl\b/i.test(cleaned)) return [];
+
+  const rootChildren: RawBookmarkNode[] = [];
+  const stack: Array<{ list: RawBookmarkNode[]; pendingHeading: string | null }> = [];
+
+  const tokenRe =
+    /<\s*dl\b(?:[^>"']|"[^"]*"|'[^']*')*>|<\s*\/\s*dl\s*>|<\s*h3\b(?:[^>"']|"[^"]*"|'[^']*')*>([\s\S]*?)<\s*\/\s*h3\s*>|<\s*a\b((?:[^>"']|"[^"]*"|'[^']*')*)>([\s\S]*?)<\s*\/\s*a\s*>/gi;
+
+  let match: RegExpExecArray | null;
+  while ((match = tokenRe.exec(cleaned)) !== null) {
+    const full = match[0];
+
+    if (/^<\s*dl\b/i.test(full)) {
+      if (stack.length === 0) {
+        stack.push({ list: rootChildren, pendingHeading: null });
+      } else {
+        const parent = stack[stack.length - 1];
+        if (parent.pendingHeading !== null) {
+          const folderChildren: RawBookmarkNode[] = [];
+          parent.list.push({
+            kind: 'folder',
+            name: parent.pendingHeading,
+            children: folderChildren,
+          });
+          parent.pendingHeading = null;
+          stack.push({ list: folderChildren, pendingHeading: null });
+        } else {
+          stack.push({ list: parent.list, pendingHeading: null });
+        }
+      }
+    } else if (/^<\s*\/\s*dl/i.test(full)) {
+      if (stack.length > 0) {
+        stack.pop();
+      }
+    } else if (match[1] !== undefined) {
+      if (stack.length > 0) {
+        const headingText = decodeHtmlEntities(stripInnerTags(match[1])).trim() || '导入书签';
+        stack[stack.length - 1].pendingHeading = headingText;
+      }
+    } else if (match[2] !== undefined || match[3] !== undefined) {
+      if (stack.length > 0) {
+        const current = stack[stack.length - 1];
+        current.pendingHeading = null;
+        const attrs = match[2] ?? '';
+        const href = extractHtmlAttr(attrs, 'href')?.trim() ?? '';
+        const icon = extractHtmlAttr(attrs, 'icon');
+        const title = decodeHtmlEntities(stripInnerTags(match[3] ?? '')).trim();
+        current.list.push({ kind: 'link', href, icon, title });
+      }
+    }
+  }
+
+  return rootChildren;
+}
 
 /**
  * Parse Chrome / Edge / Firefox Netscape Bookmark HTML into WebDesk DesktopItem[].
+ * Zero DOMParser dependency (runs identically in Browser, MV3 Service Worker, and Node.js).
  * Preserves folder hierarchy (nested folders are flattened into top-level folders or links
  * so they map cleanly to WebDesk's 1-level desktop folders).
  */
 export function parseNetscapeBookmarks(html: string): DesktopItem[] {
-  const parser = new DOMParser();
-  const doc = parser.parseFromString(html, 'text/html');
-  const rootDl = doc.querySelector('dl');
-  if (!rootDl) return [];
+  if (typeof html !== 'string' || !html.trim()) return [];
+  const rootNodes = parseNetscapeTree(html);
+  if (rootNodes.length === 0) return [];
 
   const result: DesktopItem[] = [];
 
-  const createLinkItem = (anchor: HTMLAnchorElement): DesktopItem | null => {
-    const href = anchor.getAttribute('href')?.trim() ?? '';
+  const createLinkItem = (
+    node: Extract<RawBookmarkNode, { kind: 'link' }>,
+  ): DesktopItem | null => {
+    const href = node.href.trim();
     if (!href || !/^https?:\/\//i.test(href)) return null;
     const url = sanitizeHttpUrl(normalizeUrl(href));
     if (!url) return null;
-    const name = anchor.textContent?.trim() || url;
-    const iconAttr = sanitizeHttpUrl(anchor.getAttribute('icon'), true);
+    const name = node.title || url;
+    const iconAttr = sanitizeHttpUrl(node.icon, true);
 
     return {
       id: createId('bm'),
@@ -36,72 +132,47 @@ export function parseNetscapeBookmarks(html: string): DesktopItem[] {
     };
   };
 
-  const collectLinksRecursive = (dl: Element, out: DesktopItem[]): void => {
-    const children = Array.from(dl.children);
-    for (let i = 0; i < children.length; i += 1) {
-      const el = children[i];
-      if (el.tagName.toUpperCase() === 'DT') {
-        const anchor = el.querySelector(':scope > a');
-        if (anchor) {
-          const item = createLinkItem(anchor as HTMLAnchorElement);
-          if (item) out.push(item);
-        }
-        const nestedDl = el.querySelector(':scope > dl');
-        if (nestedDl) {
-          collectLinksRecursive(nestedDl, out);
-        }
-      } else if (el.tagName.toUpperCase() === 'DL') {
-        collectLinksRecursive(el, out);
+  const collectLinksRecursive = (nodes: RawBookmarkNode[], out: DesktopItem[]): void => {
+    for (const node of nodes) {
+      if (node.kind === 'link') {
+        const item = createLinkItem(node);
+        if (item) out.push(item);
+      } else {
+        collectLinksRecursive(node.children, out);
       }
     }
   };
 
-  const walkTopLevel = (dl: Element): void => {
-    const children = Array.from(dl.children);
-    for (let i = 0; i < children.length; i += 1) {
-      const el = children[i];
-      if (el.tagName.toUpperCase() !== 'DT') continue;
-
-      const heading = el.querySelector(':scope > h3');
-      const anchor = el.querySelector(':scope > a');
-
-      if (heading) {
-        const folderName = heading.textContent?.trim() || '导入书签';
-        // Next sibling or child DL contains this folder's items
-        let folderDl: Element | null = el.querySelector(':scope > dl');
-        if (!folderDl && children[i + 1]?.tagName.toUpperCase() === 'DL') {
-          folderDl = children[i + 1];
-        }
-
-        // Skip generic Chrome/Edge top wrapper ("书签栏" / "Bookmarks bar") by unwrapping its children
+  const walkTopLevel = (nodes: RawBookmarkNode[]): void => {
+    for (const node of nodes) {
+      if (node.kind === 'folder') {
+        // Skip generic Chrome/Edge/Firefox top wrapper ("书签栏" / "Bookmarks bar") by unwrapping its children
         const isRootBar =
-          /^(bookmarks?\s*bar|bookmarks?\s*toolbar|书签栏|收藏夹栏|个人收藏栏)$/i.test(folderName);
-        if (isRootBar && folderDl) {
-          walkTopLevel(folderDl);
+          /^(bookmarks?\s*bar|bookmarks?\s*toolbar|书签栏|收藏夹栏|个人收藏栏)$/i.test(node.name);
+        if (isRootBar) {
+          walkTopLevel(node.children);
           continue;
         }
 
-        if (folderDl) {
-          const folderLinks: DesktopItem[] = [];
-          collectLinksRecursive(folderDl, folderLinks);
-          if (folderLinks.length > 0) {
-            result.push({
-              id: createId('folder'),
-              type: 'folder',
-              name: folderName,
-              size: '1x1',
-              children: folderLinks,
-            });
-          }
+        const folderLinks: DesktopItem[] = [];
+        collectLinksRecursive(node.children, folderLinks);
+        if (folderLinks.length > 0) {
+          result.push({
+            id: createId('folder'),
+            type: 'folder',
+            name: node.name,
+            size: '1x1',
+            children: folderLinks,
+          });
         }
-      } else if (anchor) {
-        const item = createLinkItem(anchor as HTMLAnchorElement);
+      } else {
+        const item = createLinkItem(node);
         if (item) result.push(item);
       }
     }
   };
 
-  walkTopLevel(rootDl);
+  walkTopLevel(rootNodes);
   return result;
 }
 
@@ -243,7 +314,7 @@ export function parseConfigFromJson(jsonText: string): DesktopConfig {
   ) as Partial<DesktopConfig>;
 
   const defaults = createDefaultDesktopConfig();
-  if (!candidate || typeof candidate !== 'object') {
+  if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) {
     throw new Error('无效的配置文件格式');
   }
 

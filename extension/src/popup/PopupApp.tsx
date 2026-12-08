@@ -15,6 +15,7 @@ import {
   User,
 } from 'lucide-react';
 import type { ItemSize } from '@/types';
+import { ICON_FALLBACK_COLORS, pickFallbackColor } from '@/data/constants';
 import {
   DEFAULT_EXT_SERVER_URL,
   EXT_STORAGE_KEYS,
@@ -26,7 +27,6 @@ import {
 import {
   createId,
   extractDomain,
-  getFallbackColor,
   getFallbackIconText,
   getFaviconUrl,
   normalizeUrl,
@@ -35,19 +35,6 @@ import { testServerConnection, type ServerConnectionTestResult } from '@/api/cli
 
 type TargetType = 'page' | 'folder' | 'dock';
 type SelectableSize = Extract<ItemSize, '1x1' | '2x1' | '2x2'>;
-
-const COLOR_SWATCHES = [
-  '#2563EB',
-  '#4F46E5',
-  '#7C3AED',
-  '#0EA5E9',
-  '#0D9488',
-  '#10B981',
-  '#F59E0B',
-  '#EF4444',
-  '#EC4899',
-  '#334155',
-] as const;
 
 const SIZE_OPTIONS: { value: SelectableSize; label: string; desc: string }[] = [
   { value: '1x1', label: '1×1', desc: '标准' },
@@ -71,7 +58,7 @@ export default function PopupApp() {
   const [url, setUrl] = useState('');
   const [favicon, setFavicon] = useState('');
   const [faviconError, setFaviconError] = useState(false);
-  const [bgColor, setBgColor] = useState<string>(COLOR_SWATCHES[0]);
+  const [bgColor, setBgColor] = useState<string>(ICON_FALLBACK_COLORS[0]);
   const [size, setSize] = useState<SelectableSize>('1x1');
 
   const [targetType, setTargetType] = useState<TargetType>('page');
@@ -175,7 +162,7 @@ export default function PopupApp() {
             setUrl(tabUrl);
             setFavicon(tab?.favIconUrl?.trim() || getFaviconUrl(tabUrl));
             setFaviconError(false);
-            setBgColor(getFallbackColor(tabTitle + tabUrl));
+            setBgColor(pickFallbackColor(tabTitle + tabUrl));
             setNonWebTabNotice(false);
           } else {
             setNonWebTabNotice(true);
@@ -585,7 +572,7 @@ export default function PopupApp() {
                   <span className="text-[10px] font-mono text-slate-400 uppercase">{bgColor}</span>
                 </div>
                 <div className="flex items-center justify-between gap-1">
-                  {COLOR_SWATCHES.map((swatch) => {
+                  {ICON_FALLBACK_COLORS.map((swatch) => {
                     const active = bgColor.toLowerCase() === swatch.toLowerCase();
                     return (
                       <button

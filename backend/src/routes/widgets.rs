@@ -13,7 +13,7 @@ use crate::{
     db,
     error::{AppError, AppQuery, AppResult},
     models::{ApiResponse, AppState},
-    routes::search::urlencoding_encode,
+    utils::{contains_cjk, encode_uri_component},
 };
 
 const WEATHER_CACHE_TTL_SECS: i64 = 30 * 60;
@@ -189,13 +189,6 @@ fn builtin_to_candidate(entry: &BuiltinCity) -> WeatherCityCandidate {
     }
 }
 
-fn contains_cjk(s: &str) -> bool {
-    s.chars().any(|c| {
-        let u = c as u32;
-        (0x4E00..=0x9FFF).contains(&u) || (0x3400..=0x4DBF).contains(&u)
-    })
-}
-
 /// Strip common Chinese administrative suffixes like "市", "特别行政区" when normalizing search terms.
 fn normalize_city_query(raw: &str) -> String {
     let trimmed = raw.trim();
@@ -275,10 +268,8 @@ fn find_nearest_builtin_city(lat: f64, lon: f64) -> Option<(String, String)> {
         let dlon = (entry.lon - lon) * lat.to_radians().cos();
         let dist_deg_sq = dlat * dlat + dlon * dlon;
         // ~0.55 deg ≈ 60 km
-        if dist_deg_sq <= 0.30 {
-            if best.map_or(true, |(best_d, _)| dist_deg_sq < best_d) {
-                best = Some((dist_deg_sq, entry));
-            }
+        if dist_deg_sq <= 0.30 && best.is_none_or(|(best_d, _)| dist_deg_sq < best_d) {
+            best = Some((dist_deg_sq, entry));
         }
     }
     best.map(|(_, entry)| (entry.name.to_string(), entry.country.to_string()))
@@ -313,10 +304,8 @@ fn score_open_meteo_candidate(
     };
 
     // For Chinese queries, prefer China / HK / MO / TW over random US/EU homonyms
-    if contains_cjk(query_base) {
-        if matches!(country_code, "CN" | "HK" | "MO" | "TW") {
-            score += 35_000_000;
-        }
+    if contains_cjk(query_base) && matches!(country_code, "CN" | "HK" | "MO" | "TW") {
+        score += 35_000_000;
     }
 
     score += population.min(50_000_000);
@@ -329,7 +318,7 @@ async fn fetch_open_meteo_geocoding(
 ) -> Vec<(i64, WeatherCityCandidate)> {
     let url = format!(
         "https://geocoding-api.open-meteo.com/v1/search?name={}&count=10&language=zh&format=json",
-        urlencoding_encode(term)
+        encode_uri_component(term)
     );
 
     let resp = match client
@@ -456,7 +445,7 @@ async fn search_city_candidates(
     }
 
     // Sort highest score first
-    scored.sort_by(|a, b| b.0.cmp(&a.0));
+    scored.sort_by_key(|a| std::cmp::Reverse(a.0));
 
     // Deduplicate entries pointing to roughly the same coordinates (~15km)
     let mut deduped: Vec<WeatherCityCandidate> = Vec::new();

@@ -14,6 +14,7 @@ export default defineConfig({
   resolve: {
     alias: {
       '@': path.resolve(__dirname, '../frontend/src'),
+      '@presets': path.resolve(__dirname, '../docs'),
     },
     dedupe: ['react', 'react-dom', 'zustand'],
   },
@@ -64,7 +65,7 @@ export default defineConfig({
           }
 
           if (
-            normalized.includes('/frontend/src/data/presets.json') ||
+            normalized.endsWith('/docs/presets.json') ||
             normalized.includes('/frontend/src/data/defaultPresets')
           ) {
             return 'desktop-presets';

@@ -1,5 +1,5 @@
-import rawPresets from './presets.json';
-import { ICON_FALLBACK_COLORS, pickFallbackColor } from './constants';
+import rawPresets from '../../../docs/presets.json' with { type: 'json' };
+import { ICON_FALLBACK_COLORS, pickFallbackColor } from './constants.ts';
 import type {
   DesktopConfig,
   DesktopItem,
@@ -18,7 +18,7 @@ import type {
   WallpaperType,
   WidgetData,
   WidgetType,
-} from '@/types';
+} from '../types/index.ts';
 
 export { ICON_FALLBACK_COLORS, pickFallbackColor };
 

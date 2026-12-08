@@ -1,0 +1,30 @@
+services:
+  webdesk:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: webdesk:latest
+    container_name: webdesk
+    restart: unless-stopped
+    ports:
+      - "${PORT:-3000}:3000"
+    volumes:
+      - ./data:/app/data
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "3000"
+      WEBDESK_ENV: "production"
+      DEV_MODE: "false"
+      DATABASE_URL: "sqlite:/app/data/webdesk.db?mode=rwc"
+      UPLOAD_DIR: "/app/data/uploads"
+      FRONTEND_DIST_DIR: "/app/frontend-dist"
+      # 生产公网部署必填安全密钥（未配置时 docker compose 将拒绝启动并给出提示）
+      JWT_SECRET: "${JWT_SECRET:?请配置长度不少于 32 字节的高强度 JWT_SECRET（例如运行 openssl rand -hex 32）}"
+      AI_ENCRYPTION_KEY: "${AI_ENCRYPTION_KEY:?请配置高强度 AI_ENCRYPTION_KEY（例如运行 openssl rand -hex 32）}"
+      # 可选生产配置
+      JWT_EXPIRES_DAYS: "${JWT_EXPIRES_DAYS:-7}"
+      COOKIE_SECURE: "${COOKIE_SECURE:-true}"
+      CORS_ORIGINS: "${CORS_ORIGINS:-http://localhost:3000}"
+      ALLOWED_EXTENSION_IDS: "${ALLOWED_EXTENSION_IDS:-gcjapfhfjkajhphodmbapdfgafoodajg}"
+      AI_ALLOW_LOCAL_BASE_URL: "${AI_ALLOW_LOCAL_BASE_URL:-false}"
+      RUST_LOG: "${RUST_LOG:-info}"

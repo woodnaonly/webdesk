@@ -1,6 +1,6 @@
-import { pickFallbackColor } from '@/data/constants';
-import { sanitizeHttpUrl } from './urlSafety';
-import type { ItemSize } from '@/types';
+import { pickFallbackColor } from '../data/constants.ts';
+import { sanitizeHttpUrl } from './urlSafety.ts';
+import type { ItemSize } from '../types/index.ts';
 
 export const ITEM_SIZES: readonly ItemSize[] = ['1x1', '2x1', '1x2', '2x2', '4x2'];
 

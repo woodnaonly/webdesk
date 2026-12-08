@@ -1,36 +1,17 @@
-import type { PendingExtensionBookmark } from '@/utils/extensionBridge';
+import { pickFallbackColor } from '@/data/constants';
+import { EXT_STORAGE_KEYS, type PendingExtensionBookmark } from '@/utils/extensionBridge';
 
-const STORAGE_KEY_PENDING_ADDS = 'webdesk_pending_adds';
+const STORAGE_KEY_PENDING_ADDS = EXT_STORAGE_KEYS.PENDING_ADDS;
 
 const MENU_ID_ADD_PAGE = 'webdesk-add-page';
 const MENU_ID_ADD_LINK = 'webdesk-add-link';
 const COMMAND_OPEN_WEBDESK = 'open-webdesk';
-
-const FALLBACK_COLORS = [
-  '#2563EB',
-  '#4F46E5',
-  '#7C3AED',
-  '#0EA5E9',
-  '#0D9488',
-  '#10B981',
-  '#F59E0B',
-  '#EF4444',
-  '#EC4899',
-];
 
 function createBookmarkId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
     return `ext-${crypto.randomUUID().slice(0, 8)}`;
   }
   return `ext-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
-}
-
-function pickFallbackColor(seed: string): string {
-  let hash = 0;
-  for (let i = 0; i < seed.length; i += 1) {
-    hash = (hash * 31 + seed.charCodeAt(i)) | 0;
-  }
-  return FALLBACK_COLORS[Math.abs(hash) % FALLBACK_COLORS.length];
 }
 
 function isSupportedWebUrl(rawUrl: string): boolean {

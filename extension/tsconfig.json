@@ -6,6 +6,7 @@
     "module": "ESNext",
     "skipLibCheck": true,
     "moduleResolution": "bundler",
+    "resolveJsonModule": true,
     "allowImportingTsExtensions": true,
     "verbatimModuleSyntax": true,
     "moduleDetection": "force",
@@ -19,7 +20,8 @@
     "types": ["chrome", "node"],
     "baseUrl": ".",
     "paths": {
-      "@/*": ["../frontend/src/*"]
+      "@/*": ["../frontend/src/*"],
+      "@presets/*": ["../docs/*"]
     }
   },
   "include": ["src", "vite.config.ts"]

@@ -311,7 +311,6 @@ export const ContextMenu: React.FC = () => {
             danger
             onClick={() => {
               removeItemFromFolder(target.folderId!, target.item.id, false, target.pageIndex);
-              toast.info(`已删除「${target.item.name}」`);
               closeContextMenu();
             }}
           />
@@ -369,7 +368,6 @@ export const ContextMenu: React.FC = () => {
             danger
             onClick={() => {
               removeItem(target.item.id, target.pageIndex);
-              toast.info(`已删除「${target.item.name}」`);
               closeContextMenu();
             }}
           />
@@ -456,7 +454,6 @@ export const ContextMenu: React.FC = () => {
             danger
             onClick={() => {
               removeItem(target.item.id, target.pageIndex);
-              toast.info(`已删除「${target.item.name}」`);
               closeContextMenu();
             }}
           />

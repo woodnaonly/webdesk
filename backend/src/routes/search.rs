@@ -13,6 +13,7 @@ use crate::{
     db,
     error::{AppError, AppJson, AppQuery, AppResult},
     models::{ApiResponse, AppState, SearchEngine},
+    utils::{contains_cjk, encode_uri_component},
 };
 
 const SUGGEST_TIMEOUT_SECS: u64 = 3;
@@ -106,7 +107,7 @@ async fn search_suggest(
 }
 
 async fn fetch_suggestions(client: &reqwest::Client, engine: &str, query: &str) -> Vec<String> {
-    let encoded = urlencoding_encode(query);
+    let encoded = encode_uri_component(query);
     let url = match engine {
         "bing" => format!("https://api.bing.com/osjson.aspx?query={encoded}"),
         "google" => format!(
@@ -331,11 +332,11 @@ async fn translate_via_google(
     from: &str,
     to: &str,
 ) -> Option<(String, String)> {
-    let encoded = urlencoding_encode(text);
+    let encoded = encode_uri_component(text);
     let url = format!(
         "https://translate.googleapis.com/translate_a/single?client=gtx&sl={}&tl={}&dt=t&q={}",
-        urlencoding_encode(from),
-        urlencoding_encode(to),
+        encode_uri_component(from),
+        encode_uri_component(to),
         encoded
     );
 
@@ -385,9 +386,9 @@ async fn translate_via_mymemory(
 
     let url = format!(
         "https://api.mymemory.translated.net/get?q={}&langpair={}|{}",
-        urlencoding_encode(text),
-        urlencoding_encode(mm_from),
-        urlencoding_encode(mm_to)
+        encode_uri_component(text),
+        encode_uri_component(mm_from),
+        encode_uri_component(mm_to)
     );
 
     let resp = client
@@ -440,7 +441,7 @@ fn build_translate_links(
     to: &str,
     has_cjk: bool,
 ) -> TranslateExternalLinks {
-    let encoded = urlencoding_encode(text);
+    let encoded = encode_uri_component(text);
     let baidu_to = if to.to_ascii_lowercase().starts_with("zh") {
         "zh"
     } else if to.to_ascii_lowercase().starts_with("ja") {
@@ -469,34 +470,10 @@ fn build_translate_links(
         baidu: format!("https://fanyi.baidu.com/#auto/{baidu_to}/{encoded}"),
         google: format!(
             "https://translate.google.com/?sl={}&tl={}&text={encoded}",
-            urlencoding_encode(from),
-            urlencoding_encode(to)
+            encode_uri_component(from),
+            encode_uri_component(to)
         ),
         deepl: format!("https://www.deepl.com/translator#{deepl_from}/{deepl_to}/{encoded}"),
         youdao: "https://fanyi.youdao.com/".to_string(),
     }
-}
-
-fn contains_cjk(s: &str) -> bool {
-    s.chars().any(|c| {
-        let u = c as u32;
-        (0x4E00..=0x9FFF).contains(&u)
-            || (0x3400..=0x4DBF).contains(&u)
-            || (0x3040..=0x30FF).contains(&u)
-    })
-}
-
-pub fn urlencoding_encode(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for byte in input.as_bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(*byte as char);
-            }
-            _ => {
-                out.push_str(&format!("%{:02X}", byte));
-            }
-        }
-    }
-    out
 }

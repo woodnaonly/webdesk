@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: Backend (Clippy & Cargo Test)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "backend -> target"
+
+      - name: Run Clippy lint gate (zero warnings)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run backend unit and integration tests
+        run: cargo test
+
+  frontend-and-extension:
+    name: Frontend & Chrome Extension (Test, Build & CWS Audit)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm 10
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: "**/pnpm-lock.yaml"
+
+      - name: Install workspace dependencies
+        run: pnpm install --no-frozen-lockfile
+
+      - name: Run frontend unit tests
+        run: pnpm --dir frontend test
+
+      - name: Build frontend SPA
+        run: pnpm --dir frontend build
+
+      - name: Build Chrome MV3 extension
+        run: pnpm --dir extension build
+
+      - name: Verify extension manifest excludes "tabs" permission
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const manifest = JSON.parse(fs.readFileSync("extension/dist/manifest.json", "utf8"));
+            const allPerms = [
+              ...(manifest.permissions || []),
+              ...(manifest.optional_permissions || []),
+            ];
+            if (allPerms.includes("tabs")) {
+              console.error("ERROR: extension/dist/manifest.json must NOT contain \"tabs\" permission!");
+              process.exit(1);
+            }
+            console.log("CWS manifest audit passed. permissions =", manifest.permissions, "optional_permissions =", manifest.optional_permissions);
+          '

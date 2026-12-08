@@ -138,6 +138,12 @@ async fn update_ai_settings(
     .fetch_optional(&state.db)
     .await?;
 
+    let had_existing_key = existing
+        .as_ref()
+        .and_then(|r| r.api_key_encrypted.as_deref())
+        .is_some_and(|s| !s.is_empty());
+    let mut key_action = "unchanged";
+
     let (api_key_encrypted, api_key_nonce, api_key_masked) = if req.sync_enabled {
         let provided_key = req
             .api_key
@@ -149,6 +155,7 @@ async fn update_ai_settings(
             let (ciphertext, nonce) =
                 crypto::encrypt_secret(raw_key, &state.config.encryption_key)?;
             let masked = crypto::mask_api_key(raw_key);
+            key_action = "updated";
             (Some(ciphertext), Some(nonce), Some(masked))
         } else if let Some(prev) = existing {
             let prev_has_key = prev
@@ -156,6 +163,14 @@ async fn update_ai_settings(
                 .as_deref()
                 .is_some_and(|s| !s.is_empty());
             if prev_has_key && !same_url_origin(&base_url, &prev.base_url) {
+                tracing::warn!(
+                    event = "ai.cloud_key.baseurl_change_rejected",
+                    user_id = %auth.user_id,
+                    username = %auth.username,
+                    stored_base_url = %prev.base_url,
+                    requested_base_url = %base_url,
+                    "Rejected AI baseUrl origin change without re-submitting API key"
+                );
                 return Err(AppError::BadRequest(
                     "更改 AI 接口地址需重新提交 API Key".to_string(),
                 ));
@@ -170,6 +185,9 @@ async fn update_ai_settings(
         }
     } else {
         // When sync is disabled, wipe stored encrypted key material
+        if had_existing_key {
+            key_action = "cleared";
+        }
         (None, None, None)
     };
 
@@ -202,11 +220,46 @@ async fn update_ai_settings(
     .execute(&state.db)
     .await?;
 
+    let has_cloud_key = api_key_encrypted.as_deref().is_some_and(|s| !s.is_empty());
+    match key_action {
+        "updated" => {
+            tracing::info!(
+                event = "ai.cloud_key.updated",
+                user_id = %auth.user_id,
+                username = %auth.username,
+                base_url = %base_url,
+                model = %model,
+                "User updated encrypted cloud AI API key"
+            );
+        }
+        "cleared" => {
+            tracing::info!(
+                event = "ai.cloud_key.cleared",
+                user_id = %auth.user_id,
+                username = %auth.username,
+                reason = "sync_disabled",
+                "User cleared stored encrypted cloud AI API key"
+            );
+        }
+        _ => {
+            tracing::info!(
+                event = "ai.settings.updated",
+                user_id = %auth.user_id,
+                username = %auth.username,
+                sync_enabled = req.sync_enabled,
+                has_cloud_key = has_cloud_key,
+                base_url = %base_url,
+                model = %model,
+                "User updated cloud AI settings"
+            );
+        }
+    }
+
     Ok(ApiResponse::ok(AiCloudSettings {
         sync_enabled: req.sync_enabled,
         base_url,
         model,
-        has_cloud_key: api_key_encrypted.as_deref().is_some_and(|s| !s.is_empty()),
+        has_cloud_key,
         masked_api_key: api_key_masked,
         updated_at: Some(updated_at),
     }))
@@ -216,10 +269,18 @@ async fn delete_ai_settings(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
 ) -> AppResult<Json<ApiResponse<DeletedResponse>>> {
-    sqlx::query("DELETE FROM ai_user_settings WHERE user_id = ?1")
+    let result = sqlx::query("DELETE FROM ai_user_settings WHERE user_id = ?1")
         .bind(&auth.user_id)
         .execute(&state.db)
         .await?;
+
+    tracing::info!(
+        event = "ai.cloud_key.deleted",
+        user_id = %auth.user_id,
+        username = %auth.username,
+        rows_removed = result.rows_affected(),
+        "User deleted cloud AI settings and encrypted API key"
+    );
 
     Ok(ApiResponse::ok(DeletedResponse { deleted: true }))
 }
@@ -320,6 +381,14 @@ async fn ai_chat_proxy(
         // P0-1: Prevent credential exfiltration — NEVER allow req.base_url to override row.base_url!
         if let Some(req_base) = req.base_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             if !same_url_origin(req_base, &row.base_url) {
+                tracing::warn!(
+                    event = "ai.cloud_key.baseurl_override_blocked",
+                    user_id = %user.user_id,
+                    username = %user.username,
+                    stored_base_url = %row.base_url,
+                    requested_base_url = %req_base,
+                    "Blocked cross-origin baseUrl override attempt while using cloud AI key"
+                );
                 return Err(AppError::BadRequest(
                     "更改 AI 接口地址需重新提交 API Key".to_string(),
                 ));

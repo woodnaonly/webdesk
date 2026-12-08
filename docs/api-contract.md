@@ -1,23 +1,25 @@
 # WebDesk Cloud Desktop — Authoritative API & Data Contract
 
-> **版本**：v1.0  
-> **适用范围**：`backend/` (Rust: Axum 0.8 + Tokio + SQLx 0.8 + SQLite) 与 `frontend/` (React 19 + TypeScript + Vite + Tailwind CSS v4 + Zustand + dnd-kit)  
+> **版本**：v1.1  
+> **适用范围**：`backend/` (Rust: Axum 0.8 + Tokio + SQLx 0.8 + SQLite)、`frontend/` (React 19 + TypeScript + Vite + Tailwind CSS v4 + Zustand + dnd-kit) 与 `extension/` (Chrome / Edge Manifest V3)  
 > **前端类型真源**：`frontend/src/types/index.ts`（与本文档 1:1 严格一致）  
-> **预置数据真源**：`docs/presets.json`
+> **预置数据真源**：`docs/presets.json`（全栈唯一预置真源）
 
 ---
 
 ## 1. 全局约定
 
-### 1.1 基础路径与编码
+### 1.1 基础路径、编码与请求追踪
 - 所有 REST API 统一挂载在 `/api/v1` 前缀下。
-- 静态上传文件挂载在 `/uploads/{filename}`。
+- 静态上传文件挂载在 `/uploads/{filename}`，并强制附加沙箱安全响应头：`Content-Security-Policy: default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox` 与 `X-Content-Type-Options: nosniff`。
 - 字符编码统一为 **UTF-8（无 BOM）**；JSON 响应头为 `Content-Type: application/json; charset=utf-8`。
+- **请求追踪头（`x-request-id`）**：所有 HTTP 响应统一返回 `x-request-id` 响应头。若客户端请求头携带合法可见 ASCII `x-request-id`（长度 `1..=64`），后端原样复用并回传；否则自动生成 UUIDv4 并打入服务端结构化 `tracing` 日志 span。
 - 时间戳统一使用 ISO-8601 UTC 字符串（例如 `2026-12-07T09:00:00Z`）。
 - JSON 字段命名统一使用 **`camelCase`**；SQLite 表列名统一使用 **`snake_case`**。
 
-### 1.2 统一响应信封（Envelope）
-除 `POST /api/v1/ai/chat`（当 `stream: true` 时返回 `text/event-stream`）及静态文件 `/uploads/*` 外，所有接口均返回统一 JSON 信封：
+### 1.2 统一响应信封（Envelope）与请求体限制
+除 `POST /api/v1/ai/chat`（当 `stream: true` 时返回 `text/event-stream`）及静态文件 `/uploads/*` 外，所有接口（含参数反序列化失败、缺少 `Content-Type: application/json`、JSON 语法错误、Query 解析失败及请求体超限）均由后端自定义提取器（`AppJson` / `AppQuery`）与 `AppError` 统一返回 JSON 信封，绝不泄露裸纯文本报错或内部数据库堆栈细节。
+- 常规 JSON 接口默认请求体上限为 **1MB**；图片上传接口 `POST /api/v1/upload` 请求体上限为 **12MB**（单文件上限 **10MB**）。
 
 **成功响应（HTTP 200 / 201）：**
 ```json
@@ -40,45 +42,52 @@
 | HTTP Status | `code` | 含义 |
 | --- | --- | --- |
 | 200 / 201 | `0` | 成功 |
-| 400 | `400` | 请求参数格式错误或校验失败 |
-| 401 | `401` | 未认证 / Token 无效或过期 |
-| 403 | `403` | 无权限访问该资源 |
-| 404 | `404` | 资源不存在 |
-| 409 | `409` | 资源冲突（用户名/邮箱已存在或版本冲突） |
-| 413 | `413` | 上传文件超出大小限制（> 10MB） |
-| 422 | `422` | 语义校验失败（如不支持的文件类型） |
-| 500 | `500` | 服务器内部错误 |
-| 502 | `502` | 上游代理服务不可用（仅用于 AI 代理硬失败） |
+| 400 | `400` | 请求参数格式错误、JSON 语法错误或校验失败 |
+| 401 | `401` | 未认证 / Token 无效、已过期或已被吊销 |
+| 403 | `403` | 无权限访问该资源（或 SSRF / 安全策略拦截） |
+| 404 | `404` | 资源不存在（如未知备份 ID 或未找到城市） |
+| 409 | `409` | 资源冲突（用户名/邮箱已存在或乐观锁 `expectedVersion` 版本冲突） |
+| 413 | `413` | 请求体或上传文件超出大小限制（JSON > 1MB 或上传文件 > 10MB） |
+| 422 | `422` | 语义校验失败（如不支持的文件类型、Magic Bytes 不匹配或不安全 SVG） |
+| 429 | `429` | 请求过于频繁（触发登录失败或注册频率防爆破限流） |
+| 500 | `500` | 服务器内部错误（客户端统一收到脱敏提示 `"服务器内部错误"`） |
+| 502 | `502` | 上游代理服务不可用（客户端统一收到脱敏提示 `"上游服务请求失败，请稍后重试"`） |
 
-### 1.4 认证传输方式
+### 1.4 认证传输方式与 Token 版本吊销机制
 支持以下两种方式（后端中间件按顺序优先读取 `Authorization`，若无则读取 Cookie）：
-1. **HttpOnly Cookie（推荐，浏览器默认）**：`webdesk_token=<JWT>`，`HttpOnly; SameSite=Lax; Path=/; Max-Age=604800`。前端 `fetch` 必须携带 `credentials: 'include'`。
-2. **Bearer Token（可选）**：`Authorization: Bearer <JWT>`。
+1. **HttpOnly Cookie（Web 主站默认）**：`webdesk_token=<JWT>`，`HttpOnly; SameSite=Lax; Path=/; Max-Age=604800`（`COOKIE_SECURE=true` 时附加 `Secure`）。前端 `fetch` 携带 `credentials: 'include'`。
+2. **Bearer Token（浏览器扩展跨源同步默认）**：`Authorization: Bearer <JWT>`。
 
-JWT 使用 **HS256** 签名，Payload 结构：
+JWT 使用 **HS256** 签名，Payload 结构包含与 `users.token_version` 绑定的 `ver` 版本号：
 ```json
 {
   "sub": "user-uuid",
   "username": "alice",
+  "ver": 0,
   "exp": 1765700000,
   "iat": 1765095200
 }
 ```
+- **服务端即时吊销机制（`users.token_version`）**：`AuthUser` 中间件每次鉴权时校验 JWT 中的 `ver` 是否严格等于数据库当前 `users.token_version`。当用户执行 **修改密码（`PUT /api/v1/user/password`）** 或在已登录状态下调用 **退出登录（`POST /api/v1/auth/logout`）** 时，后端原子执行 `token_version = token_version + 1`，此前签发的所有 Cookie 与 Bearer Token 立即失效。
 
 ### 1.5 环境变量（Backend）
 | 变量名 | 默认值 | 说明 |
 | --- | --- | --- |
-| `HOST` | `127.0.0.1` | 监听地址 |
+| `HOST` | `127.0.0.1` | 监听地址（非回环地址如 `0.0.0.0` 且 `DEV_MODE=false` 时自动启用生产密钥强制校验） |
 | `PORT` | `3000` | 监听端口 |
-| `DATABASE_URL` | `sqlite://data/webdesk.db?mode=rwc` | SQLite 数据库路径 |
-| `UPLOAD_DIR` | `data/uploads` | 上传文件保存目录 |
-| `PRESETS_PATH` | `../docs/presets.json` | 预置种子 JSON 路径（找不到时回退到内置默认） |
-| `JWT_SECRET` | 开发默认值（生产必须配置） | HS256 JWT 密钥 |
+| `WEBDESK_ENV` | 空 | 运行环境标识；设为 `production` 或 `prod`（且 `DEV_MODE=false`）时强制校验高强度生产密钥 |
+| `DEV_MODE` | `false` | 开发模式开关（**生产必须为 `false`**）；仅 `true` 时放行任意 `http://localhost:*` / `http://127.0.0.1:*` 端口与任意开发态浏览器扩展 ID 跨域请求 |
+| `DATABASE_URL` | `sqlite:data/webdesk.db?mode=rwc` | SQLite 数据库连接串（Docker 容器内默认为 `sqlite:/app/data/webdesk.db?mode=rwc`） |
+| `UPLOAD_DIR` | `data/uploads` | 上传图片保存目录（Docker 容器内默认为 `/app/data/uploads`） |
+| `FRONTEND_DIST_DIR` | `../frontend/dist` | 前端构建产物目录（Docker 容器内为 `/app/frontend-dist`；存在 `index.html` 时自动挂载 SPA 静态服务与 History 回退） |
+| `PRESETS_PATH` | `../docs/presets.json` | 预置种子 JSON 路径（磁盘未找到时自动回退到编译期 `include_str!` 内嵌的 `docs/presets.json`） |
+| `JWT_SECRET` | 开发默认值（生产强制校验） | HS256 JWT 签名密钥；生产或公网监听时必须为非默认值且长度 **>= 32 字节** |
 | `JWT_EXPIRES_DAYS` | `7` | Token 有效天数 |
-| `AI_ENCRYPTION_KEY` | 开发默认值（生产必须配置） | 用于派生 AES-256-GCM 密钥（SHA-256 -> 32 bytes） |
-| `COOKIE_SECURE` | `false` | HTTPS 部署时设为 `true` |
-| `CORS_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173` | 允许的跨域来源列表 |
-| `AI_ALLOW_LOCAL_BASE_URL` | `true` | 是否允许 AI 代理请求本机地址（如 Ollama / LM Studio） |
+| `AI_ENCRYPTION_KEY` | 开发默认值（生产强制校验） | 经 SHA-256 派生 32 字节 AES-256-GCM 密钥（兼容别名 `ENCRYPTION_KEY`）；生产或公网监听时严禁使用默认值 |
+| `COOKIE_SECURE` | `false` | HTTPS 部署时设为 `true`（Docker Compose 默认 `true`） |
+| `CORS_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173` | 允许跨域访问的 Web 来源白名单（英文逗号分隔） |
+| `ALLOWED_EXTENSION_IDS` | `gcjapfhfjkajhphodmbapdfgafoodajg` | 生产模式下允许跨域访问的 `chrome-extension://` / `moz-extension://` 扩展 ID 白名单（英文逗号分隔） |
+| `AI_ALLOW_LOCAL_BASE_URL` | `false` | 是否允许 AI 代理请求本机/内网地址（默认 `false` 严格阻断内网探测防 SSRF；仅本机连接本地 Ollama / LM Studio 时按需设为 `true`） |
 
 ---
 
@@ -243,6 +252,7 @@ export interface NoteItem {
   id: string;
   title: string;
   content: string;
+  color?: string;            // 便签背景色（随桌面配置同步到云端）
   updatedAt: string;
 }
 
@@ -303,10 +313,11 @@ export interface DesktopConfig {
   "nickname": "Alice"
 }
 ```
-  - `username`：必填，3~32 字符（字母/数字/下划线/连字符）
-  - `email`：可选（可传 `null` 或省略），若提供须合法且全局唯一
+  - `username`：必填，**2~32 字符**（字母/数字/下划线/连字符 `^[A-Za-z0-9_-]{2,32}$`）
+  - `email`：可选（可传 `null` 或省略），若提供须合法且全局唯一（最长 128 字符）
   - `password`：必填，6~128 字符
-  - `nickname`：可选，默认等于 `username`
+  - `nickname`：可选，默认等于 `username`（最长 64 字符）
+- 限流保护：按客户端 IP 进行滑动窗口注册频率限制（60 秒内超过 15 次返回 HTTP `429`）。
 - 响应 `data`：
 ```json
 {
@@ -334,10 +345,11 @@ export interface DesktopConfig {
 ```
   - `account`：用户名或邮箱
 - 响应 `data`：同注册接口 `{ token, user }`。
-- 失败返回 HTTP `401`（`用户名或密码错误`）。
+- 失败返回 HTTP `401`（`用户名或密码错误`）；同一 IP + 账号在 5 分钟滑动窗口内连续失败达 10 次返回 HTTP `429`（登录成功后自动清零失败计数）。
 
-#### 3) 退出登录 `POST /api/v1/auth/logout`（公开）
+#### 3) 退出登录 `POST /api/v1/auth/logout`（公开，可选携带认证凭证）
 - 清除 `webdesk_token` Cookie（`Max-Age=0`）。
+- 若请求携带有效登录凭证（Cookie 或 Bearer Token），同时在服务端将当前用户 `users.token_version` 自增 `+ 1`，即时吊销该账号此前签发的全部 Token。
 - 响应 `data`：`{ "loggedOut": true }`。
 
 #### 4) 获取当前用户信息 `GET /api/v1/user/me`（需登录）
@@ -356,6 +368,7 @@ export interface DesktopConfig {
 
 #### 6) 修改密码 `PUT /api/v1/user/password`（需登录）
 - 请求体：`{ "currentPassword": "...", "newPassword": "..." }`
+- 校验原密码通过后更新 Argon2id 密码哈希，并原子执行 `users.token_version = token_version + 1` 吊销所有旧会话 Token（客户端需使用新密码重新登录获取新 Token）。
 - 响应 `data`：`{ "updated": true }`。
 
 #### 游客模式与登录后合并策略（Guest -> User Sync）
@@ -427,7 +440,7 @@ export interface DesktopConfig {
 ```
 
 #### 2) 立即创建云备份 `POST /api/v1/backups`（需登录）
-- 请求体：
+- 请求体（可为空请求体或 JSON）：
 ```json
 {
   "note": "手动备份",
@@ -435,11 +448,21 @@ export interface DesktopConfig {
   "config": null
 }
 ```
-  - `note`：可选，默认 `"手动备份"`
+  - `note`：可选，默认 `"手动备份"`（最长 120 字符）
   - `source`：可选，`'manual' | 'auto'`，默认 `'manual'`
-  - `config`：可选；若传入则快照该配置（并同步更新 `user_configs`），若省略/null 则直接快照当前云端 `user_configs`。
-- 每用户最多保留最近 30 条备份，超出时自动清理最早的记录。
-- 响应 `data`：`BackupRecord`（同列表单条结构）。
+  - `config`：可选；若传入则快照该配置，若省略/`null` 则快照当前云端 `user_configs`（尚无记录时快照默认预置配置）。**创建备份仅向 `config_backups` 插入快照，不会无锁覆写 `user_configs` 或抬升其乐观锁 `version`**，确保不打断前端并发乐观锁保存。
+- **分组独立配额**：每用户独立保留最近 **20 条手动备份**（`source = 'manual'`）与最近 **20 条自动/恢复前备份**（`source = 'auto' | 'pre-restore'`），自动快照绝不挤占用户的手动备份。
+- 响应 `data`（含快照创建时对应的 `configVersion`）：
+```json
+{
+  "id": "backup-uuid",
+  "note": "手动备份",
+  "source": "manual",
+  "sizeBytes": 12480,
+  "createdAt": "2026-12-07T09:15:00Z",
+  "configVersion": 3
+}
+```
 
 #### 3) 恢复指定备份 `POST /api/v1/backups/{id}/restore`（需登录）
 - 先自动将恢复前的云端配置存为一条 `source = 'pre-restore'` 的安全备份，再将目标备份写入 `user_configs` 并自增版本号。
@@ -547,7 +570,7 @@ export interface DesktopConfig {
 - Query 参数：
   - `q`：必填，搜索关键词
   - `engine`：可选，`'baidu' | 'bing' | 'google'`，默认 `'baidu'`
-- 后端代理百度 / 必应联想接口（超时 2.5s，结果缓存在 `cache_entries` 10 分钟）；若上游超时或失败，优雅降级返回空数组 `[]`。
+- 后端代理百度 / 必应 / Google 联想接口（超时 3s，当 Google 不可达时自动静默回退必应联想）；高频按键联想严格保存在有界内存缓存（上限 2048 条，TTL 5 分钟，零 SQLite 磁盘写入）。若上游超时或失败，优雅降级返回空数组 `[]`。
 - 响应 `data`：
 ```json
 {
@@ -567,10 +590,13 @@ export interface DesktopConfig {
   "provider": "auto"
 }
 ```
+  - `text`：必填，非空且长度 <= 5000 字符
   - `from`：默认 `'auto'`
-  - `to`：默认自动中英互译（若输入含中文则译为 `'en'`，否则 `'zh-CN'`）
+  - `to`：默认自动中英互译（若输入含中日韩字符则译为 `'en'`，否则 `'zh-CN'`）
   - `provider`：`'auto' | 'google' | 'mymemory'`
-- 后端代理免费翻译接口（优先 Google Translate 公共 GTX 接口，失败回退 MyMemory API，超时 5s），结果缓存 1 小时。若全部上游不可达，返回 `fallbackUsed: true` 并附带各翻译网站直达外链。
+- **翻译引擎调度与降级策略**：
+  - `provider = 'auto' | 'google'` 时优先请求 Google Translate GTX 免费接口，失败自动回退 MyMemory 翻译 API；`provider = 'mymemory'` 时优先请求 MyMemory，失败自动回退 Google GTX（单次超时 5s，结果写入内存 + SQLite 双层缓存 1 小时）。
+  - 若全部在线引擎不可达，返回 `provider: "fallback", fallbackUsed: true` 并始终附带 `baidu` / `google` / `deepl` / `youdao` 外部翻译直达链接；前端搜索栏与快捷翻译小组件同时支持记忆用户偏好的翻译引擎（Google / MyMemory 在线直译，或一键跳转百度翻译 / DeepL 网页）。
 - 响应 `data`：
 ```json
 {
@@ -642,15 +668,19 @@ export interface DesktopConfig {
 
 ### 3.7 文件上传（Uploads）
 
-#### 1) 上传图片 `POST /api/v1/upload`（可选登录）
-- Content-Type：`multipart/form-data`
+#### 1) 上传图片 `POST /api/v1/upload`（**需登录**）
+- 认证要求：**必须携带有效登录凭证**（未登录返回 HTTP `401`），防止公网匿名存储滥用。
+- Content-Type：`multipart/form-data`（路由级请求体上限 **12MB**）
 - 表单字段：
   - `file`：图片文件（必填）
   - `purpose`：可选，`'wallpaper' | 'icon' | 'avatar'`，默认 `'wallpaper'`
-- 校验规则：
-  - 最大大小 **10MB**（超出返回 HTTP `413`）
-  - 允许扩展名与 MIME：`image/png` (`.png`), `image/jpeg` (`.jpg`/`.jpeg`), `image/webp` (`.webp`), `image/gif` (`.gif`), `image/x-icon` / `image/vnd.microsoft.icon` (`.ico`), `image/svg+xml` (`.svg`，仅限 `icon` 且需基础安全检查)
-- 文件保存为 `data/uploads/{uuid}.{ext}`，通过静态路由 `/uploads/{uuid}.{ext}` 访问。
+- 多层安全校验规则：
+  1. **流式读取前预检**：先校验扩展名与声明的 `Content-Type` 是否匹配白名单（`.png`, `.jpg`/`.jpeg`, `.webp`, `.gif`, `.ico`, `.svg`），不合法直接拒绝，不读入内存。
+  2. **流式体积硬限**：单文件最大 **10MB**（超出立即中止流式读取并返回 HTTP `413`）。
+  3. **二进制文件头（Magic Bytes）与 SVG 深度净化**：严格核对 PNG / JPEG / GIF / WebP / ICO 二进制魔数；`.svg` **仅允许 `purpose = 'icon'`**，并经过多轮数字/命名 XML 实体解码与空白折叠扫描，拒绝包含 `<script>`、`<foreignObject>`、`<iframe>`、`on*=` 事件属性、外部 `http(s):` / `data:` 引用、`@import` 等危险内容的 SVG（返回 HTTP `422`）。
+- **静态访问与沙箱隔离**：文件重写为 `{uuid}.{ext}` 存入 `UPLOAD_DIR`，通过静态路由 `/uploads/{uuid}.{ext}` 访问；所有 `/uploads/*` 响应强制携带：
+  - `Content-Security-Policy: default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox`
+  - `X-Content-Type-Options: nosniff`
 - 响应 `data`：
 ```json
 {
@@ -670,9 +700,10 @@ export interface DesktopConfig {
 
 #### 1) 天气查询代理 `GET /api/v1/widgets/weather`（公开）
 - Query 参数：
-  - `city`：可选，默认 `'北京'`（当未提供 `lat`/`lon` 时先调用 Open-Meteo Geocoding API 解析坐标）
-  - `lat` & `lon`：可选，经纬度坐标
-- 后端代理 Open-Meteo API，缓存 30 分钟；若网络不可达则优雅返回带 `isFallback: true` 的默认天气数据，保证桌面天气卡片始终正常渲染。
+  - `city`：可选，默认 `'北京'`（自动归一化去除 `"市"` / `"自治区"` / `"特别行政区"` 等后缀；未传 `lat`/`lon` 时优先检索内置城市库与 Open-Meteo Geocoding API，若城市不存在返回 HTTP `404`）
+  - `lat` & `lon`：可选，经纬度坐标（有效范围 `-90..=90`、`-180..=180`；若仅传坐标未传 `city`，自动调用反向地理编码或匹配内置邻近城市名称）
+  - `refresh`：可选布尔值（`true` / `false`，默认 `false`）；传 `refresh=true` 时跳过内存与 SQLite 30 分钟缓存，强制向 Open-Meteo 拉取最新实时天气
+- 后端代理 Open-Meteo Forecast API（5 日预报），内存 + SQLite 双层缓存 30 分钟；若上游预报网络不可达则优雅返回带 `isFallback: true` 的兜底天气数据，保证桌面天气卡片始终正常渲染。
 - 响应 `data`：
 ```json
 {
@@ -701,6 +732,27 @@ export interface DesktopConfig {
 }
 ```
 
+#### 2) 天气城市搜索与热门候选 `GET /api/v1/widgets/weather/cities`（公开）
+- Query 参数：
+  - `q`：可选，城市中文名、拼音/英文别名或省/州关键词（如 `长沙`、`dali`、`tokyo`）。
+- 检索行为：
+  - 当 `q` 为空或省略时，直接返回内置精选的 **12 个热门城市**（北京、上海、广州、深圳、杭州、成都、武汉、西安、南京、苏州、长沙、重庆）。
+  - 当 `q` 非空时，融合内置 69 个国内外核心城市别名库与 Open-Meteo Geocoding 双路检索（中文词自动并行查询无后缀与带 `"市"` 后缀变体），过滤山脉/公园/岛屿等非居民点要素，按精确匹配度、行政中心等级与人口加权排序并按经纬度去重，最多返回 **8 条**候选（有界内存缓存 24 小时）。
+- 响应 `data`：
+```json
+{
+  "items": [
+    {
+      "name": "长沙",
+      "admin1": "湖南省",
+      "country": "中国",
+      "lat": 28.2282,
+      "lon": 112.9388
+    }
+  ]
+}
+```
+
 ---
 
 ### 3.9 AI 快捷对话代理与加密云端 Key 同步（AI Assistant）
@@ -722,7 +774,8 @@ export interface DesktopConfig {
   "useCloudKey": false
 }
 ```
-  - 当 `useCloudKey: true` 时：校验用户已登录，从 `ai_user_settings` 读取并 AES-256-GCM 解密 `api_key_encrypted`；若请求中未传 `baseUrl` / `model`，则使用云端保存的 `baseUrl` / `model`。
+  - 当 `useCloudKey: true` 时：强制校验用户已登录，从 `ai_user_settings` 读取并 AES-256-GCM 解密 `api_key_encrypted`，且**锁定使用云端已保存的 `baseUrl`（禁止请求体将 `baseUrl` 覆盖为不同 Origin 的第三方地址，防止云端密钥外泄）**。
+  - **SSRF 安全边界**：默认 `AI_ALLOW_LOCAL_BASE_URL=false` 时，自定义 `baseUrl` 仅允许 `https://` 且经过 DNS 解析级私网/回环/云元数据 IP 拦截并禁用跨主机重定向；仅在自托管显式开启 `AI_ALLOW_LOCAL_BASE_URL=true` 时允许连接本机 `http://localhost` / `127.0.0.1` 模型服务。
   - 后端转发至 `{baseUrl.trim_end_matches('/')}/chat/completions`（携带 `Authorization: Bearer {apiKey}`）。
 - 响应：
   - 当 `stream: true`（默认）：透传 SSE，响应头 `Content-Type: text/event-stream; charset=utf-8`，`Cache-Control: no-cache`，逐块转发 `data: {...}\n\n` 直至 `data: [DONE]\n\n`。
@@ -776,7 +829,7 @@ export interface DesktopConfig {
 
 ## 4. SQLite 数据库表结构（DDL）
 
-后端启动时执行 `PRAGMA foreign_keys = ON;`、`PRAGMA journal_mode = WAL;` 并按以下 DDL 自动初始化/迁移 10 张核心表：
+后端启动时执行 `PRAGMA foreign_keys = ON;`、`PRAGMA journal_mode = WAL;`、`PRAGMA synchronous = NORMAL;` 并按以下 DDL 自动初始化/迁移 10 张核心表（旧版数据库缺少 `users.token_version` 列时启动自动幂等执行 `ALTER TABLE` 补齐）：
 
 ```sql
 -- 1. 用户表
@@ -787,6 +840,7 @@ CREATE TABLE IF NOT EXISTS users (
     password_hash TEXT NOT NULL,
     nickname      TEXT NOT NULL,
     avatar        TEXT,
+    token_version INTEGER NOT NULL DEFAULT 0, -- 改密或已登录登出时自增，即时吊销旧 JWT
     created_at    TEXT NOT NULL,
     updated_at    TEXT NOT NULL
 );
@@ -873,7 +927,7 @@ CREATE INDEX IF NOT EXISTS idx_wallpaper_favorites_user
 -- 8. 上传文件记录表
 CREATE TABLE IF NOT EXISTS uploads (
     id            TEXT PRIMARY KEY,
-    user_id       TEXT, -- 可空，支持游客与登录用户上传
+    user_id       TEXT, -- 记录上传的登录用户 ID（账号删除时置空保留文件记录）
     purpose       TEXT NOT NULL DEFAULT 'wallpaper', -- 'wallpaper' | 'icon' | 'avatar'
     filename      TEXT NOT NULL UNIQUE,
     original_name TEXT NOT NULL,
@@ -911,8 +965,9 @@ CREATE INDEX IF NOT EXISTS idx_cache_entries_expires ON cache_entries(expires_at
 
 ## 5. 安全与工程约束
 
-1. **密码哈希**：使用 `argon2` crate 的 `Argon2::default()`（Argon2id）与随机 Salt，禁止明文或弱哈希存储。
-2. **AES-256-GCM 加密**：使用 `SHA-256(AI_ENCRYPTION_KEY)` 生成 32 字节密钥，每次写入生成全新 12 字节随机 Nonce。
-3. **SSRF 防护**：`GET /api/v1/directory/fetch-icon` 禁止访问私网/本地地址；响应体硬限制 512KB，超时 5s。
-4. **上传限制**：`tower-http` `RequestBodyLimitLayer` 与 multipart 读取双重限制单文件 <= 10MB；文件名强制重写为 UUID + 白名单扩展名，杜绝路径穿越。
-5. **优雅降级**：天气、搜索建议、翻译、必应壁纸、图标抓取等所有依赖外网的接口在断网或上游超时时必须回退到本地默认值，不得导致前端白屏或崩溃。
+1. **生产密钥强制门禁**：当 `DEV_MODE=false` 且处于生产环境（`WEBDESK_ENV=production`）或监听非本机回环网卡（如 `0.0.0.0`）时，启动强制校验 `JWT_SECRET`（非默认值且 >= 32 字节）与 `AI_ENCRYPTION_KEY`（非默认值），否则拒绝启动。
+2. **密码哈希与即时会话吊销**：使用 `argon2` crate 的 `Argon2id` 在 `spawn_blocking` 线程池中异步加盐哈希；结合 `users.token_version` 在改密与登出时即时吊销已签发 JWT，并配备有界内存登录/注册防爆破限流。
+3. **AES-256-GCM 加密与云端 Key 防外泄**：使用 `SHA-256(AI_ENCRYPTION_KEY)` 派生 32 字节密钥，每次写入生成全新 12 字节随机 Nonce；`useCloudKey: true` 时严格锁定云端配置的 `baseUrl` Origin。
+4. **DNS 解析级 SSRF 防护**：`GET /api/v1/directory/fetch-icon` 与 `POST /api/v1/ai/chat`（默认 `AI_ALLOW_LOCAL_BASE_URL=false`）在连接前解析并校验全部目标 IP，阻断回环、私网、链路本地与云元数据地址，禁用跨源重定向；图标抓取响应体硬限制 512KB，超时 5s。
+5. **上传鉴权、魔数校验与 CSP 沙箱**：`POST /api/v1/upload` 强制要求登录，双重限制单文件 <= 10MB，校验二进制 Magic Bytes 并深度清洗 SVG，文件名重写为 UUID，静态 `/uploads/*` 强制下发 `Content-Security-Policy: ... sandbox` 与 `X-Content-Type-Options: nosniff`。
+6. **并发写安全与优雅降级**：`PUT /api/v1/config` 采用单语句原子条件更新避免 SQLite 锁升级 `SQLITE_BUSY`；天气、搜索建议、翻译、必应壁纸、图标抓取等外网依赖接口在断网或上游超时时均优雅回退到本地兜底数据。

@@ -95,6 +95,11 @@ async fn register(
     {
         let mut limiter = state.auth_rate_limiter.lock().await;
         if !limiter.check_and_record_register(format!("reg:{client_ip}")) {
+            tracing::warn!(
+                event = "auth.register.rate_limited",
+                client_ip = %client_ip,
+                "Registration rate limit exceeded (429)"
+            );
             return Err(AppError::TooManyRequests(
                 "注册请求过于频繁，请稍后再试".to_string(),
             ));
@@ -186,6 +191,14 @@ async fn register(
         created_at: now,
     };
 
+    tracing::info!(
+        event = "auth.register.success",
+        user_id = %profile.id,
+        username = %profile.username,
+        client_ip = %client_ip,
+        "User registered successfully"
+    );
+
     Ok((headers, ApiResponse::ok(AuthResponse { token, user: profile })))
 }
 
@@ -204,6 +217,12 @@ async fn login(
     {
         let mut limiter = state.auth_rate_limiter.lock().await;
         if !limiter.check_login_allowed(&rate_key) {
+            tracing::warn!(
+                event = "auth.login.rate_limited",
+                account = %account,
+                client_ip = %client_ip,
+                "Login rate limit exceeded (429)"
+            );
             return Err(AppError::TooManyRequests(
                 "登录失败次数过多，请稍后再试".to_string(),
             ));
@@ -230,6 +249,13 @@ async fn login(
                 .lock()
                 .await
                 .record_login_failure(rate_key);
+            tracing::warn!(
+                event = "auth.login.failed",
+                account = %account,
+                client_ip = %client_ip,
+                reason = "account_not_found",
+                "User login failed"
+            );
             return Err(AppError::Unauthorized("用户名或密码错误".to_string()));
         }
     };
@@ -242,6 +268,14 @@ async fn login(
             .lock()
             .await
             .record_login_failure(rate_key);
+        tracing::warn!(
+            event = "auth.login.failed",
+            user_id = %user.id,
+            username = %user.username,
+            client_ip = %client_ip,
+            reason = "invalid_password",
+            "User login failed"
+        );
         return Err(AppError::Unauthorized("用户名或密码错误".to_string()));
     }
 
@@ -258,6 +292,14 @@ async fn login(
         &state.config.jwt_secret,
         state.config.jwt_expires_days,
     )?;
+
+    tracing::info!(
+        event = "auth.login.success",
+        user_id = %user.id,
+        username = %user.username,
+        client_ip = %client_ip,
+        "User logged in successfully"
+    );
 
     let mut headers = HeaderMap::new();
     headers.insert(SET_COOKIE, build_auth_cookie_header(&token, &state.config));
@@ -284,6 +326,18 @@ async fn logout(
         .bind(&auth_user.user_id)
         .execute(&state.db)
         .await;
+
+        tracing::info!(
+            event = "auth.logout",
+            user_id = %auth_user.user_id,
+            username = %auth_user.username,
+            "User logged out and revoked active token version"
+        );
+    } else {
+        tracing::info!(
+            event = "auth.logout.anonymous",
+            "Cleared auth cookie for unauthenticated or expired session"
+        );
     }
 
     let mut headers = HeaderMap::new();
@@ -414,6 +468,13 @@ async fn update_password(
     let valid =
         crypto::verify_password_async(req.current_password, user.password_hash).await?;
     if !valid {
+        tracing::warn!(
+            event = "auth.password_change.failed",
+            user_id = %user.id,
+            username = %user.username,
+            reason = "invalid_current_password",
+            "User password change failed"
+        );
         return Err(AppError::BadRequest("当前密码不正确".to_string()));
     }
 
@@ -428,6 +489,14 @@ async fn update_password(
     .bind(&user.id)
     .execute(&state.db)
     .await?;
+
+    tracing::info!(
+        event = "auth.password_change.success",
+        user_id = %user.id,
+        username = %user.username,
+        new_token_version = user.token_version + 1,
+        "User changed password and revoked previous sessions"
+    );
 
     Ok(ApiResponse::ok(UpdatedResponse { updated: true }))
 }

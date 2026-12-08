@@ -8,6 +8,7 @@ export default defineConfig({
   resolve: {
     alias: {
       '@': path.resolve(__dirname, './src'),
+      '@presets': path.resolve(__dirname, '../docs'),
     },
   },
   build: {
@@ -15,7 +16,7 @@ export default defineConfig({
       output: {
         manualChunks(id) {
           const normalized = id.replace(/\\/g, '/');
-          if (normalized.endsWith('/src/data/presets.json')) {
+          if (normalized.endsWith('/docs/presets.json')) {
             return 'presets-data';
           }
           if (normalized.includes('/node_modules/')) {
@@ -47,6 +48,9 @@ export default defineConfig({
   server: {
     host: '127.0.0.1',
     port: 5173,
+    fs: {
+      allow: [path.resolve(__dirname, '..')],
+    },
     proxy: {
       '/api': {
         target: 'http://127.0.0.1:3000',

@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { wallpaperApi } from '@/api/endpoints';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import { resolveAssetUrl } from '@/utils/extensionBridge';
+import { applyWallpaperCssTokens } from '@/utils/themeTokens';
 import { escapeCssUrl, sanitizeHttpUrl } from '@/utils/urlSafety';
 
 const DEFAULT_FALLBACK_GRADIENT =
@@ -38,9 +39,7 @@ export const WallpaperLayer: React.FC = () => {
 
   // Sync CSS variables directly so sliders update smoothly in real time
   useEffect(() => {
-    const root = document.documentElement;
-    root.style.setProperty('--bg-filter', `${wallpaper.blur}px`);
-    root.style.setProperty('--bg-mask', String(wallpaper.maskOpacity));
+    applyWallpaperCssTokens(wallpaper);
   }, [wallpaper.blur, wallpaper.maskOpacity]);
 
   // Preload image wallpaper so transitions never flash white or show broken images

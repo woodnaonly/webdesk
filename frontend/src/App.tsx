@@ -19,6 +19,7 @@ import { useAuthStore } from '@/store/useAuthStore';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
 import { consumePendingExtensionAdds } from '@/utils/extensionBridge';
+import { applyDomThemeTokens, subscribeSystemColorScheme } from '@/utils/themeTokens';
 
 function isEditableElement(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -56,24 +57,17 @@ function AppContent() {
   // Keep DOM CSS variables & light/dark theme tokens synchronized
   useEffect(() => {
     const applyTokens = () => {
-      const root = document.documentElement;
-      root.style.setProperty('--bg-filter', `${wallpaper.blur}px`);
-      root.style.setProperty('--bg-mask', String(wallpaper.maskOpacity));
-      const dotsBottom = dock.visible && !dock.autoHide ? dock.iconSize + 36 : 24;
-      root.style.setProperty('--dots-bottom', `${dotsBottom}px`);
-
-      const prefersDark = window.matchMedia?.('(prefers-color-scheme: dark)').matches;
-      const shouldDark = theme === 'dark' || (theme === 'auto' && prefersDark);
-      root.classList.toggle('dark', shouldDark);
-      root.setAttribute('data-theme', shouldDark ? 'dark' : 'light');
+      applyDomThemeTokens({
+        wallpaper,
+        dock,
+        layout: { theme },
+      });
     };
 
     applyTokens();
 
-    if (theme === 'auto' && typeof window.matchMedia === 'function') {
-      const media = window.matchMedia('(prefers-color-scheme: dark)');
-      media.addEventListener('change', applyTokens);
-      return () => media.removeEventListener('change', applyTokens);
+    if (theme === 'auto') {
+      return subscribeSystemColorScheme(applyTokens);
     }
   }, [theme, wallpaper.blur, wallpaper.maskOpacity, dock.visible, dock.autoHide, dock.iconSize]);
 

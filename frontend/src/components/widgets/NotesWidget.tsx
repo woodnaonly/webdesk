@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { ChevronLeft, ChevronRight, Plus, StickyNote, Trash2, X } from 'lucide-react';
 import { useDesktopStore } from '@/store/useDesktopStore';
-import type { DesktopItem } from '@/types';
+import type { DesktopItem, NoteItem } from '@/types';
 
 export interface NotesWidgetProps {
   item: DesktopItem;
@@ -60,7 +60,17 @@ const NOTE_THEMES: readonly NoteTheme[] = [
 
 const NOTE_COLORS_STORAGE_KEY = 'webdesk_note_colors_v1';
 
-function loadNoteColors(): Record<string, NoteThemeId> {
+function isValidNoteThemeId(value?: string): value is NoteThemeId {
+  return (
+    value === 'amber' ||
+    value === 'sky' ||
+    value === 'emerald' ||
+    value === 'rose' ||
+    value === 'slate'
+  );
+}
+
+function loadLegacyNoteColors(): Record<string, NoteThemeId> {
   if (typeof window === 'undefined') return {};
   try {
     const raw = window.localStorage.getItem(NOTE_COLORS_STORAGE_KEY);
@@ -70,13 +80,28 @@ function loadNoteColors(): Record<string, NoteThemeId> {
   }
 }
 
-function saveNoteColors(map: Record<string, NoteThemeId>): void {
+function saveLegacyNoteColors(map: Record<string, NoteThemeId>): void {
   if (typeof window === 'undefined') return;
   try {
-    window.localStorage.setItem(NOTE_COLORS_STORAGE_KEY, JSON.stringify(map));
+    if (Object.keys(map).length === 0) {
+      window.localStorage.removeItem(NOTE_COLORS_STORAGE_KEY);
+    } else {
+      window.localStorage.setItem(NOTE_COLORS_STORAGE_KEY, JSON.stringify(map));
+    }
   } catch {
     // ignore storage errors
   }
+}
+
+function resolveNoteThemeId(
+  note: NoteItem | null | undefined,
+  legacyMap: Record<string, NoteThemeId>,
+): NoteThemeId {
+  if (!note) return 'amber';
+  if (isValidNoteThemeId(note.color)) return note.color;
+  const legacy = legacyMap[note.id];
+  if (isValidNoteThemeId(legacy)) return legacy;
+  return 'amber';
 }
 
 function formatShortTime(iso: string): string {
@@ -103,8 +128,29 @@ export const NotesWidget: React.FC<NotesWidgetProps> = ({ item }) => {
   const deleteNote = useDesktopStore((s) => s.deleteNote);
 
   const [activeId, setActiveId] = useState<string>(() => notes[0]?.id ?? '');
-  const [colorMap, setColorMap] = useState<Record<string, NoteThemeId>>(() => loadNoteColors());
+  const [legacyColors, setLegacyColors] = useState<Record<string, NoteThemeId>>(() =>
+    loadLegacyNoteColors(),
+  );
   const [popoverOpen, setPopoverOpen] = useState(false);
+
+  // Smoothly migrate any legacy localStorage note colors into synced note.color
+  useEffect(() => {
+    const unmigrated = notes.filter(
+      (n) => !isValidNoteThemeId(n.color) && isValidNoteThemeId(legacyColors[n.id]),
+    );
+    if (unmigrated.length === 0) return;
+
+    const nextLegacy = { ...legacyColors };
+    for (const n of unmigrated) {
+      const migrated = nextLegacy[n.id];
+      if (isValidNoteThemeId(migrated)) {
+        updateNote(n.id, { color: migrated });
+        delete nextLegacy[n.id];
+      }
+    }
+    setLegacyColors(nextLegacy);
+    saveLegacyNoteColors(nextLegacy);
+  }, [notes, legacyColors, updateNote]);
 
   const activeIndex = useMemo(() => {
     const idx = notes.findIndex((n) => n.id === activeId);
@@ -129,20 +175,24 @@ export const NotesWidget: React.FC<NotesWidgetProps> = ({ item }) => {
   }, [popoverOpen]);
 
   const currentTheme = useMemo(() => {
-    const id = activeNote ? colorMap[activeNote.id] ?? 'amber' : 'amber';
+    const id = resolveNoteThemeId(activeNote, legacyColors);
     return NOTE_THEMES.find((t) => t.id === id) ?? NOTE_THEMES[0];
-  }, [activeNote, colorMap]);
+  }, [activeNote, legacyColors]);
 
   const setNoteTheme = (noteId: string, themeId: NoteThemeId) => {
-    setColorMap((prev) => {
-      const next = { ...prev, [noteId]: themeId };
-      saveNoteColors(next);
-      return next;
-    });
+    updateNote(noteId, { color: themeId });
+    if (noteId in legacyColors) {
+      setLegacyColors((prev) => {
+        const next = { ...prev };
+        delete next[noteId];
+        saveLegacyNoteColors(next);
+        return next;
+      });
+    }
   };
 
   const handleAddNote = () => {
-    const created = addNote(`便签 ${notes.length + 1}`, '');
+    const created = addNote(`便签 ${notes.length + 1}`, '', 'amber');
     setActiveId(created.id);
   };
 
@@ -196,7 +246,7 @@ export const NotesWidget: React.FC<NotesWidgetProps> = ({ item }) => {
               {notes.map((n) => {
                 const isSelected = activeNote?.id === n.id;
                 const dotColor =
-                  NOTE_THEMES.find((t) => t.id === (colorMap[n.id] ?? 'amber'))?.swatch ??
+                  NOTE_THEMES.find((t) => t.id === resolveNoteThemeId(n, legacyColors))?.swatch ??
                   '#f59e0b';
                 return (
                   <button
@@ -457,7 +507,8 @@ export const NotesWidget: React.FC<NotesWidgetProps> = ({ item }) => {
           <div className="flex-1 overflow-y-auto mac-scrollbar p-1 space-y-0.5">
             {notes.map((n) => {
               const dot =
-                NOTE_THEMES.find((t) => t.id === (colorMap[n.id] ?? 'amber'))?.swatch ?? '#f59e0b';
+                NOTE_THEMES.find((t) => t.id === resolveNoteThemeId(n, legacyColors))?.swatch ??
+                '#f59e0b';
               const active = activeNote?.id === n.id;
               return (
                 <button

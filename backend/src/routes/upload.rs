@@ -140,7 +140,7 @@ fn validate_magic_bytes(ext: &str, bytes: &[u8]) -> AppResult<()> {
         "gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
         "webp" => bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP",
         "ico" => {
-            (bytes.len() >= 4 && &bytes[0..4] == &[0x00, 0x00, 0x01, 0x00])
+            bytes.starts_with(&[0x00, 0x00, 0x01, 0x00])
                 || bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A])
         }
         "svg" => {

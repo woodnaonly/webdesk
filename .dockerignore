@@ -1,0 +1,40 @@
+# Version control & CI
+.git
+.gitignore
+.github
+
+# Dependencies & package manager caches
+**/node_modules
+.pnpm-store
+
+# Build outputs
+**/target
+**/*.rs.bk
+**/dist
+**/dist-ssr
+extension/*.zip
+extension/store-assets/*.zip
+
+# Runtime data & local SQLite databases
+backend/data
+data
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# Local environment & logs
+.env
+.env.local
+.env.*.local
+*.local
+*.log
+npm-debug.log*
+pnpm-debug.log*
+
+# Editor & OS metadata
+.vscode
+.idea
+.DS_Store
+Thumbs.db

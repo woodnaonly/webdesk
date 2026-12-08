@@ -109,31 +109,24 @@ export function getLunarDate(date: Date = new Date()): LunarDateInfo {
   const leap = leapMonth(year);
   let isLeap = false;
   let month = 1;
-  let daysInMonth = 0;
 
-  for (; month <= 12 && offset > 0; month += 1) {
-    if (leap > 0 && month === leap + 1 && !isLeap) {
-      month -= 1;
-      isLeap = true;
-      daysInMonth = leapMonthDays(year);
-    } else {
-      daysInMonth = monthDays(year, month);
-    }
-
-    if (offset < daysInMonth) break;
-    offset -= daysInMonth;
-
-    if (isLeap && month === leap) {
+  for (let m = 1; m <= 12; m += 1) {
+    const regularDays = monthDays(year, m);
+    if (offset < regularDays) {
+      month = m;
       isLeap = false;
+      break;
     }
-  }
+    offset -= regularDays;
 
-  if (offset === 0 && leap > 0 && month === leap + 1) {
-    if (isLeap) {
-      isLeap = false;
-    } else {
-      isLeap = true;
-      month -= 1;
+    if (leap > 0 && m === leap) {
+      const leapDays = leapMonthDays(year);
+      if (offset < leapDays) {
+        month = m;
+        isLeap = true;
+        break;
+      }
+      offset -= leapDays;
     }
   }
 
