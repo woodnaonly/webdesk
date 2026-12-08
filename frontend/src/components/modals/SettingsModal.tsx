@@ -746,10 +746,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose, ini
             </CardGroup>
 
             <CardGroup title="图标名称">
-              <Row label="显示图标名称">
+              <Row
+                label="显示图标名称"
+                desc="在桌面 1×1 图标与文件夹下方显示名称，关闭时悬停显示气泡"
+              >
                 <MacSwitch
                   checked={settings.icon.showName}
                   onChange={(val) => updateSettings({ icon: { showName: val } })}
+                  ariaLabel="显示图标名称"
                 />
               </Row>
               {settings.icon.showName && (

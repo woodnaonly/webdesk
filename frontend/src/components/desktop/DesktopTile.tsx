@@ -5,6 +5,7 @@ import { useModalStore } from '@/store/useModalStore';
 import type { DesktopItem } from '@/types';
 import {
   extractDomain,
+  getEffectiveRowGap,
   getFolderPreviewLayout,
   getTileDimensions,
   openUrl,
@@ -31,14 +32,22 @@ export const DesktopTile: React.FC<DesktopTileProps> = ({
   const openFolder = useModalStore((s) => s.openFolder);
   const openContextMenu = useModalStore((s) => s.openContextMenu);
 
+  const effectiveGapY = getEffectiveRowGap(
+    iconSettings.gapY,
+    iconSettings.showName,
+    iconSettings.nameFontSize,
+  );
+
   const dims = getTileDimensions(
     item.size,
     iconSettings.size,
     iconSettings.gapX,
-    iconSettings.gapY,
+    effectiveGapY,
   );
 
   const isMultiSize = item.size !== '1x1';
+  const shouldShowExternalLabel =
+    item.type === 'folder' || (item.type !== 'widget' && !isMultiSize);
   const tileRadius = Math.min(
     iconSettings.borderRadius,
     Math.round(Math.min(dims.width, dims.height) / 2),
@@ -220,7 +229,13 @@ export const DesktopTile: React.FC<DesktopTileProps> = ({
     <div
       onClick={handleClick}
       onContextMenu={handleContextMenu}
-      title={item.description ? `${item.name} — ${item.description}` : item.name}
+      title={
+        iconSettings.showName || !shouldShowExternalLabel
+          ? item.description
+            ? `${item.name} — ${item.description}`
+            : item.name
+          : item.description || undefined
+      }
       className={`group relative flex flex-col items-center select-none ${
         item.type === 'widget' ? 'cursor-default' : 'cursor-pointer'
       } ${isDragging ? 'opacity-30' : 'opacity-100'}`}
@@ -251,15 +266,24 @@ export const DesktopTile: React.FC<DesktopTileProps> = ({
         )}
       </div>
 
-      {/* Tile Label */}
-      {iconSettings.showName && (
+      {/* Tile Label (1x1 icons & folders when showName is ON) */}
+      {iconSettings.showName && shouldShowExternalLabel && (
         <div
-          className="tile-label-shadow pointer-events-none mt-1 truncate text-center leading-tight font-normal"
+          className="tile-label-shadow pointer-events-none absolute top-full left-1/2 z-10 mt-1.5 -translate-x-1/2 truncate text-center leading-tight font-normal"
           style={{
             width: labelWidth,
             fontSize: `${iconSettings.nameFontSize}px`,
             color: iconSettings.nameColor || '#ffffff',
           }}
+        >
+          {item.name}
+        </div>
+      )}
+
+      {/* Frosted Hover Tooltip (consistent with Dock when showName is OFF) */}
+      {!iconSettings.showName && shouldShowExternalLabel && !isDragging && !isOverlay && (
+        <div
+          className="pointer-events-none absolute top-full left-1/2 z-40 mt-1.5 -translate-x-1/2 scale-90 whitespace-nowrap rounded-[10px] border border-white/40 bg-[#eee5e6]/85 px-2.5 py-1 text-[11px] font-medium text-[#222] opacity-0 shadow-md backdrop-blur-xl transition-all duration-150 group-hover:translate-y-0.5 group-hover:scale-100 group-hover:opacity-100 dark:border-white/15 dark:bg-zinc-900/85 dark:text-zinc-100"
         >
           {item.name}
         </div>

@@ -9,6 +9,8 @@ import {
   Check,
   User,
   Puzzle,
+  Eye,
+  EyeOff,
 } from 'lucide-react';
 import { useAuthStore } from '@/store/useAuthStore';
 import { useDesktopStore } from '@/store/useDesktopStore';
@@ -25,7 +27,9 @@ export const TopBar: React.FC = () => {
   const lastSyncedAt = useDesktopStore((s) => s.lastSyncedAt);
   const syncNow = useDesktopStore((s) => s.syncNow);
   const layoutMode = useDesktopStore((s) => s.settings.layout.mode);
+  const showIconName = useDesktopStore((s) => s.settings.icon.showName);
   const toggleLayoutMode = useDesktopStore((s) => s.toggleLayoutMode);
+  const updateSettings = useDesktopStore((s) => s.updateSettings);
 
   const openModal = useModalStore((s) => s.openModal);
 
@@ -47,6 +51,12 @@ export const TopBar: React.FC = () => {
     const nextIsMinimal = layoutMode === 'widget';
     toggleLayoutMode();
     toast.info(nextIsMinimal ? '已切换至极简模式（双击时钟可切回）' : '已切换至组件模式');
+  };
+
+  const handleToggleIconName = () => {
+    const next = !showIconName;
+    updateSettings({ icon: { showName: next } });
+    toast.info(next ? '已显示桌面图标名称' : '已隐藏桌面图标名称');
   };
 
   const avatarLetter = (user?.nickname || user?.username || 'U').slice(0, 1).toUpperCase();
@@ -117,6 +127,28 @@ export const TopBar: React.FC = () => {
         <Puzzle className="h-3.5 w-3.5 text-emerald-300" />
         <span className="hidden sm:inline">扩展</span>
       </button>
+
+      {/* Quick Toggle for Desktop Icon Names (only relevant in widget mode) */}
+      {layoutMode === 'widget' && (
+        <button
+          type="button"
+          onClick={handleToggleIconName}
+          aria-pressed={showIconName}
+          title={showIconName ? '隐藏桌面图标名称' : '显示桌面图标名称'}
+          className={`flex h-8 items-center gap-1.5 rounded-full border px-3 text-xs font-medium backdrop-blur-md transition-all duration-150 active:scale-95 ${
+            showIconName
+              ? 'border-white/35 bg-white/20 text-white hover:bg-white/30'
+              : 'border-white/25 bg-black/22 text-white/95 hover:bg-black/38'
+          }`}
+        >
+          {showIconName ? (
+            <Eye className="h-3.5 w-3.5 text-sky-300" />
+          ) : (
+            <EyeOff className="h-3.5 w-3.5 text-white/75" />
+          )}
+          <span className="hidden md:inline">名称</span>
+        </button>
+      )}
 
       {/* Layout Mode Toggle (组件模式 / 极简模式) */}
       <button

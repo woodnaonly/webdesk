@@ -16,7 +16,7 @@ import { Plus } from 'lucide-react';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
 import type { DesktopItem } from '@/types';
-import { parseItemSize } from '@/utils/layout';
+import { getEffectiveRowGap, parseItemSize } from '@/utils/layout';
 import { DesktopTile } from './DesktopTile';
 import { toast } from './ToastContainer';
 
@@ -51,7 +51,7 @@ const SortableTileWrapper: React.FC<SortableTileWrapperProps> = ({
       style={style}
       {...attributes}
       {...listeners}
-      className="flex items-start justify-center outline-none"
+      className="relative flex items-start justify-center outline-none hover:z-30"
     >
       <DesktopTile
         item={item}
@@ -266,6 +266,12 @@ export const DesktopGrid: React.FC = () => {
     });
   };
 
+  const effectiveGapY = getEffectiveRowGap(
+    iconSettings.gapY,
+    iconSettings.showName,
+    iconSettings.nameFontSize,
+  );
+
   // Hidden gracefully in minimal mode
   if (layoutSettings.mode === 'minimal') {
     return null;
@@ -312,7 +318,7 @@ export const DesktopGrid: React.FC = () => {
                 gridTemplateColumns: `repeat(auto-fill, ${iconSettings.size}px)`,
                 gridAutoRows: `${iconSettings.size}px`,
                 columnGap: `${iconSettings.gapX}px`,
-                rowGap: `${iconSettings.gapY}px`,
+                rowGap: `${effectiveGapY}px`,
               }}
             >
               {items.map((item) => (

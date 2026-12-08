@@ -18,6 +18,8 @@ import {
   CornerUpLeft,
   Check,
   Puzzle,
+  Eye,
+  EyeOff,
 } from 'lucide-react';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
@@ -62,9 +64,11 @@ export const ContextMenu: React.FC = () => {
   const pages = useDesktopStore((s) => s.pages);
   const dock = useDesktopStore((s) => s.dock);
   const layoutMode = useDesktopStore((s) => s.settings.layout.mode);
+  const showIconName = useDesktopStore((s) => s.settings.icon.showName);
   const createEmptyFolder = useDesktopStore((s) => s.createEmptyFolder);
   const addPage = useDesktopStore((s) => s.addPage);
   const toggleLayoutMode = useDesktopStore((s) => s.toggleLayoutMode);
+  const updateSettings = useDesktopStore((s) => s.updateSettings);
   const resizeItem = useDesktopStore((s) => s.resizeItem);
   const removeItem = useDesktopStore((s) => s.removeItem);
   const removeItemFromFolder = useDesktopStore((s) => s.removeItemFromFolder);
@@ -223,6 +227,22 @@ export const ContextMenu: React.FC = () => {
             label={layoutMode === 'widget' ? '切换极简模式' : '切换组件模式'}
             onClick={() => {
               toggleLayoutMode();
+              closeContextMenu();
+            }}
+          />
+          <MenuButton
+            icon={
+              showIconName ? (
+                <EyeOff className="h-4 w-4" />
+              ) : (
+                <Eye className="h-4 w-4" />
+              )
+            }
+            label={showIconName ? '隐藏图标名称' : '显示图标名称'}
+            onClick={() => {
+              const next = !showIconName;
+              updateSettings({ icon: { showName: next } });
+              toast.info(next ? '已显示桌面图标名称' : '已隐藏桌面图标名称');
               closeContextMenu();
             }}
           />
