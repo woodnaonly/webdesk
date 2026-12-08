@@ -8,14 +8,12 @@ export { DesktopGrid } from './DesktopGrid';
 export {
   DesktopDndCoordinator,
   useActiveDrag,
-  useDesktopDnd,
   useDesktopGridDnd,
   useDesktopOverlayDnd,
   useRegisterFolderPanel,
 } from './DesktopDndCoordinator';
 export type {
   ActiveDragMeta,
-  DesktopDndContextValue,
   DesktopDndGridFeedbackValue,
   DesktopDndOverlayTargetsValue,
   DragZone,

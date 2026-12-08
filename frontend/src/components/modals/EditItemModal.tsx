@@ -1,45 +1,40 @@
-import React, { Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useMemo, useState } from 'react';
 import {
-  Pencil,
-  Wand2,
-  Loader2,
-  Trash2,
-  Folder,
   Blocks,
-  Upload,
-  X,
+  Folder,
+  Pencil,
   RotateCcw,
-  Sparkles,
+  Trash2,
   Wrench,
+  X,
 } from 'lucide-react';
-import { directoryApi } from '@/api/endpoints';
-import { CUSTOM_ICON_BG_SWATCHES } from '@/data/defaultPresets';
-import { useIconFileUpload } from '@/hooks/useIconFileUpload';
-import { useIdbAssetUrl } from '@/hooks/useIdbAssetUrl';
 import {
   SHELL_CONFIG_SCHEMA,
   getWidgetRegistryEntry,
 } from '@/registry/widgetRegistry';
 import { useAuthStore } from '@/store/useAuthStore';
 import { useDesktopStore } from '@/store/useDesktopStore';
-import { useModalStore } from '@/store/useModalStore';
+import { useModalStore, type EditingItemTarget } from '@/store/useModalStore';
 import type { DesktopItem, ItemSize, TileShellStyle } from '@/types';
-import { resolveAssetUrl } from '@/utils/extensionBridge';
 import {
   ITEM_SIZES,
   getFallbackColor,
   getFallbackIconText,
-  getFaviconUrl,
   normalizeUrl,
 } from '@/utils/layout';
-import { isIdbAssetUrl, sanitizeHttpUrl } from '@/utils/urlSafety';
-import { lazyWithRetry } from '@/components/ErrorBoundary';
-import { MacCloseButton, MacColorPicker, ModalShell } from './ModalShell';
+import { MacCloseButton, ModalShell } from './ModalShell';
 import { SchemaConfigForm } from './SchemaConfigForm';
-
-const IconifyPicker = lazyWithRetry(() =>
-  import('./IconifyPicker').then((m) => ({ default: m.IconifyPicker })),
-);
+import {
+  extractIconifyMeta,
+  stripIconifyMetaFromConfig,
+  type IconifyMeta,
+} from './shared/iconAppearanceHelpers';
+import {
+  IconAppearanceEditor,
+  IconifyPickerPanel,
+  TileSizeSelector,
+} from './shared/IconAppearanceEditor';
+import { useIconAppearanceForm } from './shared/useIconAppearanceForm';
 
 export interface EditItemModalProps {
   open: boolean;
@@ -108,88 +103,27 @@ function findLatestItem(
   return fallback;
 }
 
-export const EditItemModal: React.FC<EditItemModalProps> = ({ open, onClose }) => {
-  const editingItem = useModalStore((s) => s.editingItem);
-  const pages = useDesktopStore((s) => s.pages);
-  const updateItem = useDesktopStore((s) => s.updateItem);
-  const removeItem = useDesktopStore((s) => s.removeItem);
-  const iconBorderRadius = useDesktopStore((s) => s.settings.icon.borderRadius);
-  const isAuthenticated = useAuthStore((s) => s.isAuthenticated);
+interface EditItemModalFormProps {
+  open: boolean;
+  onClose: () => void;
+  editingItem: EditingItemTarget;
+  item: DesktopItem;
+  iconBorderRadius: number;
+  isAuthenticated: boolean;
+  onUpdateItem: (itemId: string, patch: Partial<DesktopItem>, pageIndex?: number) => void;
+  onRemoveItem: (itemId: string, pageIndex?: number) => void;
+}
 
-  const liveItem = useMemo(() => {
-    if (!editingItem) return null;
-    return findLatestItem(pages, editingItem.item.id, editingItem.item);
-  }, [editingItem, pages]);
-
-  const [name, setName] = useState('');
-  const [url, setUrl] = useState('');
-  const [icon, setIcon] = useState('');
-  const [iconText, setIconText] = useState('');
-  const [bgColor, setBgColor] = useState('#1890ff');
-  const [size, setSize] = useState<ItemSize>('1x1');
-  const [configState, setConfigState] = useState<Record<string, unknown>>({});
-  const [shellEnabled, setShellEnabled] = useState(false);
-  const [shellValues, setShellValues] = useState<Record<string, unknown>>(DEFAULT_SHELL_VALUES);
-
-  const [fetching, setFetching] = useState(false);
-  const [notice, setNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
-
-  const stripIconifyMeta = (prev: Record<string, unknown>): Record<string, unknown> => {
-    const next = { ...prev };
-    delete next.iconifyId;
-    delete next.iconifyColor;
-    return next;
-  };
-
-  const { uploadingIcon, handleIconInputChange: handleLocalIconUpload } = useIconFileUpload({
-    isAuthenticated,
-    onSuccess: (nextIcon) => {
-      setIcon(nextIcon);
-      setConfigState(stripIconifyMeta);
-    },
-    onNotice: setNotice,
-  });
-
-  const targetItemId = editingItem?.item.id ?? '';
-
-  useEffect(() => {
-    if (!open || !liveItem) return;
-    const widgetEntry =
-      liveItem.type === 'widget' ? getWidgetRegistryEntry(liveItem.widgetType) : undefined;
-
-    setName(liveItem.name || '');
-    setUrl(liveItem.url || '');
-    setIcon(liveItem.icon || '');
-    setIconText(liveItem.iconText || '');
-    setBgColor(liveItem.bgColor || getFallbackColor(liveItem.name + (liveItem.url ?? '')));
-    setSize(liveItem.size || widgetEntry?.defaultSize || '1x1');
-    setConfigState({
-      ...(widgetEntry?.defaultConfig ?? {}),
-      ...(liveItem.config ?? {}),
-    });
-    const hasCustomShell = Boolean(liveItem.shell && Object.keys(liveItem.shell).length > 0);
-    setShellEnabled(hasCustomShell);
-    setShellValues(
-      shellToFormValues(
-        liveItem.shell ?? {
-          opacity: 0.9,
-          borderRadius: iconBorderRadius,
-          glass: true,
-          frameless: false,
-        },
-      ),
-    );
-    setNotice(null);
-  }, [open, targetItemId]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  const rawResolvedIcon = resolveAssetUrl(icon.trim());
-  const idbResolvedIcon = useIdbAssetUrl(rawResolvedIcon);
-  const safePreviewIconSrc = sanitizeHttpUrl(idbResolvedIcon, true);
-
-  if (!editingItem || !liveItem) return null;
-
-  const item = liveItem;
+const EditItemModalForm: React.FC<EditItemModalFormProps> = ({
+  open,
+  onClose,
+  editingItem,
+  item,
+  iconBorderRadius,
+  isAuthenticated,
+  onUpdateItem,
+  onRemoveItem,
+}) => {
   const isFolder = item.type === 'folder';
   const isWidget = item.type === 'widget';
   const isLink = item.type === 'link';
@@ -199,40 +133,54 @@ export const EditItemModal: React.FC<EditItemModalProps> = ({ open, onClose }) =
     ? (widgetEntry?.supportedSizes ?? ITEM_SIZES)
     : ITEM_SIZES;
 
+  const [configState, setConfigState] = useState<Record<string, unknown>>(() => ({
+    ...(widgetEntry?.defaultConfig ?? {}),
+    ...(item.config ?? {}),
+  }));
+
+  const [shellEnabled, setShellEnabled] = useState<boolean>(() =>
+    Boolean(item.shell && Object.keys(item.shell).length > 0),
+  );
+  const [shellValues, setShellValues] = useState<Record<string, unknown>>(() =>
+    shellToFormValues(
+      item.shell ?? {
+        opacity: 0.9,
+        borderRadius: iconBorderRadius,
+        glass: true,
+        frameless: false,
+      },
+    ),
+  );
+
+  const handleIconifyMetaSync = useCallback((meta: IconifyMeta | null) => {
+    setConfigState((prev) => {
+      if (!meta) {
+        return stripIconifyMetaFromConfig(prev);
+      }
+      return {
+        ...prev,
+        iconifyId: meta.iconifyId,
+        iconifyColor: meta.iconifyColor,
+      };
+    });
+  }, []);
+
+  const appearance = useIconAppearanceForm({
+    isAuthenticated,
+    initialName: item.name || '',
+    initialUrl: item.url || '',
+    initialIcon: item.icon || '',
+    initialIconText: item.iconText || '',
+    initialBgColor: item.bgColor || getFallbackColor(item.name + (item.url ?? '')),
+    initialSize: item.size || widgetEntry?.defaultSize || '1x1',
+    initialIconifyMeta: extractIconifyMeta(item.config),
+    onIconifyMetaChange: handleIconifyMetaSync,
+  });
+
   const currentIconifyId =
     typeof configState.iconifyId === 'string' ? configState.iconifyId : undefined;
   const currentIconifyColor =
     typeof configState.iconifyColor === 'string' ? configState.iconifyColor : undefined;
-
-  const handleFetchIcon = async () => {
-    const normalized = normalizeUrl(url);
-    if (!normalized) {
-      setNotice({ type: 'err', text: '请先输入有效的网站地址' });
-      return;
-    }
-    setFetching(true);
-    setNotice(null);
-    try {
-      const info = await directoryApi.fetchIcon(normalized);
-      if (info.icon) {
-        setIcon(info.icon);
-        setConfigState(stripIconifyMeta);
-      }
-      if (info.title && !name.trim()) setName(info.title.slice(0, 20));
-      if (info.fallbackColor) setBgColor(info.fallbackColor);
-      if (info.iconText && !iconText.trim()) setIconText(info.iconText);
-      setNotice({ type: 'ok', text: '已自动抓取站点图标与信息' });
-    } catch {
-      const fallback = getFaviconUrl(normalized);
-      if (fallback) {
-        setIcon(fallback);
-        setConfigState(stripIconifyMeta);
-      }
-      setNotice({ type: 'ok', text: '已使用站点默认 Favicon' });
-    } finally {
-      setFetching(false);
-    }
-  };
 
   const handleShellChange = (patch: Record<string, unknown>) => {
     setShellEnabled(true);
@@ -253,13 +201,13 @@ export const EditItemModal: React.FC<EditItemModalProps> = ({ open, onClose }) =
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    const trimmedName = name.trim();
+    const trimmedName = appearance.name.trim();
     if (!trimmedName) {
-      setNotice({ type: 'err', text: '名称不能为空' });
+      appearance.setNotice({ type: 'err', text: '名称不能为空' });
       return;
     }
-    if (isLink && !url.trim()) {
-      setNotice({ type: 'err', text: '网站链接不能为空' });
+    if (isLink && !appearance.url.trim()) {
+      appearance.setNotice({ type: 'err', text: '网站链接不能为空' });
       return;
     }
 
@@ -267,37 +215,38 @@ export const EditItemModal: React.FC<EditItemModalProps> = ({ open, onClose }) =
     const cleanedShell = buildTileShellPatch(shellEnabled, shellValues);
 
     if (isWidget) {
-      updateItem(
+      onUpdateItem(
         item.id,
         {
           name: trimmedName,
-          size,
+          size: appearance.size,
           config: cleanedConfig,
           shell: cleanedShell,
         },
         editingItem.pageIndex,
       );
     } else if (isFolder) {
-      updateItem(
+      onUpdateItem(
         item.id,
         {
           name: trimmedName,
-          size,
+          size: appearance.size,
           shell: cleanedShell,
         },
         editingItem.pageIndex,
       );
     } else {
-      const normalizedLinkUrl = isLink ? normalizeUrl(url) : item.url;
-      updateItem(
+      const normalizedLinkUrl = isLink ? normalizeUrl(appearance.url) : item.url;
+      onUpdateItem(
         item.id,
         {
           name: trimmedName,
-          size: editingItem.folderId ? '1x1' : size,
+          size: editingItem.folderId ? '1x1' : appearance.size,
           ...(isLink ? { url: normalizedLinkUrl } : {}),
-          icon: icon.trim() || undefined,
-          iconText: iconText.trim() || getFallbackIconText(trimmedName, normalizedLinkUrl),
-          bgColor,
+          icon: appearance.icon.trim() || undefined,
+          iconText:
+            appearance.iconText.trim() || getFallbackIconText(trimmedName, normalizedLinkUrl),
+          bgColor: appearance.bgColor,
           config: cleanedConfig,
           shell: cleanedShell,
         },
@@ -309,12 +258,9 @@ export const EditItemModal: React.FC<EditItemModalProps> = ({ open, onClose }) =
   };
 
   const handleDelete = () => {
-    removeItem(item.id, editingItem.pageIndex);
+    onRemoveItem(item.id, editingItem.pageIndex);
     onClose();
   };
-
-  const isCompactIconSource =
-    icon.startsWith('data:image/') || isIdbAssetUrl(icon.trim());
 
   const headerTitle = isWidget
     ? `配置小组件 · ${widgetEntry?.name ?? item.name}`
@@ -357,15 +303,15 @@ export const EditItemModal: React.FC<EditItemModalProps> = ({ open, onClose }) =
           <h2 className="text-[15px] font-semibold text-[var(--mac-text-primary)] truncate">
             {headerTitle}
           </h2>
-          {notice && (
+          {appearance.notice && (
             <span
               className={`text-[11px] px-2.5 py-0.5 rounded-full truncate ${
-                notice.type === 'ok'
+                appearance.notice.type === 'ok'
                   ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
                   : 'bg-red-500/15 text-red-600 dark:text-red-300'
               }`}
             >
-              {notice.text}
+              {appearance.notice.text}
             </span>
           )}
         </div>
@@ -411,12 +357,12 @@ export const EditItemModal: React.FC<EditItemModalProps> = ({ open, onClose }) =
                   </div>
                   <div className="min-w-0 flex-1 text-white">
                     <div className="text-sm font-semibold truncate">
-                      {name.trim() || item.name}
+                      {appearance.name.trim() || item.name}
                     </div>
                     <div className="text-[11px] text-white/75 truncate mt-0.5">
                       {isFolder
-                        ? `包含 ${item.children?.length ?? 0} 个项目 · 尺寸 ${size}`
-                        : `${widgetEntry?.description ?? '桌面组件'} · 尺寸 ${size}`}
+                        ? `包含 ${item.children?.length ?? 0} 个项目 · 尺寸 ${appearance.size}`
+                        : `${widgetEntry?.description ?? '桌面组件'} · 尺寸 ${appearance.size}`}
                     </div>
                   </div>
                 </div>
@@ -427,30 +373,28 @@ export const EditItemModal: React.FC<EditItemModalProps> = ({ open, onClose }) =
                   className="w-14 h-14 shrink-0 overflow-hidden flex items-center justify-center shadow-md transition-all"
                   style={{
                     borderRadius: `${iconBorderRadius}px`,
-                    backgroundColor: bgColor === 'transparent' ? 'transparent' : bgColor,
+                    backgroundColor:
+                      appearance.bgColor === 'transparent' ? 'transparent' : appearance.bgColor,
                   }}
                 >
-                  {safePreviewIconSrc ? (
+                  {appearance.safePreviewIconSrc ? (
                     <img
-                      src={safePreviewIconSrc}
-                      alt={name}
+                      src={appearance.safePreviewIconSrc}
+                      alt={appearance.name}
                       className="w-[72%] h-[72%] object-contain"
-                      onError={() => {
-                        if (!isIdbAssetUrl(icon.trim())) {
-                          setIcon('');
-                        }
-                      }}
+                      onError={appearance.handlePreviewImageError}
                     />
                   ) : (
                     <span className="text-base font-bold text-white select-none">
-                      {iconText.trim() || getFallbackIconText(name, url)}
+                      {appearance.iconText.trim() ||
+                        getFallbackIconText(appearance.name, appearance.url)}
                     </span>
                   )}
                 </div>
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-1.5">
                     <span className="text-sm font-semibold text-[var(--mac-text-primary)] truncate">
-                      {name || '未命名图标'}
+                      {appearance.name || '未命名图标'}
                     </span>
                     {currentIconifyId && (
                       <span className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-[#1890ff]/12 text-[#1890ff] shrink-0">
@@ -459,17 +403,16 @@ export const EditItemModal: React.FC<EditItemModalProps> = ({ open, onClose }) =
                     )}
                   </div>
                   <div className="text-xs text-[var(--mac-text-secondary)] truncate mt-0.5">
-                    {isLink ? url || 'https://...' : item.description || '内置系统工具磁贴'}
+                    {isLink
+                      ? appearance.url || 'https://...'
+                      : item.description || '内置系统工具磁贴'}
                   </div>
                 </div>
-                {icon.trim() && (
+                {appearance.icon.trim() && (
                   <button
                     type="button"
                     title="清除图标图片，改用纯文字徽标"
-                    onClick={() => {
-                      setIcon('');
-                      setConfigState(stripIconifyMeta);
-                    }}
+                    onClick={appearance.handleClearIcon}
                     className="p-1.5 rounded-lg text-[var(--mac-text-secondary)] hover:text-red-500 hover:bg-red-500/10 transition-colors cursor-pointer shrink-0"
                   >
                     <X className="w-4 h-4" />
@@ -478,159 +421,55 @@ export const EditItemModal: React.FC<EditItemModalProps> = ({ open, onClose }) =
               </div>
             )}
 
-            {/* Name Field */}
-            <div className="space-y-1">
-              <label className="text-xs font-medium text-[var(--mac-text-primary)]">名称 *</label>
-              <input
-                type="text"
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                placeholder="输入磁贴显示名称"
-                className="w-full px-3 py-2 rounded-lg text-xs bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[#1890ff]/50"
-              />
-            </div>
-
-            {/* Link / Tool Specific Fields */}
-            {!isWidget && !isFolder && (
+            {/* Shared Appearance Fields for Link / System / Tool, or Name + Size for Widget / Folder */}
+            {isWidget || isFolder ? (
               <>
-                {isLink && (
-                  <div className="space-y-1">
-                    <label className="text-xs font-medium text-[var(--mac-text-primary)]">
-                      网站链接（URL）*
-                    </label>
-                    <div className="flex gap-2">
-                      <input
-                        type="url"
-                        value={url}
-                        onChange={(e) => setUrl(e.target.value)}
-                        placeholder="https://example.com"
-                        className="flex-1 px-3 py-2 rounded-lg text-xs bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[#1890ff]/50"
-                      />
-                      <button
-                        type="button"
-                        disabled={fetching}
-                        onClick={() => void handleFetchIcon()}
-                        className="inline-flex items-center gap-1 px-3 py-2 rounded-lg text-xs font-medium bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] hover:border-[#1890ff] text-[var(--mac-text-primary)] cursor-pointer shrink-0"
-                      >
-                        {fetching ? (
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        ) : (
-                          <Wand2 className="w-3.5 h-3.5" />
-                        )}
-                        抓取图标
-                      </button>
-                    </div>
-                  </div>
-                )}
-
-                {/* Icon Image URL + Guest-Ready Local Upload */}
                 <div className="space-y-1">
-                  <div className="flex items-center justify-between">
-                    <label className="text-xs font-medium text-[var(--mac-text-primary)]">
-                      图标来源（外链或本地上传，免登录可用）
-                    </label>
-                  </div>
-                  <div className="flex gap-2">
-                    <input
-                      type="text"
-                      value={
-                        isCompactIconSource
-                          ? isIdbAssetUrl(icon.trim())
-                            ? `[本地高清缓存] ${icon.trim()}`
-                            : currentIconifyId
-                              ? `[Iconify 2x 位图] ${currentIconifyId}`
-                              : '[内联优化位图 DataURI]'
-                          : icon
-                      }
-                      readOnly={isCompactIconSource}
-                      onChange={(e) => {
-                        setIcon(e.target.value);
-                        setConfigState(stripIconifyMeta);
-                      }}
-                      placeholder="粘贴 https:// 图标地址，或点击右侧本地上传"
-                      className="flex-1 px-3 py-2 rounded-lg text-xs bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[#1890ff]/50"
-                    />
-                    <button
-                      type="button"
-                      disabled={uploadingIcon}
-                      onClick={() => fileInputRef.current?.click()}
-                      className="inline-flex items-center gap-1 px-3 py-2 rounded-lg text-xs font-medium bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] hover:border-[#1890ff] text-[var(--mac-text-primary)] cursor-pointer shrink-0"
-                    >
-                      {uploadingIcon ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      ) : (
-                        <Upload className="w-3.5 h-3.5" />
-                      )}
-                      本地上传
-                    </button>
-                    <input
-                      ref={fileInputRef}
-                      type="file"
-                      accept="image/*"
-                      onChange={(e) => void handleLocalIconUpload(e)}
-                      className="hidden"
-                    />
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div className="space-y-1">
-                    <label className="text-xs font-medium text-[var(--mac-text-primary)]">
-                      文字徽标（无图标时显示）
-                    </label>
-                    <input
-                      type="text"
-                      maxLength={4}
-                      value={iconText}
-                      onChange={(e) => setIconText(e.target.value)}
-                      placeholder="如 GH"
-                      className="w-full px-3 py-2 rounded-lg text-xs bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[#1890ff]/50"
-                    />
-                  </div>
-                  <div className="space-y-1 flex flex-col justify-end">
-                    <div className="text-[11px] text-[var(--mac-text-secondary)] flex items-center gap-1">
-                      <Sparkles className="w-3 h-3 text-[#1890ff] shrink-0" />
-                      右侧可搜索 20万+ 矢量图标并自由着色
-                    </div>
-                  </div>
-                </div>
-
-                <div className="space-y-1.5">
                   <label className="text-xs font-medium text-[var(--mac-text-primary)]">
-                    图标背景底色
+                    名称 *
                   </label>
-                  <MacColorPicker
-                    value={bgColor}
-                    swatches={CUSTOM_ICON_BG_SWATCHES}
-                    onChange={setBgColor}
+                  <input
+                    type="text"
+                    value={appearance.name}
+                    onChange={(e) => appearance.setName(e.target.value)}
+                    placeholder="输入磁贴显示名称"
+                    className="w-full px-3 py-2 rounded-lg text-xs bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[#1890ff]/50"
                   />
                 </div>
+                {!editingItem.folderId && (
+                  <TileSizeSelector
+                    value={appearance.size}
+                    sizes={supportedSizes}
+                    onChange={appearance.setSize}
+                  />
+                )}
               </>
-            )}
-
-            {/* Layout Size (all 5 sizes incl '1x2') */}
-            {!editingItem.folderId && (
-              <div className="space-y-1.5">
-                <label className="text-xs font-medium text-[var(--mac-text-primary)]">
-                  磁贴布局尺寸（5 档自由比例）
-                </label>
-                <div className="flex flex-wrap gap-2">
-                  {supportedSizes.map((sz) => (
-                    <button
-                      key={sz}
-                      type="button"
-                      onClick={() => setSize(sz)}
-                      className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors cursor-pointer ${
-                        size === sz
-                          ? 'bg-[#1890ff] text-white border-[#1890ff] shadow-sm'
-                          : 'bg-white/70 dark:bg-white/10 text-[var(--mac-text-primary)] border-[var(--mac-card-border)] hover:border-[#1890ff]/50'
-                      }`}
-                    >
-                      {sz}
-                    </button>
-                  ))}
-                </div>
-              </div>
+            ) : (
+              <IconAppearanceEditor
+                layout="edit"
+                name={appearance.name}
+                onNameChange={appearance.setName}
+                showUrlField={isLink}
+                url={appearance.url}
+                onUrlChange={appearance.setUrl}
+                fetchingIcon={appearance.fetchingIcon}
+                onFetchIcon={() => void appearance.handleFetchIcon()}
+                icon={appearance.icon}
+                iconSourceDisplay={appearance.iconSourceDisplay}
+                isCompactIcon={appearance.isCompactIcon}
+                onIconUrlChange={appearance.handleIconUrlChange}
+                uploadingIcon={appearance.uploadingIcon}
+                onLocalIconUpload={(e) => void appearance.handleLocalIconUpload(e)}
+                iconText={appearance.iconText}
+                onIconTextChange={appearance.setIconText}
+                bgColor={appearance.bgColor}
+                onBgColorChange={appearance.setBgColor}
+                showSizeSelector={!editingItem.folderId}
+                size={appearance.size}
+                supportedSizes={supportedSizes}
+                onSizeChange={appearance.setSize}
+                showIconifyHint
+              />
             )}
 
             {/* Widget Shell Style Config in Left Pane */}
@@ -707,32 +546,13 @@ export const EditItemModal: React.FC<EditItemModalProps> = ({ open, onClose }) =
                 />
               </div>
             ) : (
-              <Suspense
-                fallback={
-                  <div className="flex items-center justify-center py-12 text-xs text-[var(--mac-text-secondary)]">
-                    正在加载图标库选择器…
-                  </div>
-                }
-              >
-                <IconifyPicker
-                  initialIconifyId={currentIconifyId}
-                  initialColor={currentIconifyColor}
-                  previewBgColor={bgColor}
-                  onPreviewBgColorChange={setBgColor}
-                  onSelect={({ dataUri, iconifyId, iconifyColor }) => {
-                    setIcon(dataUri);
-                    setConfigState((prev) => ({
-                      ...prev,
-                      iconifyId,
-                      iconifyColor,
-                    }));
-                    setNotice({
-                      type: 'ok',
-                      text: `已应用矢量图标 ${iconifyId} 并安全光栅化为 2x 高清位图`,
-                    });
-                  }}
-                />
-              </Suspense>
+              <IconifyPickerPanel
+                initialIconifyId={currentIconifyId}
+                initialColor={currentIconifyColor}
+                previewBgColor={appearance.bgColor}
+                onPreviewBgColorChange={appearance.setBgColor}
+                onSelect={appearance.handleSelectIconify}
+              />
             )}
           </div>
         </div>
@@ -766,5 +586,35 @@ export const EditItemModal: React.FC<EditItemModalProps> = ({ open, onClose }) =
         </footer>
       </form>
     </ModalShell>
+  );
+};
+
+export const EditItemModal: React.FC<EditItemModalProps> = ({ open, onClose }) => {
+  const editingItem = useModalStore((s) => s.editingItem);
+  const pages = useDesktopStore((s) => s.pages);
+  const updateItem = useDesktopStore((s) => s.updateItem);
+  const removeItem = useDesktopStore((s) => s.removeItem);
+  const iconBorderRadius = useDesktopStore((s) => s.settings.icon.borderRadius);
+  const isAuthenticated = useAuthStore((s) => s.isAuthenticated);
+
+  const liveItem = useMemo(() => {
+    if (!editingItem) return null;
+    return findLatestItem(pages, editingItem.item.id, editingItem.item);
+  }, [editingItem, pages]);
+
+  if (!open || !editingItem || !liveItem) return null;
+
+  return (
+    <EditItemModalForm
+      key={editingItem.item.id}
+      open={open}
+      onClose={onClose}
+      editingItem={editingItem}
+      item={liveItem}
+      iconBorderRadius={iconBorderRadius}
+      isAuthenticated={isAuthenticated}
+      onUpdateItem={updateItem}
+      onRemoveItem={removeItem}
+    />
   );
 };

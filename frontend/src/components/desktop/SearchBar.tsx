@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, Languages, Search, X } from 'lucide-react';
-import { searchApi } from '@/api/endpoints';
 import { useOmniSearch, type OmniSearchHit } from '@/hooks/useOmniSearch';
 import { useResolvedDarkTheme } from '@/hooks/useResolvedDarkTheme';
 import {
@@ -8,6 +7,8 @@ import {
   resolveTranslateTargetLang,
   useQuickTranslate,
 } from '@/hooks/useQuickTranslate';
+import { useSearchKeyboardNav } from '@/hooks/useSearchKeyboardNav';
+import { useSearchSuggestions } from '@/hooks/useSearchSuggestions';
 import { executeRegisteredTool } from '@/registry/toolRegistry';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
@@ -22,7 +23,7 @@ import {
   SearchHistoryDropdown,
 } from './search/OmniSuggestionsDropdown';
 import { QuickTranslatePanel } from './search/QuickTranslatePanel';
-import { type NavigableRow, buildSearchUrl } from './search/searchHelpers';
+import { buildSearchUrl } from './search/searchHelpers';
 
 export const SearchBar: React.FC = () => {
   const searchBar = useDesktopStore((s) => s.settings.searchBar);
@@ -48,20 +49,15 @@ export const SearchBar: React.FC = () => {
   const openContextMenu = useModalStore((s) => s.openContextMenu);
   const flashHighlightItem = useModalStore((s) => s.flashHighlightItem);
 
+  const isDark = useResolvedDarkTheme(theme);
+
   const containerRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
-  const suggestReqSeq = useRef(0);
-  const suggestAbortRef = useRef<AbortController | null>(null);
-  const engineHintTimerRef = useRef<number | null>(null);
-  const keyboardNavRef = useRef(false);
 
   const [query, setQuery] = useState('');
   const [isFocused, setIsFocused] = useState(false);
   const [isHovered, setIsHovered] = useState(false);
   const [engineMenuOpen, setEngineMenuOpen] = useState(false);
-  const [suggestions, setSuggestions] = useState<string[]>([]);
-  const [activeIndex, setActiveIndex] = useState(-1);
-  const [engineSwitchHint, setEngineSwitchHint] = useState<string | null>(null);
 
   // Inline quick translate state (unified with QuickTranslateWidget via useQuickTranslate)
   const [translateOpen, setTranslateOpen] = useState(false);
@@ -84,37 +80,6 @@ export const SearchBar: React.FC = () => {
 
   const { directUrl, localHits } = useOmniSearch(query, 6);
 
-  // Sync search-focus depth-of-field CSS dataset flag on <html>
-  useEffect(() => {
-    if (typeof document === 'undefined') return;
-    document.documentElement.dataset.searchFocus = isFocused && searchBar.visible ? '1' : '0';
-  }, [isFocused, searchBar.visible]);
-
-  useEffect(() => {
-    return () => {
-      if (suggestAbortRef.current !== null) {
-        suggestAbortRef.current.abort();
-        suggestAbortRef.current = null;
-      }
-      if (engineHintTimerRef.current !== null) {
-        window.clearTimeout(engineHintTimerRef.current);
-      }
-      if (typeof document !== 'undefined') {
-        document.documentElement.dataset.searchFocus = '0';
-      }
-    };
-  }, []);
-
-  // Automatically release search focus backdrop if a modal or folder overlay opens
-  useEffect(() => {
-    if (activeModal !== null || openFolderId !== null) {
-      setIsFocused(false);
-      setEngineMenuOpen(false);
-      setTranslateOpen(false);
-      cancelTranslate();
-    }
-  }, [activeModal, cancelTranslate, openFolderId]);
-
   const enabledEngines = useMemo(() => {
     const list = searchEngines.filter((e) => e.enabled);
     return list.length > 0 ? list : searchEngines.slice(0, 1);
@@ -125,129 +90,59 @@ export const SearchBar: React.FC = () => {
     [enabledEngines, activeEngineId],
   );
 
+  const { suggestions, clearSuggestions } = useSearchSuggestions({
+    query,
+    engineId: activeEngine?.id || 'baidu',
+    enabled: searchBar.showSuggestions && !translateOpen,
+  });
+
+  // Sync search-focus depth-of-field CSS dataset flag on <html>
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    document.documentElement.dataset.searchFocus = isFocused && searchBar.visible ? '1' : '0';
+  }, [isFocused, searchBar.visible]);
+
+  useEffect(() => {
+    return () => {
+      if (typeof document !== 'undefined') {
+        document.documentElement.dataset.searchFocus = '0';
+      }
+    };
+  }, []);
+
+  const closeAllPopovers = useCallback(() => {
+    setIsFocused(false);
+    setEngineMenuOpen(false);
+    setTranslateOpen(false);
+  }, []);
+
+  // Automatically release search focus backdrop if a modal or folder overlay opens
+  useEffect(() => {
+    if (activeModal !== null || openFolderId !== null) {
+      closeAllPopovers();
+      cancelTranslate();
+    }
+  }, [activeModal, cancelTranslate, closeAllPopovers, openFolderId]);
+
   // Close popovers on outside pointer interaction (mouse & touch)
   useEffect(() => {
     const onPointerDown = (e: PointerEvent) => {
       if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
-        setIsFocused(false);
-        setEngineMenuOpen(false);
-        setTranslateOpen(false);
+        closeAllPopovers();
       }
     };
     document.addEventListener('pointerdown', onPointerDown);
     return () => document.removeEventListener('pointerdown', onPointerDown);
-  }, []);
-
-  // Close engine switcher, translate panel, or search dropdown on Escape
-  useEffect(() => {
-    if (!engineMenuOpen && !translateOpen && !isFocused) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        setIsFocused(false);
-        setEngineMenuOpen(false);
-        setTranslateOpen(false);
-        if (document.activeElement === inputRef.current) {
-          inputRef.current?.blur();
-        }
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [engineMenuOpen, translateOpen, isFocused]);
-
-  // Listen for global keyboard shortcut focus & translate triggers
-  useEffect(() => {
-    const onFocusSearch = () => {
-      inputRef.current?.focus();
-      inputRef.current?.select();
-      setIsFocused(true);
-    };
-    const onOpenTranslate = () => {
-      setTranslateOpen(true);
-      setEngineMenuOpen(false);
-      setIsFocused(true);
-      inputRef.current?.focus();
-    };
-    window.addEventListener('webdesk:focus-search', onFocusSearch);
-    window.addEventListener('webdesk:open-translate', onOpenTranslate);
-    return () => {
-      window.removeEventListener('webdesk:focus-search', onFocusSearch);
-      window.removeEventListener('webdesk:open-translate', onOpenTranslate);
-    };
-  }, []);
-
-  // Reset default active highlight ONLY when query, directUrl, or localSearchFirst changes
-  useEffect(() => {
-    const trimmed = query.trim();
-    if (!trimmed) {
-      setActiveIndex(-1);
-      return;
-    }
-    if (directUrl) {
-      setActiveIndex(0);
-      return;
-    }
-    if (searchBar.localSearchFirst === true && localHits.length > 0) {
-      setActiveIndex(0);
-      return;
-    }
-    setActiveIndex(-1);
-  }, [query, directUrl, searchBar.localSearchFirst, localHits.length]);
-
-  // Debounced online autocomplete suggestions (with AbortController cancellation for stale requests)
-  useEffect(() => {
-    if (suggestAbortRef.current !== null) {
-      suggestAbortRef.current.abort();
-      suggestAbortRef.current = null;
-    }
-
-    const trimmed = query.trim();
-    if (!trimmed || !searchBar.showSuggestions || translateOpen) {
-      setSuggestions([]);
-      return;
-    }
-
-    const reqId = ++suggestReqSeq.current;
-    const controller = new AbortController();
-    suggestAbortRef.current = controller;
-
-    const timer = window.setTimeout(() => {
-      searchApi
-        .suggest(trimmed, activeEngine?.id || 'baidu', { signal: controller.signal })
-        .then((res) => {
-          if (controller.signal.aborted || suggestReqSeq.current !== reqId) return;
-          setSuggestions((res.suggestions || []).slice(0, 6));
-        })
-        .catch((err) => {
-          if (
-            controller.signal.aborted ||
-            (err as { name?: string })?.name === 'AbortError' ||
-            suggestReqSeq.current !== reqId
-          ) {
-            return;
-          }
-          setSuggestions([]);
-        });
-    }, 180);
-
-    return () => {
-      window.clearTimeout(timer);
-      controller.abort();
-      if (suggestAbortRef.current === controller) {
-        suggestAbortRef.current = null;
-      }
-    };
-  }, [query, activeEngine?.id, searchBar.showSuggestions, translateOpen]);
+  }, [closeAllPopovers]);
 
   const finishAndCloseSearch = useCallback(() => {
     if (searchBar.autoClearInput) {
       setQuery('');
     }
-    setSuggestions([]);
-    setActiveIndex(-1);
+    clearSuggestions();
     setIsFocused(false);
     inputRef.current?.blur();
-  }, [searchBar.autoClearInput]);
+  }, [clearSuggestions, searchBar.autoClearInput]);
 
   const executeSearch = useCallback(
     (rawQuery: string) => {
@@ -387,6 +282,81 @@ export const SearchBar: React.FC = () => {
     [executeQuickTranslate, preferredTranslateEngine, translateTarget],
   );
 
+  const trimmedQuery = query.trim();
+
+  const resolvedTranslateTo = resolveTranslateTargetLang(trimmedQuery, translateTarget) as
+    | 'en'
+    | 'zh'
+    | 'ja';
+
+  const handleFocusSearchShortcut = useCallback(() => {
+    inputRef.current?.focus();
+    inputRef.current?.select();
+    setIsFocused(true);
+  }, []);
+
+  const handleOpenTranslateShortcut = useCallback(() => {
+    setTranslateOpen(true);
+    setEngineMenuOpen(false);
+    setIsFocused(true);
+    inputRef.current?.focus();
+  }, []);
+
+  const handleOpenExternalTranslate = useCallback(() => {
+    const extUrl = buildExternalTranslateUrl(
+      preferredTranslateEngine,
+      trimmedQuery,
+      resolvedTranslateTo,
+      translateResult?.externalLinks,
+    );
+    openUrl(extUrl, true);
+  }, [preferredTranslateEngine, resolvedTranslateTo, translateResult?.externalLinks, trimmedQuery]);
+
+  const {
+    activeIndex,
+    setActiveIndex,
+    resetActiveIndex,
+    navigableRows,
+    rowIndexByKey,
+    engineSwitchHint,
+    handleKeyDown,
+  } = useSearchKeyboardNav({
+    containerRef,
+    inputRef,
+    query,
+    trimmedQuery,
+    isFocused,
+    engineMenuOpen,
+    translateOpen,
+    directUrl,
+    localHits,
+    suggestions,
+    searchHistory,
+    showHistory: searchBar.showHistory,
+    showSuggestions: searchBar.showSuggestions,
+    localSearchFirst: searchBar.localSearchFirst === true,
+    enabledEngines,
+    activeEngine,
+    onSetActiveEngine: setActiveEngine,
+    onSetQuery: setQuery,
+    onCloseAllPopovers: closeAllPopovers,
+    onFocusSearchShortcut: handleFocusSearchShortcut,
+    onOpenTranslateShortcut: handleOpenTranslateShortcut,
+    onExecuteDirectUrl: executeDirectUrl,
+    onExecuteSearch: executeSearch,
+    onExecuteLocalHit: executeLocalHit,
+    onLocateLocalHit: locateLocalHit,
+    onRunTranslate: () => void runTranslate(query),
+    onOpenExternalTranslate: handleOpenExternalTranslate,
+  });
+
+  // Reset keyboard active index whenever focus leaves search
+  useEffect(() => {
+    if (!isFocused) {
+      resetActiveIndex();
+    }
+  }, [isFocused, resetActiveIndex]);
+
   const handleToggleTranslate = () => {
     const nextOpen = !translateOpen;
     setTranslateOpen(nextOpen);
@@ -406,223 +376,6 @@ export const SearchBar: React.FC = () => {
     }
   };
 
-  const handleCycleEngine = useCallback(
-    (direction: 1 | -1) => {
-      if (enabledEngines.length <= 1 || !activeEngine) return;
-      const idx = enabledEngines.findIndex((e) => e.id === activeEngine.id);
-      const next =
-        enabledEngines[(idx + direction + enabledEngines.length) % enabledEngines.length];
-      setActiveEngine(next.id);
-
-      setEngineSwitchHint(next.name);
-      if (engineHintTimerRef.current !== null) {
-        window.clearTimeout(engineHintTimerRef.current);
-      }
-      engineHintTimerRef.current = window.setTimeout(() => {
-        setEngineSwitchHint(null);
-        engineHintTimerRef.current = null;
-      }, 1450);
-    },
-    [enabledEngines, activeEngine, setActiveEngine],
-  );
-
-  const trimmedQuery = query.trim();
-
-  // Build unified navigable list across direct-url, local hits, web-search fallback, online suggestions, or history
-  const navigableRows: NavigableRow[] = useMemo(() => {
-    if (translateOpen || engineMenuOpen || !isFocused) return [];
-
-    if (!trimmedQuery) {
-      if (searchBar.showHistory && searchHistory.length > 0) {
-        return searchHistory.slice(0, 12).map((h) => ({
-          kind: 'history' as const,
-          key: `hist-${h}`,
-          text: h,
-        }));
-      }
-      return [];
-    }
-
-    const rows: NavigableRow[] = [];
-
-    if (directUrl) {
-      rows.push({
-        kind: 'direct-url',
-        key: `direct-${directUrl}`,
-        url: directUrl,
-      });
-      rows.push({
-        kind: 'web-search',
-        key: `web-${trimmedQuery}`,
-        query: trimmedQuery,
-      });
-    }
-
-    for (const hit of localHits) {
-      rows.push({
-        kind: 'local',
-        key: `local-${hit.uid}`,
-        hit,
-      });
-    }
-
-    if (!directUrl && searchBar.localSearchFirst === true && localHits.length > 0) {
-      rows.push({
-        kind: 'web-search',
-        key: `web-fallback-${trimmedQuery}`,
-        query: trimmedQuery,
-      });
-    }
-
-    if (searchBar.showSuggestions) {
-      for (let i = 0; i < suggestions.length; i += 1) {
-        const text = suggestions[i];
-        rows.push({
-          kind: 'suggestion',
-          key: `sug-${i}-${text}`,
-          text,
-        });
-      }
-    }
-
-    return rows;
-  }, [
-    translateOpen,
-    engineMenuOpen,
-    isFocused,
-    trimmedQuery,
-    directUrl,
-    localHits,
-    searchBar.localSearchFirst,
-    searchBar.showSuggestions,
-    searchBar.showHistory,
-    suggestions,
-    searchHistory,
-  ]);
-
-  const rowIndexByKey = useMemo(() => {
-    const map = new Map<string, number>();
-    navigableRows.forEach((r, idx) => map.set(r.key, idx));
-    return map;
-  }, [navigableRows]);
-
-  // Keep active candidate visible inside scrollable dropdown during ArrowUp / ArrowDown navigation
-  useEffect(() => {
-    if (!keyboardNavRef.current) return;
-    keyboardNavRef.current = false;
-    if (activeIndex < 0 || !containerRef.current) return;
-    const activeEl = containerRef.current.querySelector<HTMLElement>(
-      `[data-nav-index="${activeIndex}"]`,
-    );
-    activeEl?.scrollIntoView?.({ block: 'nearest' });
-  }, [activeIndex]);
-
-  const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === 'Tab') {
-      e.preventDefault();
-      handleCycleEngine(e.shiftKey ? -1 : 1);
-      return;
-    }
-
-    if (e.key === 'Escape') {
-      setIsFocused(false);
-      setEngineMenuOpen(false);
-      setTranslateOpen(false);
-      inputRef.current?.blur();
-      return;
-    }
-
-    if (e.key === 'ArrowDown' && navigableRows.length > 0) {
-      e.preventDefault();
-      keyboardNavRef.current = true;
-      setActiveIndex((prev) => (prev + 1) % navigableRows.length);
-      return;
-    }
-
-    if (e.key === 'ArrowUp' && navigableRows.length > 0) {
-      e.preventDefault();
-      keyboardNavRef.current = true;
-      setActiveIndex((prev) => (prev <= 0 ? navigableRows.length - 1 : prev - 1));
-      return;
-    }
-
-    if (e.key === 'Enter') {
-      e.preventDefault();
-
-      if (translateOpen) {
-        if (e.shiftKey && trimmedQuery) {
-          const to = resolveTranslateTargetLang(trimmedQuery, translateTarget) as
-            | 'en'
-            | 'zh'
-            | 'ja';
-          const extUrl = buildExternalTranslateUrl(
-            preferredTranslateEngine,
-            trimmedQuery,
-            to,
-            translateResult?.externalLinks,
-          );
-          openUrl(extUrl, true);
-          return;
-        }
-        void runTranslate(query);
-        return;
-      }
-
-      const activeRow =
-        activeIndex >= 0 && activeIndex < navigableRows.length
-          ? navigableRows[activeIndex]
-          : null;
-
-      // Ctrl/Cmd + Enter: jump to desktop page / open folder & flash-highlight target tile
-      if (e.ctrlKey || e.metaKey) {
-        const targetHit =
-          activeRow?.kind === 'local' ? activeRow.hit : localHits[0] ?? null;
-        if (targetHit) {
-          if (!locateLocalHit(targetHit)) {
-            executeLocalHit(targetHit);
-          }
-          return;
-        }
-      }
-
-      // Alt + Enter: instant-open the first local hit (or currently selected local hit)
-      if (e.altKey) {
-        const targetHit =
-          activeRow?.kind === 'local' ? activeRow.hit : localHits[0] ?? null;
-        if (targetHit) {
-          executeLocalHit(targetHit);
-          return;
-        }
-      }
-
-      if (activeRow) {
-        switch (activeRow.kind) {
-          case 'direct-url':
-            executeDirectUrl(activeRow.url);
-            return;
-          case 'web-search':
-            executeSearch(activeRow.query);
-            return;
-          case 'local':
-            executeLocalHit(activeRow.hit);
-            return;
-          case 'suggestion':
-          case 'history':
-            setQuery(activeRow.text);
-            executeSearch(activeRow.text);
-            return;
-        }
-      }
-
-      if (directUrl) {
-        executeDirectUrl(directUrl);
-        return;
-      }
-
-      executeSearch(query);
-    }
-  };
-
   const handleBarContextMenu = (e: React.MouseEvent<HTMLDivElement>) => {
     if (e.altKey || e.ctrlKey) {
       return;
@@ -631,15 +384,6 @@ export const SearchBar: React.FC = () => {
     e.stopPropagation();
     openContextMenu(e.clientX, e.clientY, { type: 'searchBar' });
   };
-
-  if (!searchBar.visible) return null;
-
-  const isDark = useResolvedDarkTheme(theme);
-
-  const computedOpacity = Math.min(0.96, searchBar.opacity + (isHovered || isFocused ? 0.1 : 0));
-  const barBackground = isDark
-    ? `rgba(28, 28, 32, ${Math.max(0.45, computedOpacity * 0.85)})`
-    : `rgba(255, 255, 255, ${computedOpacity})`;
 
   const handleCopyTranslation = async () => {
     if (!translateResult?.translatedText) return;
@@ -652,6 +396,13 @@ export const SearchBar: React.FC = () => {
       toast.error('复制失败');
     }
   };
+
+  if (!searchBar.visible) return null;
+
+  const computedOpacity = Math.min(0.96, searchBar.opacity + (isHovered || isFocused ? 0.1 : 0));
+  const barBackground = isDark
+    ? `rgba(28, 28, 32, ${Math.max(0.45, computedOpacity * 0.85)})`
+    : `rgba(255, 255, 255, ${computedOpacity})`;
 
   const showingHistory =
     isFocused &&
@@ -667,11 +418,6 @@ export const SearchBar: React.FC = () => {
     !engineMenuOpen &&
     Boolean(trimmedQuery) &&
     navigableRows.length > 0;
-
-  const resolvedTranslateTo = resolveTranslateTargetLang(trimmedQuery, translateTarget) as
-    | 'en'
-    | 'zh'
-    | 'ja';
 
   return (
     <div
@@ -762,7 +508,7 @@ export const SearchBar: React.FC = () => {
             type="button"
             onClick={() => {
               setQuery('');
-              setSuggestions([]);
+              clearSuggestions();
               clearTranslate();
               inputRef.current?.focus();
             }}
