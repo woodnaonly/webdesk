@@ -1,7 +1,7 @@
 use std::{sync::Arc, time::Duration};
 
 use axum::{
-    extract::{Path, Query, State},
+    extract::{Path, State},
     routing::{delete, get},
     Json, Router,
 };
@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::{
     db,
-    error::{AppError, AppResult},
+    error::{AppError, AppJson, AppQuery, AppResult},
     middleware::auth::AuthUser,
     models::{
         ApiResponse, AppState, DeleteIdResponse, WallpaperFavorite, WallpaperFavoriteRow,
@@ -106,7 +106,7 @@ struct WallpaperListResponse {
 
 async fn get_wallpapers(
     State(state): State<Arc<AppState>>,
-    Query(params): Query<WallpaperListQuery>,
+    AppQuery(params): AppQuery<WallpaperListQuery>,
 ) -> AppResult<Json<ApiResponse<WallpaperListResponse>>> {
     let raw_cat = params
         .category
@@ -323,7 +323,7 @@ struct AddWallpaperFavoriteRequest {
 async fn add_favorite(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
-    Json(req): Json<AddWallpaperFavoriteRequest>,
+    AppJson(req): AppJson<AddWallpaperFavoriteRequest>,
 ) -> AppResult<Json<ApiResponse<WallpaperFavorite>>> {
     let url = req.url.trim().to_string();
     if url.is_empty() {

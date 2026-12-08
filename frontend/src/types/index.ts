@@ -322,6 +322,7 @@ export interface BackupRecord {
   source: BackupSource;
   sizeBytes: number;
   createdAt: string;
+  configVersion?: number;
 }
 
 export interface BackupListResponse {
@@ -348,6 +349,7 @@ export interface DirectoryCategory {
   name: string;
   icon?: string;
   sortOrder: number;
+  roles?: RoleCategory[];
 }
 
 export interface RoleCategory {
@@ -371,6 +373,7 @@ export interface DirectoryLink {
   icon?: string | null;
   bgColor?: string | null;
   iconText?: string | null;
+  sortOrder?: number;
 }
 
 export interface DirectoryLinksResponse {
@@ -412,7 +415,9 @@ export interface SearchSuggestResponse {
   suggestions: string[];
 }
 
-export type TranslateProvider = 'auto' | 'google' | 'mymemory' | 'baidu';
+export type TranslateEngine = 'google' | 'mymemory' | 'baidu' | 'deepl';
+
+export type TranslateProvider = 'auto' | TranslateEngine;
 
 export interface TranslateRequest {
   text: string;
@@ -461,6 +466,7 @@ export interface WallpaperItem {
   thumbnail?: string | null;
   fallbackColor?: string | null;
   copyright?: string | null;
+  sortOrder?: number;
 }
 
 export interface WallpaperListResponse {
@@ -512,6 +518,18 @@ export interface WeatherDailyItem {
   tempMin: number;
   weatherCode: number;
   conditionText: string;
+}
+
+export interface WeatherCityCandidate {
+  name: string;
+  admin1?: string | null;
+  country: string;
+  lat: number;
+  lon: number;
+}
+
+export interface WeatherCitiesResponse {
+  items: WeatherCityCandidate[];
 }
 
 export interface WeatherResponse {

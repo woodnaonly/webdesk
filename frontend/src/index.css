@@ -88,28 +88,27 @@ body,
 }
 
 /* ============================================================================
- * Wallpaper Blur & Mask Layer
+ * Wallpaper Static Blur & Mask Layer (GPU-cached filter instead of backdrop-filter)
  * ============================================================================ */
 
 .wallpaper-blur {
-  position: fixed;
+  position: absolute;
   inset: 0;
-  z-index: -10;
   background-size: cover;
   background-position: center;
   background-repeat: no-repeat;
-  transition: background-image 300ms ease, background 300ms ease;
+  filter: blur(var(--bg-filter));
+  transform-origin: center;
+  transition: filter 200ms ease, transform 200ms ease, background-image 300ms ease,
+    background 300ms ease;
 }
 
-.wallpaper-blur::after {
-  content: "";
-  position: fixed;
+.wallpaper-mask {
+  position: absolute;
   inset: 0;
   background-color: rgba(0, 0, 0, var(--bg-mask));
-  backdrop-filter: blur(var(--bg-filter));
-  -webkit-backdrop-filter: blur(var(--bg-filter));
   pointer-events: none;
-  transition: backdrop-filter 200ms ease, background-color 200ms ease;
+  transition: background-color 200ms ease;
 }
 
 /* ============================================================================
@@ -292,6 +291,15 @@ html.dark .glass-context-menu,
 /* ============================================================================
  * Keyframe Animations
  * ============================================================================ */
+
+@keyframes wd-fade-in {
+  0% {
+    opacity: 0;
+  }
+  100% {
+    opacity: 1;
+  }
+}
 
 @keyframes wd-scale-in {
   0% {

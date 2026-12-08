@@ -16,16 +16,33 @@ import {
 import { searchApi } from '@/api/endpoints';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
-import type { SearchEngine, TranslateResponse } from '@/types';
+import type { SearchEngine, TranslateProvider, TranslateResponse } from '@/types';
 import { resolveAssetUrl } from '@/utils/extensionBridge';
 import { getFallbackColor, getFallbackIconText, openUrl } from '@/utils/layout';
+import { sanitizeHttpUrl } from '@/utils/urlSafety';
 import { toast } from './ToastContainer';
+
+const TRANSLATE_ENGINE_STORAGE_KEY = 'webdesk_translate_engine';
+type PreferredTranslateEngine = 'google' | 'mymemory' | 'baidu' | 'deepl';
+
+function readPreferredTranslateEngine(): PreferredTranslateEngine {
+  if (typeof window === 'undefined') return 'google';
+  try {
+    const saved = window.localStorage.getItem(TRANSLATE_ENGINE_STORAGE_KEY);
+    if (saved === 'google' || saved === 'mymemory' || saved === 'baidu' || saved === 'deepl') {
+      return saved;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return 'google';
+}
 
 const EngineIcon: React.FC<{ engine: SearchEngine; size?: number }> = ({ engine, size = 18 }) => {
   const [failed, setFailed] = useState(false);
   const [loaded, setLoaded] = useState(false);
 
-  const iconSrc = resolveAssetUrl(engine.icon);
+  const iconSrc = sanitizeHttpUrl(resolveAssetUrl(engine.icon), true);
 
   useEffect(() => {
     setFailed(false);
@@ -103,11 +120,25 @@ export const SearchBar: React.FC = () => {
 
   // Inline quick translate state
   const [translateOpen, setTranslateOpen] = useState(false);
+  const [preferredTranslateEngine, setPreferredTranslateEngine] =
+    useState<PreferredTranslateEngine>(() => readPreferredTranslateEngine());
   const [translateTarget, setTranslateTarget] = useState<'auto' | 'en' | 'zh' | 'ja'>('auto');
   const [translateLoading, setTranslateLoading] = useState(false);
   const [translateResult, setTranslateResult] = useState<TranslateResponse | null>(null);
   const [translateError, setTranslateError] = useState<string | null>(null);
   const [copiedTranslate, setCopiedTranslate] = useState(false);
+
+  useEffect(() => {
+    const syncTranslateEngine = () => {
+      setPreferredTranslateEngine(readPreferredTranslateEngine());
+    };
+    window.addEventListener('webdesk:translate-engine-change', syncTranslateEngine);
+    window.addEventListener('storage', syncTranslateEngine);
+    return () => {
+      window.removeEventListener('webdesk:translate-engine-change', syncTranslateEngine);
+      window.removeEventListener('storage', syncTranslateEngine);
+    };
+  }, []);
 
   const enabledEngines = useMemo(() => {
     const list = searchEngines.filter((e) => e.enabled);
@@ -224,6 +255,12 @@ export const SearchBar: React.FC = () => {
 
       const hasCjk = /[\u4e00-\u9fff]/.test(trimmed);
       const to = targetLang === 'auto' ? (hasCjk ? 'en' : 'zh') : targetLang;
+      const proxyProvider: Extract<TranslateProvider, 'auto' | 'google' | 'mymemory'> =
+        preferredTranslateEngine === 'mymemory'
+          ? 'mymemory'
+          : preferredTranslateEngine === 'google'
+            ? 'google'
+            : 'auto';
 
       setTranslateLoading(true);
       setTranslateError(null);
@@ -232,7 +269,7 @@ export const SearchBar: React.FC = () => {
           text: trimmed,
           from: 'auto',
           to,
-          provider: 'auto',
+          provider: proxyProvider,
         });
         setTranslateResult(res);
       } catch (err) {
@@ -246,17 +283,17 @@ export const SearchBar: React.FC = () => {
           provider: 'external',
           fallbackUsed: true,
           externalLinks: {
-            baidu: `https://fanyi.baidu.com/#auto/${to}/${encoded}`,
+            baidu: `https://fanyi.baidu.com/#auto/${to === 'ja' ? 'jp' : to}/${encoded}`,
             google: `https://translate.google.com/?sl=auto&tl=${to === 'zh' ? 'zh-CN' : to}&text=${encoded}`,
             deepl: `https://www.deepl.com/translator#auto/${to}/${encoded}`,
-            youdao: `https://fanyi.youdao.com/#/TextTranslate`,
+            youdao: 'https://fanyi.youdao.com/',
           },
         });
       } finally {
         setTranslateLoading(false);
       }
     },
-    [translateTarget],
+    [preferredTranslateEngine, translateTarget],
   );
 
   const handleToggleTranslate = () => {
@@ -731,41 +768,52 @@ export const SearchBar: React.FC = () => {
                 {(
                   [
                     {
-                      label: '百度翻译',
-                      url:
-                        translateResult?.externalLinks?.baidu ||
-                        `https://fanyi.baidu.com/#auto/en/${encodeURIComponent(query.trim())}`,
-                    },
-                    {
+                      id: 'google' as const,
                       label: 'Google 翻译',
                       url:
-                        translateResult?.externalLinks?.google ||
+                        sanitizeHttpUrl(translateResult?.externalLinks?.google) ||
                         `https://translate.google.com/?sl=auto&tl=en&text=${encodeURIComponent(query.trim())}`,
                     },
                     {
-                      label: 'DeepL',
+                      id: 'baidu' as const,
+                      label: '百度翻译',
                       url:
-                        translateResult?.externalLinks?.deepl ||
-                        `https://www.deepl.com/translator#auto/en/${encodeURIComponent(query.trim())}`,
+                        sanitizeHttpUrl(translateResult?.externalLinks?.baidu) ||
+                        `https://fanyi.baidu.com/#auto/en/${encodeURIComponent(query.trim())}`,
                     },
                     {
-                      label: '有道翻译',
+                      id: 'deepl' as const,
+                      label: 'DeepL',
                       url:
-                        translateResult?.externalLinks?.youdao ||
-                        `https://fanyi.youdao.com/#/TextTranslate`,
+                        sanitizeHttpUrl(translateResult?.externalLinks?.deepl) ||
+                        `https://www.deepl.com/translator#auto/en/${encodeURIComponent(query.trim())}`,
                     },
-                  ] as const
-                ).map((ext) => (
-                  <button
-                    key={ext.label}
-                    type="button"
-                    onClick={() => openUrl(ext.url, true)}
-                    className="flex items-center gap-1 rounded-full bg-white/55 px-2.5 py-1 text-[11px] font-medium text-slate-700 transition-colors hover:bg-[#1890ff] hover:text-white dark:bg-white/10 dark:text-zinc-200"
-                  >
-                    <span>{ext.label}</span>
-                    <ExternalLink className="h-2.5 w-2.5" />
-                  </button>
-                ))}
+                  ]
+                    .sort((a, b) => {
+                      if (a.id === preferredTranslateEngine) return -1;
+                      if (b.id === preferredTranslateEngine) return 1;
+                      return 0;
+                    })
+                ).map((ext) => {
+                  const safeUrl = sanitizeHttpUrl(ext.url);
+                  if (!safeUrl) return null;
+                  const isPreferred = ext.id === preferredTranslateEngine;
+                  return (
+                    <button
+                      key={ext.id}
+                      type="button"
+                      onClick={() => openUrl(safeUrl, true)}
+                      className={`flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                        isPreferred
+                          ? 'bg-[#1890ff]/18 text-[#1890ff] ring-1 ring-[#1890ff]/40 hover:bg-[#1890ff] hover:text-white dark:bg-[#1890ff]/25 dark:text-sky-200'
+                          : 'bg-white/55 text-slate-700 hover:bg-[#1890ff] hover:text-white dark:bg-white/10 dark:text-zinc-200'
+                      }`}
+                    >
+                      <span>{ext.label}</span>
+                      <ExternalLink className="h-2.5 w-2.5" />
+                    </button>
+                  );
+                })}
               </div>
             </div>
           )}

@@ -3,9 +3,31 @@ import {
   getAuthToken,
   getServerBaseUrl,
   normalizeServerBaseUrl,
+  setAuthToken,
 } from '@/utils/extensionBridge';
 
 const API_BASE = '/api/v1';
+
+export type SessionExpiredHandler = (message?: string) => void;
+
+let sessionExpiredHandler: SessionExpiredHandler | null = null;
+
+export function registerSessionExpiredHandler(handler: SessionExpiredHandler | null): void {
+  sessionExpiredHandler = handler;
+}
+
+export function isAuthFlowPath(path: string): boolean {
+  const normalized = path.startsWith('/') ? path : `/${path}`;
+  const stripped = normalized.startsWith(API_BASE)
+    ? normalized.slice(API_BASE.length)
+    : normalized;
+  return stripped.startsWith('/auth/');
+}
+
+export function notifySessionExpired(message?: string): void {
+  setAuthToken(null);
+  sessionExpiredHandler?.(message);
+}
 
 export class ApiError extends Error {
   readonly status: number;
@@ -58,13 +80,16 @@ export function buildApiUrl(
   return qs ? `${fullPath}?${qs}` : fullPath;
 }
 
-function attachAuthHeader(headers: Headers): void {
-  if (!headers.has('Authorization')) {
-    const token = getAuthToken();
-    if (token) {
-      headers.set('Authorization', `Bearer ${token}`);
-    }
+function attachAuthHeader(headers: Headers): boolean {
+  if (headers.has('Authorization')) {
+    return true;
   }
+  const token = getAuthToken();
+  if (token) {
+    headers.set('Authorization', `Bearer ${token}`);
+    return true;
+  }
+  return false;
 }
 
 export async function apiRequest<T>(path: string, options: RequestOptions = {}): Promise<T> {
@@ -75,7 +100,7 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
   if (body !== undefined && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
-  attachAuthHeader(headers);
+  const hadToken = attachAuthHeader(headers);
 
   let response: Response;
   try {
@@ -91,6 +116,9 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
 
   const contentType = response.headers.get('content-type') ?? '';
   if (!contentType.includes('application/json')) {
+    if (response.status === 401 && hadToken && !isAuthFlowPath(path)) {
+      notifySessionExpired('登录已过期，请重新登录');
+    }
     if (!response.ok) {
       throw new ApiError(`请求失败 (HTTP ${response.status})`, response.status);
     }
@@ -101,6 +129,9 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
 
   if (!response.ok || payload.code !== 0) {
     const errMsg = payload.message || `请求失败 (HTTP ${response.status})`;
+    if (response.status === 401 && hadToken && !isAuthFlowPath(path)) {
+      notifySessionExpired(errMsg);
+    }
     throw new ApiError(errMsg, response.status, payload.code ?? response.status);
   }
 
@@ -110,7 +141,7 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
 export async function apiUpload<T>(path: string, formData: FormData): Promise<T> {
   const url = buildApiUrl(path);
   const headers = new Headers();
-  attachAuthHeader(headers);
+  const hadToken = attachAuthHeader(headers);
 
   let response: Response;
   try {
@@ -128,15 +159,18 @@ export async function apiUpload<T>(path: string, formData: FormData): Promise<T>
   try {
     payload = (await response.json()) as ApiResponse<T> | ApiErrorResponse;
   } catch {
+    if (response.status === 401 && hadToken && !isAuthFlowPath(path)) {
+      notifySessionExpired('登录已过期，请重新登录后再上传');
+    }
     throw new ApiError(`文件上传失败 (HTTP ${response.status})`, response.status);
   }
 
   if (!response.ok || payload.code !== 0) {
-    throw new ApiError(
-      payload.message || `文件上传失败 (HTTP ${response.status})`,
-      response.status,
-      payload.code ?? response.status,
-    );
+    const errMsg = payload.message || `文件上传失败 (HTTP ${response.status})`;
+    if (response.status === 401 && hadToken && !isAuthFlowPath(path)) {
+      notifySessionExpired(errMsg);
+    }
+    throw new ApiError(errMsg, response.status, payload.code ?? response.status);
   }
 
   return (payload as ApiResponse<T>).data;

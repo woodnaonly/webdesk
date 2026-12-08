@@ -21,6 +21,7 @@ import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
 import type { WallpaperFavorite, WallpaperItem, WallpaperType } from '@/types';
 import { resolveAssetUrl } from '@/utils/extensionBridge';
+import { escapeCssUrl, sanitizeHttpUrl } from '@/utils/urlSafety';
 import {
   MacCloseButton,
   MacSlider,
@@ -161,16 +162,27 @@ export const WallpaperModal: React.FC<WallpaperModalProps> = ({ open, onClose })
 
   useEffect(() => {
     if (!open) return;
+    if (isAuthenticated) {
+      void loadFavorites();
+    } else {
+      setCloudFavorites([]);
+    }
     if (activeSection === 'bing' && bingList.length === 0) {
       void loadBing();
     }
     if (activeSection === 'curated') {
       void loadCurated(curatedSub);
     }
-    if (activeSection === 'favorites') {
-      void loadFavorites();
-    }
-  }, [open, activeSection, bingList.length, curatedSub, loadBing, loadCurated, loadFavorites]);
+  }, [
+    open,
+    isAuthenticated,
+    activeSection,
+    bingList.length,
+    curatedSub,
+    loadBing,
+    loadCurated,
+    loadFavorites,
+  ]);
 
   const allKnownWallpapers = useMemo(() => {
     const map = new Map<string, WallpaperItem>();
@@ -196,6 +208,13 @@ export const WallpaperModal: React.FC<WallpaperModalProps> = ({ open, onClose })
     value: string,
     thumbnail?: string | null,
   ) => {
+    if (type === 'image' || type === 'bing') {
+      const safeUrl = sanitizeHttpUrl(resolveAssetUrl(value), true);
+      if (!safeUrl) {
+        setNotice({ type: 'err', text: '图片链接协议不安全或格式无效，仅支持 HTTP / HTTPS 地址' });
+        return;
+      }
+    }
     setWallpaper({
       type,
       value,
@@ -212,22 +231,32 @@ export const WallpaperModal: React.FC<WallpaperModalProps> = ({ open, onClose })
     title: string;
   }) => {
     const alreadyFav = isFavorited(item.url);
-    // Always toggle local list immediately for responsive UI
-    if (favoriteWallpapers.includes(item.url) === alreadyFav) {
+
+    // Deterministically synchronize local favoriteWallpapers list
+    if (alreadyFav && favoriteWallpapers.includes(item.url)) {
       toggleFavoriteWallpaper(item.url);
-    } else if (!alreadyFav) {
+    } else if (!alreadyFav && !favoriteWallpapers.includes(item.url)) {
       toggleFavoriteWallpaper(item.url);
     }
 
     if (isAuthenticated) {
-      try {
-        if (alreadyFav) {
-          const match = cloudFavorites.find((f) => f.url === item.url);
-          if (match) {
-            await wallpaperApi.removeFavorite(match.id);
-            setCloudFavorites((prev) => prev.filter((f) => f.id !== match.id));
+      if (alreadyFav) {
+        const prevCloud = cloudFavorites;
+        const knownMatches = prevCloud.filter((f) => f.url === item.url);
+        // Optimistically remove from cloudFavorites immediately so heart icon updates without delay
+        setCloudFavorites((prev) => prev.filter((f) => f.url !== item.url));
+        try {
+          let targets = knownMatches;
+          if (targets.length === 0) {
+            const remote = await wallpaperApi.getFavorites();
+            targets = (remote.items ?? []).filter((f) => f.url === item.url);
           }
-        } else {
+          await Promise.all(targets.map((f) => wallpaperApi.removeFavorite(f.id)));
+        } catch {
+          // Keep local un-favorite intent; next sync will reconcile if offline
+        }
+      } else {
+        try {
           const created = await wallpaperApi.addFavorite({
             wallpaperId: item.id ?? null,
             type: item.type,
@@ -236,9 +265,9 @@ export const WallpaperModal: React.FC<WallpaperModalProps> = ({ open, onClose })
             title: item.title,
           });
           setCloudFavorites((prev) => [created, ...prev.filter((f) => f.url !== created.url)]);
+        } catch {
+          // Local favorite state still persists
         }
-      } catch {
-        // Local favorite state still persists
       }
     }
   };
@@ -322,6 +351,9 @@ export const WallpaperModal: React.FC<WallpaperModalProps> = ({ open, onClose })
           ? { background: item.fallbackColor }
           : { background: 'linear-gradient(135deg, #2b5876, #4e4376)' };
 
+        const safeThumbSrc = sanitizeHttpUrl(resolveAssetUrl(item.thumbnail || item.url), true);
+        const safeDownloadHref = sanitizeHttpUrl(resolveAssetUrl(item.url), true);
+
         return (
           <div
             key={item.id + item.url}
@@ -331,15 +363,17 @@ export const WallpaperModal: React.FC<WallpaperModalProps> = ({ open, onClose })
             }`}
             style={fallbackStyle}
           >
-            <img
-              src={resolveAssetUrl(item.thumbnail || item.url)}
-              alt={item.title}
-              loading="lazy"
-              className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-105"
-              onError={(e) => {
-                (e.currentTarget as HTMLImageElement).style.opacity = '0';
-              }}
-            />
+            {safeThumbSrc && (
+              <img
+                src={safeThumbSrc}
+                alt={item.title}
+                loading="lazy"
+                className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-105"
+                onError={(e) => {
+                  (e.currentTarget as HTMLImageElement).style.opacity = '0';
+                }}
+              />
+            )}
 
             {/* Top-right action pills */}
             <div className="absolute top-2 right-2 flex items-center gap-1.5 opacity-0 group-hover:opacity-100 transition-opacity">
@@ -364,17 +398,19 @@ export const WallpaperModal: React.FC<WallpaperModalProps> = ({ open, onClose })
               >
                 <Heart className={`w-3.5 h-3.5 ${fav ? 'fill-current' : ''}`} />
               </button>
-              <a
-                href={resolveAssetUrl(item.url)}
-                target="_blank"
-                rel="noopener noreferrer"
-                download
-                title="查看 / 下载高清原图"
-                onClick={(e) => e.stopPropagation()}
-                className="w-7 h-7 rounded-full bg-black/45 hover:bg-black/70 text-white backdrop-blur-md flex items-center justify-center transition-colors"
-              >
-                <Download className="w-3.5 h-3.5" />
-              </a>
+              {safeDownloadHref && (
+                <a
+                  href={safeDownloadHref}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  download
+                  title="查看 / 下载高清原图"
+                  onClick={(e) => e.stopPropagation()}
+                  className="w-7 h-7 rounded-full bg-black/45 hover:bg-black/70 text-white backdrop-blur-md flex items-center justify-center transition-colors"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                </a>
+              )}
             </div>
 
             {active && (
@@ -602,7 +638,10 @@ export const WallpaperModal: React.FC<WallpaperModalProps> = ({ open, onClose })
           </div>
         );
 
-      case 'custom':
+      case 'custom': {
+        const safeCustomPreviewSrc = customUrl.trim()
+          ? sanitizeHttpUrl(resolveAssetUrl(customUrl.trim()), true)
+          : '';
         return (
           <div className="space-y-4">
             <div className="bg-mac p-4 space-y-3">
@@ -622,7 +661,7 @@ export const WallpaperModal: React.FC<WallpaperModalProps> = ({ open, onClose })
                 />
                 <button
                   type="button"
-                  disabled={!customUrl.trim() || previewError}
+                  disabled={!safeCustomPreviewSrc || previewError}
                   onClick={() => handleApplyWallpaper('image', customUrl.trim(), customUrl.trim())}
                   className="px-4 py-2 rounded-lg text-xs font-medium bg-[#1890ff] hover:bg-[#1677ff] text-white cursor-pointer disabled:opacity-50 shrink-0"
                 >
@@ -632,14 +671,19 @@ export const WallpaperModal: React.FC<WallpaperModalProps> = ({ open, onClose })
 
               {customUrl.trim() && (
                 <div className="mt-2 rounded-xl overflow-hidden border border-[var(--mac-card-border)] bg-black/10 aspect-[16/9] max-h-[220px] flex items-center justify-center relative">
-                  {previewError ? (
+                  {!safeCustomPreviewSrc ? (
+                    <div className="text-xs text-red-500 flex items-center gap-1.5">
+                      <ImageIcon className="w-4 h-4" />
+                      仅支持有效的 HTTP / HTTPS 图片链接
+                    </div>
+                  ) : previewError ? (
                     <div className="text-xs text-red-500 flex items-center gap-1.5">
                       <ImageIcon className="w-4 h-4" />
                       无法加载该图片链接，请检查地址或跨域权限
                     </div>
                   ) : (
                     <img
-                      src={resolveAssetUrl(customUrl.trim())}
+                      src={safeCustomPreviewSrc}
                       alt="自定义壁纸预览"
                       className="w-full h-full object-cover"
                       onError={() => setPreviewError(true)}
@@ -715,6 +759,7 @@ export const WallpaperModal: React.FC<WallpaperModalProps> = ({ open, onClose })
             </div>
           </div>
         );
+      }
 
       case 'favorites':
         return (
@@ -739,6 +784,9 @@ export const WallpaperModal: React.FC<WallpaperModalProps> = ({ open, onClose })
                 {mergedFavorites.map((fav) => {
                   const active = wallpaper.value === fav.url;
                   const isColor = fav.type === 'solid' || fav.type === 'gradient';
+                  const safeFavImgSrc = !isColor
+                    ? sanitizeHttpUrl(resolveAssetUrl(fav.thumbnail || fav.url), true)
+                    : '';
                   return (
                     <div
                       key={fav.url}
@@ -748,9 +796,9 @@ export const WallpaperModal: React.FC<WallpaperModalProps> = ({ open, onClose })
                       }`}
                       style={isColor ? { background: fav.url } : { background: '#1e293b' }}
                     >
-                      {!isColor && (
+                      {!isColor && safeFavImgSrc && (
                         <img
-                          src={resolveAssetUrl(fav.thumbnail || fav.url)}
+                          src={safeFavImgSrc}
                           alt={fav.title}
                           loading="lazy"
                           className="w-full h-full object-cover"
@@ -784,11 +832,14 @@ export const WallpaperModal: React.FC<WallpaperModalProps> = ({ open, onClose })
         );
 
       case 'params': {
-        const previewStyle =
+        const safeParamCssUrl = escapeCssUrl(
+          resolveAssetUrl(wallpaper.thumbnail || wallpaper.value),
+        );
+        const previewStyle: React.CSSProperties =
           wallpaper.type === 'solid' || wallpaper.type === 'gradient'
             ? { background: wallpaper.value }
             : {
-                backgroundImage: `url("${resolveAssetUrl(wallpaper.thumbnail || wallpaper.value)}")`,
+                backgroundImage: safeParamCssUrl ? `url("${safeParamCssUrl}")` : undefined,
                 backgroundSize: 'cover',
                 backgroundPosition: 'center',
               };

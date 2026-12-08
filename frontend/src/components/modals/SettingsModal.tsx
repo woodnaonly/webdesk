@@ -45,11 +45,14 @@ import {
 } from '@/utils/bookmarks';
 import {
   DEFAULT_EXT_SERVER_URL,
+  ensureExtensionHostPermission,
   getServerBaseUrl,
   isChromeExtension,
+  normalizeServerBaseUrl,
   resolveAssetUrl,
   setServerBaseUrl,
 } from '@/utils/extensionBridge';
+import { escapeCssUrl, sanitizeHttpUrl } from '@/utils/urlSafety';
 import {
   MacCloseButton,
   MacColorPicker,
@@ -62,17 +65,32 @@ import {
 
 const TRANSLATE_ENGINE_STORAGE_KEY = 'webdesk_translate_engine';
 
+type PreferredTranslateEngineId = 'google' | 'mymemory' | 'baidu' | 'deepl';
+
 type TranslateEngineOption = {
-  id: 'baidu' | 'google' | 'deepl' | 'volc';
+  id: PreferredTranslateEngineId;
   label: string;
+  tag: string;
 };
 
 const TRANSLATE_ENGINES: TranslateEngineOption[] = [
-  { id: 'baidu', label: '百度翻译' },
-  { id: 'google', label: 'Google 翻译' },
-  { id: 'deepl', label: 'DeepL 翻译' },
-  { id: 'volc', label: '火山翻译' },
+  { id: 'google', label: 'Google 翻译', tag: '内置直译' },
+  { id: 'mymemory', label: 'MyMemory', tag: '内置直译' },
+  { id: 'baidu', label: '百度翻译', tag: '外部跳转' },
+  { id: 'deepl', label: 'DeepL 翻译', tag: '外部跳转' },
 ];
+
+function extractOriginSafe(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    return typeof window !== 'undefined' ? window.location.origin : '';
+  }
+  try {
+    return new URL(trimmed).origin;
+  } catch {
+    return trimmed;
+  }
+}
 
 interface NavCategory {
   id: SettingsTabId;
@@ -186,20 +204,23 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose, ini
     }
   }, [open, initialTab, setSettingsTab]);
 
-  // Translate default engine (stored locally)
-  const [translateEngine, setTranslateEngine] = useState<TranslateEngineOption['id']>(() => {
-    if (typeof window === 'undefined') return 'baidu';
+  // Translate default engine (stored locally and synced with SearchBar & QuickTranslateWidget)
+  const [translateEngine, setTranslateEngine] = useState<PreferredTranslateEngineId>(() => {
+    if (typeof window === 'undefined') return 'google';
     const saved = window.localStorage.getItem(TRANSLATE_ENGINE_STORAGE_KEY);
-    if (saved === 'baidu' || saved === 'google' || saved === 'deepl' || saved === 'volc') {
+    if (saved === 'google' || saved === 'mymemory' || saved === 'baidu' || saved === 'deepl') {
       return saved;
     }
-    return 'baidu';
+    return 'google';
   });
 
-  const handleTranslateEngineChange = (engineId: TranslateEngineOption['id']) => {
+  const handleTranslateEngineChange = (engineId: PreferredTranslateEngineId) => {
     setTranslateEngine(engineId);
     try {
       window.localStorage.setItem(TRANSLATE_ENGINE_STORAGE_KEY, engineId);
+      window.dispatchEvent(
+        new CustomEvent('webdesk:translate-engine-change', { detail: engineId }),
+      );
     } catch {
       // ignore storage errors
     }
@@ -226,30 +247,74 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose, ini
   const [testingServer, setTestingServer] = useState(false);
   const [serverTestResult, setServerTestResult] = useState<ServerConnectionTestResult | null>(null);
   const [serverSavedMsg, setServerSavedMsg] = useState<string | null>(null);
+  const [serverErrorMsg, setServerErrorMsg] = useState<string | null>(null);
 
   useEffect(() => {
     if (open) {
       setServerUrlInput(getServerBaseUrl());
       setServerTestResult(null);
       setServerSavedMsg(null);
+      setServerErrorMsg(null);
     }
   }, [open]);
 
-  const handleSaveServerUrl = () => {
+  const handleSaveServerUrl = async () => {
+    setServerErrorMsg(null);
+    setServerSavedMsg(null);
+    const trimmed = serverUrlInput.trim();
+    if (trimmed && !sanitizeHttpUrl(trimmed)) {
+      setServerErrorMsg('请输入有效的 HTTP / HTTPS 后端服务器地址');
+      return;
+    }
+
+    const targetUrl = normalizeServerBaseUrl(trimmed) || (inExtension ? DEFAULT_EXT_SERVER_URL : '');
+    if (inExtension && targetUrl) {
+      const granted = await ensureExtensionHostPermission(targetUrl);
+      if (!granted) {
+        setServerErrorMsg('未获得该服务器域名的访问权限，请在浏览器授权弹窗中点击「允许」后再保存');
+        return;
+      }
+    }
+
+    const prevUrl = getServerBaseUrl();
+    const originChanged = extractOriginSafe(prevUrl) !== extractOriginSafe(targetUrl);
+    const wasAuthenticated = isAuthenticated;
+
     setServerBaseUrl(serverUrlInput);
     const persisted = getServerBaseUrl();
     setServerUrlInput(persisted);
-    setServerSavedMsg(
-      persisted ? `已保存后端地址：${persisted}` : '已恢复使用当前站点同源 API',
-    );
+
+    if (originChanged && wasAuthenticated) {
+      void useAuthStore.getState().refreshAuth();
+      setServerSavedMsg(
+        `已切换后端地址为 ${persisted || '当前站点同源 API'}，原服务器账号登录态已安全清除，请重新登录`,
+      );
+    } else {
+      setServerSavedMsg(
+        persisted ? `已保存后端地址：${persisted}` : '已恢复使用当前站点同源 API',
+      );
+    }
   };
 
   const handleTestServerUrl = async () => {
     setTestingServer(true);
     setServerTestResult(null);
     setServerSavedMsg(null);
+    setServerErrorMsg(null);
     try {
-      const target = serverUrlInput.trim() || (inExtension ? DEFAULT_EXT_SERVER_URL : '');
+      const trimmed = serverUrlInput.trim();
+      if (trimmed && !sanitizeHttpUrl(trimmed)) {
+        setServerErrorMsg('请输入有效的 HTTP / HTTPS 后端服务器地址');
+        return;
+      }
+      const target = normalizeServerBaseUrl(trimmed) || (inExtension ? DEFAULT_EXT_SERVER_URL : '');
+      if (inExtension && target) {
+        const granted = await ensureExtensionHostPermission(target);
+        if (!granted) {
+          setServerErrorMsg('测试连接前需在浏览器弹窗中允许访问该服务器域名');
+          return;
+        }
+      }
       const res = await testServerConnection(target);
       setServerTestResult(res);
     } finally {
@@ -258,13 +323,28 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose, ini
   };
 
   const handleResetServerUrl = () => {
+    const prevUrl = getServerBaseUrl();
     const defaultUrl = inExtension ? DEFAULT_EXT_SERVER_URL : '';
+    const originChanged = extractOriginSafe(prevUrl) !== extractOriginSafe(defaultUrl);
+    const wasAuthenticated = isAuthenticated;
+
     setServerBaseUrl(defaultUrl);
     setServerUrlInput(getServerBaseUrl());
     setServerTestResult(null);
-    setServerSavedMsg(
-      inExtension ? `已恢复默认地址：${DEFAULT_EXT_SERVER_URL}` : '已恢复默认同源地址',
-    );
+    setServerErrorMsg(null);
+
+    if (originChanged && wasAuthenticated) {
+      void useAuthStore.getState().refreshAuth();
+      setServerSavedMsg(
+        inExtension
+          ? `已恢复默认地址：${DEFAULT_EXT_SERVER_URL}，原服务器账号登录态已安全清除`
+          : '已恢复默认同源地址，原自定义服务器账号登录态已安全清除',
+      );
+    } else {
+      setServerSavedMsg(
+        inExtension ? `已恢复默认地址：${DEFAULT_EXT_SERVER_URL}` : '已恢复默认同源地址',
+      );
+    }
   };
 
   // Reset confirmation state
@@ -312,6 +392,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose, ini
     setBackupCreating(true);
     setBackupMessage(null);
     try {
+      if (useDesktopStore.getState().isDirty) {
+        await syncNow();
+      }
       const config = getDesktopConfig();
       const created = await backupApi.create({
         note: backupNote.trim() || '手动云端备份',
@@ -520,8 +603,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose, ini
               </Row>
               {settings.searchBar.enableTranslate && (
                 <div className="px-4 py-3 space-y-2">
-                  <div className="text-[13px] font-medium text-[var(--mac-text-primary)]">
-                    默认翻译引擎
+                  <div>
+                    <div className="text-[13px] font-medium text-[var(--mac-text-primary)]">
+                      默认翻译引擎
+                    </div>
+                    <div className="text-[11px] text-[var(--mac-text-secondary)] mt-0.5">
+                      Google 与 MyMemory 支持桌面内直接返回译文；百度与 DeepL 作为首选外部跳转引擎
+                    </div>
                   </div>
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                     {TRANSLATE_ENGINES.map((eng) => {
@@ -531,13 +619,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose, ini
                           key={eng.id}
                           type="button"
                           onClick={() => handleTranslateEngineChange(eng.id)}
-                          className={`px-2.5 py-1.5 rounded-lg text-xs font-medium transition-all cursor-pointer border ${
+                          className={`px-2.5 py-1.5 rounded-lg text-xs font-medium transition-all cursor-pointer border flex flex-col items-center gap-0.5 ${
                             active
                               ? 'bg-[#1890ff] text-white border-[#1890ff] shadow-sm'
                               : 'bg-white/60 dark:bg-white/8 text-[var(--mac-text-primary)] border-[var(--mac-card-border)] hover:border-[#1890ff]/50'
                           }`}
                         >
-                          {eng.label}
+                          <span>{eng.label}</span>
+                          <span
+                            className={`text-[10px] ${
+                              active ? 'text-white/80' : 'text-[var(--mac-text-secondary)]'
+                            }`}
+                          >
+                            {eng.tag}
+                          </span>
                         </button>
                       );
                     })}
@@ -905,12 +1000,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose, ini
 
       case 'wallpaper': {
         const wp = settings.wallpaper;
-        const resolvedWpThumb = resolveAssetUrl(wp.thumbnail || wp.value);
-        const previewBg =
+        const safeWpThumbCss = escapeCssUrl(resolveAssetUrl(wp.thumbnail || wp.value));
+        const previewBg: React.CSSProperties =
           wp.type === 'solid' || wp.type === 'gradient'
             ? { background: wp.value }
             : {
-                backgroundImage: `url("${resolvedWpThumb}")`,
+                backgroundImage: safeWpThumbCss ? `url("${safeWpThumbCss}")` : undefined,
                 backgroundSize: 'cover',
                 backgroundPosition: 'center',
               };
@@ -1390,6 +1485,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose, ini
                     onChange={(e) => {
                       setServerUrlInput(e.target.value);
                       setServerSavedMsg(null);
+                      setServerErrorMsg(null);
                     }}
                     placeholder={
                       inExtension ? DEFAULT_EXT_SERVER_URL : '留空使用当前站点（如 http://127.0.0.1:3000）'
@@ -1412,7 +1508,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose, ini
                     </button>
                     <button
                       type="button"
-                      onClick={handleSaveServerUrl}
+                      onClick={() => void handleSaveServerUrl()}
                       className="px-3 py-2 rounded-lg text-xs font-medium bg-[#1890ff] hover:bg-[#1677ff] text-white cursor-pointer"
                     >
                       保存
@@ -1447,6 +1543,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose, ini
                           }`
                         : serverTestResult.error || '无法连接到后端服务器'}
                     </span>
+                  </div>
+                )}
+
+                {serverErrorMsg && (
+                  <div className="px-3 py-2 rounded-lg text-xs font-medium bg-red-500/15 text-red-600 dark:text-red-300 border border-red-500/25 flex items-center gap-1.5">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                    <span>{serverErrorMsg}</span>
                   </div>
                 )}
 
@@ -1661,9 +1764,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose, ini
             onClick={() => openModal('auth')}
             className="w-full flex items-center gap-2.5 p-2 rounded-xl hover:bg-[var(--mac-sidebar-active)] transition-colors text-left cursor-pointer"
           >
-            {isAuthenticated && user?.avatar ? (
+            {isAuthenticated && user?.avatar && sanitizeHttpUrl(resolveAssetUrl(user.avatar), true) ? (
               <img
-                src={resolveAssetUrl(user.avatar)}
+                src={sanitizeHttpUrl(resolveAssetUrl(user.avatar), true)}
                 alt={user.nickname}
                 className="w-10 h-10 rounded-full object-cover border border-white/50 shrink-0"
               />

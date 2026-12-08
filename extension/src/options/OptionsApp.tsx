@@ -20,12 +20,15 @@ import {
 import {
   DEFAULT_EXT_SERVER_URL,
   EXT_STORAGE_KEYS,
+  ensureExtensionHostPermission,
   normalizeServerBaseUrl,
+  setServerBaseUrl,
   type ExtensionMetadata,
 } from '@/utils/extensionBridge';
 import { testServerConnection, type ServerConnectionTestResult } from '@/api/client';
 
 const PRESET_SERVERS = [
+  { label: '线上 webdesk.dyos.top', url: 'https://webdesk.dyos.top' },
   { label: '本机 127.0.0.1:3000', url: 'http://127.0.0.1:3000' },
   { label: '本机 localhost:3000', url: 'http://localhost:3000' },
 ];
@@ -35,6 +38,32 @@ function getChromeSafe(): typeof chrome | null {
     return chrome;
   }
   return null;
+}
+
+function extractServerOrigin(rawUrl: string): string {
+  try {
+    return new URL(rawUrl).origin.toLowerCase();
+  } catch {
+    return normalizeServerBaseUrl(rawUrl).toLowerCase();
+  }
+}
+
+function isDefaultPermittedServer(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol === 'https:' && parsed.hostname === 'webdesk.dyos.top') {
+      return true;
+    }
+    if (
+      parsed.protocol === 'http:' &&
+      (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost')
+    ) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
 }
 
 export default function OptionsApp() {
@@ -47,9 +76,21 @@ export default function OptionsApp() {
   const [testResult, setTestResult] = useState<ServerConnectionTestResult | null>(null);
   const [saving, setSaving] = useState(false);
   const [saveNotice, setSaveNotice] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
 
-  const runConnectionTest = useCallback(async (targetUrl: string) => {
+  const runConnectionTest = useCallback(async (targetUrl: string, interactive = false) => {
     const clean = normalizeServerBaseUrl(targetUrl) || DEFAULT_EXT_SERVER_URL;
+    if (interactive && !isDefaultPermittedServer(clean)) {
+      const granted = await ensureExtensionHostPermission(clean);
+      if (!granted) {
+        setTestResult({
+          ok: false,
+          latencyMs: 0,
+          error: '未授予该服务器域名的访问权限，请在权限弹窗中点击「允许」后再试',
+        });
+        return;
+      }
+    }
     setTesting(true);
     const res = await testServerConnection(clean);
     setTestResult(res);
@@ -122,22 +163,55 @@ export default function OptionsApp() {
   const handleSaveServer = async (e?: React.FormEvent) => {
     e?.preventDefault();
     const normalized = normalizeServerBaseUrl(serverInput) || DEFAULT_EXT_SERVER_URL;
-    setSaving(true);
     setSaveNotice(null);
+    setSaveError(null);
 
+    let parsedUrl: URL;
     try {
+      parsedUrl = new URL(normalized);
+      if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+        setSaveError('服务器地址仅支持 http:// 或 https:// 协议');
+        return;
+      }
+    } catch {
+      setSaveError('请输入有效的服务器地址（例如 https://webdesk.dyos.top）');
+      return;
+    }
+
+    setSaving(true);
+    try {
+      if (!isDefaultPermittedServer(normalized)) {
+        const granted = await ensureExtensionHostPermission(normalized);
+        if (!granted) {
+          setSaveError('未授予该服务器域名的访问权限，需允许访问该服务器域名后才能保存。');
+          return;
+        }
+      }
+
+      const domainChanged =
+        extractServerOrigin(normalized) !== extractServerOrigin(savedServerUrl);
+
+      setServerBaseUrl(normalized);
+
       const api = getChromeSafe();
       if (api?.storage?.local) {
         await api.storage.local.set({ [EXT_STORAGE_KEYS.SERVER_URL]: normalized });
+        if (domainChanged) {
+          await api.storage.local.remove(EXT_STORAGE_KEYS.AUTH_TOKEN);
+        }
       }
-      try {
-        window.localStorage.setItem(EXT_STORAGE_KEYS.SERVER_URL, normalized);
-      } catch {
-        // ignore
+
+      if (domainChanged) {
+        setAuthToken(null);
       }
+
       setServerInput(normalized);
       setSavedServerUrl(normalized);
-      setSaveNotice('后端服务器地址已保存，已自动同步至所有 WebDesk 标签页');
+      setSaveNotice(
+        domainChanged
+          ? '后端服务器地址已切换并同步至所有 WebDesk 标签页；原账号会话已安全退出，请在新服务器重新登录。'
+          : '后端服务器地址已保存，已自动同步至所有 WebDesk 标签页',
+      );
       void runConnectionTest(normalized);
     } finally {
       setSaving(false);
@@ -147,6 +221,7 @@ export default function OptionsApp() {
   const handleResetDefault = () => {
     setServerInput(DEFAULT_EXT_SERVER_URL);
     setSaveNotice(null);
+    setSaveError(null);
   };
 
   const handleClearAuth = async () => {
@@ -236,6 +311,7 @@ export default function OptionsApp() {
                 onChange={(e) => {
                   setServerInput(e.target.value);
                   setSaveNotice(null);
+                  setSaveError(null);
                 }}
                 placeholder={DEFAULT_EXT_SERVER_URL}
                 className="ext-input flex-1 h-10 px-3.5 rounded-xl text-sm font-mono"
@@ -243,7 +319,7 @@ export default function OptionsApp() {
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => void runConnectionTest(serverInput)}
+                  onClick={() => void runConnectionTest(serverInput, true)}
                   disabled={testing}
                   className="h-10 px-3.5 rounded-xl bg-white/10 hover:bg-white/15 border border-white/14 text-xs font-medium text-white flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
                 >
@@ -280,6 +356,7 @@ export default function OptionsApp() {
                     onClick={() => {
                       setServerInput(preset.url);
                       setSaveNotice(null);
+                      setSaveError(null);
                     }}
                     className="px-2.5 py-1 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-slate-200 transition-colors cursor-pointer"
                   >
@@ -322,6 +399,13 @@ export default function OptionsApp() {
               <span className="shrink-0 font-mono text-[11px] px-2 py-0.5 rounded-md bg-black/25">
                 {testResult.latencyMs} ms
               </span>
+            </div>
+          )}
+
+          {saveError && (
+            <div className="rounded-xl px-3.5 py-2.5 bg-rose-500/15 border border-rose-400/35 text-xs text-rose-200 flex items-center gap-2">
+              <XCircle className="w-4 h-4 shrink-0 text-rose-400" />
+              <span>{saveError}</span>
             </div>
           )}
 
@@ -433,13 +517,13 @@ export default function OptionsApp() {
               },
               {
                 icon: Bookmark,
-                title: 'Chrome 书签直读',
-                desc: '在云桌面的「书签导入」窗口中，无需导出 HTML 文件即可直接读取本地 Chrome 书签树。',
+                title: 'Chrome 书签直读（按需授权）',
+                desc: '在云桌面的「书签导入」窗口点击读取时按需申请书签权限，无需导出 HTML 文件即可导入本地书签树。',
               },
               {
                 icon: Puzzle,
-                title: '内置扩展管理',
-                desc: '在云桌面顶栏或右键菜单打开「扩展管理」，支持一键启停、打开选项页及卸载其他扩展。',
+                title: '内置扩展管理（按需授权）',
+                desc: '首次打开云桌面「扩展管理」面板时按需申请管理权限，支持一键启停、打开选项页及卸载其他扩展。',
               },
             ].map((item) => {
               const Icon = item.icon;

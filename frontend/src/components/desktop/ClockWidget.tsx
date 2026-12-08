@@ -16,12 +16,47 @@ export const ClockWidget: React.FC = () => {
   const [now, setNow] = useState<Date>(() => new Date());
 
   useEffect(() => {
-    // Tick every 1s so seconds or minute rollovers are always accurate
-    const timer = window.setInterval(() => {
-      setNow(new Date());
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, []);
+    if (!clock.visible) return;
+
+    let timerId: number | null = null;
+
+    const clearTimer = () => {
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+        timerId = null;
+      }
+    };
+
+    const scheduleNext = () => {
+      clearTimer();
+      if (typeof document !== 'undefined' && document.hidden) {
+        return;
+      }
+      const current = new Date();
+      setNow(current);
+      // Align to next second when showing seconds; otherwise align to next minute rollover
+      const delayMs = clock.showSeconds
+        ? 1000 - (current.getTime() % 1000) + 10
+        : (60 - current.getSeconds()) * 1000 - current.getMilliseconds() + 20;
+      timerId = window.setTimeout(scheduleNext, Math.max(200, delayMs));
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.hidden) {
+        clearTimer();
+      } else {
+        scheduleNext();
+      }
+    };
+
+    scheduleNext();
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    return () => {
+      clearTimer();
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [clock.visible, clock.showSeconds]);
 
   if (!clock.visible) {
     return <div className={layoutMode === 'minimal' ? 'h-4' : 'h-8'} />;

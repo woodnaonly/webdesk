@@ -15,9 +15,14 @@ import { useModalStore } from '@/store/useModalStore';
 import type { SystemAction } from '@/types';
 import { resolveAssetUrl } from '@/utils/extensionBridge';
 import { getFallbackColor, getFallbackIconText, getFaviconUrl } from '@/utils/layout';
+import { sanitizeHttpUrl } from '@/utils/urlSafety';
 
 interface SystemIconSpec {
-  icon: React.ComponentType<{ className?: string; strokeWidth?: number }>;
+  icon: React.ComponentType<{
+    className?: string;
+    strokeWidth?: number;
+    style?: React.CSSProperties;
+  }>;
   gradient: string;
 }
 
@@ -108,7 +113,7 @@ export interface TileIconVisualProps {
   mini?: boolean;
 }
 
-export const TileIconVisual: React.FC<TileIconVisualProps> = ({
+export const TileIconVisual: React.FC<TileIconVisualProps> = React.memo(({
   id,
   type,
   name,
@@ -124,8 +129,8 @@ export const TileIconVisual: React.FC<TileIconVisualProps> = ({
   const [imgStage, setImgStage] = useState<'primary' | 'favicon' | 'fallback'>('primary');
   const [imgLoaded, setImgLoaded] = useState(false);
 
-  const primarySrc = resolveAssetUrl(icon);
-  const faviconSrc = !primarySrc && url ? getFaviconUrl(url) : '';
+  const primarySrc = sanitizeHttpUrl(resolveAssetUrl(icon), true);
+  const faviconSrc = !primarySrc && url ? sanitizeHttpUrl(getFaviconUrl(url), true) : '';
 
   useEffect(() => {
     setImgStage('primary');
@@ -156,7 +161,7 @@ export const TileIconVisual: React.FC<TileIconVisualProps> = ({
         <Glyph
           className="drop-shadow-[0_1px_2px_rgba(0,0,0,0.25)]"
           strokeWidth={mini ? 2.2 : 1.9}
-          {...({ style: { width: glyphSize, height: glyphSize } } as Record<string, unknown>)}
+          style={{ width: glyphSize, height: glyphSize }}
         />
       </div>
     );
@@ -243,4 +248,6 @@ export const TileIconVisual: React.FC<TileIconVisualProps> = ({
       )}
     </div>
   );
-};
+});
+
+TileIconVisual.displayName = 'TileIconVisual';

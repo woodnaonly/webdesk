@@ -1,15 +1,241 @@
 import rawPresets from './presets.json';
+import { ICON_FALLBACK_COLORS, pickFallbackColor } from './constants';
 import type {
   DesktopConfig,
+  DesktopItem,
   DesktopPage,
   DockItem,
+  ItemSize,
+  ItemType,
+  LayoutMode,
   PresetsFile,
   SearchEngine,
+  SystemAction,
+  ThemeMode,
+  TodoItem,
   UserSettings,
+  WallpaperItem,
+  WallpaperType,
   WidgetData,
+  WidgetType,
 } from '@/types';
 
-export const DEFAULT_PRESETS: PresetsFile = rawPresets as unknown as PresetsFile;
+export { ICON_FALLBACK_COLORS, pickFallbackColor };
+
+interface RawPresetItem {
+  id: string;
+  type: string;
+  name: string;
+  size: string;
+  url?: string;
+  icon?: string;
+  iconText?: string;
+  bgColor?: string;
+  description?: string;
+  children?: RawPresetItem[];
+  widgetType?: string;
+  action?: string;
+}
+
+interface RawDockItem {
+  id: string;
+  type: string;
+  name: string;
+  url?: string;
+  icon?: string;
+  iconText?: string;
+  bgColor?: string;
+  action?: string;
+}
+
+interface RawWallpaperItem {
+  id: string;
+  category: string;
+  type: string;
+  title: string;
+  url: string;
+  thumbnail?: string | null;
+  fallbackColor?: string | null;
+  copyright?: string | null;
+  sortOrder?: number;
+}
+
+function toItemType(value: string): ItemType {
+  if (
+    value === 'link' ||
+    value === 'folder' ||
+    value === 'widget' ||
+    value === 'system' ||
+    value === 'tool'
+  ) {
+    return value;
+  }
+  return 'link';
+}
+
+function toItemSize(value: string): ItemSize {
+  if (value === '1x1' || value === '2x1' || value === '1x2' || value === '2x2' || value === '4x2') {
+    return value;
+  }
+  return '1x1';
+}
+
+function toWidgetType(value?: string): WidgetType | undefined {
+  if (
+    value === 'weather' ||
+    value === 'todo' ||
+    value === 'notes' ||
+    value === 'pomodoro' ||
+    value === 'translate' ||
+    value === 'ai' ||
+    value === 'clock'
+  ) {
+    return value;
+  }
+  return undefined;
+}
+
+function toSystemAction(value?: string): SystemAction | undefined {
+  if (
+    value === 'settings' ||
+    value === 'wallpaper' ||
+    value === 'add-icon' ||
+    value === 'bookmarks' ||
+    value === 'guide' ||
+    value === 'json-tool' ||
+    value === 'qrcode-tool' ||
+    value === 'ai-chat' ||
+    value === 'translate-tool'
+  ) {
+    return value;
+  }
+  return undefined;
+}
+
+function toDockType(value: string): DockItem['type'] {
+  if (value === 'link' || value === 'system' || value === 'tool') {
+    return value;
+  }
+  return 'link';
+}
+
+function toWallpaperType(value: string): WallpaperType {
+  if (value === 'image' || value === 'solid' || value === 'gradient' || value === 'bing') {
+    return value;
+  }
+  return 'image';
+}
+
+function toWallpaperItemType(value: string): WallpaperItem['type'] {
+  if (value === 'image' || value === 'solid' || value === 'gradient') {
+    return value;
+  }
+  return 'image';
+}
+
+function toLayoutMode(value: string): LayoutMode {
+  return value === 'minimal' ? 'minimal' : 'widget';
+}
+
+function toThemeMode(value: string): ThemeMode {
+  if (value === 'light' || value === 'dark' || value === 'auto') {
+    return value;
+  }
+  return 'light';
+}
+
+function toTodoPriority(value?: string): TodoItem['priority'] {
+  if (value === 'low' || value === 'medium' || value === 'high') {
+    return value;
+  }
+  return 'medium';
+}
+
+function normalizePresetItem(item: RawPresetItem): DesktopItem {
+  return {
+    id: item.id,
+    type: toItemType(item.type),
+    name: item.name,
+    size: toItemSize(item.size),
+    url: item.url,
+    icon: item.icon,
+    iconText: item.iconText,
+    bgColor: item.bgColor,
+    description: item.description,
+    children: item.children?.map(normalizePresetItem),
+    widgetType: toWidgetType(item.widgetType),
+    action: toSystemAction(item.action),
+  };
+}
+
+function normalizePresetDockItem(item: RawDockItem): DockItem {
+  return {
+    id: item.id,
+    type: toDockType(item.type),
+    name: item.name,
+    url: item.url,
+    icon: item.icon,
+    iconText: item.iconText,
+    bgColor: item.bgColor,
+    action: toSystemAction(item.action),
+  };
+}
+
+function normalizePresetWallpaper(item: RawWallpaperItem): WallpaperItem {
+  return {
+    id: item.id,
+    category: item.category,
+    type: toWallpaperItemType(item.type),
+    title: item.title,
+    url: item.url,
+    thumbnail: item.thumbnail,
+    fallbackColor: item.fallbackColor,
+    copyright: item.copyright,
+    sortOrder: item.sortOrder,
+  };
+}
+
+function buildTypedPresets(): PresetsFile {
+  return {
+    searchEngines: rawPresets.searchEngines,
+    categories: rawPresets.categories,
+    roles: rawPresets.roles,
+    directoryLinks: rawPresets.directoryLinks,
+    defaultDesktopPages: rawPresets.defaultDesktopPages.map((page) => ({
+      id: page.id,
+      name: page.name,
+      items: page.items.map((item) => normalizePresetItem(item)),
+    })),
+    defaultDock: rawPresets.defaultDock.map((item) => normalizePresetDockItem(item)),
+    defaultSettings: {
+      openMode: rawPresets.defaultSettings.openMode,
+      searchBar: rawPresets.defaultSettings.searchBar,
+      dock: rawPresets.defaultSettings.dock,
+      icon: rawPresets.defaultSettings.icon,
+      clock: rawPresets.defaultSettings.clock,
+      wallpaper: {
+        ...rawPresets.defaultSettings.wallpaper,
+        type: toWallpaperType(rawPresets.defaultSettings.wallpaper.type),
+      },
+      layout: {
+        ...rawPresets.defaultSettings.layout,
+        mode: toLayoutMode(rawPresets.defaultSettings.layout.mode),
+        theme: toThemeMode(rawPresets.defaultSettings.layout.theme),
+      },
+    },
+    defaultWidgetData: {
+      ...rawPresets.defaultWidgetData,
+      todos: rawPresets.defaultWidgetData.todos.map((todo) => ({
+        ...todo,
+        priority: toTodoPriority(todo.priority),
+      })),
+    },
+    solidWallpapers: rawPresets.solidWallpapers.map((w) => normalizePresetWallpaper(w)),
+    curatedWallpapers: rawPresets.curatedWallpapers.map((w) => normalizePresetWallpaper(w)),
+  };
+}
+
+export const DEFAULT_PRESETS: PresetsFile = buildTypedPresets();
 
 export const DEFAULT_SETTINGS: UserSettings = DEFAULT_PRESETS.defaultSettings;
 
@@ -20,20 +246,6 @@ export const DEFAULT_SEARCH_ENGINES: SearchEngine[] = DEFAULT_PRESETS.searchEngi
 export const DEFAULT_DESKTOP_PAGES: DesktopPage[] = DEFAULT_PRESETS.defaultDesktopPages;
 
 export const DEFAULT_DOCK: DockItem[] = DEFAULT_PRESETS.defaultDock;
-
-/** Fallback icon palette (10 colors from design-and-presets.md) */
-export const ICON_FALLBACK_COLORS: readonly string[] = [
-  '#F97316',
-  '#EF4444',
-  '#F59E0B',
-  '#EAB308',
-  '#84CC16',
-  '#22C55E',
-  '#3B82F6',
-  '#6366F1',
-  '#EC4899',
-  '#F43F5E',
-];
 
 /** Quick clock & label text color swatches (8 colors) */
 export const TEXT_COLOR_SWATCHES: readonly string[] = [

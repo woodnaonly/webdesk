@@ -47,6 +47,33 @@ fn extract_token_from_parts(parts: &Parts) -> Option<String> {
     None
 }
 
+async fn verify_token_and_version(
+    token: &str,
+    app_state: &AppState,
+) -> Result<AuthUser, AppError> {
+    let claims = crypto::verify_jwt(token, &app_state.config.jwt_secret)?;
+
+    let row: Option<(String, i64)> = sqlx::query_as(
+        "SELECT username, token_version FROM users WHERE id = ?1 LIMIT 1",
+    )
+    .bind(&claims.sub)
+    .fetch_optional(&app_state.db)
+    .await
+    .map_err(AppError::Database)?;
+
+    let (username, db_token_version) =
+        row.ok_or_else(|| AppError::Unauthorized("用户不存在或登录已过期".to_string()))?;
+
+    if claims.ver != db_token_version {
+        return Err(AppError::Unauthorized("登录状态已失效，请重新登录".to_string()));
+    }
+
+    Ok(AuthUser {
+        user_id: claims.sub,
+        username,
+    })
+}
+
 impl<S> FromRequestParts<S> for AuthUser
 where
     S: Send + Sync,
@@ -59,11 +86,7 @@ where
         let token = extract_token_from_parts(parts)
             .ok_or_else(|| AppError::Unauthorized("未登录或登录已过期".to_string()))?;
 
-        let claims = crypto::verify_jwt(&token, &app_state.config.jwt_secret)?;
-        Ok(AuthUser {
-            user_id: claims.sub,
-            username: claims.username,
-        })
+        verify_token_and_version(&token, &app_state).await
     }
 }
 
@@ -76,12 +99,11 @@ where
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         let app_state = Arc::<AppState>::from_ref(state);
-        let user = extract_token_from_parts(parts)
-            .and_then(|token| crypto::verify_jwt(&token, &app_state.config.jwt_secret).ok())
-            .map(|claims| AuthUser {
-                user_id: claims.sub,
-                username: claims.username,
-            });
+        let Some(token) = extract_token_from_parts(parts) else {
+            return Ok(OptionalAuthUser(None));
+        };
+
+        let user = verify_token_and_version(&token, &app_state).await.ok();
         Ok(OptionalAuthUser(user))
     }
 }

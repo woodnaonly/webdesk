@@ -1,16 +1,109 @@
-use std::{collections::HashMap, fs, path::Path, time::Duration};
+use std::{
+    collections::HashMap,
+    fs,
+    path::Path,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use axum::Json;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
 use sqlx::{FromRow, SqlitePool};
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
-use crate::config::AppConfig;
+use crate::{config::AppConfig, net_guard, seed};
 
 // ============================================================================
 // 1. Standard API Response Envelope & Shared AppState
 // ============================================================================
+
+pub const MAX_MEMORY_CACHE_ENTRIES: usize = 2048;
+const MAX_RATE_LIMIT_KEYS: usize = 4096;
+const LOGIN_WINDOW: Duration = Duration::from_secs(300);
+const MAX_LOGIN_FAILURES_PER_WINDOW: usize = 10;
+const REGISTER_WINDOW: Duration = Duration::from_secs(60);
+const MAX_REGISTERS_PER_WINDOW: usize = 15;
+
+#[derive(Debug, Default)]
+pub struct AuthRateLimiter {
+    login_failures: HashMap<String, Vec<Instant>>,
+    register_attempts: HashMap<String, Vec<Instant>>,
+}
+
+impl AuthRateLimiter {
+    pub fn check_login_allowed(&mut self, key: &str) -> bool {
+        let now = Instant::now();
+        if let Some(timestamps) = self.login_failures.get_mut(key) {
+            timestamps.retain(|&t| now.duration_since(t) < LOGIN_WINDOW);
+            if timestamps.len() >= MAX_LOGIN_FAILURES_PER_WINDOW {
+                return false;
+            }
+            if timestamps.is_empty() {
+                self.login_failures.remove(key);
+            }
+        }
+        true
+    }
+
+    pub fn record_login_failure(&mut self, key: String) {
+        let now = Instant::now();
+        if !self.login_failures.contains_key(&key) && self.login_failures.len() >= MAX_RATE_LIMIT_KEYS
+        {
+            self.login_failures.retain(|_, list| {
+                list.retain(|&t| now.duration_since(t) < LOGIN_WINDOW);
+                !list.is_empty()
+            });
+            if self.login_failures.len() >= MAX_RATE_LIMIT_KEYS {
+                if let Some(oldest_key) = self
+                    .login_failures
+                    .iter()
+                    .min_by_key(|(_, list)| list.last().copied().unwrap_or(now))
+                    .map(|(k, _)| k.clone())
+                {
+                    self.login_failures.remove(&oldest_key);
+                }
+            }
+        }
+        let list = self.login_failures.entry(key).or_default();
+        list.retain(|&t| now.duration_since(t) < LOGIN_WINDOW);
+        list.push(now);
+    }
+
+    pub fn clear_login_failures(&mut self, key: &str) {
+        self.login_failures.remove(key);
+    }
+
+    pub fn check_and_record_register(&mut self, key: String) -> bool {
+        let now = Instant::now();
+        if !self.register_attempts.contains_key(&key)
+            && self.register_attempts.len() >= MAX_RATE_LIMIT_KEYS
+        {
+            self.register_attempts.retain(|_, list| {
+                list.retain(|&t| now.duration_since(t) < REGISTER_WINDOW);
+                !list.is_empty()
+            });
+            if self.register_attempts.len() >= MAX_RATE_LIMIT_KEYS {
+                if let Some(oldest_key) = self
+                    .register_attempts
+                    .iter()
+                    .min_by_key(|(_, list)| list.last().copied().unwrap_or(now))
+                    .map(|(k, _)| k.clone())
+                {
+                    self.register_attempts.remove(&oldest_key);
+                }
+            }
+        }
+
+        let list = self.register_attempts.entry(key).or_default();
+        list.retain(|&t| now.duration_since(t) < REGISTER_WINDOW);
+        if list.len() >= MAX_REGISTERS_PER_WINDOW {
+            return false;
+        }
+        list.push(now);
+        true
+    }
+}
 
 #[derive(Debug, Serialize)]
 pub struct ApiResponse<T: Serialize> {
@@ -38,23 +131,39 @@ pub struct MemoryCacheEntry {
 pub struct AppState {
     pub db: SqlitePool,
     pub config: AppConfig,
+    pub presets: Arc<PresetsFile>,
     pub http_client: reqwest::Client,
+    pub icon_http_client: reqwest::Client,
+    pub ai_http_client: reqwest::Client,
     pub memory_cache: RwLock<HashMap<String, MemoryCacheEntry>>,
+    pub auth_rate_limiter: Mutex<AuthRateLimiter>,
 }
 
 impl AppState {
     pub fn new(db: SqlitePool, config: AppConfig) -> Self {
-        let http_client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .user_agent("WebDesk/0.1 (+https://webdesk.local)")
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let presets = seed::load_presets_with_fallback(&config.presets_path)
+            .unwrap_or_else(|_| PresetsFile::default());
+        Self::new_with_presets(db, config, Arc::new(presets))
+    }
+
+    pub fn new_with_presets(
+        db: SqlitePool,
+        config: AppConfig,
+        presets: Arc<PresetsFile>,
+    ) -> Self {
+        let http_client = net_guard::build_general_http_client();
+        let icon_http_client = net_guard::build_icon_http_client(5);
+        let ai_http_client = net_guard::build_ai_http_client(config.ai_allow_local_base_url);
 
         Self {
             db,
             config,
+            presets,
             http_client,
+            icon_http_client,
+            ai_http_client,
             memory_cache: RwLock::new(HashMap::new()),
+            auth_rate_limiter: Mutex::new(AuthRateLimiter::default()),
         }
     }
 
@@ -68,8 +177,28 @@ impl AppState {
     }
 
     pub async fn mem_cache_set(&self, key: String, value: serde_json::Value, ttl_secs: i64) {
-        let expires_at = Utc::now() + ChronoDuration::seconds(ttl_secs.max(1));
+        let now = Utc::now();
+        let expires_at = now + ChronoDuration::seconds(ttl_secs.max(1));
         let mut guard = self.memory_cache.write().await;
+
+        if !guard.contains_key(&key) && guard.len() >= MAX_MEMORY_CACHE_ENTRIES {
+            // Step 1: purge all expired entries
+            guard.retain(|_, entry| entry.expires_at > now);
+
+            // Step 2: if still at capacity, evict the entry expiring soonest
+            while guard.len() >= MAX_MEMORY_CACHE_ENTRIES {
+                if let Some(evict_key) = guard
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.expires_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&evict_key);
+                } else {
+                    break;
+                }
+            }
+        }
+
         guard.insert(key, MemoryCacheEntry { value, expires_at });
     }
 }
@@ -93,6 +222,8 @@ pub struct UserRow {
     pub password_hash: String,
     pub nickname: String,
     pub avatar: Option<String>,
+    #[sqlx(default)]
+    pub token_version: i64,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -283,11 +414,45 @@ impl Default for OpenModeSettings {
     }
 }
 
+fn deserialize_lenient_u32<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct LenientU32Visitor;
+    impl<'de> serde::de::Visitor<'de> for LenientU32Visitor {
+        type Value = u32;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a non-negative number")
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<u32, E> {
+            Ok(v.min(u32::MAX as u64) as u32)
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<u32, E> {
+            Ok(v.max(0).min(u32::MAX as i64) as u32)
+        }
+
+        fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<u32, E> {
+            if !v.is_finite() || v <= 0.0 {
+                Ok(0)
+            } else {
+                Ok(v.round().min(u32::MAX as f64) as u32)
+            }
+        }
+    }
+
+    deserializer.deserialize_any(LenientU32Visitor)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchBarSettings {
     pub visible: bool,
+    #[serde(deserialize_with = "deserialize_lenient_u32")]
     pub height: u32,
+    #[serde(deserialize_with = "deserialize_lenient_u32")]
     pub border_radius: u32,
     pub opacity: f64,
     pub show_history: bool,
@@ -318,6 +483,7 @@ impl Default for SearchBarSettings {
 pub struct DockSettings {
     pub visible: bool,
     pub auto_hide: bool,
+    #[serde(deserialize_with = "deserialize_lenient_u32")]
     pub icon_size: u32,
     pub opacity: f64,
     pub show_divider: bool,
@@ -340,14 +506,20 @@ impl Default for DockSettings {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IconSettings {
+    #[serde(deserialize_with = "deserialize_lenient_u32")]
     pub size: u32,
+    #[serde(deserialize_with = "deserialize_lenient_u32")]
     pub border_radius: u32,
     pub opacity: f64,
+    #[serde(deserialize_with = "deserialize_lenient_u32")]
     pub gap_x: u32,
+    #[serde(deserialize_with = "deserialize_lenient_u32")]
     pub gap_y: u32,
     pub show_name: bool,
+    #[serde(deserialize_with = "deserialize_lenient_u32")]
     pub name_font_size: u32,
     pub name_color: String,
+    #[serde(deserialize_with = "deserialize_lenient_u32")]
     pub max_width: u32,
 }
 
@@ -376,7 +548,9 @@ pub struct ClockSettings {
     pub show_date: bool,
     pub show_weekday: bool,
     pub show_lunar: bool,
+    #[serde(deserialize_with = "deserialize_lenient_u32")]
     pub font_size: u32,
+    #[serde(deserialize_with = "deserialize_lenient_u32")]
     pub font_weight: u32,
     pub color: String,
 }
@@ -405,6 +579,7 @@ pub struct WallpaperSettings {
     pub value: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thumbnail: Option<String>,
+    #[serde(deserialize_with = "deserialize_lenient_u32")]
     pub blur: u32,
     pub mask_opacity: f64,
     pub auto_rotate_bing: bool,
@@ -485,9 +660,13 @@ pub struct NoteItem {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PomodoroState {
+    #[serde(deserialize_with = "deserialize_lenient_u32")]
     pub focus_minutes: u32,
+    #[serde(deserialize_with = "deserialize_lenient_u32")]
     pub short_break_minutes: u32,
+    #[serde(deserialize_with = "deserialize_lenient_u32")]
     pub long_break_minutes: u32,
+    #[serde(deserialize_with = "deserialize_lenient_u32")]
     pub completed_count: u32,
 }
 
@@ -628,6 +807,9 @@ pub struct BackupRecord {
     pub source: String,
     pub size_bytes: i64,
     pub created_at: String,
+    #[sqlx(default)]
+    #[serde(rename = "configVersion", skip_serializing_if = "Option::is_none")]
+    pub config_version: Option<i64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -916,7 +1098,7 @@ pub struct UpdateAiSettingsRequest {
     pub api_key: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PresetsFile {
     #[serde(default)]
@@ -960,9 +1142,61 @@ pub fn load_presets_file(presets_path: &str) -> Option<PresetsFile> {
     None
 }
 
+pub fn default_user_settings_from_presets(presets: &PresetsFile) -> UserSettings {
+    presets.default_settings.clone().unwrap_or_default()
+}
+
+pub fn default_desktop_config_from_presets(presets: &PresetsFile) -> DesktopConfig {
+    let active_engine_id = presets
+        .search_engines
+        .iter()
+        .find(|e| e.default_active == Some(true) || e.enabled)
+        .map(|e| e.id.clone())
+        .unwrap_or_else(default_active_engine_id);
+
+    DesktopConfig {
+        pages: if presets.default_desktop_pages.is_empty() {
+            fallback_default_pages()
+        } else {
+            presets.default_desktop_pages.clone()
+        },
+        dock: if presets.default_dock.is_empty() {
+            fallback_default_dock()
+        } else {
+            presets.default_dock.clone()
+        },
+        search_engines: if presets.search_engines.is_empty() {
+            fallback_search_engines()
+        } else {
+            presets.search_engines.clone()
+        },
+        active_engine_id,
+        search_history: Vec::new(),
+        settings: presets.default_settings.clone().unwrap_or_default(),
+        favorite_wallpapers: Vec::new(),
+        widget_data: presets.default_widget_data.clone().unwrap_or_default(),
+    }
+}
+
+pub fn default_pages_and_dock_from_presets(
+    presets: &PresetsFile,
+) -> (Vec<DesktopPage>, Vec<DockItem>) {
+    let pages = if presets.default_desktop_pages.is_empty() {
+        fallback_default_pages()
+    } else {
+        presets.default_desktop_pages.clone()
+    };
+    let dock = if presets.default_dock.is_empty() {
+        fallback_default_dock()
+    } else {
+        presets.default_dock.clone()
+    };
+    (pages, dock)
+}
+
 pub fn default_user_settings(presets_path: &str) -> UserSettings {
     load_presets_file(presets_path)
-        .and_then(|p| p.default_settings)
+        .map(|p| default_user_settings_from_presets(&p))
         .unwrap_or_default()
 }
 
@@ -970,62 +1204,15 @@ pub fn default_user_settings(presets_path: &str) -> UserSettings {
 /// and falling back gracefully to built-in defaults.
 pub fn default_desktop_config(presets_path: &str) -> DesktopConfig {
     if let Some(presets) = load_presets_file(presets_path) {
-        let active_engine_id = presets
-            .search_engines
-            .iter()
-            .find(|e| e.default_active == Some(true) || e.enabled)
-            .map(|e| e.id.clone())
-            .unwrap_or_else(default_active_engine_id);
-
-        return DesktopConfig {
-            pages: if presets.default_desktop_pages.is_empty() {
-                fallback_default_pages()
-            } else {
-                presets.default_desktop_pages
-            },
-            dock: if presets.default_dock.is_empty() {
-                fallback_default_dock()
-            } else {
-                presets.default_dock
-            },
-            search_engines: if presets.search_engines.is_empty() {
-                fallback_search_engines()
-            } else {
-                presets.search_engines
-            },
-            active_engine_id,
-            search_history: Vec::new(),
-            settings: presets.default_settings.unwrap_or_default(),
-            favorite_wallpapers: Vec::new(),
-            widget_data: presets.default_widget_data.unwrap_or_default(),
-        };
+        return default_desktop_config_from_presets(&presets);
     }
 
-    DesktopConfig {
-        pages: fallback_default_pages(),
-        dock: fallback_default_dock(),
-        search_engines: fallback_search_engines(),
-        active_engine_id: default_active_engine_id(),
-        search_history: Vec::new(),
-        settings: UserSettings::default(),
-        favorite_wallpapers: Vec::new(),
-        widget_data: WidgetData::default(),
-    }
+    default_desktop_config_from_presets(&PresetsFile::default())
 }
 
 pub fn default_pages_and_dock(presets_path: &str) -> (Vec<DesktopPage>, Vec<DockItem>) {
     if let Some(presets) = load_presets_file(presets_path) {
-        let pages = if presets.default_desktop_pages.is_empty() {
-            fallback_default_pages()
-        } else {
-            presets.default_desktop_pages
-        };
-        let dock = if presets.default_dock.is_empty() {
-            fallback_default_dock()
-        } else {
-            presets.default_dock
-        };
-        return (pages, dock);
+        return default_pages_and_dock_from_presets(&presets);
     }
     (fallback_default_pages(), fallback_default_dock())
 }

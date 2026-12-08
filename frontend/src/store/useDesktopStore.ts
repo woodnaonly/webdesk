@@ -1,5 +1,7 @@
 import { create } from 'zustand';
+import { ApiError, buildApiUrl } from '@/api/client';
 import { configApi } from '@/api/endpoints';
+import { toast } from '@/components/desktop/ToastContainer';
 import {
   createDefaultDesktopConfig,
   createDefaultDock,
@@ -7,6 +9,7 @@ import {
   createDefaultSettings,
 } from '@/data/defaultPresets';
 import type {
+  ApiResponse,
   DesktopConfig,
   DesktopItem,
   DesktopPage,
@@ -14,6 +17,8 @@ import type {
   ItemSize,
   NoteItem,
   PomodoroState,
+  SaveConfigRequest,
+  SaveConfigResponse,
   SearchEngine,
   TodoItem,
   UserSettings,
@@ -29,12 +34,14 @@ import {
   normalizeUrl,
 } from '@/utils/layout';
 import {
+  getAuthToken,
   syncExtensionMetadata,
   type PendingExtensionBookmark,
 } from '@/utils/extensionBridge';
 
 export const GUEST_CONFIG_STORAGE_KEY = 'webdesk_guest_config_v1';
 export const GUEST_DIRTY_STORAGE_KEY = 'webdesk_guest_dirty';
+export const CLOUD_DIRTY_STORAGE_KEY = 'webdesk_cloud_dirty';
 
 export type SyncStatus = 'idle' | 'syncing' | 'synced' | 'error' | 'offline';
 
@@ -42,7 +49,110 @@ export type PartialUserSettings = {
   [K in keyof UserSettings]?: Partial<UserSettings[K]>;
 };
 
+export interface ConfigConflictPayload {
+  remoteConfig: DesktopConfig;
+  remoteVersion: number;
+  remoteUpdatedAt: string;
+}
+
+export type ConfigConflictHandler = (conflict: ConfigConflictPayload) => void;
+
+let configConflictHandler: ConfigConflictHandler | null = null;
+
+export function registerConfigConflictHandler(handler: ConfigConflictHandler | null): void {
+  configConflictHandler = handler;
+}
+
 let syncDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+let mutationSeq = 0;
+let syncedSeq = 0;
+let inFlightSyncPromise: Promise<void> | null = null;
+let lastKeepaliveFlushSeq = -1;
+let lastKeepaliveFlushAt = 0;
+let lastQuotaToastAt = 0;
+
+function clampInt(value: unknown, min: number, max: number, fallback: number): number {
+  const num = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(num)));
+}
+
+function clampRatio(value: unknown, min: number, max: number, fallback: number): number {
+  const num = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(num)) return fallback;
+  const clamped = Math.min(max, Math.max(min, num));
+  return Math.round(clamped * 100) / 100;
+}
+
+export function sanitizeUserSettingsNumbers(
+  settings: UserSettings,
+  defaults: UserSettings = createDefaultSettings(),
+): UserSettings {
+  return {
+    ...settings,
+    searchBar: {
+      ...settings.searchBar,
+      height: clampInt(settings.searchBar.height, 28, 96, defaults.searchBar.height),
+      borderRadius: clampInt(
+        settings.searchBar.borderRadius,
+        0,
+        64,
+        defaults.searchBar.borderRadius,
+      ),
+      opacity: clampRatio(settings.searchBar.opacity, 0, 1, defaults.searchBar.opacity),
+    },
+    dock: {
+      ...settings.dock,
+      iconSize: clampInt(settings.dock.iconSize, 28, 96, defaults.dock.iconSize),
+      opacity: clampRatio(settings.dock.opacity, 0, 1, defaults.dock.opacity),
+    },
+    icon: {
+      ...settings.icon,
+      size: clampInt(settings.icon.size, 32, 160, defaults.icon.size),
+      borderRadius: clampInt(settings.icon.borderRadius, 0, 80, defaults.icon.borderRadius),
+      opacity: clampRatio(settings.icon.opacity, 0, 1, defaults.icon.opacity),
+      gapX: clampInt(settings.icon.gapX, 0, 120, defaults.icon.gapX),
+      gapY: clampInt(settings.icon.gapY, 0, 120, defaults.icon.gapY),
+      nameFontSize: clampInt(settings.icon.nameFontSize, 9, 32, defaults.icon.nameFontSize),
+      maxWidth: clampInt(settings.icon.maxWidth, 600, 3840, defaults.icon.maxWidth),
+    },
+    clock: {
+      ...settings.clock,
+      fontSize: clampInt(settings.clock.fontSize, 20, 160, defaults.clock.fontSize),
+      fontWeight: clampInt(settings.clock.fontWeight, 100, 900, defaults.clock.fontWeight),
+    },
+    wallpaper: {
+      ...settings.wallpaper,
+      blur: clampInt(settings.wallpaper.blur, 0, 60, defaults.wallpaper.blur),
+      maskOpacity: clampRatio(
+        settings.wallpaper.maskOpacity,
+        0,
+        1,
+        defaults.wallpaper.maskOpacity,
+      ),
+    },
+  };
+}
+
+export function sanitizePomodoroNumbers(pomodoro: PomodoroState): PomodoroState {
+  return {
+    focusMinutes: clampInt(pomodoro.focusMinutes, 1, 240, 25),
+    shortBreakMinutes: clampInt(pomodoro.shortBreakMinutes, 1, 120, 5),
+    longBreakMinutes: clampInt(pomodoro.longBreakMinutes, 1, 180, 15),
+    completedCount: clampInt(pomodoro.completedCount, 0, 1_000_000, 0),
+  };
+}
+
+export function sanitizeDesktopConfigNumbers(config: DesktopConfig): DesktopConfig {
+  return {
+    ...config,
+    settings: sanitizeUserSettingsNumbers(config.settings),
+    widgetData: {
+      ...config.widgetData,
+      pomodoro: sanitizePomodoroNumbers(config.widgetData.pomodoro),
+    },
+  };
+}
 
 function applyDomTokens(settings: UserSettings): void {
   if (typeof document === 'undefined') return;
@@ -70,6 +180,21 @@ function mergeWithDefaults(candidate: Partial<DesktopConfig> | null | undefined)
     return defaults;
   }
 
+  const rawSettings: UserSettings = {
+    openMode: { ...defaults.settings.openMode, ...(candidate.settings?.openMode ?? {}) },
+    searchBar: { ...defaults.settings.searchBar, ...(candidate.settings?.searchBar ?? {}) },
+    dock: { ...defaults.settings.dock, ...(candidate.settings?.dock ?? {}) },
+    icon: { ...defaults.settings.icon, ...(candidate.settings?.icon ?? {}) },
+    clock: { ...defaults.settings.clock, ...(candidate.settings?.clock ?? {}) },
+    wallpaper: { ...defaults.settings.wallpaper, ...(candidate.settings?.wallpaper ?? {}) },
+    layout: { ...defaults.settings.layout, ...(candidate.settings?.layout ?? {}) },
+  };
+
+  const rawPomodoro: PomodoroState = {
+    ...defaults.widgetData.pomodoro,
+    ...(candidate.widgetData?.pomodoro ?? {}),
+  };
+
   return {
     pages:
       Array.isArray(candidate.pages) && candidate.pages.length > 0
@@ -85,15 +210,7 @@ function mergeWithDefaults(candidate: Partial<DesktopConfig> | null | undefined)
         ? candidate.activeEngineId
         : defaults.activeEngineId,
     searchHistory: Array.isArray(candidate.searchHistory) ? candidate.searchHistory : [],
-    settings: {
-      openMode: { ...defaults.settings.openMode, ...(candidate.settings?.openMode ?? {}) },
-      searchBar: { ...defaults.settings.searchBar, ...(candidate.settings?.searchBar ?? {}) },
-      dock: { ...defaults.settings.dock, ...(candidate.settings?.dock ?? {}) },
-      icon: { ...defaults.settings.icon, ...(candidate.settings?.icon ?? {}) },
-      clock: { ...defaults.settings.clock, ...(candidate.settings?.clock ?? {}) },
-      wallpaper: { ...defaults.settings.wallpaper, ...(candidate.settings?.wallpaper ?? {}) },
-      layout: { ...defaults.settings.layout, ...(candidate.settings?.layout ?? {}) },
-    },
+    settings: sanitizeUserSettingsNumbers(rawSettings, defaults.settings),
     favoriteWallpapers: Array.isArray(candidate.favoriteWallpapers)
       ? candidate.favoriteWallpapers
       : [],
@@ -106,10 +223,7 @@ function mergeWithDefaults(candidate: Partial<DesktopConfig> | null | undefined)
         : defaults.widgetData.notes,
       weatherCity: candidate.widgetData?.weatherCity || defaults.widgetData.weatherCity,
       weatherCoords: candidate.widgetData?.weatherCoords ?? defaults.widgetData.weatherCoords,
-      pomodoro: {
-        ...defaults.widgetData.pomodoro,
-        ...(candidate.widgetData?.pomodoro ?? {}),
-      },
+      pomodoro: sanitizePomodoroNumbers(rawPomodoro),
     },
   };
 }
@@ -128,6 +242,18 @@ function loadInitialConfig(): DesktopConfig {
   }
 }
 
+function isQuotaExceededError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const candidate = err as { name?: string; code?: number; message?: string };
+  return (
+    candidate.name === 'QuotaExceededError' ||
+    candidate.name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
+    candidate.code === 22 ||
+    candidate.code === 1014 ||
+    Boolean(candidate.message && /quota/i.test(candidate.message))
+  );
+}
+
 function saveLocalConfig(config: DesktopConfig, markGuestDirty: boolean): void {
   if (typeof window === 'undefined') return;
   try {
@@ -135,19 +261,60 @@ function saveLocalConfig(config: DesktopConfig, markGuestDirty: boolean): void {
     if (markGuestDirty) {
       window.localStorage.setItem(GUEST_DIRTY_STORAGE_KEY, '1');
     }
-  } catch {
-    // Ignore storage quota errors
+  } catch (err) {
+    if (isQuotaExceededError(err)) {
+      const now = Date.now();
+      if (now - lastQuotaToastAt > 5000) {
+        lastQuotaToastAt = now;
+        toast.error('本地存储空间已满（QuotaExceeded），请清理自定义大图图标或开启云同步');
+      }
+    }
   }
 }
 
 export function isGuestConfigDirty(): boolean {
   if (typeof window === 'undefined') return false;
-  return window.localStorage.getItem(GUEST_DIRTY_STORAGE_KEY) === '1';
+  try {
+    return window.localStorage.getItem(GUEST_DIRTY_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
 }
 
 export function clearGuestDirtyFlag(): void {
   if (typeof window === 'undefined') return;
-  window.localStorage.removeItem(GUEST_DIRTY_STORAGE_KEY);
+  try {
+    window.localStorage.removeItem(GUEST_DIRTY_STORAGE_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+export function isCloudConfigDirty(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.localStorage.getItem(CLOUD_DIRTY_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function setCloudDirtyFlag(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(CLOUD_DIRTY_STORAGE_KEY, '1');
+  } catch {
+    // ignore
+  }
+}
+
+export function clearCloudDirtyFlag(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.removeItem(CLOUD_DIRTY_STORAGE_KEY);
+  } catch {
+    // ignore
+  }
 }
 
 export interface DesktopStoreState {
@@ -171,6 +338,7 @@ export interface DesktopStoreState {
   // Helpers & Sync
   getDesktopConfig: () => DesktopConfig;
   setCloudSyncEnabled: (enabled: boolean) => void;
+  setConfigVersion: (version: number) => void;
   syncNow: () => Promise<void>;
   applyRemoteConfig: (config: DesktopConfig, version?: number, updatedAt?: string) => void;
   importConfig: (config: DesktopConfig) => void;
@@ -184,6 +352,7 @@ export interface DesktopStoreState {
 
   // Desktop Item CRUD
   addItemToDesktop: (item: Omit<DesktopItem, 'id'> & { id?: string }, pageIndex?: number) => DesktopItem;
+  addItemsToDesktop: (items: DesktopItem[], targetPageIndex?: number) => void;
   updateItem: (itemId: string, patch: Partial<DesktopItem>, pageIndex?: number) => void;
   removeItem: (itemId: string, pageIndex?: number) => void;
   resizeItem: (itemId: string, size: ItemSize, pageIndex?: number) => void;
@@ -250,18 +419,42 @@ applyDomTokens(initialConfig.settings);
 syncExtensionMetadata(initialConfig.pages);
 
 export const useDesktopStore = create<DesktopStoreState>((set, get) => {
-  const extractConfig = (state: DesktopStoreState): DesktopConfig => ({
-    pages: state.pages,
-    dock: state.dock,
-    searchEngines: state.searchEngines,
-    activeEngineId: state.activeEngineId,
-    searchHistory: state.searchHistory,
-    settings: state.settings,
-    favoriteWallpapers: state.favoriteWallpapers,
-    widgetData: state.widgetData,
-  });
+  const extractConfig = (state: DesktopStoreState): DesktopConfig =>
+    sanitizeDesktopConfigNumbers({
+      pages: state.pages,
+      dock: state.dock,
+      searchEngines: state.searchEngines,
+      activeEngineId: state.activeEngineId,
+      searchHistory: state.searchHistory,
+      settings: state.settings,
+      favoriteWallpapers: state.favoriteWallpapers,
+      widgetData: state.widgetData,
+    });
+
+  const handleVersionConflict = async () => {
+    // Pause auto-sync while user chooses conflict resolution strategy
+    setCloudDirtyFlag();
+    set({
+      cloudSyncEnabled: false,
+      syncStatus: 'error',
+      syncError: '检测到多端配置版本冲突，请选择合并策略',
+      isDirty: true,
+    });
+
+    try {
+      const latest = await configApi.get();
+      configConflictHandler?.({
+        remoteConfig: latest.config,
+        remoteVersion: latest.version,
+        remoteUpdatedAt: latest.updatedAt,
+      });
+    } catch {
+      toast.error('检测到云端版本冲突，但拉取最新云端配置失败，请稍后重试');
+    }
+  };
 
   const persistAndScheduleSync = () => {
+    mutationSeq += 1;
     const state = get();
     const config = extractConfig(state);
     applyDomTokens(config.settings);
@@ -269,15 +462,21 @@ export const useDesktopStore = create<DesktopStoreState>((set, get) => {
     syncExtensionMetadata(config.pages);
 
     if (!state.cloudSyncEnabled) {
+      if (getAuthToken()) {
+        // Authenticated user whose cloud sync is temporarily paused (e.g. pending merge)
+        setCloudDirtyFlag();
+      }
       set({ isDirty: true, syncStatus: 'idle' });
       return;
     }
 
+    setCloudDirtyFlag();
     set({ isDirty: true, syncStatus: 'syncing', syncError: null });
     if (syncDebounceTimer) {
       clearTimeout(syncDebounceTimer);
     }
     syncDebounceTimer = setTimeout(() => {
+      syncDebounceTimer = null;
       void get().syncNow();
     }, 800);
   };
@@ -298,50 +497,123 @@ export const useDesktopStore = create<DesktopStoreState>((set, get) => {
     lastSyncedAt: null,
     syncStatus: 'idle',
     syncError: null,
-    isDirty: isGuestConfigDirty(),
+    isDirty: isGuestConfigDirty() || isCloudConfigDirty(),
 
     getDesktopConfig: () => extractConfig(get()),
 
     setCloudSyncEnabled: (enabled) => {
+      if (!enabled && syncDebounceTimer) {
+        clearTimeout(syncDebounceTimer);
+        syncDebounceTimer = null;
+      }
       set({
         cloudSyncEnabled: enabled,
         syncStatus: enabled ? get().syncStatus : 'idle',
       });
     },
 
+    setConfigVersion: (version) => {
+      set({ configVersion: Math.max(0, Math.round(version)) });
+    },
+
     syncNow: async () => {
-      const state = get();
-      if (!state.cloudSyncEnabled) return;
+      if (!get().cloudSyncEnabled) return;
       if (syncDebounceTimer) {
         clearTimeout(syncDebounceTimer);
         syncDebounceTimer = null;
       }
 
-      set({ syncStatus: 'syncing', syncError: null });
-      try {
-        const config = extractConfig(get());
-        const res = await configApi.save({ config });
-        clearGuestDirtyFlag();
-        set({
-          configVersion: res.version,
-          lastSyncedAt: res.updatedAt,
-          syncStatus: 'synced',
-          syncError: null,
-          isDirty: false,
-        });
-      } catch (err) {
-        set({
-          syncStatus: 'error',
-          syncError: err instanceof Error ? err.message : '云同步失败',
-        });
+      if (inFlightSyncPromise) {
+        await inFlightSyncPromise;
+        // If new mutations remain unsynced after the in-flight request settled and sync wasn't paused, trigger again
+        if (get().cloudSyncEnabled && mutationSeq > syncedSeq) {
+          return get().syncNow();
+        }
+        return;
       }
+
+      const runSyncLoop = async () => {
+        // Ensure explicit manual sync also executes at least once even if mutationSeq === syncedSeq
+        let firstIteration = true;
+
+        while (get().cloudSyncEnabled && (firstIteration || mutationSeq > syncedSeq)) {
+          firstIteration = false;
+          if (syncDebounceTimer) {
+            clearTimeout(syncDebounceTimer);
+            syncDebounceTimer = null;
+          }
+
+          const targetSeq = mutationSeq;
+          const snapshotState = get();
+          const config = extractConfig(snapshotState);
+          const expectedVersion =
+            snapshotState.configVersion > 0 ? snapshotState.configVersion : undefined;
+
+          set({ syncStatus: 'syncing', syncError: null });
+
+          try {
+            const res = await configApi.save({
+              config,
+              expectedVersion,
+            });
+
+            syncedSeq = Math.max(syncedSeq, targetSeq);
+            const caughtUp = syncedSeq >= mutationSeq;
+
+            if (caughtUp) {
+              clearGuestDirtyFlag();
+              clearCloudDirtyFlag();
+              set({
+                configVersion: res.version,
+                lastSyncedAt: res.updatedAt,
+                syncStatus: 'synced',
+                syncError: null,
+                isDirty: false,
+              });
+              break;
+            } else {
+              // Concurrent edits happened during flight; update version and loop immediately
+              setCloudDirtyFlag();
+              set({
+                configVersion: res.version,
+                lastSyncedAt: res.updatedAt,
+                syncStatus: 'syncing',
+                syncError: null,
+                isDirty: true,
+              });
+            }
+          } catch (err) {
+            if (err instanceof ApiError && err.status === 409) {
+              await handleVersionConflict();
+              break;
+            }
+            set({
+              syncStatus: 'error',
+              syncError: err instanceof Error ? err.message : '云同步失败',
+            });
+            break;
+          }
+        }
+      };
+
+      inFlightSyncPromise = runSyncLoop().finally(() => {
+        inFlightSyncPromise = null;
+      });
+
+      await inFlightSyncPromise;
     },
 
     applyRemoteConfig: (remote, version, updatedAt) => {
+      if (syncDebounceTimer) {
+        clearTimeout(syncDebounceTimer);
+        syncDebounceTimer = null;
+      }
       const merged = mergeWithDefaults(remote);
+      syncedSeq = mutationSeq;
       applyDomTokens(merged.settings);
       saveLocalConfig(merged, false);
       clearGuestDirtyFlag();
+      clearCloudDirtyFlag();
       syncExtensionMetadata(merged.pages);
       set((state) => ({
         pages: merged.pages,
@@ -506,6 +778,25 @@ export const useDesktopStore = create<DesktopStoreState>((set, get) => {
       });
       persistAndScheduleSync();
       return created;
+    },
+
+    addItemsToDesktop: (items, targetPageIndex) => {
+      if (!Array.isArray(items) || items.length === 0) return;
+      const targetIdx = targetPageIndex ?? get().currentPage;
+      const prepared: DesktopItem[] = items.map((item) => ({
+        ...item,
+        id: item.id || createId(item.type),
+        size: item.size || '1x1',
+      }));
+
+      set((state) => {
+        const safeIdx = Math.max(0, Math.min(targetIdx, state.pages.length - 1));
+        const pages = state.pages.map((page, idx) =>
+          idx === safeIdx ? { ...page, items: [...page.items, ...prepared] } : page,
+        );
+        return { pages };
+      });
+      persistAndScheduleSync();
     },
 
     updateItem: (itemId, patch, pageIndex) => {
@@ -736,7 +1027,6 @@ export const useDesktopStore = create<DesktopStoreState>((set, get) => {
 
     addDockItem: (item) => {
       set((state) => {
-        // Avoid duplicates by URL or action
         const exists = state.dock.some(
           (d) =>
             (item.url && d.url === item.url) ||
@@ -793,7 +1083,6 @@ export const useDesktopStore = create<DesktopStoreState>((set, get) => {
         const nextEngines = state.searchEngines.map((e) =>
           e.id === engineId ? { ...e, enabled: enabled ?? !e.enabled } : e,
         );
-        // Ensure at least one engine remains enabled
         const enabledList = nextEngines.filter((e) => e.enabled);
         if (enabledList.length === 0) return state;
 
@@ -860,8 +1149,8 @@ export const useDesktopStore = create<DesktopStoreState>((set, get) => {
     // =========================================================================
 
     updateSettings: (patch) => {
-      set((state) => ({
-        settings: {
+      set((state) => {
+        const merged: UserSettings = {
           openMode: { ...state.settings.openMode, ...(patch.openMode ?? {}) },
           searchBar: { ...state.settings.searchBar, ...(patch.searchBar ?? {}) },
           dock: { ...state.settings.dock, ...(patch.dock ?? {}) },
@@ -869,8 +1158,11 @@ export const useDesktopStore = create<DesktopStoreState>((set, get) => {
           clock: { ...state.settings.clock, ...(patch.clock ?? {}) },
           wallpaper: { ...state.settings.wallpaper, ...(patch.wallpaper ?? {}) },
           layout: { ...state.settings.layout, ...(patch.layout ?? {}) },
-        },
-      }));
+        };
+        return {
+          settings: sanitizeUserSettingsNumbers(merged, state.settings),
+        };
+      });
       persistAndScheduleSync();
     },
 
@@ -1038,10 +1330,10 @@ export const useDesktopStore = create<DesktopStoreState>((set, get) => {
       set((state) => ({
         widgetData: {
           ...state.widgetData,
-          pomodoro: {
+          pomodoro: sanitizePomodoroNumbers({
             ...state.widgetData.pomodoro,
             ...patch,
-          },
+          }),
         },
       }));
       persistAndScheduleSync();
@@ -1051,13 +1343,125 @@ export const useDesktopStore = create<DesktopStoreState>((set, get) => {
       set((state) => ({
         widgetData: {
           ...state.widgetData,
-          pomodoro: {
+          pomodoro: sanitizePomodoroNumbers({
             ...state.widgetData.pomodoro,
             completedCount: state.widgetData.pomodoro.completedCount + 1,
-          },
+          }),
         },
       }));
       persistAndScheduleSync();
     },
   };
 });
+
+// ============================================================================
+// Page Lifecycle Keepalive Flush (prevents losing 800ms debounced edits on close)
+// ============================================================================
+
+function flushDirtyCloudConfigOnHide(): void {
+  const state = useDesktopStore.getState();
+  const token = getAuthToken();
+  if (!state.cloudSyncEnabled || !token) return;
+  if (!state.isDirty && !isCloudConfigDirty() && mutationSeq <= syncedSeq) return;
+  if (inFlightSyncPromise) return;
+
+  const now = Date.now();
+  if (lastKeepaliveFlushSeq === mutationSeq && now - lastKeepaliveFlushAt < 2000) {
+    return;
+  }
+
+  if (syncDebounceTimer) {
+    clearTimeout(syncDebounceTimer);
+    syncDebounceTimer = null;
+  }
+
+  const config = state.getDesktopConfig();
+  const reqBody: SaveConfigRequest = {
+    config,
+    expectedVersion: state.configVersion > 0 ? state.configVersion : undefined,
+  };
+  const serialized = JSON.stringify(reqBody);
+  const byteLength =
+    typeof TextEncoder !== 'undefined'
+      ? new TextEncoder().encode(serialized).length
+      : serialized.length * 2;
+
+  // Browser `keepalive: true` enforces a 64KB body cap; only use keepalive when < 60KB
+  if (byteLength >= 60_000) {
+    void state.syncNow();
+    return;
+  }
+
+  const targetSeq = mutationSeq;
+  lastKeepaliveFlushSeq = targetSeq;
+  lastKeepaliveFlushAt = now;
+
+  void fetch(buildApiUrl('/config'), {
+    method: 'PUT',
+    credentials: 'include',
+    keepalive: true,
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: serialized,
+  })
+    .then(async (res) => {
+      if (res.status === 409) {
+        useDesktopStore.setState({
+          cloudSyncEnabled: false,
+          syncStatus: 'error',
+          syncError: '检测到多端配置版本冲突，请选择合并策略',
+          isDirty: true,
+        });
+        try {
+          const latest = await configApi.get();
+          configConflictHandler?.({
+            remoteConfig: latest.config,
+            remoteVersion: latest.version,
+            remoteUpdatedAt: latest.updatedAt,
+          });
+        } catch {
+          // ignore while hidden/unloading
+        }
+        return;
+      }
+      if (!res.ok) return;
+
+      const payload = (await res.json()) as ApiResponse<SaveConfigResponse>;
+      if (payload?.code === 0 && payload.data) {
+        syncedSeq = Math.max(syncedSeq, targetSeq);
+        const caughtUp = syncedSeq >= mutationSeq;
+        if (caughtUp) {
+          clearGuestDirtyFlag();
+          clearCloudDirtyFlag();
+          useDesktopStore.setState({
+            configVersion: payload.data.version,
+            lastSyncedAt: payload.data.updatedAt,
+            syncStatus: 'synced',
+            syncError: null,
+            isDirty: false,
+          });
+        } else {
+          useDesktopStore.setState({
+            configVersion: payload.data.version,
+            lastSyncedAt: payload.data.updatedAt,
+          });
+        }
+      }
+    })
+    .catch(() => {
+      // Keep webdesk_cloud_dirty = '1' in localStorage so next boot recovers unsynced changes
+    });
+}
+
+if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') {
+      flushDirtyCloudConfigOnHide();
+    }
+  });
+  window.addEventListener('pagehide', () => {
+    flushDirtyCloudConfigOnHide();
+  });
+}

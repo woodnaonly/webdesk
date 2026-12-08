@@ -1,0 +1,660 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="description" content="WebDesk 云桌面 Chrome 扩展隐私权政策（简体中文 / English）— Privacy Policy for WebDesk Chrome Extension." />
+  <meta name="robots" content="index, follow" />
+  <title>隐私权政策 — WebDesk 云桌面 | Privacy Policy — WebDesk</title>
+  <style>
+    :root {
+      --bg: #f4f7fc;
+      --surface: #ffffff;
+      --surface-soft: #f8faff;
+      --border: #e2e8f4;
+      --text: #0f172a;
+      --text-secondary: #334155;
+      --muted: #64748b;
+      --primary: #2563eb;
+      --primary-dark: #1d4ed8;
+      --accent: #7c3aed;
+      --badge-bg: #eff6ff;
+      --badge-border: #bfdbfe;
+      --badge-text: #1d4ed8;
+      --shadow: 0 12px 32px rgba(15, 23, 42, 0.06);
+      --radius: 16px;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html {
+      scroll-behavior: smooth;
+    }
+
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.75;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .hero {
+      background:
+        radial-gradient(640px 320px at 15% 10%, rgba(56, 189, 248, 0.32), transparent 65%),
+        radial-gradient(640px 320px at 88% 15%, rgba(139, 92, 246, 0.38), transparent 65%),
+        linear-gradient(135deg, #0b1430 0%, #162454 55%, #231955 100%);
+      color: #ffffff;
+      padding: 46px 20px 38px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+    }
+
+    .hero-inner {
+      max-width: 920px;
+      margin: 0 auto;
+    }
+
+    .hero-top {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      margin-bottom: 18px;
+    }
+
+    .brand-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      padding: 6px 14px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.12);
+      border: 1px solid rgba(255, 255, 255, 0.22);
+      font-size: 13px;
+      font-weight: 600;
+      letter-spacing: 0.02em;
+      color: #e0f2fe;
+    }
+
+    .lang-nav {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .lang-nav a {
+      text-decoration: none;
+      color: #ffffff;
+      background: rgba(255, 255, 255, 0.12);
+      border: 1px solid rgba(255, 255, 255, 0.24);
+      padding: 6px 14px;
+      border-radius: 999px;
+      font-size: 13px;
+      font-weight: 500;
+      transition: background 0.18s ease, border-color 0.18s ease;
+    }
+
+    .lang-nav a:hover {
+      background: rgba(255, 255, 255, 0.24);
+      border-color: rgba(255, 255, 255, 0.45);
+    }
+
+    .hero h1 {
+      margin: 0 0 10px;
+      font-size: clamp(26px, 4vw, 34px);
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      line-height: 1.25;
+    }
+
+    .hero-sub {
+      margin: 0;
+      font-size: 15px;
+      color: rgba(226, 232, 240, 0.9);
+      max-width: 720px;
+    }
+
+    .meta-grid {
+      margin-top: 22px;
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+      gap: 12px;
+    }
+
+    .meta-item {
+      padding: 12px 14px;
+      border-radius: 12px;
+      background: rgba(255, 255, 255, 0.09);
+      border: 1px solid rgba(255, 255, 255, 0.15);
+    }
+
+    .meta-label {
+      font-size: 12px;
+      color: rgba(203, 213, 225, 0.85);
+      margin-bottom: 3px;
+    }
+
+    .meta-value {
+      font-size: 14px;
+      font-weight: 600;
+      color: #ffffff;
+      word-break: break-all;
+    }
+
+    .meta-value a {
+      color: #bae6fd;
+      text-decoration: none;
+    }
+
+    .meta-value a:hover {
+      text-decoration: underline;
+    }
+
+    main {
+      max-width: 920px;
+      margin: 28px auto 56px;
+      padding: 0 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 28px;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow);
+      padding: 32px 34px;
+    }
+
+    .section-tag {
+      display: inline-block;
+      padding: 4px 12px;
+      border-radius: 999px;
+      background: var(--badge-bg);
+      border: 1px solid var(--badge-border);
+      color: var(--badge-text);
+      font-size: 12px;
+      font-weight: 600;
+      margin-bottom: 10px;
+    }
+
+    .card h2 {
+      margin: 0 0 14px;
+      font-size: 24px;
+      line-height: 1.3;
+      color: var(--text);
+      padding-bottom: 12px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .card h3 {
+      margin: 24px 0 10px;
+      font-size: 17px;
+      color: var(--text);
+    }
+
+    p {
+      margin: 0 0 12px;
+      color: var(--text-secondary);
+      font-size: 15px;
+    }
+
+    ul {
+      margin: 0 0 14px;
+      padding-left: 22px;
+      color: var(--text-secondary);
+      font-size: 15px;
+    }
+
+    li {
+      margin-bottom: 8px;
+    }
+
+    .callout {
+      margin: 16px 0 20px;
+      padding: 15px 18px;
+      border-radius: 12px;
+      background: var(--surface-soft);
+      border: 1px solid var(--badge-border);
+      border-left: 4px solid var(--primary);
+    }
+
+    .callout strong {
+      color: var(--text);
+    }
+
+    .table-wrap {
+      overflow-x: auto;
+      margin: 14px 0 18px;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 14px;
+      background: #ffffff;
+    }
+
+    th, td {
+      text-align: left;
+      padding: 12px 14px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+
+    th {
+      background: #f8fafc;
+      color: var(--text);
+      font-weight: 600;
+      white-space: nowrap;
+    }
+
+    tr:last-child td {
+      border-bottom: none;
+    }
+
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      font-size: 13px;
+      background: #eff6ff;
+      color: #1e40af;
+      padding: 2px 6px;
+      border-radius: 6px;
+      border: 1px solid #dbeafe;
+    }
+
+    .perm-tag {
+      display: inline-block;
+      margin-top: 4px;
+      padding: 1px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      background: #eff6ff;
+      color: #1d4ed8;
+      border: 1px solid #bfdbfe;
+    }
+
+    .perm-tag.optional {
+      background: #f5f3ff;
+      color: #6d28d9;
+      border-color: #ddd6fe;
+    }
+
+    a.link {
+      color: var(--primary);
+      text-decoration: none;
+      font-weight: 500;
+    }
+
+    a.link:hover {
+      text-decoration: underline;
+    }
+
+    footer {
+      max-width: 920px;
+      margin: 0 auto 40px;
+      padding: 0 20px;
+      text-align: center;
+      font-size: 13px;
+      color: var(--muted);
+    }
+
+    @media (max-width: 640px) {
+      .hero {
+        padding: 32px 16px 28px;
+      }
+      .card {
+        padding: 22px 18px;
+      }
+      .card h2 {
+        font-size: 20px;
+      }
+    }
+  </style>
+</head>
+<body>
+  <header class="hero">
+    <div class="hero-inner">
+      <div class="hero-top">
+        <span class="brand-badge">WebDesk 云桌面 · Chrome Extension (MV3)</span>
+        <nav class="lang-nav" aria-label="Language switch">
+          <a href="#zh">简体中文</a>
+          <a href="#en">English</a>
+        </nav>
+      </div>
+      <h1>WebDesk 云桌面隐私权政策 / Privacy Policy</h1>
+      <p class="hero-sub">
+        本隐私权政策说明 WebDesk 云桌面 Chrome 浏览器扩展如何处理、存储与保护您的数据，以及各项浏览器权限的具体用途。
+      </p>
+      <div class="meta-grid">
+        <div class="meta-item">
+          <div class="meta-label">开发者 / Developer</div>
+          <div class="meta-value">WebDesk</div>
+        </div>
+        <div class="meta-item">
+          <div class="meta-label">联系邮箱 / Contact</div>
+          <div class="meta-value"><a href="mailto:woodnaonly@gmail.com">woodnaonly@gmail.com</a></div>
+        </div>
+        <div class="meta-item">
+          <div class="meta-label">生效与更新日期 / Effective Date</div>
+          <div class="meta-value">2026-12-08</div>
+        </div>
+        <div class="meta-item">
+          <div class="meta-label">扩展标识 / Extension ID</div>
+          <div class="meta-value">gcjapfhfjkajhphodmbapdfgafoodajg</div>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <!-- 简体中文版 -->
+    <article id="zh" lang="zh-CN" class="card">
+      <span class="section-tag">简体中文</span>
+      <h2>WebDesk 云桌面隐私权政策</h2>
+
+      <div class="callout">
+        <strong>核心原则：</strong>WebDesk 云桌面采用<strong>「本地优先 + 可选账号云同步」</strong>架构。未登录账号时，您的桌面图标布局、文件夹、待办事项、便签与外观偏好默认保存在本机浏览器存储中；扩展默认连接官方服务端（<code>https://webdesk.dyos.top</code>，支持切换自建服务器）以提供天气、搜索联想、图标解析、翻译等在线辅助功能，且仅在您主动注册/登录账号后才会通过 HTTPS 同步桌面配置。<strong>我们遵循最小权限原则，绝不收集无关浏览历史，不内置任何第三方广告或跨站追踪 SDK，亦绝不出售或向无关第三方共享您的个人数据。</strong>
+      </div>
+
+      <h3>1. 适用范围</h3>
+      <p>
+        本政策适用于通过 Chrome 应用商店分发或安装的 <strong>WebDesk 云桌面</strong>（Manifest V3，扩展 ID：<code>gcjapfhfjkajhphodmbapdfgafoodajg</code>）浏览器扩展程序及其默认配套在线服务（<code>https://webdesk.dyos.top</code>）。
+      </p>
+
+      <h3>2. 数据处理、在线服务与存储方式</h3>
+      <p>我们根据您实际使用的功能范围，透明、分层地处理数据：</p>
+      <ul>
+        <li><strong>本地优先模式（未登录默认状态）</strong>：在未注册或未登录账号时，您添加的网站名称、网址、图标配色、磁贴尺寸、分页与文件夹布局、待办事项、便签内容、快捷收藏队列以及主题壁纸等外观偏好，均默认保存在您本机浏览器的本地存储（<code>chrome.storage.local</code> 与 <code>localStorage</code>）中。</li>
+        <li><strong>在线功能服务（默认官方服务端或自建服务器）</strong>：为提供完整的新标签页工作台体验，扩展默认连接 WebDesk 官方服务端 <code>https://webdesk.dyos.top</code>（您随时可在「扩展设置」页将其切换为您自己部署的私有服务器），用于处理以下在线功能请求：
+          <ul>
+            <li><strong>实时天气查询</strong>：根据您设置的城市名称或主动选取的位置坐标查询天气预报数据；</li>
+            <li><strong>搜索关键词联想</strong>：在您于桌面搜索框输入关键词时获取实时搜索建议；</li>
+            <li><strong>目标网址图标与标题解析</strong>：仅在您添加/编辑快捷方式并主动请求自动获取站点信息时，由服务端解析您所输入目标网址的网页标题与图标地址；</li>
+            <li><strong>在线文本翻译</strong>：仅在您打开桌面内置翻译工具并提交待翻译文本时发送请求；</li>
+            <li><strong>用户主动触发的 AI 对话代理</strong>：仅在您打开 AI 助手并主动发送对话消息时，通过服务端代理转发至您所配置或选择的 AI 模型接口以获取回复。</li>
+          </ul>
+          上述请求仅传输完成对应单次功能所必需的参数，<strong>不会在后台静默采集或上报您的网页浏览历史</strong>。
+        </li>
+        <li><strong>可选账号云同步（仅登录后启用）</strong>：仅当您主动注册并登录 WebDesk 账号后，您的桌面布局配置、手动或自动备份快照、自定义上传的图标/壁纸资源，以及您明确选择由云端加密托管的配置（例如选择云端加密保存的 AI API Key，服务端采用强加密存储且不在接口响应中回传明文密钥），才会通过 HTTPS 加密通道传输并存储于您所连接的服务器。当您在扩展设置中切换至不同域名的服务器时，原服务器的登录令牌会自动从本地清除以保障凭证隔离安全。</li>
+        <li><strong>快捷收藏、本地书签与扩展管理</strong>：当您点击工具栏弹窗或右键菜单收藏当前网页时，扩展仅读取该当前页面的标题、URL 与图标写入本地收藏队列；「Chrome 书签导入导出」与「内置扩展管理」仅在您点击对应功能并同意浏览器可选权限弹窗后才在本地执行，不会静默读取或上传您的全部浏览器书签与扩展列表。</li>
+      </ul>
+
+      <h3>3. 浏览器权限最小化说明</h3>
+      <p>WebDesk 云桌面严格遵守 Chrome 应用商店最小权限原则，移除非必要的全局标签权限，并将低频高敏能力拆分为<strong>按需弹窗申请的可选权限</strong>：</p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>权限名称与类别</th>
+              <th>具体用途与触发时机说明</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>
+                <code>storage</code><br />
+                <code>unlimitedStorage</code><br />
+                <span class="perm-tag">默认必需</span>
+              </td>
+              <td>在浏览器本地安全保存桌面多页图标布局、文件夹、待办事项、便签、待同步收藏队列、服务端地址及壁纸外观偏好。<code>unlimitedStorage</code> 用于确保当您管理大量网站图标与自定义配置时不受默认小容量存储配额限制。</td>
+            </tr>
+            <tr>
+              <td>
+                <code>contextMenus</code><br />
+                <span class="perm-tag">默认必需</span>
+              </td>
+              <td>在网页空白处和超链接右键菜单中注册「添加到 WebDesk 云桌面」与「收藏此链接到 WebDesk」快捷收藏入口。</td>
+            </tr>
+            <tr>
+              <td>
+                <code>activeTab</code><br />
+                <span class="perm-tag">默认必需</span>
+              </td>
+              <td>仅在您主动点击浏览器工具栏中的 WebDesk 图标或点击右键收藏菜单时，临时读取当前活动标签页的标题、URL 与图标以填入收藏表单。<strong>扩展不申请 <code>tabs</code> 权限，无法也绝不会在后台遍历、监听或收集您的其他标签页与浏览历史。</strong></td>
+            </tr>
+            <tr>
+              <td>
+                默认服务端主机权限<br />
+                <code>https://webdesk.dyos.top/*</code><br />
+                <code>http://127.0.0.1/*</code><br />
+                <code>http://localhost/*</code><br />
+                <span class="perm-tag">默认主机权限</span>
+              </td>
+              <td>用于连接 WebDesk 默认官方服务端（或本机自建服务端）以请求天气、搜索联想、网址标题/图标解析、在线翻译、AI 对话代理及可选登录后的账号云同步接口。扩展不向任何第三方网页注入内容脚本（Content Scripts），也不篡改任何第三方网页内容。</td>
+            </tr>
+            <tr>
+              <td>
+                <code>bookmarks</code><br />
+                <span class="perm-tag optional">可选权限 · 按需申请</span>
+              </td>
+              <td>默认未激活。仅当您在云桌面中主动点击「书签导入 / 导出」相关功能时，浏览器才会弹窗向您申请此权限，用于在本地读取或导出 Chrome 书签结构以生成桌面图标，不会未经许可读取、修改或删除您的浏览器书签。</td>
+            </tr>
+            <tr>
+              <td>
+                <code>management</code><br />
+                <span class="perm-tag optional">可选权限 · 按需申请</span>
+              </td>
+              <td>默认未激活。仅当您主动打开云桌面内置的「扩展管理」快捷面板时，浏览器才会弹窗向您申请此权限，用于展示本机已安装扩展状态，并在您点击时执行启用、停用或调用浏览器原生确认框进行卸载。</td>
+            </tr>
+            <tr>
+              <td>
+                自定义服务器域名权限<br />
+                <code>optional_host_permissions</code><br />
+                (<code>https://*/*</code>, <code>http://*/*</code>)<br />
+                <span class="perm-tag optional">可选主机权限 · 按需申请</span>
+              </td>
+              <td>默认不拥有全网主机访问权限。仅当您在「扩展设置」中主动填写并保存非默认的自建服务器地址时，扩展才会按需弹窗请求该特定服务器域名的网络访问授权；若您拒绝授权，扩展将不会连接该域名。</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>4. 第三方网站访问与本地代码安全</h3>
+      <ul>
+        <li>当您在云桌面展示已收藏网站的图标、加载外链壁纸、使用搜索框跳转外部搜索引擎（如 Google、Bing、百度等）或点击桌面快捷方式访问目标网站时，您的浏览器会直接连接对应第三方网站，该等交互适用各目标网站自身的隐私权政策。</li>
+        <li>扩展所有可执行脚本与界面代码均完整打包于扩展程序本地运行，<strong>绝不加载或执行任何远程托管代码</strong>，内容安全策略严格锁定为 <code>script-src 'self'; object-src 'self'</code>。</li>
+      </ul>
+
+      <h3>5. Chrome 应用商店有限使用承诺（Limited Use）</h3>
+      <p>
+        WebDesk 云桌面对通过浏览器 API 及在线服务接收的所有用户数据的使用，严格遵守 <a class="link" href="https://developer.chrome.com/docs/webstore/program-policies/limited-use" target="_blank" rel="noopener noreferrer">Chrome 应用商店用户数据政策（包含“有限使用”要求）</a>：
+      </p>
+      <ul>
+        <li>我们只将用户数据用于提供或改进面向用户的 WebDesk 云桌面核心功能，绝不收集与核心功能无关的浏览历史。</li>
+        <li>我们绝不出售用户数据，也绝不向数据经纪商或无关第三方共享、出租或转让用户数据（除非为您本人主动触发的翻译/AI 模型代理请求或法律法规强制要求）。</li>
+        <li>我们绝不将用户数据用于个性化广告投放、跨站行为画像，亦不用于信用评估或借贷目的。</li>
+      </ul>
+
+      <h3>6. 数据保留与删除控制</h3>
+      <p>
+        您始终对自己的本地数据与云端同步数据拥有完整控制权：
+      </p>
+      <ul>
+        <li><strong>本地数据清除</strong>：您可随时在 WebDesk 桌面内编辑、删除任意快捷方式、文件夹、待办、便签或重置本地桌面配置；从 Chrome 中移除本扩展时，浏览器将自动彻底清除扩展的 <code>chrome.storage.local</code> 本地存储数据。</li>
+        <li><strong>可选权限撤回</strong>：您可随时在浏览器的扩展详情页（<code>chrome://extensions/</code>）或站点权限设置中撤回已授予的可选权限或自定义服务器域名权限。</li>
+        <li><strong>云同步数据管理与注销</strong>：如您登录并启用了账号云同步，可在云桌面备份管理中随时删除历史备份快照、在扩展设置中一键清除登录凭证，或发送邮件至下方联系邮箱申请注销账号并永久删除云端存储的配置与快照数据。</li>
+      </ul>
+
+      <h3>7. 未成年人隐私</h3>
+      <p>
+        本扩展为通用浏览器效率工具，不专门面向儿童收集任何个人身份信息。如家长或监护人对本扩展的数据处理有任何疑问，请通过下方邮箱与我们联系。
+      </p>
+
+      <h3>8. 隐私权政策的更新</h3>
+      <p>
+        如果未来扩展功能、服务端处理逻辑或适用法规发生变化，我们将会同步更新本隐私权政策并在本页面公示更新日期。重大变更将在扩展版本更新说明中显著提示。
+      </p>
+
+      <h3>9. 联系我们</h3>
+      <p>
+        如您对本隐私权政策、数据删除请求或扩展权限有任何疑问、建议或投诉，请随时联系开发者：
+      </p>
+      <ul>
+        <li>开发者：<strong>WebDesk</strong></li>
+        <li>电子邮箱：<a class="link" href="mailto:woodnaonly@gmail.com">woodnaonly@gmail.com</a></li>
+      </ul>
+    </article>
+
+    <!-- English Version -->
+    <article id="en" lang="en" class="card">
+      <span class="section-tag">English</span>
+      <h2>WebDesk Privacy Policy</h2>
+
+      <div class="callout">
+        <strong>Core Commitment:</strong> WebDesk follows a <strong>Local-First with Optional Cloud Sync</strong> architecture. When you are not signed in, your desktop layout, folders, to-dos, notes, and visual preferences stay in your browser's local storage by default. WebDesk connects to its official backend (<code>https://webdesk.dyos.top</code>, or a self-hosted server you configure) to power online utilities (weather, search suggestions, URL icon/title resolution, translation, and user-initiated AI chat proxy), and transmits workspace configs via HTTPS <strong>only if you voluntarily register and sign in</strong>. <strong>We follow strict least-privilege permissions, never collect unrelated browsing history, embed zero advertising or tracking SDKs, and never sell or share user data with unrelated third parties.</strong>
+      </div>
+
+      <h3>1. Scope</h3>
+      <p>
+        This Privacy Policy applies to the <strong>WebDesk</strong> Chrome browser extension (Manifest V3, Extension ID: <code>gcjapfhfjkajhphodmbapdfgafoodajg</code>) distributed via the Chrome Web Store and its default companion backend service (<code>https://webdesk.dyos.top</code>).
+      </p>
+
+      <h3>2. Data Processing, Online Services, and Storage</h3>
+      <p>WebDesk processes data transparently based on the specific features you choose to use:</p>
+      <ul>
+        <li><strong>Local-First Mode (Default Without Sign-In):</strong> Without an account, your bookmarked links, folders, pages, tile styles, to-do lists, sticky notes, pending quick-bookmark queue, and theme/wallpaper preferences are stored locally in your browser (<code>chrome.storage.local</code> and <code>localStorage</code>).</li>
+        <li><strong>Online Utility Services (Official or Self-Hosted Backend):</strong> By default, the extension connects to the official WebDesk server at <code>https://webdesk.dyos.top</code> (you can switch to your own self-hosted Rust server at any time in Extension Options) to provide online workspace features:
+          <ul>
+            <li><strong>Weather Forecast:</strong> Fetches weather information based on your configured city name or chosen coordinates;</li>
+            <li><strong>Search Keyword Suggestions:</strong> Retrieves autocomplete suggestions while you type in the New Tab search bar;</li>
+            <li><strong>Target URL Title &amp; Icon Resolution:</strong> Resolves a webpage's title and favicon URL via the server only when you add/edit a shortcut and request metadata fetching;</li>
+            <li><strong>Online Translation:</strong> Translates text only when you explicitly submit text in the built-in translation tool;</li>
+            <li><strong>User-Initiated AI Chat Proxy:</strong> Forwards prompts you actively send in the AI Assistant panel to your configured or selected AI model endpoint.</li>
+          </ul>
+          Only the minimal parameters required to fulfill each user-triggered action are sent. <strong>WebDesk never silently records or uploads your general browsing history.</strong>
+        </li>
+        <li><strong>Optional Account Cloud Sync (Sign-In Required):</strong> Only after you voluntarily register or sign in to a WebDesk account are your desktop configuration, backup snapshots, uploaded custom wallpapers/icons, and settings you explicitly choose to host in encrypted cloud storage (such as cloud-encrypted AI API keys, stored encrypted at rest and never returned in plaintext) transmitted over HTTPS to your connected server. Switching to a different server domain in Extension Options automatically clears your previous auth token locally to isolate credentials.</li>
+        <li><strong>Quick Bookmarking, Bookmarks Import &amp; Extension Manager:</strong> Clicking the toolbar popup or context menu reads only the active page/link title, URL, and favicon into your local queue. Reading Chrome bookmarks or managing installed extensions runs locally on your device and only after you click the corresponding feature and approve Chrome's optional permission prompt.</li>
+      </ul>
+
+      <h3>3. Least-Privilege Browser Permissions Explained</h3>
+      <p>WebDesk minimizes required permissions by avoiding broad tab access and moving specialized capabilities into <strong>on-demand optional permissions</strong>:</p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Permission &amp; Tier</th>
+              <th>Purpose &amp; When Requested</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>
+                <code>storage</code><br />
+                <code>unlimitedStorage</code><br />
+                <span class="perm-tag">Required</span>
+              </td>
+              <td>Persists desktop pages, folders, notes, to-dos, pending bookmark queue, server URL, and visual settings locally in <code>chrome.storage.local</code>. <code>unlimitedStorage</code> ensures large bookmark collections and workspace layouts are not truncated by default storage quotas.</td>
+            </tr>
+            <tr>
+              <td>
+                <code>contextMenus</code><br />
+                <span class="perm-tag">Required</span>
+              </td>
+              <td>Registers right-click context menu shortcuts ("Add to WebDesk" and "Save link to WebDesk") on web pages and hyperlinks.</td>
+            </tr>
+            <tr>
+              <td>
+                <code>activeTab</code><br />
+                <span class="perm-tag">Required</span>
+              </td>
+              <td>Grants temporary access to the active tab's title, URL, and favicon strictly when you explicitly click the WebDesk toolbar icon or context menu item to bookmark it. <strong>WebDesk does not request the <code>tabs</code> permission and never inspects other open tabs or tracks browsing history in the background.</strong></td>
+            </tr>
+            <tr>
+              <td>
+                Default Server Host Permissions<br />
+                <code>https://webdesk.dyos.top/*</code><br />
+                <code>http://127.0.0.1/*</code><br />
+                <code>http://localhost/*</code><br />
+                <span class="perm-tag">Default Host Access</span>
+              </td>
+              <td>Allows communication with the official WebDesk server (or a local self-hosted server) for weather, search suggestions, URL metadata lookup, translation, user-triggered AI proxy, and optional signed-in cloud sync. WebDesk injects zero content scripts into third-party websites.</td>
+            </tr>
+            <tr>
+              <td>
+                <code>bookmarks</code><br />
+                <span class="perm-tag optional">Optional · On-Demand</span>
+              </td>
+              <td>Inactive by default. Requested via a browser prompt only when you click "Import / Export Chrome Bookmarks" inside WebDesk to convert local bookmarks into desktop tiles. Never modifies or deletes your browser bookmarks without your action.</td>
+            </tr>
+            <tr>
+              <td>
+                <code>management</code><br />
+                <span class="perm-tag optional">Optional · On-Demand</span>
+              </td>
+              <td>Inactive by default. Requested via a browser prompt only when you open WebDesk's built-in "Extension Manager" tool to list installed extensions and enable, disable, or uninstall them (via Chrome's native confirmation dialog) upon your click.</td>
+            </tr>
+            <tr>
+              <td>
+                Custom Server Host Access<br />
+                <code>optional_host_permissions</code><br />
+                (<code>https://*/*</code>, <code>http://*/*</code>)<br />
+                <span class="perm-tag optional">Optional · On-Demand</span>
+              </td>
+              <td>Inactive by default (no blanket access to all websites). Requested for a specific origin only when you enter and save a custom self-hosted backend URL in Extension Options; if declined, WebDesk will not connect to that custom server.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>4. Third-Party Websites and Local Code Security</h3>
+      <ul>
+        <li>When your browser loads favicons of bookmarked sites, external wallpapers, search engine results, or websites you open from your desktop tiles, your browser connects directly to those third-party sites under their respective privacy policies.</li>
+        <li>All executable code in WebDesk is bundled locally inside the extension package. <strong>No remotely hosted executable code is ever loaded or run</strong>, enforced by <code>script-src 'self'; object-src 'self'</code>.</li>
+      </ul>
+
+      <h3>5. Chrome Web Store Limited Use Compliance</h3>
+      <p>
+        WebDesk's use of information received from Google/Chrome APIs and companion services adheres strictly to the <a class="link" href="https://developer.chrome.com/docs/webstore/program-policies/limited-use" target="_blank" rel="noopener noreferrer">Chrome Web Store User Data Policy</a>, including the Limited Use requirements:
+      </p>
+      <ul>
+        <li>User data is used solely to provide and improve WebDesk's user-facing New Tab workspace features; unrelated browsing history is never collected.</li>
+        <li>We never sell user data, nor do we share or transfer user data to data brokers or unrelated third parties (except to fulfill user-triggered translation/AI requests or comply with applicable law).</li>
+        <li>We never use user data for advertising, cross-site profiling, creditworthiness assessment, or lending purposes.</li>
+      </ul>
+
+      <h3>6. Data Retention, Revocation, and Deletion</h3>
+      <p>
+        You retain full control over both your local and cloud-synced data at all times:
+      </p>
+      <ul>
+        <li><strong>Local Data:</strong> Edit or delete individual tiles, folders, notes, or to-dos, or reset your workspace inside WebDesk. Uninstalling the extension from Chrome automatically deletes all local <code>chrome.storage.local</code> data.</li>
+        <li><strong>Revoking Optional Permissions:</strong> You can revoke granted optional permissions or custom host permissions anytime in <code>chrome://extensions/</code>.</li>
+        <li><strong>Cloud Data &amp; Account Deletion:</strong> If you signed in to cloud sync, you can delete backup snapshots inside WebDesk, clear login credentials in Extension Options, or email us at the address below to request complete account and server data deletion.</li>
+      </ul>
+
+      <h3>7. Children's Privacy</h3>
+      <p>
+        WebDesk is a general-purpose browser productivity tool and does not knowingly collect personal information from children. Parents or guardians with any privacy questions may contact us using the email below.
+      </p>
+
+      <h3>8. Changes to This Policy</h3>
+      <p>
+        We may update this Privacy Policy from time to time to reflect feature updates, backend changes, or legal requirements. The latest version and effective date will always be published on this page.
+      </p>
+
+      <h3>9. Contact Us</h3>
+      <p>
+        If you have any questions, data deletion requests, or concerns regarding this Privacy Policy or WebDesk's permissions, please contact:
+      </p>
+      <ul>
+        <li>Developer: <strong>WebDesk</strong></li>
+        <li>Email: <a class="link" href="mailto:woodnaonly@gmail.com">woodnaonly@gmail.com</a></li>
+      </ul>
+    </article>
+  </main>
+
+  <footer>
+    &copy; 2026 WebDesk. All rights reserved. &middot; <a class="link" href="mailto:woodnaonly@gmail.com">woodnaonly@gmail.com</a>
+  </footer>
+</body>
+</html>

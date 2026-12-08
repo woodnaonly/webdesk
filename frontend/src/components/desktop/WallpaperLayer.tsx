@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { wallpaperApi } from '@/api/endpoints';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import { resolveAssetUrl } from '@/utils/extensionBridge';
+import { escapeCssUrl, sanitizeHttpUrl } from '@/utils/urlSafety';
 
 const DEFAULT_FALLBACK_GRADIENT =
   'linear-gradient(135deg, #1d2671 0%, #c33764 55%, #f2994a 100%)';
@@ -32,7 +33,8 @@ export const WallpaperLayer: React.FC = () => {
     Boolean(wallpaper.value) &&
     !isGradientOrColor(wallpaper.value);
 
-  const targetImageUrl = isImageMode ? resolveAssetUrl(wallpaper.value) : null;
+  const rawResolvedUrl = isImageMode ? resolveAssetUrl(wallpaper.value) : '';
+  const targetImageUrl = rawResolvedUrl ? sanitizeHttpUrl(rawResolvedUrl, true) || null : null;
 
   // Sync CSS variables directly so sliders update smoothly in real time
   useEffect(() => {
@@ -96,12 +98,12 @@ export const WallpaperLayer: React.FC = () => {
     };
   }, [wallpaper.autoRotateBing, wallpaper.type, wallpaper.value, setWallpaper]);
 
-  const activeImageUrl =
-    targetImageUrl && failedUrl !== targetImageUrl
-      ? loadedUrl === targetImageUrl
-        ? targetImageUrl
-        : loadedUrl ?? targetImageUrl
-      : null;
+  // Only display external image once Image.onload has completed for the exact targetImageUrl
+  const isImageReady =
+    Boolean(targetImageUrl) &&
+    loadedUrl === targetImageUrl &&
+    failedUrl !== targetImageUrl;
+  const safeCssImageUrl = isImageReady && targetImageUrl ? escapeCssUrl(targetImageUrl) : '';
 
   const baseStyle: React.CSSProperties = isImageMode
     ? {
@@ -111,34 +113,37 @@ export const WallpaperLayer: React.FC = () => {
         background: wallpaper.value || DEFAULT_FALLBACK_GRADIENT,
       };
 
+  const hasBlur = wallpaper.blur > 0;
+
   return (
     <div className="pointer-events-none fixed inset-0 -z-10 overflow-hidden select-none">
-      {/* Base solid / gradient / fallback backdrop */}
-      <div
-        className="absolute inset-0 transition-[background] duration-500 ease-out"
-        style={baseStyle}
-      />
-
-      {/* Image wallpaper layer with smooth crossfade */}
-      {isImageMode && activeImageUrl && (
-        <div
-          className="absolute inset-0 bg-cover bg-center bg-no-repeat transition-[background-image,opacity] duration-500 ease-out"
-          style={{
-            backgroundImage: `url("${activeImageUrl.replace(/"/g, '\\"')}")`,
-            opacity: failedUrl === targetImageUrl ? 0 : 1,
-            transform: wallpaper.blur > 0 ? 'scale(1.03)' : 'scale(1)',
-          }}
-        />
-      )}
-
-      {/* Live Gaussian blur & dark mask overlay honoring --bg-filter and --bg-mask */}
+      {/* Static blurred wallpaper stage (GPU filter on background texture instead of full-viewport backdrop-filter) */}
       <div
         className="wallpaper-blur"
         style={{
-          background: 'transparent',
-          zIndex: 0,
+          filter: hasBlur ? undefined : 'none',
+          transform: hasBlur ? 'scale(1.04)' : 'scale(1)',
         }}
-      />
+      >
+        {/* Base solid / gradient / offline fallback backdrop */}
+        <div
+          className="absolute inset-0 transition-[background] duration-500 ease-out"
+          style={baseStyle}
+        />
+
+        {/* Image wallpaper layer — rendered only after Image.onload succeeds */}
+        {isImageMode && isImageReady && safeCssImageUrl && (
+          <div
+            className="absolute inset-0 bg-cover bg-center bg-no-repeat animate-[wd-fade-in_300ms_ease-out]"
+            style={{
+              backgroundImage: `url("${safeCssImageUrl}")`,
+            }}
+          />
+        )}
+      </div>
+
+      {/* Lightweight dark mask overlay honoring --bg-mask */}
+      <div className="wallpaper-mask" />
     </div>
   );
 };

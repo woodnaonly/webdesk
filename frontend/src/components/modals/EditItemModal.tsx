@@ -13,6 +13,7 @@ import {
   getFaviconUrl,
   normalizeUrl,
 } from '@/utils/layout';
+import { sanitizeHttpUrl } from '@/utils/urlSafety';
 import { MacCloseButton, MacColorPicker, ModalShell } from './ModalShell';
 
 export interface EditItemModalProps {
@@ -26,12 +27,16 @@ export const EditItemModal: React.FC<EditItemModalProps> = ({ open, onClose }) =
   const removeItem = useDesktopStore((s) => s.removeItem);
   const iconBorderRadius = useDesktopStore((s) => s.settings.icon.borderRadius);
 
-  const [name, setName] = useState('');
-  const [url, setUrl] = useState('');
-  const [icon, setIcon] = useState('');
-  const [iconText, setIconText] = useState('');
-  const [bgColor, setBgColor] = useState('#3B82F6');
-  const [size, setSize] = useState<ItemSize>('1x1');
+  const [name, setName] = useState(() => editingItem?.item.name || '');
+  const [url, setUrl] = useState(() => editingItem?.item.url || '');
+  const [icon, setIcon] = useState(() => editingItem?.item.icon || '');
+  const [iconText, setIconText] = useState(() => editingItem?.item.iconText || '');
+  const [bgColor, setBgColor] = useState(
+    () =>
+      editingItem?.item.bgColor ||
+      getFallbackColor((editingItem?.item.name || '') + (editingItem?.item.url ?? '')),
+  );
+  const [size, setSize] = useState<ItemSize>(() => editingItem?.item.size || '1x1');
   const [fetching, setFetching] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -153,9 +158,9 @@ export const EditItemModal: React.FC<EditItemModalProps> = ({ open, onClose }) =
                 backgroundColor: bgColor === 'transparent' ? 'transparent' : bgColor,
               }}
             >
-              {icon.trim() ? (
+              {sanitizeHttpUrl(resolveAssetUrl(icon.trim()), true) ? (
                 <img
-                  src={resolveAssetUrl(icon.trim())}
+                  src={sanitizeHttpUrl(resolveAssetUrl(icon.trim()), true)}
                   alt={name}
                   className="w-[72%] h-[72%] object-contain"
                   onError={() => setIcon('')}

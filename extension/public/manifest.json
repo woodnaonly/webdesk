@@ -29,17 +29,22 @@
   },
   "permissions": [
     "storage",
-    "tabs",
-    "activeTab",
+    "unlimitedStorage",
     "contextMenus",
+    "activeTab"
+  ],
+  "optional_permissions": [
     "bookmarks",
-    "management",
-    "notifications"
+    "management"
   ],
   "host_permissions": [
+    "https://webdesk.dyos.top/*",
     "http://127.0.0.1/*",
-    "http://localhost/*",
-    "https://*/*"
+    "http://localhost/*"
+  ],
+  "optional_host_permissions": [
+    "https://*/*",
+    "http://*/*"
   ],
   "commands": {
     "open-webdesk": {

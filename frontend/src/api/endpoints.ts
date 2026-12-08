@@ -33,9 +33,16 @@ import type {
   WallpaperFavorite,
   WallpaperFavoritesResponse,
   WallpaperListResponse,
+  WeatherCitiesResponse,
   WeatherResponse,
 } from '@/types';
-import { ApiError, apiRequest, apiUpload, buildApiUrl } from './client';
+import {
+  ApiError,
+  apiRequest,
+  apiUpload,
+  buildApiUrl,
+  notifySessionExpired,
+} from './client';
 import { getAuthToken } from '@/utils/extensionBridge';
 
 // ============================================================================
@@ -173,13 +180,20 @@ export const uploadApi = {
 // ============================================================================
 
 export const widgetApi = {
-  getWeather: (params: { city?: string; lat?: number; lon?: number } = {}) =>
+  getWeather: (
+    params: { city?: string; lat?: number; lon?: number; refresh?: boolean } = {},
+  ) =>
     apiRequest<WeatherResponse>('/widgets/weather', {
       query: {
         city: params.city,
         lat: params.lat,
         lon: params.lon,
+        refresh: params.refresh ? 'true' : undefined,
       },
+    }),
+  searchWeatherCities: (q: string) =>
+    apiRequest<WeatherCitiesResponse>('/widgets/weather/cities', {
+      query: { q },
     }),
 };
 
@@ -206,6 +220,90 @@ export const aiApi = {
     signal?: AbortSignal,
   ): Promise<void> => {
     const url = buildApiUrl('/ai/chat');
+    const IDLE_TIMEOUT_MS = 60_000;
+
+    const streamController = new AbortController();
+    let userAborted = Boolean(signal?.aborted);
+    let idleTimedOut = false;
+    let idleTimer: ReturnType<typeof setTimeout> | null = null;
+    let settled = false;
+
+    const finishDone = () => {
+      if (!settled) {
+        settled = true;
+        onDone();
+      }
+    };
+
+    const finishError = (err: Error) => {
+      if (!settled) {
+        settled = true;
+        onError(err);
+      }
+    };
+
+    const clearIdleTimer = () => {
+      if (idleTimer !== null) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+      }
+    };
+
+    const resetIdleTimer = () => {
+      clearIdleTimer();
+      idleTimer = setTimeout(() => {
+        idleTimedOut = true;
+        streamController.abort();
+      }, IDLE_TIMEOUT_MS);
+    };
+
+    const onExternalAbort = () => {
+      userAborted = true;
+      streamController.abort();
+    };
+
+    if (signal) {
+      if (signal.aborted) {
+        finishDone();
+        return;
+      }
+      signal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+
+    const processSseLine = (rawLine: string): boolean => {
+      const line = rawLine.trim();
+      if (!line || line.startsWith(':')) return false;
+      if (!line.startsWith('data:')) return false;
+
+      const dataStr = line.slice(5).trim();
+      if (!dataStr) return false;
+      if (dataStr === '[DONE]') {
+        return true;
+      }
+
+      try {
+        const parsed = JSON.parse(dataStr) as {
+          choices?: Array<{
+            delta?: { content?: string | null; reasoning_content?: string | null };
+            text?: string;
+          }>;
+          error?: { message?: string };
+        };
+        if (parsed.error?.message) {
+          throw new ApiError(parsed.error.message, 502);
+        }
+        const choice = parsed.choices?.[0];
+        const delta = choice?.delta?.content ?? choice?.text ?? '';
+        if (delta) {
+          onChunk(delta);
+        }
+      } catch (e) {
+        if (e instanceof ApiError) throw e;
+        // Ignore non-JSON keepalive or malformed frame comments
+      }
+      return false;
+    };
+
     try {
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
@@ -216,12 +314,13 @@ export const aiApi = {
         headers.Authorization = `Bearer ${authToken}`;
       }
 
+      resetIdleTimer();
       const response = await fetch(url, {
         method: 'POST',
         credentials: 'include',
         headers,
         body: JSON.stringify({ ...req, stream: true }),
-        signal,
+        signal: streamController.signal,
       });
 
       const contentType = response.headers.get('content-type') ?? '';
@@ -230,11 +329,17 @@ export const aiApi = {
         let message = `AI 请求失败 (HTTP ${response.status})`;
         if (contentType.includes('application/json')) {
           try {
-            const errJson = (await response.json()) as { message?: string; error?: { message?: string } };
+            const errJson = (await response.json()) as {
+              message?: string;
+              error?: { message?: string };
+            };
             message = errJson.message || errJson.error?.message || message;
           } catch {
             // keep default message
           }
+        }
+        if (response.status === 401 && authToken) {
+          notifySessionExpired(message);
         }
         throw new ApiError(message, response.status);
       }
@@ -252,7 +357,7 @@ export const aiApi = {
         }
         const content = json.data?.content ?? json.choices?.[0]?.message?.content ?? '';
         if (content) onChunk(content);
-        onDone();
+        finishDone();
         return;
       }
 
@@ -263,57 +368,63 @@ export const aiApi = {
 
       const decoder = new TextDecoder('utf-8');
       let buffer = '';
+      let doneSignaled = false;
 
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
+      try {
+        while (true) {
+          resetIdleTimer();
+          const { done, value } = await reader.read();
+          if (done) break;
 
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split(/\r?\n/);
-        buffer = lines.pop() ?? '';
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split(/\r?\n/);
+          buffer = lines.pop() ?? '';
 
-        for (const rawLine of lines) {
-          const line = rawLine.trim();
-          if (!line || line.startsWith(':')) continue;
-          if (!line.startsWith('data:')) continue;
-
-          const dataStr = line.slice(5).trim();
-          if (!dataStr) continue;
-          if (dataStr === '[DONE]') {
-            onDone();
-            return;
-          }
-
-          try {
-            const parsed = JSON.parse(dataStr) as {
-              choices?: Array<{
-                delta?: { content?: string | null; reasoning_content?: string | null };
-                text?: string;
-              }>;
-              error?: { message?: string };
-            };
-            if (parsed.error?.message) {
-              throw new ApiError(parsed.error.message, 502);
+          for (const rawLine of lines) {
+            if (processSseLine(rawLine)) {
+              doneSignaled = true;
+              break;
             }
-            const choice = parsed.choices?.[0];
-            const delta = choice?.delta?.content ?? choice?.text ?? '';
-            if (delta) {
-              onChunk(delta);
-            }
-          } catch (e) {
-            if (e instanceof ApiError) throw e;
-            // Ignore partial or non-JSON comment frames
           }
+          if (doneSignaled) break;
+        }
+
+        if (!doneSignaled) {
+          // Flush any trailing multi-byte UTF-8 bytes and parse residual SSE buffer
+          buffer += decoder.decode();
+          if (buffer.trim()) {
+            const trailingLines = buffer.split(/\r?\n/);
+            for (const rawLine of trailingLines) {
+              if (processSseLine(rawLine)) {
+                break;
+              }
+            }
+          }
+        }
+      } finally {
+        try {
+          reader.releaseLock();
+        } catch {
+          // Ignore lock release errors
         }
       }
 
-      onDone();
+      finishDone();
     } catch (err) {
-      if ((err as { name?: string })?.name === 'AbortError') {
-        onDone();
+      if (idleTimedOut) {
+        finishError(new ApiError('AI 响应超时（60秒无新数据），请重试', 408));
         return;
       }
-      onError(err instanceof Error ? err : new Error('AI 流式请求失败'));
+      if (userAborted || (err as { name?: string })?.name === 'AbortError') {
+        finishDone();
+        return;
+      }
+      finishError(err instanceof Error ? err : new Error('AI 流式请求失败'));
+    } finally {
+      clearIdleTimer();
+      if (signal) {
+        signal.removeEventListener('abort', onExternalAbort);
+      }
     }
   },
 

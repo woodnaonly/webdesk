@@ -1,24 +1,29 @@
-import React from 'react';
+import React, { Suspense, lazy } from 'react';
 import { useModalStore } from '@/store/useModalStore';
-import { AiChatModal } from './AiChatModal';
-import { JsonFormatterModal } from './JsonFormatterModal';
-import { QrCodeModal } from './QrCodeModal';
+
+const AiChatModal = lazy(() =>
+  import('./AiChatModal').then((m) => ({ default: m.AiChatModal })),
+);
+const JsonFormatterModal = lazy(() =>
+  import('./JsonFormatterModal').then((m) => ({ default: m.JsonFormatterModal })),
+);
+const QrCodeModal = lazy(() =>
+  import('./QrCodeModal').then((m) => ({ default: m.QrCodeModal })),
+);
 
 export const ToolsHost: React.FC = () => {
   const activeModal = useModalStore((s) => s.activeModal);
   const closeModal = useModalStore((s) => s.closeModal);
 
-  if (activeModal === 'jsonTool') {
-    return <JsonFormatterModal onClose={closeModal} />;
+  if (activeModal !== 'jsonTool' && activeModal !== 'qrTool' && activeModal !== 'aiChat') {
+    return null;
   }
 
-  if (activeModal === 'qrTool') {
-    return <QrCodeModal onClose={closeModal} />;
-  }
-
-  if (activeModal === 'aiChat') {
-    return <AiChatModal onClose={closeModal} />;
-  }
-
-  return null;
+  return (
+    <Suspense fallback={null}>
+      {activeModal === 'jsonTool' && <JsonFormatterModal onClose={closeModal} />}
+      {activeModal === 'qrTool' && <QrCodeModal onClose={closeModal} />}
+      {activeModal === 'aiChat' && <AiChatModal onClose={closeModal} />}
+    </Suspense>
+  );
 };

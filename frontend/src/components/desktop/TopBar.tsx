@@ -16,6 +16,7 @@ import { useAuthStore } from '@/store/useAuthStore';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
 import { resolveAssetUrl } from '@/utils/extensionBridge';
+import { sanitizeHttpUrl } from '@/utils/urlSafety';
 import { toast } from './ToastContainer';
 
 export const TopBar: React.FC = () => {
@@ -178,9 +179,9 @@ export const TopBar: React.FC = () => {
           title={`${user.nickname || user.username} — 账号与云端资料`}
           className="flex h-8 items-center gap-2 rounded-full border border-white/30 bg-white/22 py-0.5 pr-3 pl-1 text-xs font-medium text-white shadow-sm backdrop-blur-md transition-all duration-150 hover:bg-white/32 active:scale-95"
         >
-          {user.avatar ? (
+          {user.avatar && sanitizeHttpUrl(resolveAssetUrl(user.avatar), true) ? (
             <img
-              src={resolveAssetUrl(user.avatar)}
+              src={sanitizeHttpUrl(resolveAssetUrl(user.avatar), true)}
               alt={user.nickname || user.username}
               className="h-6 w-6 rounded-full object-cover"
             />

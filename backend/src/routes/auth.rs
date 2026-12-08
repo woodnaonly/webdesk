@@ -1,10 +1,13 @@
-use std::sync::{Arc, OnceLock};
+use std::{
+    net::SocketAddr,
+    sync::{Arc, OnceLock},
+};
 
 use axum::{
-    extract::State,
+    extract::{ConnectInfo, State},
     http::{header::SET_COOKIE, HeaderMap},
     routing::{get, post, put},
-    Json, Router,
+    Extension, Json, Router,
 };
 use chrono::Utc;
 use regex::Regex;
@@ -12,8 +15,10 @@ use uuid::Uuid;
 
 use crate::{
     crypto,
-    error::{AppError, AppResult},
-    middleware::auth::{build_auth_cookie_header, build_logout_cookie_header, AuthUser},
+    error::{AppError, AppJson, AppResult},
+    middleware::auth::{
+        build_auth_cookie_header, build_logout_cookie_header, AuthUser, OptionalAuthUser,
+    },
     models::{
         ApiResponse, AppState, AuthResponse, LoginRequest, LogoutResponse, RegisterRequest,
         UpdatePasswordRequest, UpdateProfileRequest, UpdatedResponse, UserProfile, UserRow,
@@ -38,6 +43,11 @@ fn username_regex() -> &'static Regex {
 fn email_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"^[^\s@]+@[^\s@]+\.[^\s@]+$").expect("valid email regex"))
+}
+
+fn extract_client_ip(conn: Option<Extension<ConnectInfo<SocketAddr>>>) -> String {
+    conn.map(|Extension(ConnectInfo(addr))| addr.ip().to_string())
+        .unwrap_or_else(|| "local".to_string())
 }
 
 fn validate_username(username: &str) -> AppResult<String> {
@@ -78,8 +88,19 @@ fn validate_password(password: &str) -> AppResult<()> {
 
 async fn register(
     State(state): State<Arc<AppState>>,
-    Json(req): Json<RegisterRequest>,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
+    AppJson(req): AppJson<RegisterRequest>,
 ) -> AppResult<(HeaderMap, Json<ApiResponse<AuthResponse>>)> {
+    let client_ip = extract_client_ip(conn);
+    {
+        let mut limiter = state.auth_rate_limiter.lock().await;
+        if !limiter.check_and_record_register(format!("reg:{client_ip}")) {
+            return Err(AppError::TooManyRequests(
+                "注册请求过于频繁，请稍后再试".to_string(),
+            ));
+        }
+    }
+
     let username = validate_username(&req.username)?;
     let email = validate_optional_email(req.email)?;
     validate_password(&req.password)?;
@@ -116,14 +137,14 @@ async fn register(
         }
     }
 
-    let password_hash = crypto::hash_password(&req.password)?;
+    let password_hash = crypto::hash_password_async(req.password).await?;
     let id = Uuid::new_v4().to_string();
     let now = Utc::now().to_rfc3339();
 
     let insert_res = sqlx::query(
         r#"
-        INSERT INTO users (id, username, email, password_hash, nickname, avatar, created_at, updated_at)
-        VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7)
+        INSERT INTO users (id, username, email, password_hash, nickname, avatar, token_version, created_at, updated_at)
+        VALUES (?1, ?2, ?3, ?4, ?5, NULL, 0, ?6, ?7)
         "#,
     )
     .bind(&id)
@@ -145,9 +166,10 @@ async fn register(
         return Err(AppError::Database(err));
     }
 
-    let token = crypto::sign_jwt(
+    let token = crypto::sign_jwt_with_version(
         &id,
         &username,
+        0,
         &state.config.jwt_secret,
         state.config.jwt_expires_days,
     )?;
@@ -169,16 +191,28 @@ async fn register(
 
 async fn login(
     State(state): State<Arc<AppState>>,
-    Json(req): Json<LoginRequest>,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
+    AppJson(req): AppJson<LoginRequest>,
 ) -> AppResult<(HeaderMap, Json<ApiResponse<AuthResponse>>)> {
     let account = req.account.trim();
     if account.is_empty() || req.password.is_empty() {
         return Err(AppError::BadRequest("请输入账号和密码".to_string()));
     }
 
+    let client_ip = extract_client_ip(conn);
+    let rate_key = format!("login:{client_ip}:{}", account.to_ascii_lowercase());
+    {
+        let mut limiter = state.auth_rate_limiter.lock().await;
+        if !limiter.check_login_allowed(&rate_key) {
+            return Err(AppError::TooManyRequests(
+                "登录失败次数过多，请稍后再试".to_string(),
+            ));
+        }
+    }
+
     let user: Option<UserRow> = sqlx::query_as(
         r#"
-        SELECT id, username, email, password_hash, nickname, avatar, created_at, updated_at
+        SELECT id, username, email, password_hash, nickname, avatar, token_version, created_at, updated_at
         FROM users
         WHERE username = ?1 OR email = ?1
         LIMIT 1
@@ -190,17 +224,37 @@ async fn login(
 
     let user = match user {
         Some(u) => u,
-        None => return Err(AppError::Unauthorized("用户名或密码错误".to_string())),
+        None => {
+            state
+                .auth_rate_limiter
+                .lock()
+                .await
+                .record_login_failure(rate_key);
+            return Err(AppError::Unauthorized("用户名或密码错误".to_string()));
+        }
     };
 
-    let valid = crypto::verify_password(&req.password, &user.password_hash)?;
+    let valid =
+        crypto::verify_password_async(req.password, user.password_hash.clone()).await?;
     if !valid {
+        state
+            .auth_rate_limiter
+            .lock()
+            .await
+            .record_login_failure(rate_key);
         return Err(AppError::Unauthorized("用户名或密码错误".to_string()));
     }
 
-    let token = crypto::sign_jwt(
+    state
+        .auth_rate_limiter
+        .lock()
+        .await
+        .clear_login_failures(&rate_key);
+
+    let token = crypto::sign_jwt_with_version(
         &user.id,
         &user.username,
+        user.token_version,
         &state.config.jwt_secret,
         state.config.jwt_expires_days,
     )?;
@@ -219,7 +273,19 @@ async fn login(
 
 async fn logout(
     State(state): State<Arc<AppState>>,
+    OptionalAuthUser(maybe_user): OptionalAuthUser,
 ) -> (HeaderMap, Json<ApiResponse<LogoutResponse>>) {
+    if let Some(auth_user) = maybe_user {
+        let now = Utc::now().to_rfc3339();
+        let _ = sqlx::query(
+            "UPDATE users SET token_version = token_version + 1, updated_at = ?1 WHERE id = ?2",
+        )
+        .bind(&now)
+        .bind(&auth_user.user_id)
+        .execute(&state.db)
+        .await;
+    }
+
     let mut headers = HeaderMap::new();
     headers.insert(SET_COOKIE, build_logout_cookie_header(&state.config));
     (headers, ApiResponse::ok(LogoutResponse { logged_out: true }))
@@ -231,7 +297,7 @@ async fn get_me(
 ) -> AppResult<Json<ApiResponse<UserProfile>>> {
     let user: Option<UserRow> = sqlx::query_as(
         r#"
-        SELECT id, username, email, password_hash, nickname, avatar, created_at, updated_at
+        SELECT id, username, email, password_hash, nickname, avatar, token_version, created_at, updated_at
         FROM users
         WHERE id = ?1
         LIMIT 1
@@ -248,11 +314,11 @@ async fn get_me(
 async fn update_profile(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
-    Json(req): Json<UpdateProfileRequest>,
+    AppJson(req): AppJson<UpdateProfileRequest>,
 ) -> AppResult<Json<ApiResponse<UserProfile>>> {
     let mut user: UserRow = sqlx::query_as(
         r#"
-        SELECT id, username, email, password_hash, nickname, avatar, created_at, updated_at
+        SELECT id, username, email, password_hash, nickname, avatar, token_version, created_at, updated_at
         FROM users
         WHERE id = ?1
         LIMIT 1
@@ -328,13 +394,13 @@ async fn update_profile(
 async fn update_password(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
-    Json(req): Json<UpdatePasswordRequest>,
+    AppJson(req): AppJson<UpdatePasswordRequest>,
 ) -> AppResult<Json<ApiResponse<UpdatedResponse>>> {
     validate_password(&req.new_password)?;
 
     let user: UserRow = sqlx::query_as(
         r#"
-        SELECT id, username, email, password_hash, nickname, avatar, created_at, updated_at
+        SELECT id, username, email, password_hash, nickname, avatar, token_version, created_at, updated_at
         FROM users
         WHERE id = ?1
         LIMIT 1
@@ -345,20 +411,23 @@ async fn update_password(
     .await?
     .ok_or_else(|| AppError::Unauthorized("用户不存在或登录已过期".to_string()))?;
 
-    let valid = crypto::verify_password(&req.current_password, &user.password_hash)?;
+    let valid =
+        crypto::verify_password_async(req.current_password, user.password_hash).await?;
     if !valid {
         return Err(AppError::BadRequest("当前密码不正确".to_string()));
     }
 
-    let new_hash = crypto::hash_password(&req.new_password)?;
+    let new_hash = crypto::hash_password_async(req.new_password).await?;
     let now = Utc::now().to_rfc3339();
 
-    sqlx::query("UPDATE users SET password_hash = ?1, updated_at = ?2 WHERE id = ?3")
-        .bind(&new_hash)
-        .bind(&now)
-        .bind(&user.id)
-        .execute(&state.db)
-        .await?;
+    sqlx::query(
+        "UPDATE users SET password_hash = ?1, token_version = token_version + 1, updated_at = ?2 WHERE id = ?3",
+    )
+    .bind(&new_hash)
+    .bind(&now)
+    .bind(&user.id)
+    .execute(&state.db)
+    .await?;
 
     Ok(ApiResponse::ok(UpdatedResponse { updated: true }))
 }

@@ -4,7 +4,7 @@ use std::{
 };
 
 use axum::{
-    extract::{Multipart, State},
+    extract::{DefaultBodyLimit, Multipart, State},
     routing::post,
     Json, Router,
 };
@@ -15,22 +15,148 @@ use uuid::Uuid;
 
 use crate::{
     error::{AppError, AppResult},
-    middleware::auth::OptionalAuthUser,
+    middleware::auth::AuthUser,
     models::{ApiResponse, AppState, UploadResponse},
 };
 
-const MAX_UPLOAD_BYTES: usize = 10 * 1024 * 1024; // 10 MB
+const MAX_UPLOAD_BYTES: usize = 10 * 1024 * 1024; // 10 MB file size cap
+pub const UPLOAD_BODY_LIMIT_BYTES: usize = 12 * 1024 * 1024; // 12 MB multipart body cap
 
 pub fn router() -> Router<Arc<AppState>> {
-    Router::new().route("/upload", post(upload_image))
+    Router::new().route(
+        "/upload",
+        post(upload_image).layer(DefaultBodyLimit::max(UPLOAD_BODY_LIMIT_BYTES)),
+    )
 }
 
-fn unsafe_svg_regex() -> &'static Regex {
+fn unsafe_svg_tag_or_attr_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)(<script|javascript:|<foreignobject|\bon[a-z]+\s*=)")
-            .expect("valid svg safety regex")
+        Regex::new(
+            r#"(?is)(<!doctype\b|<!entity\b|<!\[cdata\[|<\s*/?\s*(?:script|foreignobject|iframe|object|embed|applet|meta|base|link|animate|animatemotion|animatetransform|set|handler|listener|audio|video|portal|frame|frameset|form|input|button|textarea)\b|[\s/"']on[a-z0-9_]+\s*=|(?:href|xlink:href|src)\s*=\s*["']?\s*(?:javascript:|vbscript:|data:|https?:|//)|@import\b|expression\s*\()"#,
+        )
+        .expect("valid svg safety regex")
     })
+}
+
+fn xml_numeric_entity_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)&#(?:x([0-9a-f]{1,6})|([0-9]{1,7}));?")
+            .expect("valid xml numeric entity regex")
+    })
+}
+
+fn decode_xml_entities_for_scan(input: &str) -> String {
+    let decoded_numeric = xml_numeric_entity_regex().replace_all(input, |caps: &regex::Captures| {
+        let code = if let Some(hex) = caps.get(1) {
+            u32::from_str_radix(hex.as_str(), 16).ok()
+        } else if let Some(dec) = caps.get(2) {
+            dec.as_str().parse::<u32>().ok()
+        } else {
+            None
+        };
+        code.and_then(char::from_u32)
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| " ".to_string())
+    });
+
+    decoded_numeric
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&colon;", ":")
+        .replace("&tab;", "\t")
+        .replace("&newline;", "\n")
+        .replace("&amp;", "&")
+}
+
+fn validate_safe_svg(bytes: &[u8]) -> AppResult<()> {
+    if bytes.contains(&0) {
+        return Err(AppError::UnprocessableEntity(
+            "SVG 文件包含非法空字节".to_string(),
+        ));
+    }
+
+    let raw_svg = std::str::from_utf8(bytes).map_err(|_| {
+        AppError::UnprocessableEntity("SVG 文件必须为有效的 UTF-8 文本".to_string())
+    })?;
+
+    let trimmed = raw_svg.trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() {
+        return Err(AppError::UnprocessableEntity("SVG 文件内容为空".to_string()));
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.contains("<svg") || (!lower.contains("</svg>") && !lower.ends_with("/>")) {
+        return Err(AppError::UnprocessableEntity(
+            "SVG 文件缺少合法的 <svg> 根节点结构".to_string(),
+        ));
+    }
+
+    // Check raw content first
+    if unsafe_svg_tag_or_attr_regex().is_match(trimmed) {
+        return Err(AppError::UnprocessableEntity(
+            "SVG 文件包含不允许的标签、外部引用或脚本属性".to_string(),
+        ));
+    }
+
+    // Decode numeric/named XML entities ( up to 2 passes to catch nested `&amp;#x6a;` )
+    let pass1 = decode_xml_entities_for_scan(trimmed);
+    let pass2 = decode_xml_entities_for_scan(&pass1);
+    for candidate in [&pass1, &pass2] {
+        if unsafe_svg_tag_or_attr_regex().is_match(candidate) {
+            return Err(AppError::UnprocessableEntity(
+                "SVG 文件包含编码混淆的不安全脚本或危险属性".to_string(),
+            ));
+        }
+
+        // Strip control characters and whitespace to catch `j a v a s c r i p t :`
+        let compact: String = candidate
+            .chars()
+            .filter(|c| !c.is_control() && !c.is_whitespace())
+            .collect::<String>()
+            .to_ascii_lowercase();
+
+        if compact.contains("javascript:")
+            || compact.contains("vbscript:")
+            || compact.contains("data:text/")
+            || compact.contains("data:image/svg")
+        {
+            return Err(AppError::UnprocessableEntity(
+                "SVG 文件包含不安全的协议内容".to_string(),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_magic_bytes(ext: &str, bytes: &[u8]) -> AppResult<()> {
+    let valid = match ext {
+        "png" => bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
+        "jpg" => bytes.len() >= 3 && bytes.starts_with(&[0xFF, 0xD8, 0xFF]),
+        "gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
+        "webp" => bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP",
+        "ico" => {
+            (bytes.len() >= 4 && &bytes[0..4] == &[0x00, 0x00, 0x01, 0x00])
+                || bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A])
+        }
+        "svg" => {
+            validate_safe_svg(bytes)?;
+            true
+        }
+        _ => false,
+    };
+
+    if !valid {
+        return Err(AppError::UnprocessableEntity(
+            "文件二进制头（Magic Bytes）与所声明的图片格式不匹配".to_string(),
+        ));
+    }
+
+    Ok(())
 }
 
 fn sanitize_original_name(raw: Option<&str>) -> String {
@@ -46,10 +172,10 @@ fn sanitize_original_name(raw: Option<&str>) -> String {
         .collect()
 }
 
-fn resolve_image_type(
+/// Validate file extension and declared Content-Type BEFORE streaming the entire file body into memory.
+fn precheck_image_extension_and_mime(
     original_name: &str,
     content_type: Option<&str>,
-    purpose: &str,
 ) -> AppResult<(&'static str, &'static str)> {
     let ext = Path::new(original_name)
         .extension()
@@ -146,24 +272,18 @@ fn resolve_image_type(
         }
     };
 
-    if resolved.0 == "svg" && purpose != "icon" {
-        return Err(AppError::UnprocessableEntity(
-            "SVG 文件仅允许用于图标上传".to_string(),
-        ));
-    }
-
     Ok(resolved)
 }
 
 async fn upload_image(
     State(state): State<Arc<AppState>>,
-    OptionalAuthUser(auth): OptionalAuthUser,
+    auth: AuthUser,
     mut multipart: Multipart,
 ) -> AppResult<Json<ApiResponse<UploadResponse>>> {
     let mut purpose = "wallpaper".to_string();
     let mut file_bytes: Option<Vec<u8>> = None;
     let mut original_name = "upload".to_string();
-    let mut content_type: Option<String> = None;
+    let mut resolved_type: Option<(&'static str, &'static str)> = None;
 
     while let Some(mut field) = multipart
         .next_field()
@@ -189,13 +309,27 @@ async fn upload_image(
             }
             "file" => {
                 original_name = sanitize_original_name(field.file_name());
-                content_type = field.content_type().map(|s| s.to_string());
+                let content_type = field.content_type().map(|s| s.to_string());
+
+                // Pre-check extension & MIME BEFORE reading the file stream into memory
+                let img_type =
+                    precheck_image_extension_and_mime(&original_name, content_type.as_deref())?;
+                resolved_type = Some(img_type);
 
                 let mut buf = Vec::new();
                 while let Some(chunk) = field
                     .chunk()
                     .await
-                    .map_err(|e| AppError::BadRequest(format!("读取上传文件失败: {e}")))?
+                    .map_err(|e| {
+                        let msg = e.to_string();
+                        if msg.to_ascii_lowercase().contains("length limit")
+                            || msg.to_ascii_lowercase().contains("too large")
+                        {
+                            AppError::PayloadTooLarge("上传文件大小不能超过 10MB".to_string())
+                        } else {
+                            AppError::BadRequest(format!("读取上传文件失败: {e}"))
+                        }
+                    })?
                 {
                     if buf.len().saturating_add(chunk.len()) > MAX_UPLOAD_BYTES {
                         return Err(AppError::PayloadTooLarge(
@@ -210,22 +344,23 @@ async fn upload_image(
         }
     }
 
-    let bytes = file_bytes.ok_or_else(|| AppError::BadRequest("缺少上传文件字段 file".to_string()))?;
+    let bytes =
+        file_bytes.ok_or_else(|| AppError::BadRequest("缺少上传文件字段 file".to_string()))?;
     if bytes.is_empty() {
         return Err(AppError::BadRequest("上传文件不能为空".to_string()));
     }
 
-    let (ext, mime_type) = resolve_image_type(&original_name, content_type.as_deref(), &purpose)?;
+    let (ext, mime_type) = resolved_type.ok_or_else(|| {
+        AppError::UnprocessableEntity("无法识别上传文件的图片类型".to_string())
+    })?;
 
-    if ext == "svg" {
-        let svg_text = std::str::from_utf8(&bytes)
-            .map_err(|_| AppError::UnprocessableEntity("SVG 文件必须为有效的 UTF-8 文本".to_string()))?;
-        if !svg_text.to_ascii_lowercase().contains("<svg") || unsafe_svg_regex().is_match(svg_text) {
-            return Err(AppError::UnprocessableEntity(
-                "SVG 文件格式无效或包含不安全脚本内容".to_string(),
-            ));
-        }
+    if ext == "svg" && purpose != "icon" {
+        return Err(AppError::UnprocessableEntity(
+            "SVG 文件仅允许用于图标上传".to_string(),
+        ));
     }
+
+    validate_magic_bytes(ext, &bytes)?;
 
     let id = Uuid::new_v4().to_string();
     let filename = format!("{id}.{ext}");
@@ -239,7 +374,6 @@ async fn upload_image(
         .await
         .map_err(|e| AppError::Internal(format!("save uploaded file failed: {e}")))?;
 
-    let user_id = auth.map(|u| u.user_id);
     let size_bytes = bytes.len() as i64;
     let created_at = Utc::now().to_rfc3339();
 
@@ -250,7 +384,7 @@ async fn upload_image(
         "#,
     )
     .bind(&id)
-    .bind(&user_id)
+    .bind(&auth.user_id)
     .bind(&purpose)
     .bind(&filename)
     .bind(&original_name)

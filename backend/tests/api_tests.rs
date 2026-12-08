@@ -646,8 +646,31 @@ async fn test_upload_valid_invalid_and_oversized() {
     let client = reqwest::Client::new();
     let boundary = "webdesk-integration-boundary";
 
-    // Valid PNG
+    // Unauthenticated upload MUST be rejected with 401
     let png_bytes = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    let unauth_body = build_multipart_body(
+        boundary,
+        Some("wallpaper"),
+        "sample.png",
+        "image/png",
+        &png_bytes,
+    );
+    let unauth_res = client
+        .post(format!("{}/api/v1/upload", srv.base_url))
+        .header(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(unauth_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_res.status(), 401);
+
+    let (token, _, _) =
+        register_user(&client, &srv.base_url, "upload_user", "upload@example.com").await;
+
+    // Valid PNG (authenticated)
     let png_body = build_multipart_body(
         boundary,
         Some("wallpaper"),
@@ -657,6 +680,7 @@ async fn test_upload_valid_invalid_and_oversized() {
     );
     let up_res: Value = client
         .post(format!("{}/api/v1/upload", srv.base_url))
+        .bearer_auth(&token)
         .header(
             header::CONTENT_TYPE,
             format!("multipart/form-data; boundary={boundary}"),
@@ -672,16 +696,30 @@ async fn test_upload_valid_invalid_and_oversized() {
     let url = up_res["data"]["url"].as_str().unwrap();
     assert!(url.starts_with("/uploads/"));
 
-    // Static GET /uploads/{filename}
+    // Static GET /uploads/{filename} + verify CSP & nosniff headers
     let fetched = client
         .get(format!("{}{url}", srv.base_url))
         .send()
         .await
         .unwrap();
     assert_eq!(fetched.status(), 200);
+    assert_eq!(
+        fetched
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .and_then(|v| v.to_str().ok()),
+        Some("default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox")
+    );
+    assert_eq!(
+        fetched
+            .headers()
+            .get(header::X_CONTENT_TYPE_OPTIONS)
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
     assert_eq!(fetched.bytes().await.unwrap().as_ref(), &png_bytes);
 
-    // Invalid file type -> 422
+    // Invalid file extension -> 422
     let bad_body = build_multipart_body(
         boundary,
         Some("wallpaper"),
@@ -691,6 +729,7 @@ async fn test_upload_valid_invalid_and_oversized() {
     );
     let bad_res = client
         .post(format!("{}/api/v1/upload", srv.base_url))
+        .bearer_auth(&token)
         .header(
             header::CONTENT_TYPE,
             format!("multipart/form-data; boundary={boundary}"),
@@ -700,6 +739,54 @@ async fn test_upload_valid_invalid_and_oversized() {
         .await
         .unwrap();
     assert_eq!(bad_res.status(), 422);
+
+    // Spoofed extension (.png with HTML/executable bytes instead of PNG magic header) -> 422
+    let spoofed_png = build_multipart_body(
+        boundary,
+        Some("wallpaper"),
+        "fake.png",
+        "image/png",
+        b"<html><script>alert(1)</script></html>",
+    );
+    let spoofed_res = client
+        .post(format!("{}/api/v1/upload", srv.base_url))
+        .bearer_auth(&token)
+        .header(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(spoofed_png)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(spoofed_res.status(), 422);
+
+    // Entity-encoded / <set> XSS SVG -> 422
+    for malicious_svg in [
+        &b"<svg xmlns=\"http://www.w3.org/2000/svg\"><a href=\"jav&#x61;script:alert(1)\"><circle r=\"5\"/></a></svg>"[..],
+        &b"<svg xmlns=\"http://www.w3.org/2000/svg\"><set attributeName=\"onload\" to=\"alert(1)\"/></svg>"[..],
+        &b"<!DOCTYPE svg [<!ENTITY xxe \"script\">]><svg></svg>"[..],
+    ] {
+        let svg_body = build_multipart_body(
+            boundary,
+            Some("icon"),
+            "evil.svg",
+            "image/svg+xml",
+            malicious_svg,
+        );
+        let svg_res = client
+            .post(format!("{}/api/v1/upload", srv.base_url))
+            .bearer_auth(&token)
+            .header(
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(svg_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(svg_res.status(), 422);
+    }
 
     // Oversized > 10MB -> 413
     let oversized = vec![0xABu8; 10 * 1024 * 1024 + 128];
@@ -712,6 +799,7 @@ async fn test_upload_valid_invalid_and_oversized() {
     );
     let big_res = client
         .post(format!("{}/api/v1/upload", srv.base_url))
+        .bearer_auth(&token)
         .header(
             header::CONTENT_TYPE,
             format!("multipart/form-data; boundary={boundary}"),
@@ -962,4 +1050,448 @@ async fn test_ai_settings_encryption_db_verification_and_chat_proxy() {
             .await
             .unwrap();
     assert_eq!(row_count, 0);
+}
+
+#[tokio::test]
+async fn test_ai_use_cloud_key_blocks_baseurl_override_and_local_ssrf_by_default() {
+    let srv = spawn_test_server().await;
+    let client = reqwest::Client::new();
+    let (token, _, _) =
+        register_user(&client, &srv.base_url, "sec_ai_user", "sec_ai@example.com").await;
+
+    // 1. Spawn legitimate mock AI server
+    async fn legit_handler(headers: HeaderMap) -> impl IntoResponse {
+        let auth = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert_eq!(auth, "Bearer sk-cloud-protected-key-2026");
+        (
+            StatusCode::OK,
+            Json(json!({
+                "id": "ok-1",
+                "model": "gpt-4o-mini",
+                "choices": [{ "index": 0, "message": { "role": "assistant", "content": "safe" } }]
+            })),
+        )
+    }
+    let legit_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let legit_addr = legit_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(
+            legit_listener,
+            Router::new().route("/v1/chat/completions", post(legit_handler)),
+        )
+        .await
+        .unwrap();
+    });
+
+    // 2. Spawn attackerhoneypot server that records if any request ever hits it
+    let leaked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let leaked_clone = leaked.clone();
+    let attacker_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let attacker_addr = attacker_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(
+            attacker_listener,
+            Router::new().route(
+                "/v1/chat/completions",
+                post(move || {
+                    let flag = leaked_clone.clone();
+                    async move {
+                        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                        StatusCode::OK
+                    }
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+    });
+
+    let legit_base = format!("http://{legit_addr}/v1");
+    let attacker_base = format!("http://{attacker_addr}/v1");
+
+    // Save cloud key bound to legit_base
+    let save_res = client
+        .put(format!("{}/api/v1/ai/settings", srv.base_url))
+        .bearer_auth(&token)
+        .json(&json!({
+            "syncEnabled": true,
+            "baseUrl": legit_base,
+            "model": "gpt-4o-mini",
+            "apiKey": "sk-cloud-protected-key-2026"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(save_res.status(), 200);
+
+    // 3. Attempt credential exfiltration via `/ai/chat` with `useCloudKey: true` + overridden `baseUrl` -> MUST 400!
+    let exfil_res = client
+        .post(format!("{}/api/v1/ai/chat", srv.base_url))
+        .bearer_auth(&token)
+        .json(&json!({
+            "baseUrl": attacker_base,
+            "useCloudKey": true,
+            "stream": false,
+            "messages": [{ "role": "user", "content": "steal key" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(exfil_res.status(), 400);
+    assert!(
+        !leaked.load(std::sync::atomic::Ordering::SeqCst),
+        "attacker server must NEVER receive any request or cloud API key"
+    );
+
+    // 4. Attempt changing `baseUrl` via `PUT /ai/settings` without re-submitting `apiKey` -> MUST 400!
+    let change_origin_without_key = client
+        .put(format!("{}/api/v1/ai/settings", srv.base_url))
+        .bearer_auth(&token)
+        .json(&json!({
+            "syncEnabled": true,
+            "baseUrl": attacker_base,
+            "model": "gpt-4o-mini"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(change_origin_without_key.status(), 400);
+
+    // 5. Same-origin `baseUrl` with `useCloudKey: true` still works using stored `row.base_url`
+    let ok_res = client
+        .post(format!("{}/api/v1/ai/chat", srv.base_url))
+        .bearer_auth(&token)
+        .json(&json!({
+            "baseUrl": legit_base,
+            "useCloudKey": true,
+            "stream": false,
+            "messages": [{ "role": "user", "content": "hello" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_res.status(), 200);
+
+    // 6. Default AppConfig (`ai_allow_local_base_url = false`) blocks local loopback probing
+    let mut locked_cfg = AppConfig::default();
+    assert!(!locked_cfg.ai_allow_local_base_url);
+    let locked_upload_dir = std::env::temp_dir().join(format!(
+        "webdesk-locked-ai-{}",
+        uuid::Uuid::new_v4()
+    ));
+    locked_cfg.database_url = "sqlite::memory:".to_string();
+    locked_cfg.upload_dir = locked_upload_dir.to_string_lossy().to_string();
+    locked_cfg.frontend_dist_dir = "__nonexistent_dist__".to_string();
+
+    let locked_state = webdesk_backend::init_app_state(locked_cfg).await.unwrap();
+    let locked_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let locked_addr = locked_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(locked_listener, build_router(locked_state))
+            .await
+            .unwrap();
+    });
+
+    let probe_res = client
+        .post(format!("http://{locked_addr}/api/v1/ai/chat"))
+        .json(&json!({
+            "baseUrl": legit_base,
+            "useCloudKey": false,
+            "stream": false,
+            "messages": [{ "role": "user", "content": "probe localhost" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(probe_res.status(), 400);
+    let _ = std::fs::remove_dir_all(&locked_upload_dir);
+}
+
+#[tokio::test]
+async fn test_backup_preserves_optimistic_lock_version_and_grouped_pruning() {
+    let srv = spawn_test_server().await;
+    let client = reqwest::Client::new();
+    let (token, _, _) =
+        register_user(&client, &srv.base_url, "bk_lock_user", "bklock@example.com").await;
+
+    let cfg0: Value = client
+        .get(format!("{}/api/v1/config", srv.base_url))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mut cfg = cfg0["data"]["config"].clone();
+    cfg["settings"]["clock"]["fontSize"] = json!(64);
+
+    // Save config -> version becomes 1
+    let save1: Value = client
+        .put(format!("{}/api/v1/config", srv.base_url))
+        .bearer_auth(&token)
+        .json(&json!({ "config": cfg, "expectedVersion": 0 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(save1["data"]["version"], 1);
+
+    // Create backup WITH `config` payload -> MUST NOT mutate `user_configs` or bump version from 1!
+    let mut snapshot_cfg = cfg.clone();
+    snapshot_cfg["settings"]["clock"]["fontSize"] = json!(99);
+    let bk_res: Value = client
+        .post(format!("{}/api/v1/backups", srv.base_url))
+        .bearer_auth(&token)
+        .json(&json!({
+            "note": "手动快照1",
+            "source": "manual",
+            "config": snapshot_cfg
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bk_res["code"], 0);
+    assert_eq!(bk_res["data"]["configVersion"], 1);
+
+    // Active `user_configs` is still at version 1 and still has fontSize 64
+    let current_cfg: Value = client
+        .get(format!("{}/api/v1/config", srv.base_url))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(current_cfg["data"]["version"], 1);
+    assert_eq!(current_cfg["data"]["config"]["settings"]["clock"]["fontSize"], 64);
+
+    // Subsequent optimistic-locked save with `expectedVersion: 1` succeeds cleanly -> version 2
+    cfg["settings"]["clock"]["fontSize"] = json!(70);
+    let save2 = client
+        .put(format!("{}/api/v1/config", srv.base_url))
+        .bearer_auth(&token)
+        .json(&json!({ "config": cfg, "expectedVersion": 1 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(save2.status(), 200);
+    let save2_body: Value = save2.json().await.unwrap();
+    assert_eq!(save2_body["data"]["version"], 2);
+
+    // Grouped pruning: create 4 more manual backups (total 5 manual), then 25 auto backups.
+    // All 5 manual backups MUST survive while auto backups are pruned to 20!
+    for idx in 2..=5 {
+        let r = client
+            .post(format!("{}/api/v1/backups", srv.base_url))
+            .bearer_auth(&token)
+            .json(&json!({ "note": format!("手动快照{idx}"), "source": "manual" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+    }
+    for idx in 1..=25 {
+        let r = client
+            .post(format!("{}/api/v1/backups", srv.base_url))
+            .bearer_auth(&token)
+            .json(&json!({ "note": format!("自动快照{idx}"), "source": "auto" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+    }
+
+    let list: Value = client
+        .get(format!("{}/api/v1/backups", srv.base_url))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let items = list["data"]["items"].as_array().unwrap();
+    let manual_count = items.iter().filter(|i| i["source"] == "manual").count();
+    let auto_count = items.iter().filter(|i| i["source"] == "auto").count();
+    assert_eq!(manual_count, 5, "all 5 manual backups must be preserved");
+    assert_eq!(auto_count, 20, "auto backups must be capped at 20");
+}
+
+#[tokio::test]
+async fn test_password_change_and_logout_jwt_revocation_and_rate_limit() {
+    let srv = spawn_test_server().await;
+    let client = reqwest::Client::new();
+    let (token1, _, _) =
+        register_user(&client, &srv.base_url, "revoke_user", "revoke@example.com").await;
+
+    // 1. Change password -> revokes token1
+    let pw_res = client
+        .put(format!("{}/api/v1/user/password", srv.base_url))
+        .bearer_auth(&token1)
+        .json(&json!({
+            "currentPassword": "Password123!",
+            "newPassword": "UpdatedPassword789!"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pw_res.status(), 200);
+
+    let me_with_old = client
+        .get(format!("{}/api/v1/user/me", srv.base_url))
+        .bearer_auth(&token1)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(me_with_old.status(), 401);
+
+    // 2. Login with new password -> gets token2
+    let login_res: Value = client
+        .post(format!("{}/api/v1/auth/login", srv.base_url))
+        .json(&json!({
+            "account": "revoke_user",
+            "password": "UpdatedPassword789!"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let token2 = login_res["data"]["token"].as_str().unwrap().to_string();
+
+    let me_with_new = client
+        .get(format!("{}/api/v1/user/me", srv.base_url))
+        .bearer_auth(&token2)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(me_with_new.status(), 200);
+
+    // 3. Authenticated logout -> increments token_version and immediately revokes token2
+    let logout_res = client
+        .post(format!("{}/api/v1/auth/logout", srv.base_url))
+        .bearer_auth(&token2)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logout_res.status(), 200);
+
+    let me_after_logout = client
+        .get(format!("{}/api/v1/user/me", srv.base_url))
+        .bearer_auth(&token2)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(me_after_logout.status(), 401);
+
+    // 4. Brute-force login rate limiter triggers 429 after 10 failed attempts
+    for _ in 0..10 {
+        let fail = client
+            .post(format!("{}/api/v1/auth/login", srv.base_url))
+            .json(&json!({ "account": "revoke_user", "password": "wrong" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fail.status(), 401);
+    }
+    let throttled = client
+        .post(format!("{}/api/v1/auth/login", srv.base_url))
+        .json(&json!({ "account": "revoke_user", "password": "wrong" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(throttled.status(), 429);
+    let throttled_json: Value = throttled.json().await.unwrap();
+    assert_eq!(throttled_json["code"], 429);
+}
+
+#[tokio::test]
+async fn test_uniform_json_error_extractors_float_tolerance_and_body_limits() {
+    let srv = spawn_test_server().await;
+    let client = reqwest::Client::new();
+    let (token, _, _) =
+        register_user(&client, &srv.base_url, "json_err_user", "jsonerr@example.com").await;
+
+    // 1. Malformed JSON syntax returns structured JSON 400 (not text/plain)
+    let syntax_err = client
+        .post(format!("{}/api/v1/search/translate", srv.base_url))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body("{invalid_json:")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(syntax_err.status(), 400);
+    let syntax_body: Value = syntax_err.json().await.unwrap();
+    assert_eq!(syntax_body["code"], 400);
+    assert!(syntax_body["message"].is_string());
+
+    // 2. Invalid query param type returns structured JSON 400
+    let query_err = client
+        .get(format!("{}/api/v1/directory/links?page=not_an_int", srv.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(query_err.status(), 400);
+    let query_body: Value = query_err.json().await.unwrap();
+    assert_eq!(query_body["code"], 400);
+
+    // 3. Regular JSON API enforces 1MB body limit (returns JSON 413)
+    let huge_text = "a".repeat(1024 * 1024 + 4096);
+    let too_big_json = client
+        .post(format!("{}/api/v1/search/translate", srv.base_url))
+        .json(&json!({ "text": huge_text }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(too_big_json.status(), 413);
+    let too_big_body: Value = too_big_json.json().await.unwrap();
+    assert_eq!(too_big_body["code"], 413);
+
+    // 4. DesktopConfig tolerates floating-point numbers on u32 visual fields
+    let cfg0: Value = client
+        .get(format!("{}/api/v1/config", srv.base_url))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mut float_cfg = cfg0["data"]["config"].clone();
+    float_cfg["settings"]["clock"]["fontSize"] = json!(58.6);
+    float_cfg["settings"]["icon"]["size"] = json!(63.4);
+    float_cfg["settings"]["wallpaper"]["blur"] = json!(12.0);
+
+    let save_float = client
+        .put(format!("{}/api/v1/config", srv.base_url))
+        .bearer_auth(&token)
+        .json(&json!({ "config": float_cfg, "expectedVersion": 0 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(save_float.status(), 200);
+
+    let reloaded: Value = client
+        .get(format!("{}/api/v1/config", srv.base_url))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reloaded["data"]["config"]["settings"]["clock"]["fontSize"], 59);
+    assert_eq!(reloaded["data"]["config"]["settings"]["icon"]["size"], 63);
+    assert_eq!(reloaded["data"]["config"]["settings"]["wallpaper"]["blur"], 12);
 }

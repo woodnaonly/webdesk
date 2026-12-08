@@ -1,10 +1,21 @@
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import '../styles/newtab.css';
-import App from '../../../frontend/src/App';
+import { hydrateExtensionStorage } from '@/utils/extensionBridge';
 
-createRoot(document.getElementById('root')!).render(
-  <StrictMode>
-    <App />
-  </StrictMode>,
-);
+async function bootstrapNewTab() {
+  await Promise.race([
+    hydrateExtensionStorage().catch(() => undefined),
+    new Promise((r) => setTimeout(r, 250)),
+  ]);
+
+  const { default: App } = await import('../../../frontend/src/App');
+
+  createRoot(document.getElementById('root')!).render(
+    <StrictMode>
+      <App />
+    </StrictMode>,
+  );
+}
+
+void bootstrapNewTab();

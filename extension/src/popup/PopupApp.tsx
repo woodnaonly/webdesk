@@ -271,16 +271,14 @@ export default function PopupApp() {
           [EXT_STORAGE_KEYS.PENDING_ADDS]: [...existing, entry],
         });
 
-        if (api.tabs?.query) {
+        if (typeof api.runtime?.getContexts === 'function') {
           try {
             const newtabUrl = api.runtime.getURL('newtab.html');
-            const openTabs = await api.tabs.query({});
-            liveSynced = openTabs.some(
-              (t) =>
-                t.url === newtabUrl ||
-                t.url?.startsWith('chrome://newtab') ||
-                t.url?.startsWith(newtabUrl),
-            );
+            const contexts = await api.runtime.getContexts({
+              contextTypes: ['TAB' as chrome.runtime.ContextType],
+              documentUrls: [newtabUrl],
+            });
+            liveSynced = Array.isArray(contexts) && contexts.length > 0;
           } catch {
             liveSynced = false;
           }

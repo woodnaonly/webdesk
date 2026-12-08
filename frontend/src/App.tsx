@@ -1,4 +1,5 @@
 import React, { useEffect } from 'react';
+import { AppErrorBoundary } from '@/components/ErrorBoundary';
 import {
   ClockWidget,
   ContextMenu,
@@ -12,8 +13,8 @@ import {
   WallpaperLayer,
   toast,
 } from '@/components/desktop';
-import { ModalHost } from '@/components/modals';
-import { ToolsHost } from '@/components/tools';
+import { ModalHost } from '@/components/modals/ModalHost';
+import { ToolsHost } from '@/components/tools/ToolsHost';
 import { useAuthStore } from '@/store/useAuthStore';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
@@ -30,7 +31,7 @@ function isEditableElement(target: EventTarget | null): boolean {
   );
 }
 
-export default function App() {
+function AppContent() {
   const layoutMode = useDesktopStore((s) => s.settings.layout.mode);
   const theme = useDesktopStore((s) => s.settings.layout.theme);
   const wallpaper = useDesktopStore((s) => s.settings.wallpaper);
@@ -178,5 +179,13 @@ export default function App() {
       <ToolsHost />
       <ToastContainer />
     </div>
+  );
+}
+
+export default function App() {
+  return (
+    <AppErrorBoundary>
+      <AppContent />
+    </AppErrorBoundary>
   );
 }

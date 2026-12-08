@@ -12,11 +12,35 @@ import {
 } from 'lucide-react';
 import { searchApi } from '@/api/endpoints';
 import type { DesktopItem, TranslateProvider, TranslateResponse } from '@/types';
+import { sanitizeHttpUrl } from '@/utils/urlSafety';
 
 export interface QuickTranslateWidgetProps {
   item: DesktopItem;
   width: number;
   height: number;
+}
+
+const TRANSLATE_ENGINE_STORAGE_KEY = 'webdesk_translate_engine';
+
+type PreferredTranslateEngine = 'google' | 'mymemory' | 'baidu' | 'deepl';
+type BuiltinProxyProvider = Extract<TranslateProvider, 'auto' | 'google' | 'mymemory'>;
+
+function readPreferredTranslateEngine(): PreferredTranslateEngine {
+  if (typeof window === 'undefined') return 'google';
+  try {
+    const saved = window.localStorage.getItem(TRANSLATE_ENGINE_STORAGE_KEY);
+    if (saved === 'google' || saved === 'mymemory' || saved === 'baidu' || saved === 'deepl') {
+      return saved;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return 'google';
+}
+
+function toBuiltinProvider(pref: PreferredTranslateEngine): BuiltinProxyProvider {
+  if (pref === 'google' || pref === 'mymemory') return pref;
+  return 'auto';
 }
 
 const LANG_OPTIONS = [
@@ -29,11 +53,10 @@ const LANG_OPTIONS = [
   { code: 'de', label: '德语' },
 ] as const;
 
-const PROVIDERS: Array<{ id: TranslateProvider; label: string }> = [
+const PROVIDERS: Array<{ id: BuiltinProxyProvider; label: string }> = [
   { id: 'auto', label: '智能' },
   { id: 'google', label: 'Google' },
   { id: 'mymemory', label: 'MyMemory' },
-  { id: 'baidu', label: '百度' },
 ];
 
 function containsCjk(text: string): boolean {
@@ -48,12 +71,31 @@ export const QuickTranslateWidget: React.FC<QuickTranslateWidgetProps> = ({ item
   const [sourceText, setSourceText] = useState('');
   const [fromLang, setFromLang] = useState('auto');
   const [toLang, setToLang] = useState('auto');
-  const [provider, setProvider] = useState<TranslateProvider>('auto');
+  const [preferredEngine, setPreferredEngine] = useState<PreferredTranslateEngine>(() =>
+    readPreferredTranslateEngine(),
+  );
+  const [provider, setProvider] = useState<BuiltinProxyProvider>(() =>
+    toBuiltinProvider(readPreferredTranslateEngine()),
+  );
   const [result, setResult] = useState<TranslateResponse | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [copied, setCopied] = useState(false);
   const [popoverOpen, setPopoverOpen] = useState(false);
+
+  useEffect(() => {
+    const syncPreference = () => {
+      const next = readPreferredTranslateEngine();
+      setPreferredEngine(next);
+      setProvider(toBuiltinProvider(next));
+    };
+    window.addEventListener('webdesk:translate-engine-change', syncPreference);
+    window.addEventListener('storage', syncPreference);
+    return () => {
+      window.removeEventListener('webdesk:translate-engine-change', syncPreference);
+      window.removeEventListener('storage', syncPreference);
+    };
+  }, []);
 
   useEffect(() => {
     if (!popoverOpen) return;
@@ -125,9 +167,48 @@ export const QuickTranslateWidget: React.FC<QuickTranslateWidgetProps> = ({ item
     }
   };
 
+  const buildSafeExternalLinks = (rawText: string) => {
+    const trimmed = rawText.trim();
+    if (!trimmed) return [];
+    const encoded = encodeURIComponent(trimmed);
+    const target = resolveTargetLang(trimmed);
+    const candidates: Array<{ id: 'google' | 'baidu' | 'deepl'; label: string; url: string }> = [
+      {
+        id: 'google',
+        label: 'Google',
+        url:
+          sanitizeHttpUrl(result?.externalLinks?.google) ||
+          `https://translate.google.com/?sl=auto&tl=${target === 'zh' ? 'zh-CN' : target}&text=${encoded}`,
+      },
+      {
+        id: 'baidu',
+        label: '百度',
+        url:
+          sanitizeHttpUrl(result?.externalLinks?.baidu) ||
+          `https://fanyi.baidu.com/#auto/${target === 'ja' ? 'jp' : target}/${encoded}`,
+      },
+      {
+        id: 'deepl',
+        label: 'DeepL',
+        url:
+          sanitizeHttpUrl(result?.externalLinks?.deepl) ||
+          `https://www.deepl.com/translator#auto/${target}/${encoded}`,
+      },
+    ];
+
+    return candidates
+      .map((item) => ({ ...item, safeUrl: sanitizeHttpUrl(item.url) }))
+      .filter((item) => Boolean(item.safeUrl))
+      .sort((a, b) => {
+        if (a.id === preferredEngine) return -1;
+        if (b.id === preferredEngine) return 1;
+        return 0;
+      });
+  };
+
   const renderPopover = () => {
     if (!popoverOpen || typeof document === 'undefined') return null;
-    const encoded = encodeURIComponent(sourceText.trim());
+    const externalLinks = buildSafeExternalLinks(sourceText);
     return createPortal(
       <div
         className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 backdrop-blur-[3px] p-4"
@@ -222,33 +303,22 @@ export const QuickTranslateWidget: React.FC<QuickTranslateWidgetProps> = ({ item
             />
 
             <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 text-[11px] text-white/60">
-                {sourceText.trim() && (
-                  <>
-                    <a
-                      href={
-                        result?.externalLinks?.google ??
-                        `https://translate.google.com/?sl=auto&tl=en&text=${encoded}`
-                      }
-                      target="_blank"
-                      rel="noreferrer"
-                      className="hover:text-cyan-300 inline-flex items-center gap-0.5"
-                    >
-                      Google <ExternalLink className="w-2.5 h-2.5" />
-                    </a>
-                    <a
-                      href={
-                        result?.externalLinks?.deepl ??
-                        `https://www.deepl.com/translator#auto/zh/${encoded}`
-                      }
-                      target="_blank"
-                      rel="noreferrer"
-                      className="hover:text-cyan-300 inline-flex items-center gap-0.5"
-                    >
-                      DeepL <ExternalLink className="w-2.5 h-2.5" />
-                    </a>
-                  </>
-                )}
+              <div className="flex flex-wrap items-center gap-2 text-[11px] text-white/60">
+                {externalLinks.map((ext) => (
+                  <a
+                    key={ext.id}
+                    href={ext.safeUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className={`inline-flex items-center gap-0.5 transition ${
+                      ext.id === preferredEngine
+                        ? 'text-cyan-300 font-medium hover:text-cyan-200'
+                        : 'hover:text-cyan-300'
+                    }`}
+                  >
+                    {ext.label} <ExternalLink className="w-2.5 h-2.5" />
+                  </a>
+                ))}
               </div>
               <button
                 type="button"
@@ -488,9 +558,9 @@ export const QuickTranslateWidget: React.FC<QuickTranslateWidgetProps> = ({ item
             </select>
             <select
               value={provider}
-              onChange={(e) => setProvider(e.target.value as TranslateProvider)}
+              onChange={(e) => setProvider(e.target.value as BuiltinProxyProvider)}
               className="bg-white/10 border border-white/15 rounded-md px-1.5 py-0.5 text-[10px] text-cyan-200 focus:outline-none"
-              title="翻译引擎"
+              title="内置翻译引擎"
             >
               {PROVIDERS.map((p) => (
                 <option key={p.id} value={p.id} className="bg-slate-900">
@@ -594,9 +664,9 @@ export const QuickTranslateWidget: React.FC<QuickTranslateWidgetProps> = ({ item
           </button>
           <select
             value={provider}
-            onChange={(e) => setProvider(e.target.value as TranslateProvider)}
-            className="bg-white/10 rounded px-1 py-0.5 text-[10px] text-cyan-200 focus:outline-none max-w-[54px]"
-            title="翻译引擎"
+            onChange={(e) => setProvider(e.target.value as BuiltinProxyProvider)}
+            className="bg-white/10 rounded px-1 py-0.5 text-[10px] text-cyan-200 focus:outline-none max-w-[64px]"
+            title="内置翻译引擎"
           >
             {PROVIDERS.map((p) => (
               <option key={p.id} value={p.id} className="bg-slate-900">

@@ -4,9 +4,13 @@ import {
   DragOverlay,
   PointerSensor,
   closestCenter,
+  pointerWithin,
   useSensor,
   useSensors,
+  type ClientRect,
+  type CollisionDetection,
   type DragEndEvent,
+  type DragMoveEvent,
   type DragOverEvent,
   type DragStartEvent,
 } from '@dnd-kit/core';
@@ -24,44 +28,104 @@ interface SortableTileWrapperProps {
   item: DesktopItem;
   pageIndex: number;
   isMergeTarget: boolean;
+  suppressSortTransform: boolean;
 }
 
-const SortableTileWrapper: React.FC<SortableTileWrapperProps> = ({
-  item,
-  pageIndex,
-  isMergeTarget,
-}) => {
-  const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
-    id: item.id,
-  });
+const SortableTileWrapper: React.FC<SortableTileWrapperProps> = React.memo(
+  ({ item, pageIndex, isMergeTarget, suppressSortTransform }) => {
+    const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
+      id: item.id,
+    });
 
-  const { cols, rows } = parseItemSize(item.size);
+    const { cols, rows } = parseItemSize(item.size);
+    const effectiveTransform = suppressSortTransform ? null : transform;
 
-  const style: React.CSSProperties = {
-    gridColumn: `span ${cols}`,
-    gridRow: `span ${rows}`,
-    transform: CSS.Transform.toString(transform),
-    transition: transition ?? 'transform 150ms cubic-bezier(0.4, 0, 0.2, 1)',
-    zIndex: isDragging ? 40 : isMergeTarget ? 25 : undefined,
-  };
+    const style: React.CSSProperties = {
+      gridColumn: `span ${cols}`,
+      gridRow: `span ${rows}`,
+      transform: CSS.Translate.toString(effectiveTransform),
+      transition: transition ?? 'transform 150ms cubic-bezier(0.4, 0, 0.2, 1)',
+      zIndex: isDragging ? 40 : isMergeTarget ? 25 : undefined,
+    };
 
-  return (
-    <div
-      ref={setNodeRef}
-      style={style}
-      {...attributes}
-      {...listeners}
-      className="relative flex items-start justify-center outline-none hover:z-30"
-    >
-      <DesktopTile
-        item={item}
-        pageIndex={pageIndex}
-        isDragging={isDragging}
-        isMergeTarget={isMergeTarget}
-      />
-    </div>
-  );
+    return (
+      <div
+        ref={setNodeRef}
+        style={style}
+        {...attributes}
+        {...listeners}
+        className="relative flex items-start justify-center outline-none hover:z-30"
+      >
+        <DesktopTile
+          item={item}
+          pageIndex={pageIndex}
+          isDragging={isDragging}
+          isMergeTarget={isMergeTarget}
+        />
+      </div>
+    );
+  },
+);
+
+SortableTileWrapper.displayName = 'SortableTileWrapper';
+
+/** Prefer exact pointer hit on mixed multi-size grid tiles, falling back to closestCenter */
+const multiSizeCollisionDetection: CollisionDetection = (args) => {
+  const pointerHits = pointerWithin(args);
+  if (pointerHits.length > 0) {
+    return pointerHits;
+  }
+  return closestCenter(args);
 };
+
+function getActivatorCoords(ev: Event | null | undefined): { x: number; y: number } | null {
+  if (!ev) return null;
+  if ('clientX' in ev && typeof (ev as MouseEvent).clientX === 'number') {
+    const m = ev as MouseEvent;
+    return { x: m.clientX, y: m.clientY };
+  }
+  if ('touches' in ev && (ev as TouchEvent).touches?.length > 0) {
+    const t = (ev as TouchEvent).touches[0];
+    return { x: t.clientX, y: t.clientY };
+  }
+  return null;
+}
+
+/**
+ * Determine whether the pointer (or dragged tile center) is hovering inside
+ * the inner core of `overRect` (intent to merge into folder) rather than
+ * sweeping across outer edges (intent to reorder grid tiles).
+ */
+function isInMergeCenterCore(
+  point: { x: number; y: number } | null,
+  activeRect: ClientRect | null,
+  overRect: ClientRect,
+  isTargetFolder: boolean,
+): boolean {
+  const cx = point
+    ? point.x
+    : activeRect
+      ? activeRect.left + activeRect.width / 2
+      : overRect.left + overRect.width / 2;
+  const cy = point
+    ? point.y
+    : activeRect
+      ? activeRect.top + activeRect.height / 2
+      : overRect.top + overRect.height / 2;
+
+  const halfW = Math.max(1, overRect.width / 2);
+  const halfH = Math.max(1, overRect.height / 2);
+  const relX = Math.abs(cx - (overRect.left + halfW)) / halfW;
+  const relY = Math.abs(cy - (overRect.top + halfH)) / halfH;
+
+  // Existing folders accept a slightly wider drop core; two icons require deliberate center dwell
+  const threshold = isTargetFolder ? 0.68 : 0.54;
+  return relX <= threshold && relY <= threshold;
+}
+
+function isMergeableItemType(type: DesktopItem['type']): boolean {
+  return type === 'link' || type === 'system' || type === 'tool';
+}
 
 export const DesktopGrid: React.FC = () => {
   const pages = useDesktopStore((s) => s.pages);
@@ -80,6 +144,7 @@ export const DesktopGrid: React.FC = () => {
   const [activeId, setActiveId] = useState<string | null>(null);
   const [mergeTargetId, setMergeTargetId] = useState<string | null>(null);
 
+  const dragOriginPointerRef = useRef<{ x: number; y: number } | null>(null);
   const hoverCandidateRef = useRef<string | null>(null);
   const mergeTimerRef = useRef<number | null>(null);
   const wheelLockRef = useRef<number>(0);
@@ -89,6 +154,15 @@ export const DesktopGrid: React.FC = () => {
   const safePageIndex = Math.max(0, Math.min(currentPage, Math.max(0, pages.length - 1)));
   const page = pages[safePageIndex];
   const items = page?.items ?? [];
+
+  const itemIds = useMemo(() => items.map((it) => it.id), [items]);
+  const itemsById = useMemo(() => {
+    const map = new Map<string, DesktopItem>();
+    for (const it of items) {
+      map.set(it.id, it);
+    }
+    return map;
+  }, [items]);
 
   const sensors = useSensors(
     useSensor(PointerSensor, {
@@ -111,65 +185,98 @@ export const DesktopGrid: React.FC = () => {
   }, [clearMergeTimer]);
 
   const activeItem = useMemo(
-    () => (activeId ? items.find((it) => it.id === activeId) ?? null : null),
-    [activeId, items],
+    () => (activeId ? itemsById.get(activeId) ?? null : null),
+    [activeId, itemsById],
   );
 
   const canMerge = useCallback(
     (source: DesktopItem | undefined, target: DesktopItem | undefined): boolean => {
       if (!source || !target) return false;
       if (source.id === target.id) return false;
-      // Only link / system / tool can merge; folders & widgets cannot be dragged into a folder
-      if (source.type === 'folder' || source.type === 'widget') return false;
+      // Only link / system / tool can be placed into folders; folders & widgets cannot
+      if (!isMergeableItemType(source.type)) return false;
       if (target.type === 'widget') return false;
-      // Allow dragging links into existing folders or merging two links into a new folder
-      if (target.type === 'folder') return source.type === 'link';
-      return source.type === 'link' && target.type === 'link';
+      if (target.type === 'folder') return true;
+      return isMergeableItemType(target.type);
     },
     [],
   );
 
+  const evaluateMergeIntent = useCallback(
+    (event: DragOverEvent | DragMoveEvent) => {
+      const over = event.over;
+      const overId = over ? String(over.id) : null;
+      const srcId = String(event.active.id);
+
+      if (!over || !overId || overId === srcId) {
+        clearMergeTimer();
+        setMergeTargetId((prev) => (prev !== null ? null : prev));
+        return;
+      }
+
+      const source = itemsById.get(srcId);
+      const target = itemsById.get(overId);
+
+      if (!canMerge(source, target)) {
+        clearMergeTimer();
+        setMergeTargetId((prev) => (prev !== null ? null : prev));
+        return;
+      }
+
+      const currentPointer = dragOriginPointerRef.current
+        ? {
+            x: dragOriginPointerRef.current.x + event.delta.x,
+            y: dragOriginPointerRef.current.y + event.delta.y,
+          }
+        : null;
+
+      const inCenterCore = isInMergeCenterCore(
+        currentPointer,
+        event.active.rect.current.translated,
+        over.rect,
+        target?.type === 'folder',
+      );
+
+      if (!inCenterCore) {
+        // Pointer is in outer edge zone -> user is reordering, not merging
+        clearMergeTimer();
+        setMergeTargetId((prev) => (prev !== null ? null : prev));
+        return;
+      }
+
+      if (hoverCandidateRef.current === overId) {
+        return;
+      }
+
+      clearMergeTimer();
+      hoverCandidateRef.current = overId;
+      setMergeTargetId((prev) => (prev !== null ? null : prev));
+
+      // Faster dwell when dropping onto an existing folder; deliberate center dwell to merge two icons
+      const dwellMs = target?.type === 'folder' ? 200 : 480;
+      mergeTimerRef.current = window.setTimeout(() => {
+        if (hoverCandidateRef.current === overId) {
+          setMergeTargetId(overId);
+        }
+      }, dwellMs);
+    },
+    [canMerge, clearMergeTimer, itemsById],
+  );
+
   const handleDragStart = (event: DragStartEvent) => {
     closeContextMenu();
+    dragOriginPointerRef.current = getActivatorCoords(event.activatorEvent);
     setActiveId(String(event.active.id));
     setMergeTargetId(null);
     clearMergeTimer();
   };
 
+  const handleDragMove = (event: DragMoveEvent) => {
+    evaluateMergeIntent(event);
+  };
+
   const handleDragOver = (event: DragOverEvent) => {
-    const overId = event.over ? String(event.over.id) : null;
-    const srcId = String(event.active.id);
-
-    if (!overId || overId === srcId) {
-      clearMergeTimer();
-      setMergeTargetId(null);
-      return;
-    }
-
-    const source = items.find((i) => i.id === srcId);
-    const target = items.find((i) => i.id === overId);
-
-    if (!canMerge(source, target)) {
-      clearMergeTimer();
-      setMergeTargetId(null);
-      return;
-    }
-
-    if (hoverCandidateRef.current === overId) {
-      return;
-    }
-
-    clearMergeTimer();
-    hoverCandidateRef.current = overId;
-    setMergeTargetId(null);
-
-    // Faster dwell when dropping onto an existing folder; 550ms dwell to merge two links
-    const dwellMs = target?.type === 'folder' ? 220 : 550;
-    mergeTimerRef.current = window.setTimeout(() => {
-      if (hoverCandidateRef.current === overId) {
-        setMergeTargetId(overId);
-      }
-    }, dwellMs);
+    evaluateMergeIntent(event);
   };
 
   const handleDragEnd = (event: DragEndEvent) => {
@@ -178,13 +285,14 @@ export const DesktopGrid: React.FC = () => {
     const confirmedMergeTarget = mergeTargetId;
 
     clearMergeTimer();
+    dragOriginPointerRef.current = null;
     setActiveId(null);
     setMergeTargetId(null);
 
     if (!overId || srcId === overId) return;
 
-    const source = items.find((i) => i.id === srcId);
-    const target = items.find((i) => i.id === overId);
+    const source = itemsById.get(srcId);
+    const target = itemsById.get(overId);
 
     // If dwell-merge was armed on this target, merge into folder!
     if (confirmedMergeTarget && confirmedMergeTarget === overId && canMerge(source, target)) {
@@ -192,7 +300,7 @@ export const DesktopGrid: React.FC = () => {
       toast.success(
         target?.type === 'folder'
           ? `已移入「${target.name}」`
-          : `已合并为「新建文件夹」`,
+          : '已合并为「新建文件夹」',
       );
       return;
     }
@@ -206,6 +314,7 @@ export const DesktopGrid: React.FC = () => {
 
   const handleDragCancel = () => {
     clearMergeTimer();
+    dragOriginPointerRef.current = null;
     setActiveId(null);
     setMergeTargetId(null);
   };
@@ -277,6 +386,8 @@ export const DesktopGrid: React.FC = () => {
     return null;
   }
 
+  const hasActiveMergeTarget = mergeTargetId !== null;
+
   return (
     <section
       ref={scrollContainerRef}
@@ -288,13 +399,14 @@ export const DesktopGrid: React.FC = () => {
     >
       <DndContext
         sensors={sensors}
-        collisionDetection={closestCenter}
+        collisionDetection={multiSizeCollisionDetection}
         onDragStart={handleDragStart}
+        onDragMove={handleDragMove}
         onDragOver={handleDragOver}
         onDragEnd={handleDragEnd}
         onDragCancel={handleDragCancel}
       >
-        <SortableContext items={items.map((it) => it.id)} strategy={rectSortingStrategy}>
+        <SortableContext items={itemIds} strategy={rectSortingStrategy}>
           {items.length === 0 ? (
             <div className="mx-auto mt-16 flex max-w-sm flex-col items-center justify-center rounded-2xl border border-white/20 bg-white/15 px-6 py-10 text-center text-white backdrop-blur-md">
               <p className="text-sm font-medium">这一页还没有图标</p>
@@ -327,6 +439,7 @@ export const DesktopGrid: React.FC = () => {
                   item={item}
                   pageIndex={safePageIndex}
                   isMergeTarget={mergeTargetId === item.id}
+                  suppressSortTransform={hasActiveMergeTarget}
                 />
               ))}
             </div>

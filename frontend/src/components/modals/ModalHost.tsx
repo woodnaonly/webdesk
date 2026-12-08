@@ -1,38 +1,77 @@
-import React from 'react';
+import React, { Suspense, lazy } from 'react';
 import { useAuthStore } from '@/store/useAuthStore';
 import { useModalStore } from '@/store/useModalStore';
-import { AddIconModal } from './AddIconModal';
-import { AuthModal } from './AuthModal';
-import { BookmarksModal } from './BookmarksModal';
-import { ConfigMergeModal } from './ConfigMergeModal';
-import { EditItemModal } from './EditItemModal';
-import { ExtensionManagerModal } from './ExtensionManagerModal';
-import { GuideModal } from './GuideModal';
-import { SearchEngineModal } from './SearchEngineModal';
-import { SettingsModal } from './SettingsModal';
-import { WallpaperModal } from './WallpaperModal';
+
+const AddIconModal = lazy(() =>
+  import('./AddIconModal').then((m) => ({ default: m.AddIconModal })),
+);
+const AuthModal = lazy(() =>
+  import('./AuthModal').then((m) => ({ default: m.AuthModal })),
+);
+const BookmarksModal = lazy(() =>
+  import('./BookmarksModal').then((m) => ({ default: m.BookmarksModal })),
+);
+const ConfigMergeModal = lazy(() =>
+  import('./ConfigMergeModal').then((m) => ({ default: m.ConfigMergeModal })),
+);
+const EditItemModal = lazy(() =>
+  import('./EditItemModal').then((m) => ({ default: m.EditItemModal })),
+);
+const ExtensionManagerModal = lazy(() =>
+  import('./ExtensionManagerModal').then((m) => ({ default: m.ExtensionManagerModal })),
+);
+const GuideModal = lazy(() =>
+  import('./GuideModal').then((m) => ({ default: m.GuideModal })),
+);
+const SearchEngineModal = lazy(() =>
+  import('./SearchEngineModal').then((m) => ({ default: m.SearchEngineModal })),
+);
+const SettingsModal = lazy(() =>
+  import('./SettingsModal').then((m) => ({ default: m.SettingsModal })),
+);
+const WallpaperModal = lazy(() =>
+  import('./WallpaperModal').then((m) => ({ default: m.WallpaperModal })),
+);
 
 export const ModalHost: React.FC = () => {
   const activeModal = useModalStore((s) => s.activeModal);
   const closeModal = useModalStore((s) => s.closeModal);
   const pendingMerge = useAuthStore((s) => s.pendingMerge);
 
+  const isSettingsOpen = activeModal === 'settings' || activeModal === 'backup';
+  const hasActiveBusinessModal =
+    isSettingsOpen ||
+    activeModal === 'wallpaper' ||
+    activeModal === 'addIcon' ||
+    activeModal === 'auth' ||
+    activeModal === 'searchEngines' ||
+    activeModal === 'bookmarks' ||
+    activeModal === 'extensions' ||
+    activeModal === 'guide' ||
+    activeModal === 'editItem';
+
+  if (!hasActiveBusinessModal && !pendingMerge) {
+    return null;
+  }
+
   return (
-    <>
-      <SettingsModal
-        open={activeModal === 'settings' || activeModal === 'backup'}
-        onClose={closeModal}
-        initialTab={activeModal === 'backup' ? 'backup' : undefined}
-      />
-      <WallpaperModal open={activeModal === 'wallpaper'} onClose={closeModal} />
-      <AddIconModal open={activeModal === 'addIcon'} onClose={closeModal} />
-      <AuthModal open={activeModal === 'auth'} onClose={closeModal} />
-      <SearchEngineModal open={activeModal === 'searchEngines'} onClose={closeModal} />
-      <BookmarksModal open={activeModal === 'bookmarks'} onClose={closeModal} />
-      <ExtensionManagerModal open={activeModal === 'extensions'} onClose={closeModal} />
-      <GuideModal open={activeModal === 'guide'} onClose={closeModal} />
-      <EditItemModal open={activeModal === 'editItem'} onClose={closeModal} />
+    <Suspense fallback={null}>
+      {isSettingsOpen && (
+        <SettingsModal
+          open
+          onClose={closeModal}
+          initialTab={activeModal === 'backup' ? 'backup' : undefined}
+        />
+      )}
+      {activeModal === 'wallpaper' && <WallpaperModal open onClose={closeModal} />}
+      {activeModal === 'addIcon' && <AddIconModal open onClose={closeModal} />}
+      {activeModal === 'auth' && <AuthModal open onClose={closeModal} />}
+      {activeModal === 'searchEngines' && <SearchEngineModal open onClose={closeModal} />}
+      {activeModal === 'bookmarks' && <BookmarksModal open onClose={closeModal} />}
+      {activeModal === 'extensions' && <ExtensionManagerModal open onClose={closeModal} />}
+      {activeModal === 'guide' && <GuideModal open onClose={closeModal} />}
+      {activeModal === 'editItem' && <EditItemModal open onClose={closeModal} />}
       {pendingMerge && <ConfigMergeModal />}
-    </>
+    </Suspense>
   );
 };

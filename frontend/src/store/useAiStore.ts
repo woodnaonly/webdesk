@@ -5,6 +5,8 @@ import { createId } from '@/utils/layout';
 
 const AI_CONFIG_STORAGE_KEY = 'webdesk_ai_config_v1';
 const AI_SESSIONS_STORAGE_KEY = 'webdesk_ai_sessions_v1';
+const STREAM_PERSIST_INTERVAL_MS = 1500;
+const STREAM_FALLBACK_THROTTLE_MS = 40;
 
 export interface AiChatSession {
   id: string;
@@ -125,7 +127,7 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
     set({ activeSessionId: id, error: null });
   },
 
-  deleteSession: (id) => {
+  deleteSession: (id: string) => {
     set((state) => {
       const remaining = state.sessions.filter((s) => s.id !== id);
       const nextSessions = remaining.length > 0 ? remaining : [createEmptySession()];
@@ -170,7 +172,9 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
     if (!trimmed || get().isStreaming) return;
 
     const { config, cloudSettings, activeSessionId } = get();
-    const useCloudKey = Boolean(config.syncEnabled && cloudSettings?.hasCloudKey && !config.apiKey.trim());
+    const useCloudKey = Boolean(
+      config.syncEnabled && cloudSettings?.hasCloudKey && !config.apiKey.trim(),
+    );
 
     if (!useCloudKey && !config.apiKey.trim()) {
       set({ error: '请先在右上角设置中填写 API Key，或登录并开启云端加密 Key 同步' });
@@ -181,17 +185,18 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
     const assistantPlaceholder: AiMessage = { role: 'assistant', content: '' };
 
     set((state) => {
-      const sessions = state.sessions.map((s) => {
-        if (s.id !== activeSessionId) return s;
-        const nextMessages = [...s.messages, userMsg, assistantPlaceholder];
-        const nextTitle = s.messages.length === 0 ? trimmed.slice(0, 20) : s.title;
-        return {
-          ...s,
-          title: nextTitle,
-          messages: nextMessages,
-          updatedAt: new Date().toISOString(),
-        };
-      });
+      const idx = state.sessions.findIndex((s) => s.id === activeSessionId);
+      if (idx === -1) return state;
+      const target = state.sessions[idx];
+      const nextMessages = [...target.messages, userMsg, assistantPlaceholder];
+      const nextTitle = target.messages.length === 0 ? trimmed.slice(0, 20) : target.title;
+      const sessions = state.sessions.slice();
+      sessions[idx] = {
+        ...target,
+        title: nextTitle,
+        messages: nextMessages,
+        updatedAt: new Date().toISOString(),
+      };
       saveLocalSessions(sessions);
       return { sessions, isStreaming: true, error: null };
     });
@@ -204,6 +209,80 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
 
     activeAbortController = new AbortController();
 
+    let pendingDelta = '';
+    let rafId: number | null = null;
+    let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+    let lastPersistAt = Date.now();
+
+    const cancelScheduledFrame = () => {
+      if (rafId !== null && typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
+        window.cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      if (fallbackTimer !== null) {
+        clearTimeout(fallbackTimer);
+        fallbackTimer = null;
+      }
+    };
+
+    const flushPendingDelta = (forcePersist: boolean) => {
+      cancelScheduledFrame();
+
+      if (pendingDelta) {
+        const chunkToApply = pendingDelta;
+        pendingDelta = '';
+        const nowIso = new Date().toISOString();
+
+        set((state) => {
+          const idx = state.sessions.findIndex((s) => s.id === activeSessionId);
+          if (idx === -1) return state;
+          const target = state.sessions[idx];
+          const msgs = target.messages;
+          const lastIdx = msgs.length - 1;
+          if (lastIdx < 0 || msgs[lastIdx].role !== 'assistant') return state;
+
+          const nextMsgs = msgs.slice();
+          nextMsgs[lastIdx] = {
+            ...msgs[lastIdx],
+            content: msgs[lastIdx].content + chunkToApply,
+          };
+
+          const nextSessions = state.sessions.slice();
+          nextSessions[idx] = {
+            ...target,
+            messages: nextMsgs,
+            updatedAt: nowIso,
+          };
+          return { sessions: nextSessions };
+        });
+      }
+
+      const now = Date.now();
+      if (forcePersist || now - lastPersistAt >= STREAM_PERSIST_INTERVAL_MS) {
+        lastPersistAt = now;
+        saveLocalSessions(get().sessions);
+      }
+    };
+
+    const scheduleDeltaFlush = () => {
+      if (rafId !== null || fallbackTimer !== null) return;
+      if (
+        typeof window !== 'undefined' &&
+        typeof window.requestAnimationFrame === 'function' &&
+        (typeof document === 'undefined' || !document.hidden)
+      ) {
+        rafId = window.requestAnimationFrame(() => {
+          rafId = null;
+          flushPendingDelta(false);
+        });
+      } else {
+        fallbackTimer = setTimeout(() => {
+          fallbackTimer = null;
+          flushPendingDelta(false);
+        }, STREAM_FALLBACK_THROTTLE_MS);
+      }
+    };
+
     await aiApi.streamChat(
       {
         baseUrl: config.baseUrl,
@@ -214,37 +293,34 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
         useCloudKey,
       },
       (delta) => {
-        set((state) => {
-          const sessions = state.sessions.map((s) => {
-            if (s.id !== activeSessionId) return s;
-            const msgs = [...s.messages];
-            const last = msgs[msgs.length - 1];
-            if (last && last.role === 'assistant') {
-              msgs[msgs.length - 1] = { ...last, content: last.content + delta };
-            }
-            return { ...s, messages: msgs, updatedAt: new Date().toISOString() };
-          });
-          return { sessions };
-        });
+        pendingDelta += delta;
+        scheduleDeltaFlush();
       },
       () => {
         activeAbortController = null;
-        saveLocalSessions(get().sessions);
+        flushPendingDelta(true);
         set({ isStreaming: false });
       },
       (err) => {
         activeAbortController = null;
+        flushPendingDelta(false);
         // Remove empty assistant placeholder if nothing streamed
         set((state) => {
-          const sessions = state.sessions.map((s) => {
-            if (s.id !== activeSessionId) return s;
-            const msgs = [...s.messages];
-            const last = msgs[msgs.length - 1];
-            if (last && last.role === 'assistant' && !last.content) {
-              msgs.pop();
-            }
-            return { ...s, messages: msgs };
-          });
+          const idx = state.sessions.findIndex((s) => s.id === activeSessionId);
+          if (idx === -1) {
+            return {
+              isStreaming: false,
+              error: err.message || 'AI 对话请求失败',
+            };
+          }
+          const target = state.sessions[idx];
+          const msgs = target.messages.slice();
+          const last = msgs[msgs.length - 1];
+          if (last && last.role === 'assistant' && !last.content) {
+            msgs.pop();
+          }
+          const sessions = state.sessions.slice();
+          sessions[idx] = { ...target, messages: msgs };
           saveLocalSessions(sessions);
           return {
             sessions,
@@ -278,7 +354,9 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
 
   syncCloudSettings: async (override) => {
     const merged = { ...get().config, ...(override ?? {}) };
-    saveLocalAiConfig(merged);
+    const keyToUpload =
+      merged.syncEnabled && merged.apiKey.trim() ? merged.apiKey.trim() : undefined;
+
     set({ config: merged, isSavingSettings: true, error: null });
 
     try {
@@ -286,9 +364,32 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
         syncEnabled: merged.syncEnabled,
         baseUrl: merged.baseUrl,
         model: merged.model,
-        apiKey: merged.syncEnabled && merged.apiKey.trim() ? merged.apiKey.trim() : undefined,
+        apiKey: keyToUpload,
       });
-      set({ cloudSettings: saved, isSavingSettings: false });
+
+      // Once apiKey is encrypted and persisted in the cloud, wipe plaintext key from localStorage
+      const nextLocalConfig: LocalAiConfig =
+        saved.syncEnabled && saved.hasCloudKey
+          ? {
+              ...merged,
+              syncEnabled: saved.syncEnabled,
+              baseUrl: saved.baseUrl || merged.baseUrl,
+              model: saved.model || merged.model,
+              apiKey: '',
+            }
+          : {
+              ...merged,
+              syncEnabled: saved.syncEnabled,
+              baseUrl: saved.baseUrl || merged.baseUrl,
+              model: saved.model || merged.model,
+            };
+
+      saveLocalAiConfig(nextLocalConfig);
+      set({
+        config: nextLocalConfig,
+        cloudSettings: saved,
+        isSavingSettings: false,
+      });
       return saved;
     } catch (err) {
       const msg = err instanceof Error ? err.message : '保存云端 AI 设置失败';

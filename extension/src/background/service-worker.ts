@@ -54,14 +54,36 @@ function getDefaultFavicon(url: string): string {
   }
 }
 
-function notifyUser(title: string, message: string): void {
+let badgeClearTimer: ReturnType<typeof setTimeout> | null = null;
+
+function notifyActionFeedback(ok: boolean, title: string, message: string): void {
   try {
-    chrome.notifications.create({
-      type: 'basic',
-      iconUrl: chrome.runtime.getURL('icons/icon-128.png'),
-      title,
-      message,
-    });
+    if (chrome.action?.setBadgeText) {
+      void chrome.action.setBadgeBackgroundColor?.({
+        color: ok ? '#10B981' : '#EF4444',
+      });
+      void chrome.action.setBadgeText({ text: ok ? '✓' : '!' });
+      if (badgeClearTimer) {
+        clearTimeout(badgeClearTimer);
+      }
+      badgeClearTimer = setTimeout(() => {
+        void chrome.action?.setBadgeText?.({ text: '' });
+        badgeClearTimer = null;
+      }, 2500);
+    }
+  } catch {
+    // Ignore action badge errors
+  }
+
+  try {
+    if (chrome.notifications?.create) {
+      chrome.notifications.create({
+        type: 'basic',
+        iconUrl: chrome.runtime.getURL('icons/icon-128.png'),
+        title,
+        message,
+      });
+    }
   } catch {
     // Ignore notification permission / platform errors
   }
@@ -105,7 +127,11 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
   const url = rawUrl.trim();
 
   if (!url || !isSupportedWebUrl(url)) {
-    notifyUser('无法收藏当前页面', '仅支持将 http:// 或 https:// 网页添加到 WebDesk 云桌面');
+    notifyActionFeedback(
+      false,
+      '无法收藏当前页面',
+      '仅支持将 http:// 或 https:// 网页添加到 WebDesk 云桌面',
+    );
     return;
   }
 
@@ -133,10 +159,10 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
 
   void appendPendingBookmark(entry)
     .then(() => {
-      notifyUser('已添加到 WebDesk 云桌面', `${title} (${hostname})`);
+      notifyActionFeedback(true, '已添加到 WebDesk 云桌面', `${title} (${hostname})`);
     })
     .catch(() => {
-      notifyUser('收藏失败', '写入本地队列时出现异常，请稍后重试');
+      notifyActionFeedback(false, '收藏失败', '写入本地队列时出现异常，请稍后重试');
     });
 });
 

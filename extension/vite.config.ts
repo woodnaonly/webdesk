@@ -44,6 +44,44 @@ export default defineConfig({
             : 'assets/[name]-[hash].js',
         chunkFileNames: 'assets/[name]-[hash].js',
         assetFileNames: 'assets/[name]-[hash][extname]',
+        manualChunks(id) {
+          const normalized = id.replace(/\\/g, '/');
+
+          if (normalized.includes('/node_modules/')) {
+            if (/\/node_modules\/(react|react-dom|scheduler)\//.test(normalized)) {
+              return 'vendor-react';
+            }
+            if (normalized.includes('/node_modules/@dnd-kit/')) {
+              return 'vendor-dnd';
+            }
+            if (/\/node_modules\/(qrcode|dijkstrajs|encode-utf8|pngjs)\//.test(normalized)) {
+              return 'vendor-qrcode';
+            }
+            if (normalized.includes('/node_modules/zustand/')) {
+              return 'vendor-zustand';
+            }
+            return undefined;
+          }
+
+          if (
+            normalized.includes('/frontend/src/data/presets.json') ||
+            normalized.includes('/frontend/src/data/defaultPresets')
+          ) {
+            return 'desktop-presets';
+          }
+
+          if (
+            normalized.includes('/frontend/src/utils/extensionBridge') ||
+            normalized.includes('/frontend/src/utils/layout') ||
+            normalized.includes('/frontend/src/utils/urlSafety') ||
+            normalized.includes('/frontend/src/api/client') ||
+            normalized.includes('/frontend/src/data/constants')
+          ) {
+            return 'ext-shared';
+          }
+
+          return undefined;
+        },
       },
     },
   },

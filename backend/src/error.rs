@@ -1,9 +1,13 @@
 use axum::{
-    http::StatusCode,
+    extract::{
+        rejection::{JsonRejection, QueryRejection},
+        FromRequest, FromRequestParts, Query, Request,
+    },
+    http::{request::Parts, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
-use serde::Serialize;
+use serde::{de::DeserializeOwned, Serialize};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -28,6 +32,9 @@ pub enum AppError {
 
     #[error("{0}")]
     UnprocessableEntity(String),
+
+    #[error("{0}")]
+    TooManyRequests(String),
 
     #[error("{0}")]
     BadGateway(String),
@@ -55,6 +62,7 @@ impl AppError {
             AppError::Conflict(_) => StatusCode::CONFLICT,
             AppError::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             AppError::UnprocessableEntity(_) => StatusCode::UNPROCESSABLE_ENTITY,
+            AppError::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
             AppError::BadGateway(_) => StatusCode::BAD_GATEWAY,
             AppError::Database(_) | AppError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
@@ -62,6 +70,10 @@ impl AppError {
 
     pub fn client_message(&self) -> String {
         match self {
+            AppError::BadGateway(detail) => {
+                tracing::warn!(detail = %detail, "Upstream gateway error");
+                "上游服务请求失败，请稍后重试".to_string()
+            }
             AppError::Database(err) => {
                 tracing::error!(error = %err, "Database error");
                 "服务器内部错误".to_string()
@@ -87,3 +99,76 @@ impl IntoResponse for AppError {
 }
 
 pub type AppResult<T> = Result<T, AppError>;
+
+/// JSON request body extractor that converts Axum `JsonRejection` into uniform JSON `AppError` responses.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AppJson<T>(pub T);
+
+impl<S, T> FromRequest<S> for AppJson<T>
+where
+    T: DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = AppError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        match Json::<T>::from_request(req, state).await {
+            Ok(Json(val)) => Ok(AppJson(val)),
+            Err(rejection) => Err(map_json_rejection(rejection)),
+        }
+    }
+}
+
+fn map_json_rejection(rejection: JsonRejection) -> AppError {
+    match rejection {
+        JsonRejection::BytesRejection(ref b) if b.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            AppError::PayloadTooLarge("请求体大小超过限制".to_string())
+        }
+        JsonRejection::MissingJsonContentType(_) => {
+            AppError::BadRequest("请求头 Content-Type 需为 application/json".to_string())
+        }
+        JsonRejection::JsonSyntaxError(err) => {
+            tracing::debug!(error = %err, "JSON syntax error");
+            AppError::BadRequest("请求 JSON 语法格式错误".to_string())
+        }
+        JsonRejection::JsonDataError(err) => {
+            tracing::debug!(error = %err, "JSON data deserialization error");
+            AppError::BadRequest("请求参数格式或字段类型不正确".to_string())
+        }
+        other => {
+            let status = other.status();
+            tracing::debug!(error = %other, %status, "JSON body rejection");
+            if status == StatusCode::PAYLOAD_TOO_LARGE {
+                AppError::PayloadTooLarge("请求体大小超过限制".to_string())
+            } else {
+                AppError::BadRequest("无效的请求数据".to_string())
+            }
+        }
+    }
+}
+
+/// Query-string extractor that converts Axum `QueryRejection` into uniform JSON `AppError` responses.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AppQuery<T>(pub T);
+
+impl<S, T> FromRequestParts<S> for AppQuery<T>
+where
+    T: DeserializeOwned + Send,
+    S: Send + Sync,
+{
+    type Rejection = AppError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        match Query::<T>::from_request_parts(parts, state).await {
+            Ok(Query(val)) => Ok(AppQuery(val)),
+            Err(QueryRejection::FailedToDeserializeQueryString(err)) => {
+                tracing::debug!(error = %err, "Query parameter deserialization error");
+                Err(AppError::BadRequest("查询参数格式不正确".to_string()))
+            }
+            Err(other) => {
+                tracing::debug!(error = %other, "Query rejection");
+                Err(AppError::BadRequest("查询参数格式不正确".to_string()))
+            }
+        }
+    }
+}

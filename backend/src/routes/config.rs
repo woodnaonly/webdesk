@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use axum::{
+    body::Bytes,
     extract::{Path, State},
     routing::{delete, get, post},
     Json, Router,
@@ -10,17 +11,19 @@ use sqlx::{Sqlite, Transaction};
 use uuid::Uuid;
 
 use crate::{
-    error::{AppError, AppResult},
+    error::{AppError, AppJson, AppResult},
     middleware::auth::AuthUser,
     models::{
-        default_desktop_config, default_pages_and_dock, default_user_settings, ApiResponse,
-        AppState, BackupListResponse, BackupRecord, ConfigBackupRow, CreateBackupRequest,
-        DeleteIdResponse, DesktopConfig, LatestBackupTimeResponse, ResetConfigResponse,
-        SaveConfigRequest, SaveConfigResponse, UserConfigResponse, UserConfigRow,
+        default_desktop_config_from_presets, default_pages_and_dock_from_presets,
+        default_user_settings_from_presets, ApiResponse, AppState, BackupListResponse,
+        BackupRecord, ConfigBackupRow, CreateBackupRequest, DeleteIdResponse, DesktopConfig,
+        LatestBackupTimeResponse, ResetConfigResponse, SaveConfigRequest, SaveConfigResponse,
+        UserConfigResponse, UserConfigRow,
     },
 };
 
-const MAX_BACKUPS_PER_USER: i64 = 30;
+const MAX_MANUAL_BACKUPS_PER_USER: i64 = 20;
+const MAX_AUTO_BACKUPS_PER_USER: i64 = 20;
 
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
@@ -56,7 +59,7 @@ async fn get_config(
             }))
         }
         None => {
-            let config = default_desktop_config(&state.config.presets_path);
+            let config = default_desktop_config_from_presets(&state.presets);
             Ok(ApiResponse::ok(UserConfigResponse {
                 config,
                 version: 0,
@@ -67,103 +70,163 @@ async fn get_config(
     }
 }
 
-async fn upsert_user_config_tx(
+/// Unconditional upsert inside an already-acquired `BEGIN IMMEDIATE` write transaction.
+async fn force_upsert_user_config_tx(
     tx: &mut Transaction<'_, Sqlite>,
     user_id: &str,
     config_json: &str,
-    expected_version: Option<i64>,
 ) -> AppResult<(i64, String)> {
-    let existing_version: Option<i64> =
-        sqlx::query_scalar("SELECT version FROM user_configs WHERE user_id = ?1")
-            .bind(user_id)
-            .fetch_optional(&mut **tx)
-            .await?;
-
     let now = Utc::now().to_rfc3339();
-
-    let new_version = match existing_version {
-        Some(curr) => {
-            if let Some(exp) = expected_version {
-                if exp != curr {
-                    return Err(AppError::Conflict(
-                        "配置版本冲突，请刷新后重试".to_string(),
-                    ));
-                }
-            }
-            let next = curr + 1;
-            sqlx::query(
-                "UPDATE user_configs SET config_json = ?1, version = ?2, updated_at = ?3 WHERE user_id = ?4",
-            )
-            .bind(config_json)
-            .bind(next)
-            .bind(&now)
-            .bind(user_id)
-            .execute(&mut **tx)
-            .await?;
-            next
-        }
-        None => {
-            if let Some(exp) = expected_version {
-                if exp != 0 {
-                    return Err(AppError::Conflict(
-                        "配置版本冲突，请刷新后重试".to_string(),
-                    ));
-                }
-            }
-            sqlx::query(
-                "INSERT INTO user_configs (user_id, config_json, version, updated_at) VALUES (?1, ?2, 1, ?3)",
-            )
-            .bind(user_id)
-            .bind(config_json)
-            .bind(&now)
-            .execute(&mut **tx)
-            .await?;
-            1
-        }
-    };
+    let new_version: i64 = sqlx::query_scalar(
+        r#"
+        INSERT INTO user_configs (user_id, config_json, version, updated_at)
+        VALUES (?1, ?2, 1, ?3)
+        ON CONFLICT(user_id) DO UPDATE SET
+            config_json = excluded.config_json,
+            version = user_configs.version + 1,
+            updated_at = excluded.updated_at
+        RETURNING version
+        "#,
+    )
+    .bind(user_id)
+    .bind(config_json)
+    .bind(&now)
+    .fetch_one(&mut **tx)
+    .await?;
 
     Ok((new_version, now))
 }
 
+/// Group-aware backup pruning: keep up to `MAX_MANUAL_BACKUPS_PER_USER` manual snapshots
+/// AND up to `MAX_AUTO_BACKUPS_PER_USER` auto/pre-restore snapshots independently,
+/// so automatic snapshots never evict manual user backups.
 async fn prune_old_backups_tx(
     tx: &mut Transaction<'_, Sqlite>,
     user_id: &str,
 ) -> Result<(), sqlx::Error> {
+    // 1. Prune excess manual backups
     sqlx::query(
         r#"
         DELETE FROM config_backups
         WHERE user_id = ?1
+          AND source = 'manual'
           AND id NOT IN (
               SELECT id FROM config_backups
-              WHERE user_id = ?1
+              WHERE user_id = ?1 AND source = 'manual'
               ORDER BY created_at DESC, rowid DESC
               LIMIT ?2
           )
         "#,
     )
     .bind(user_id)
-    .bind(MAX_BACKUPS_PER_USER)
+    .bind(MAX_MANUAL_BACKUPS_PER_USER)
     .execute(&mut **tx)
     .await?;
+
+    // 2. Prune excess auto & pre-restore backups independently
+    sqlx::query(
+        r#"
+        DELETE FROM config_backups
+        WHERE user_id = ?1
+          AND source != 'manual'
+          AND id NOT IN (
+              SELECT id FROM config_backups
+              WHERE user_id = ?1 AND source != 'manual'
+              ORDER BY created_at DESC, rowid DESC
+              LIMIT ?2
+          )
+        "#,
+    )
+    .bind(user_id)
+    .bind(MAX_AUTO_BACKUPS_PER_USER)
+    .execute(&mut **tx)
+    .await?;
+
     Ok(())
 }
 
+/// Save config using single-statement atomic conditional queries (eliminating DEFERRED read->write lock upgrade `SQLITE_BUSY`).
 async fn save_config(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
-    Json(req): Json<SaveConfigRequest>,
+    AppJson(req): AppJson<SaveConfigRequest>,
 ) -> AppResult<Json<ApiResponse<SaveConfigResponse>>> {
     let config_json = serde_json::to_string(&req.config)
         .map_err(|e| AppError::BadRequest(format!("配置序列化失败: {e}")))?;
 
-    let mut tx = state.db.begin().await?;
-    let (version, updated_at) =
-        upsert_user_config_tx(&mut tx, &auth.user_id, &config_json, req.expected_version).await?;
-    tx.commit().await?;
+    let now = Utc::now().to_rfc3339();
+
+    let version: i64 = match req.expected_version {
+        Some(exp) if exp < 0 => {
+            return Err(AppError::Conflict(
+                "配置版本冲突，请刷新后重试".to_string(),
+            ));
+        }
+        Some(0) => {
+            let res = sqlx::query(
+                "INSERT OR IGNORE INTO user_configs (user_id, config_json, version, updated_at) VALUES (?1, ?2, 1, ?3)",
+            )
+            .bind(&auth.user_id)
+            .bind(&config_json)
+            .bind(&now)
+            .execute(&state.db)
+            .await?;
+
+            if res.rows_affected() == 0 {
+                return Err(AppError::Conflict(
+                    "配置版本冲突，请刷新后重试".to_string(),
+                ));
+            }
+            1
+        }
+        Some(exp) => {
+            let updated_ver: Option<i64> = sqlx::query_scalar(
+                r#"
+                UPDATE user_configs
+                SET config_json = ?1, version = version + 1, updated_at = ?2
+                WHERE user_id = ?3 AND version = ?4
+                RETURNING version
+                "#,
+            )
+            .bind(&config_json)
+            .bind(&now)
+            .bind(&auth.user_id)
+            .bind(exp)
+            .fetch_optional(&state.db)
+            .await?;
+
+            match updated_ver {
+                Some(v) => v,
+                None => {
+                    return Err(AppError::Conflict(
+                        "配置版本冲突，请刷新后重试".to_string(),
+                    ));
+                }
+            }
+        }
+        None => {
+            sqlx::query_scalar(
+                r#"
+                INSERT INTO user_configs (user_id, config_json, version, updated_at)
+                VALUES (?1, ?2, 1, ?3)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    config_json = excluded.config_json,
+                    version = user_configs.version + 1,
+                    updated_at = excluded.updated_at
+                RETURNING version
+                "#,
+            )
+            .bind(&auth.user_id)
+            .bind(&config_json)
+            .bind(&now)
+            .fetch_one(&state.db)
+            .await?
+        }
+    };
 
     Ok(ApiResponse::ok(SaveConfigResponse {
         version,
-        updated_at,
+        updated_at: now,
     }))
 }
 
@@ -171,7 +234,7 @@ async fn reset_settings(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
 ) -> AppResult<Json<ApiResponse<ResetConfigResponse>>> {
-    let mut tx = state.db.begin().await?;
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
 
     let existing_json: Option<String> =
         sqlx::query_scalar("SELECT config_json FROM user_configs WHERE user_id = ?1")
@@ -181,16 +244,16 @@ async fn reset_settings(
 
     let mut config = match existing_json {
         Some(raw) => serde_json::from_str::<DesktopConfig>(&raw)
-            .unwrap_or_else(|_| default_desktop_config(&state.config.presets_path)),
-        None => default_desktop_config(&state.config.presets_path),
+            .unwrap_or_else(|_| default_desktop_config_from_presets(&state.presets)),
+        None => default_desktop_config_from_presets(&state.presets),
     };
 
-    config.settings = default_user_settings(&state.config.presets_path);
+    config.settings = default_user_settings_from_presets(&state.presets);
     let config_json = serde_json::to_string(&config)
         .map_err(|e| AppError::Internal(format!("serialize config failed: {e}")))?;
 
     let (version, updated_at) =
-        upsert_user_config_tx(&mut tx, &auth.user_id, &config_json, None).await?;
+        force_upsert_user_config_tx(&mut tx, &auth.user_id, &config_json).await?;
     tx.commit().await?;
 
     Ok(ApiResponse::ok(ResetConfigResponse {
@@ -204,7 +267,7 @@ async fn reset_icons(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
 ) -> AppResult<Json<ApiResponse<ResetConfigResponse>>> {
-    let mut tx = state.db.begin().await?;
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
 
     let existing_json: Option<String> =
         sqlx::query_scalar("SELECT config_json FROM user_configs WHERE user_id = ?1")
@@ -214,11 +277,11 @@ async fn reset_icons(
 
     let mut config = match existing_json {
         Some(raw) => serde_json::from_str::<DesktopConfig>(&raw)
-            .unwrap_or_else(|_| default_desktop_config(&state.config.presets_path)),
-        None => default_desktop_config(&state.config.presets_path),
+            .unwrap_or_else(|_| default_desktop_config_from_presets(&state.presets)),
+        None => default_desktop_config_from_presets(&state.presets),
     };
 
-    let (default_pages, default_dock) = default_pages_and_dock(&state.config.presets_path);
+    let (default_pages, default_dock) = default_pages_and_dock_from_presets(&state.presets);
     config.pages = default_pages;
     config.dock = default_dock;
 
@@ -226,7 +289,7 @@ async fn reset_icons(
         .map_err(|e| AppError::Internal(format!("serialize config failed: {e}")))?;
 
     let (version, updated_at) =
-        upsert_user_config_tx(&mut tx, &auth.user_id, &config_json, None).await?;
+        force_upsert_user_config_tx(&mut tx, &auth.user_id, &config_json).await?;
     tx.commit().await?;
 
     Ok(ApiResponse::ok(ResetConfigResponse {
@@ -258,9 +321,14 @@ async fn list_backups(
 async fn create_backup(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
-    body: Option<Json<CreateBackupRequest>>,
+    body_bytes: Bytes,
 ) -> AppResult<Json<ApiResponse<BackupRecord>>> {
-    let req = body.map(|Json(v)| v).unwrap_or_default();
+    let req: CreateBackupRequest = if body_bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        CreateBackupRequest::default()
+    } else {
+        serde_json::from_slice(&body_bytes)
+            .map_err(|_| AppError::BadRequest("请求参数格式或字段类型不正确".to_string()))?
+    };
 
     let note = req
         .note
@@ -283,27 +351,27 @@ async fn create_backup(
         }
     };
 
-    let mut tx = state.db.begin().await?;
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+
+    // Fetch current `user_configs` without mutating it or bumping its optimistic-lock `version`!
+    let current_row: Option<(String, i64)> = sqlx::query_as(
+        "SELECT config_json, version FROM user_configs WHERE user_id = ?1",
+    )
+    .bind(&auth.user_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let current_version = current_row.as_ref().map(|(_, v)| *v).unwrap_or(0);
 
     let config_json = if let Some(cfg) = req.config {
-        let json = serde_json::to_string(&cfg)
-            .map_err(|e| AppError::BadRequest(format!("配置序列化失败: {e}")))?;
-        let _ = upsert_user_config_tx(&mut tx, &auth.user_id, &json, None).await?;
-        json
+        serde_json::to_string(&cfg)
+            .map_err(|e| AppError::BadRequest(format!("配置序列化失败: {e}")))?
+    } else if let Some((existing_json, _)) = current_row {
+        existing_json
     } else {
-        let current: Option<String> =
-            sqlx::query_scalar("SELECT config_json FROM user_configs WHERE user_id = ?1")
-                .bind(&auth.user_id)
-                .fetch_optional(&mut *tx)
-                .await?;
-        match current {
-            Some(json) => json,
-            None => {
-                let default_cfg = default_desktop_config(&state.config.presets_path);
-                serde_json::to_string(&default_cfg)
-                    .map_err(|e| AppError::Internal(format!("serialize default config failed: {e}")))?
-            }
-        }
+        let default_cfg = default_desktop_config_from_presets(&state.presets);
+        serde_json::to_string(&default_cfg)
+            .map_err(|e| AppError::Internal(format!("serialize default config failed: {e}")))?
     };
 
     let id = Uuid::new_v4().to_string();
@@ -335,6 +403,7 @@ async fn create_backup(
         source,
         size_bytes,
         created_at,
+        config_version: Some(current_version),
     }))
 }
 
@@ -361,7 +430,7 @@ async fn restore_backup(
     let restored_config: DesktopConfig = serde_json::from_str(&target.config_json)
         .map_err(|e| AppError::Internal(format!("backup config JSON corrupted: {e}")))?;
 
-    let mut tx = state.db.begin().await?;
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
 
     // Save pre-restore safety snapshot if user already has a cloud config
     let current_json: Option<String> =
@@ -393,7 +462,7 @@ async fn restore_backup(
     }
 
     let (version, updated_at) =
-        upsert_user_config_tx(&mut tx, &auth.user_id, &target.config_json, None).await?;
+        force_upsert_user_config_tx(&mut tx, &auth.user_id, &target.config_json).await?;
     tx.commit().await?;
 
     Ok(ApiResponse::ok(ResetConfigResponse {

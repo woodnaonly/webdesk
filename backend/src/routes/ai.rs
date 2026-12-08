@@ -12,21 +12,25 @@ use chrono::Utc;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use tokio_stream::StreamExt as TokioStreamExt;
 use url::Url;
 
 use crate::{
     crypto,
-    error::{AppError, AppResult},
+    error::{AppError, AppJson, AppResult},
     middleware::auth::{AuthUser, OptionalAuthUser},
     models::{
         AiCloudSettings, AiUserSettingsRow, ApiResponse, AppState, UpdateAiSettingsRequest,
     },
-    routes::directory::validate_public_http_url,
+    net_guard::{classify_ssrf_or_dns_error, validate_http_url_with_policy},
 };
 
 const DEFAULT_AI_BASE_URL: &str = "https://api.openai.com/v1";
 const DEFAULT_AI_MODEL: &str = "gpt-4o-mini";
-const AI_REQUEST_TIMEOUT_SECS: u64 = 120;
+const AI_FIRST_RESPONSE_TIMEOUT_SECS: u64 = 60;
+const AI_NON_STREAM_TIMEOUT_SECS: u64 = 120;
+const AI_STREAM_CHUNK_IDLE_TIMEOUT_SECS: u64 = 60;
+const MAX_AI_RESPONSE_BYTES: usize = 2 * 1024 * 1024; // 2 MB cap for non-streaming & error payloads
 
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
@@ -43,6 +47,24 @@ pub fn router() -> Router<Arc<AppState>> {
 #[serde(rename_all = "camelCase")]
 struct DeletedResponse {
     deleted: bool,
+}
+
+fn normalized_url_origin(url: &Url) -> (String, String, Option<u16>) {
+    (
+        url.scheme().to_ascii_lowercase(),
+        url.host_str()
+            .unwrap_or_default()
+            .trim_matches(['[', ']'])
+            .to_ascii_lowercase(),
+        url.port_or_known_default(),
+    )
+}
+
+fn same_url_origin(a: &str, b: &str) -> bool {
+    match (Url::parse(a), Url::parse(b)) {
+        (Ok(ua), Ok(ub)) => normalized_url_origin(&ua) == normalized_url_origin(&ub),
+        _ => false,
+    }
 }
 
 async fn get_ai_settings(
@@ -89,7 +111,7 @@ async fn get_ai_settings(
 async fn update_ai_settings(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
-    Json(req): Json<UpdateAiSettingsRequest>,
+    AppJson(req): AppJson<UpdateAiSettingsRequest>,
 ) -> AppResult<Json<ApiResponse<AiCloudSettings>>> {
     let base_url = req.base_url.trim().to_string();
     let base_url = if base_url.is_empty() {
@@ -129,6 +151,15 @@ async fn update_ai_settings(
             let masked = crypto::mask_api_key(raw_key);
             (Some(ciphertext), Some(nonce), Some(masked))
         } else if let Some(prev) = existing {
+            let prev_has_key = prev
+                .api_key_encrypted
+                .as_deref()
+                .is_some_and(|s| !s.is_empty());
+            if prev_has_key && !same_url_origin(&base_url, &prev.base_url) {
+                return Err(AppError::BadRequest(
+                    "更改 AI 接口地址需重新提交 API Key".to_string(),
+                ));
+            }
             (
                 prev.api_key_encrypted,
                 prev.api_key_nonce,
@@ -241,7 +272,7 @@ struct AiChatResponse {
 async fn ai_chat_proxy(
     State(state): State<Arc<AppState>>,
     OptionalAuthUser(maybe_user): OptionalAuthUser,
-    Json(req): Json<AiChatRequest>,
+    AppJson(req): AppJson<AiChatRequest>,
 ) -> AppResult<Response> {
     if req.messages.is_empty() {
         return Err(AppError::BadRequest("messages 不能为空".to_string()));
@@ -286,16 +317,17 @@ async fn ai_chat_proxy(
             }
         };
 
+        // P0-1: Prevent credential exfiltration — NEVER allow req.base_url to override row.base_url!
+        if let Some(req_base) = req.base_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if !same_url_origin(req_base, &row.base_url) {
+                return Err(AppError::BadRequest(
+                    "更改 AI 接口地址需重新提交 API Key".to_string(),
+                ));
+            }
+        }
+
         let decrypted_key =
             crypto::decrypt_secret(&enc, &nonce, &state.config.encryption_key)?;
-
-        let resolved_base_url = req
-            .base_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .unwrap_or(row.base_url);
 
         let resolved_model = req
             .model
@@ -305,7 +337,8 @@ async fn ai_chat_proxy(
             .map(ToString::to_string)
             .unwrap_or(row.model);
 
-        (resolved_base_url, decrypted_key, resolved_model)
+        // Always enforce stored `row.base_url` when `use_cloud_key == true`
+        (row.base_url, decrypted_key, resolved_model)
     } else {
         let resolved_base_url = req
             .base_url
@@ -336,7 +369,7 @@ async fn ai_chat_proxy(
     let parsed_base = validate_ai_base_url(&base_url, state.config.ai_allow_local_base_url)?;
     let is_local = is_local_host(&parsed_base);
 
-    if api_key.is_empty() && !is_local {
+    if api_key.is_empty() && !(is_local && state.config.ai_allow_local_base_url) {
         return Err(AppError::BadRequest(
             "请提供有效的 API Key 或开启云端密钥".to_string(),
         ));
@@ -356,41 +389,73 @@ async fn ai_chat_proxy(
     }
 
     let mut request_builder = state
-        .http_client
+        .ai_http_client
         .post(&endpoint)
-        .timeout(Duration::from_secs(AI_REQUEST_TIMEOUT_SECS))
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .json(&payload);
+
+    if !stream_enabled {
+        request_builder =
+            request_builder.timeout(Duration::from_secs(AI_NON_STREAM_TIMEOUT_SECS));
+    }
 
     if !api_key.is_empty() {
         request_builder = request_builder.bearer_auth(&api_key);
     }
 
-    let upstream = request_builder.send().await.map_err(|err| {
-        tracing::warn!(endpoint = %endpoint, error = %err, "AI upstream request failed");
-        AppError::BadGateway(format!("无法连接 AI 上游服务: {err}"))
-    })?;
+    let send_future = request_builder.send();
+    let upstream = match tokio::time::timeout(
+        Duration::from_secs(if stream_enabled {
+            AI_FIRST_RESPONSE_TIMEOUT_SECS
+        } else {
+            AI_NON_STREAM_TIMEOUT_SECS
+        }),
+        send_future,
+    )
+    .await
+    {
+        Ok(Ok(resp)) => resp,
+        Ok(Err(err)) => {
+            if let Some(ssrf_err) = classify_ssrf_or_dns_error(&err) {
+                return Err(ssrf_err);
+            }
+            return Err(AppError::BadGateway(format!(
+                "AI upstream connection failed ({endpoint}): {err}"
+            )));
+        }
+        Err(_) => {
+            return Err(AppError::BadGateway(format!(
+                "AI upstream response timed out ({endpoint})"
+            )));
+        }
+    };
 
     let status = upstream.status();
     if !status.is_success() {
-        let body_text = upstream.text().await.unwrap_or_default();
+        let err_bytes =
+            read_response_bytes_capped(upstream, MAX_AI_RESPONSE_BYTES, true).await?;
+        let body_text = String::from_utf8_lossy(&err_bytes);
         let snippet = extract_upstream_error_message(&body_text);
-        tracing::warn!(
-            endpoint = %endpoint,
-            upstream_status = status.as_u16(),
-            "AI upstream returned non-2xx status"
-        );
         return Err(AppError::BadGateway(format!(
-            "AI 上游服务返回错误 ({}): {}",
-            status.as_u16(),
-            snippet
+            "AI upstream non-2xx status {} ({endpoint}): {snippet}",
+            status.as_u16()
         )));
     }
 
     if stream_enabled {
-        let stream = upstream
-            .bytes_stream()
-            .map(|chunk| chunk.map_err(|e| std::io::Error::other(e.to_string())));
+        // Connect timeout (15s on client) + per-chunk idle timeout (60s) so long reasoning isn't hard-cut at 120s
+        let timed_stream = TokioStreamExt::timeout(
+            upstream.bytes_stream(),
+            Duration::from_secs(AI_STREAM_CHUNK_IDLE_TIMEOUT_SECS),
+        );
+        let stream = StreamExt::map(timed_stream, |item| match item {
+            Ok(Ok(bytes)) => Ok(bytes),
+            Ok(Err(err)) => Err(std::io::Error::other(err.to_string())),
+            Err(_elapsed) => Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "AI stream chunk idle timeout (60s)",
+            )),
+        });
 
         let mut response = Response::new(Body::from_stream(stream));
         *response.status_mut() = StatusCode::OK;
@@ -409,8 +474,10 @@ async fn ai_chat_proxy(
         return Ok(response);
     }
 
-    let body: Value = upstream.json().await.map_err(|err| {
-        AppError::BadGateway(format!("AI 上游响应 JSON 解析失败: {err}"))
+    let raw_bytes =
+        read_response_bytes_capped(upstream, MAX_AI_RESPONSE_BYTES, false).await?;
+    let body: Value = serde_json::from_slice(&raw_bytes).map_err(|err| {
+        AppError::BadGateway(format!("AI upstream invalid JSON ({endpoint}): {err}"))
     })?;
 
     let content = body
@@ -443,6 +510,43 @@ async fn ai_chat_proxy(
     .into_response())
 }
 
+async fn read_response_bytes_capped(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    truncate_on_overflow: bool,
+) -> AppResult<Vec<u8>> {
+    if !truncate_on_overflow {
+        if let Some(len) = resp.content_length() {
+            if len > max_bytes as u64 {
+                return Err(AppError::BadGateway(format!(
+                    "AI upstream Content-Length {len} exceeds {max_bytes} limit"
+                )));
+            }
+        }
+    }
+
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| AppError::BadGateway(format!("AI upstream read chunk error: {e}")))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            if truncate_on_overflow {
+                let remaining = max_bytes.saturating_sub(buf.len());
+                buf.extend_from_slice(&chunk[..remaining]);
+                break;
+            }
+            return Err(AppError::BadGateway(format!(
+                "AI upstream response exceeded {max_bytes} byte limit"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+
+    Ok(buf)
+}
+
 fn validate_ai_base_url(raw: &str, allow_local: bool) -> AppResult<Url> {
     let parsed = Url::parse(raw)
         .map_err(|_| AppError::BadRequest("无效的 AI Base URL".to_string()))?;
@@ -456,16 +560,13 @@ fn validate_ai_base_url(raw: &str, allow_local: bool) -> AppResult<Url> {
         }
     }
 
-    if is_local_host(&parsed) {
-        if allow_local {
-            return Ok(parsed);
-        }
+    if is_local_host(&parsed) && !allow_local {
         return Err(AppError::BadRequest(
             "当前服务器禁止访问本机 AI 接口".to_string(),
         ));
     }
 
-    validate_public_http_url(&parsed)?;
+    validate_http_url_with_policy(&parsed, allow_local)?;
     Ok(parsed)
 }
 
@@ -474,7 +575,13 @@ fn is_local_host(url: &Url) -> bool {
         return false;
     };
     let h = host.trim_matches(['[', ']']).to_ascii_lowercase();
-    h == "localhost" || h == "127.0.0.1" || h == "::1" || h.ends_with(".localhost")
+    h == "localhost"
+        || h == "127.0.0.1"
+        || h == "::1"
+        || h.ends_with(".localhost")
+        || h.parse::<std::net::IpAddr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false)
 }
 
 fn normalize_chat_completions_url(base: &Url) -> String {

@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { X, Check } from 'lucide-react';
 import { resolveAssetUrl } from '@/utils/extensionBridge';
 import { getFallbackColor, getFallbackIconText } from '@/utils/layout';
+import { sanitizeHttpUrl } from '@/utils/urlSafety';
 
 export interface ModalShellProps {
   open: boolean;
@@ -268,7 +269,7 @@ export const FaviconBadge: React.FC<FaviconBadgeProps> = ({
   roundedClass = 'rounded-xl',
   textClass = 'text-xs font-semibold',
 }) => {
-  const resolvedSrc = resolveAssetUrl(src);
+  const resolvedSrc = sanitizeHttpUrl(resolveAssetUrl(src), true);
   const [failed, setFailed] = useState(false);
   const [loaded, setLoaded] = useState(false);
 

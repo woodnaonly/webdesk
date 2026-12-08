@@ -1,6 +1,7 @@
 import { createDefaultDesktopConfig } from '@/data/defaultPresets';
-import type { DesktopConfig, DesktopItem, DesktopPage } from '@/types';
+import type { DesktopConfig, DesktopItem, DesktopPage, DockItem, SearchEngine } from '@/types';
 import { createId, getFallbackColor, getFallbackIconText, getFaviconUrl, normalizeUrl } from './layout';
+import { sanitizeHttpUrl } from './urlSafety';
 
 /**
  * Parse Chrome / Edge / Firefox Netscape Bookmark HTML into WebDesk DesktopItem[].
@@ -18,9 +19,10 @@ export function parseNetscapeBookmarks(html: string): DesktopItem[] {
   const createLinkItem = (anchor: HTMLAnchorElement): DesktopItem | null => {
     const href = anchor.getAttribute('href')?.trim() ?? '';
     if (!href || !/^https?:\/\//i.test(href)) return null;
-    const name = anchor.textContent?.trim() || href;
-    const iconAttr = anchor.getAttribute('icon')?.trim();
-    const url = normalizeUrl(href);
+    const url = sanitizeHttpUrl(normalizeUrl(href));
+    if (!url) return null;
+    const name = anchor.textContent?.trim() || url;
+    const iconAttr = sanitizeHttpUrl(anchor.getAttribute('icon'), true);
 
     return {
       id: createId('bm'),
@@ -173,6 +175,62 @@ export function exportConfigToJson(config: DesktopConfig): string {
   );
 }
 
+function sanitizeImportedItem(item: DesktopItem): DesktopItem | null {
+  if (!item || typeof item !== 'object') return null;
+  const safeUrl = item.url !== undefined ? sanitizeHttpUrl(item.url, false) : undefined;
+  if (item.type === 'link' && !safeUrl) {
+    return null;
+  }
+  const safeIcon = item.icon !== undefined ? sanitizeHttpUrl(item.icon, true) : undefined;
+  const safeChildren = Array.isArray(item.children)
+    ? item.children
+        .map((child) => sanitizeImportedItem(child))
+        .filter((child): child is DesktopItem => child !== null)
+    : undefined;
+
+  return {
+    ...item,
+    url: safeUrl || undefined,
+    icon: safeIcon || undefined,
+    children: safeChildren,
+  };
+}
+
+function sanitizeImportedDockItem(item: DockItem): DockItem | null {
+  if (!item || typeof item !== 'object') return null;
+  const safeUrl = item.url !== undefined ? sanitizeHttpUrl(item.url, false) : undefined;
+  if (item.type === 'link' && !safeUrl) {
+    return null;
+  }
+  const safeIcon = item.icon !== undefined ? sanitizeHttpUrl(item.icon, true) : undefined;
+  return {
+    ...item,
+    url: safeUrl || undefined,
+    icon: safeIcon || undefined,
+  };
+}
+
+function sanitizeImportedSearchEngine(engine: SearchEngine): SearchEngine | null {
+  if (!engine || typeof engine !== 'object' || typeof engine.url !== 'string') return null;
+  const probeUrl = engine.url.trim().replace(/\{query\}/g, 'webdesk');
+  if (!sanitizeHttpUrl(probeUrl, false)) {
+    return null;
+  }
+  const safeIcon = engine.icon !== undefined ? sanitizeHttpUrl(engine.icon, true) : undefined;
+  return {
+    ...engine,
+    url: engine.url.trim(),
+    icon: safeIcon || undefined,
+  };
+}
+
+function isSafeColorOrGradient(val: string): boolean {
+  const trimmed = val.trim();
+  if (!trimmed || /[\u0000-\u001F\u007F]/.test(trimmed)) return false;
+  if (/url\s*\(|javascript:|expression\s*\(/i.test(trimmed)) return false;
+  return true;
+}
+
 /**
  * Safely parse and merge an imported JSON backup into a valid DesktopConfig.
  */
@@ -189,28 +247,88 @@ export function parseConfigFromJson(jsonText: string): DesktopConfig {
     throw new Error('无效的配置文件格式');
   }
 
+  const sanitizedPages: DesktopPage[] =
+    Array.isArray(candidate.pages) && candidate.pages.length > 0
+      ? candidate.pages.map((page, idx) => ({
+          id: typeof page?.id === 'string' && page.id ? page.id : `page-${idx + 1}`,
+          name: typeof page?.name === 'string' && page.name ? page.name : `第 ${idx + 1} 页`,
+          items: Array.isArray(page?.items)
+            ? page.items
+                .map((it) => sanitizeImportedItem(it))
+                .filter((it): it is DesktopItem => it !== null)
+            : [],
+        }))
+      : defaults.pages;
+
+  const sanitizedDock: DockItem[] = Array.isArray(candidate.dock)
+    ? candidate.dock
+        .map((it) => sanitizeImportedDockItem(it))
+        .filter((it): it is DockItem => it !== null)
+    : defaults.dock;
+
+  const parsedEngines = Array.isArray(candidate.searchEngines)
+    ? candidate.searchEngines
+        .map((eng) => sanitizeImportedSearchEngine(eng))
+        .filter((eng): eng is SearchEngine => eng !== null)
+    : [];
+  const sanitizedSearchEngines =
+    parsedEngines.length > 0 ? parsedEngines : defaults.searchEngines;
+
+  const mergedWallpaper = {
+    ...defaults.settings.wallpaper,
+    ...(candidate.settings?.wallpaper ?? {}),
+  };
+  if (mergedWallpaper.type === 'solid' || mergedWallpaper.type === 'gradient') {
+    if (!isSafeColorOrGradient(mergedWallpaper.value)) {
+      mergedWallpaper.value = defaults.settings.wallpaper.value;
+      mergedWallpaper.type = defaults.settings.wallpaper.type;
+    }
+    if (mergedWallpaper.thumbnail && !isSafeColorOrGradient(mergedWallpaper.thumbnail)) {
+      mergedWallpaper.thumbnail = sanitizeHttpUrl(mergedWallpaper.thumbnail, true) || undefined;
+    }
+  } else {
+    const safeWallpaperUrl = sanitizeHttpUrl(mergedWallpaper.value, true);
+    if (safeWallpaperUrl) {
+      mergedWallpaper.value = safeWallpaperUrl;
+    } else {
+      mergedWallpaper.value = defaults.settings.wallpaper.value;
+    }
+    if (mergedWallpaper.thumbnail !== undefined) {
+      mergedWallpaper.thumbnail = sanitizeHttpUrl(mergedWallpaper.thumbnail, true) || undefined;
+    }
+  }
+
+  const sanitizedFavorites = Array.isArray(candidate.favoriteWallpapers)
+    ? candidate.favoriteWallpapers.filter((entry): entry is string => {
+        if (typeof entry !== 'string') return false;
+        const trimmed = entry.trim();
+        if (!trimmed) return false;
+        if (/^[a-zA-Z0-9_-]+$/.test(trimmed)) return true;
+        return Boolean(sanitizeHttpUrl(trimmed, true));
+      })
+    : [];
+
   return {
-    pages: Array.isArray(candidate.pages) && candidate.pages.length > 0 ? candidate.pages : defaults.pages,
-    dock: Array.isArray(candidate.dock) ? candidate.dock : defaults.dock,
-    searchEngines:
-      Array.isArray(candidate.searchEngines) && candidate.searchEngines.length > 0
-        ? candidate.searchEngines
-        : defaults.searchEngines,
+    pages: sanitizedPages,
+    dock: sanitizedDock,
+    searchEngines: sanitizedSearchEngines,
     activeEngineId:
       typeof candidate.activeEngineId === 'string' && candidate.activeEngineId
         ? candidate.activeEngineId
         : defaults.activeEngineId,
-    searchHistory: Array.isArray(candidate.searchHistory) ? candidate.searchHistory : [],
+    searchHistory: Array.isArray(candidate.searchHistory)
+      ? candidate.searchHistory.filter((q): q is string => typeof q === 'string')
+      : [],
     settings: {
       openMode: { ...defaults.settings.openMode, ...(candidate.settings?.openMode ?? {}) },
       searchBar: { ...defaults.settings.searchBar, ...(candidate.settings?.searchBar ?? {}) },
       dock: { ...defaults.settings.dock, ...(candidate.settings?.dock ?? {}) },
       icon: { ...defaults.settings.icon, ...(candidate.settings?.icon ?? {}) },
       clock: { ...defaults.settings.clock, ...(candidate.settings?.clock ?? {}) },
-      wallpaper: { ...defaults.settings.wallpaper, ...(candidate.settings?.wallpaper ?? {}) },
+      wallpaper: mergedWallpaper,
       layout: { ...defaults.settings.layout, ...(candidate.settings?.layout ?? {}) },
     },
-    favoriteWallpapers: Array.isArray(candidate.favoriteWallpapers) ? candidate.favoriteWallpapers : [],
+    favoriteWallpapers: sanitizedFavorites,
     widgetData: {
       todos: Array.isArray(candidate.widgetData?.todos)
         ? candidate.widgetData.todos

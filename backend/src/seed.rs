@@ -21,6 +21,15 @@ pub fn load_presets_with_fallback(presets_path: &str) -> Result<PresetsFile, App
 /// Idempotently seed `directory_categories`, `directory_links`, and `wallpapers`
 /// from `docs/presets.json` when the corresponding tables are empty.
 pub async fn seed_if_needed(pool: &SqlitePool, presets_path: &str) -> Result<(), AppError> {
+    let presets = load_presets_with_fallback(presets_path)?;
+    seed_if_needed_with_presets(pool, &presets).await
+}
+
+/// Idempotently seed preset tables using an already-loaded `PresetsFile`.
+pub async fn seed_if_needed_with_presets(
+    pool: &SqlitePool,
+    presets: &PresetsFile,
+) -> Result<(), AppError> {
     let cat_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM directory_categories")
         .fetch_one(pool)
         .await?;
@@ -34,8 +43,6 @@ pub async fn seed_if_needed(pool: &SqlitePool, presets_path: &str) -> Result<(),
     if cat_count > 0 && link_count > 0 && wall_count > 0 {
         return Ok(());
     }
-
-    let presets = load_presets_with_fallback(presets_path)?;
 
     if cat_count == 0 {
         let mut tx = pool.begin().await?;
@@ -59,7 +66,7 @@ pub async fn seed_if_needed(pool: &SqlitePool, presets_path: &str) -> Result<(),
             .await?;
         }
 
-        let roles = presets.roles.unwrap_or_else(default_roles);
+        let roles = presets.roles.clone().unwrap_or_else(default_roles);
         for (idx, role) in roles.iter().enumerate() {
             let sort_order = if role.sort_order > 0 {
                 role.sort_order

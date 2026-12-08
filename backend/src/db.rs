@@ -2,20 +2,22 @@ use std::{path::Path, str::FromStr, time::Duration};
 
 use chrono::{Duration as ChronoDuration, Utc};
 use sqlx::{
-    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
-    SqlitePool,
+    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
+    Row, SqlitePool,
 };
 
 const INIT_MIGRATION_SQL: &str = include_str!("../migrations/0001_init.sql");
 
 /// Initialize the SQLite connection pool, ensure parent directory exists,
-/// configure WAL mode and foreign key enforcement, and run embedded schema migrations idempotently.
+/// configure WAL mode, `synchronous = NORMAL`, and foreign key enforcement,
+/// and run embedded schema migrations idempotently.
 pub async fn init_db(database_url: &str) -> Result<SqlitePool, sqlx::Error> {
     ensure_sqlite_parent_dir(database_url)?;
 
     let options = SqliteConnectOptions::from_str(database_url)?
         .create_if_missing(true)
         .journal_mode(SqliteJournalMode::Wal)
+        .synchronous(SqliteSynchronous::Normal)
         .foreign_keys(true)
         .busy_timeout(Duration::from_secs(5));
 
@@ -31,9 +33,32 @@ pub async fn init_db(database_url: &str) -> Result<SqlitePool, sqlx::Error> {
     Ok(pool)
 }
 
-/// Run the embedded initial SQLite migration idempotently.
+/// Run the embedded initial SQLite migration and incremental column migrations idempotently.
 pub async fn run_migrations(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     sqlx::raw_sql(INIT_MIGRATION_SQL).execute(pool).await?;
+    ensure_users_token_version_column(pool).await?;
+    Ok(())
+}
+
+/// Idempotently ensure `users.token_version` exists for existing databases created prior to P0-5.
+async fn ensure_users_token_version_column(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    let rows = sqlx::query("PRAGMA table_info(users)")
+        .fetch_all(pool)
+        .await?;
+
+    let has_token_version = rows.iter().any(|row| {
+        row.try_get::<String, _>("name")
+            .map(|name| name.eq_ignore_ascii_case("token_version"))
+            .unwrap_or(false)
+    });
+
+    if !has_token_version {
+        sqlx::query("ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0")
+            .execute(pool)
+            .await?;
+        tracing::info!("Added missing column users.token_version via ALTER TABLE");
+    }
+
     Ok(())
 }
 
@@ -109,6 +134,16 @@ pub async fn cache_set(
     Ok(())
 }
 
+/// Purge all expired entries from SQLite `cache_entries`.
+pub async fn purge_expired_cache(pool: &SqlitePool) -> Result<u64, sqlx::Error> {
+    let now = Utc::now().to_rfc3339();
+    let res = sqlx::query("DELETE FROM cache_entries WHERE expires_at <= ?1")
+        .bind(now)
+        .execute(pool)
+        .await?;
+    Ok(res.rows_affected())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -131,11 +166,67 @@ mod tests {
         // Idempotent second migration call
         run_migrations(&pool).await.expect("second migration");
 
-        // Cache helper smoke test
+        // Verify PRAGMA synchronous = NORMAL (1)
+        let sync_mode: i64 = sqlx::query_scalar("PRAGMA synchronous")
+            .fetch_one(&pool)
+            .await
+            .expect("query synchronous");
+        assert_eq!(sync_mode, 1);
+
+        // Cache helper & purge smoke test
         cache_set(&pool, "k1", r#"{"ok":true}"#, 60)
             .await
             .expect("cache_set");
         let val = cache_get(&pool, "k1").await;
         assert_eq!(val.as_deref(), Some(r#"{"ok":true}"#));
+
+        // Insert already-expired row and verify purge_expired_cache removes it
+        sqlx::query(
+            "INSERT INTO cache_entries (cache_key, value_json, expires_at, updated_at) VALUES ('expired', '{}', '2000-01-01T00:00:00Z', '2000-01-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let purged = purge_expired_cache(&pool).await.unwrap();
+        assert_eq!(purged, 1);
+    }
+
+    #[tokio::test]
+    async fn test_legacy_users_table_alter_adds_token_version() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::query(
+            r#"
+            CREATE TABLE users (
+                id            TEXT PRIMARY KEY,
+                username      TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                email         TEXT UNIQUE COLLATE NOCASE,
+                password_hash TEXT NOT NULL,
+                nickname      TEXT NOT NULL,
+                avatar        TEXT,
+                created_at    TEXT NOT NULL,
+                updated_at    TEXT NOT NULL
+            )
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        run_migrations(&pool).await.expect("migrate legacy users table");
+        run_migrations(&pool).await.expect("idempotent re-run");
+
+        let rows = sqlx::query("PRAGMA table_info(users)")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert!(rows.iter().any(|r| {
+            r.try_get::<String, _>("name")
+                .map(|n| n == "token_version")
+                .unwrap_or(false)
+        }));
     }
 }

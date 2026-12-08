@@ -1,7 +1,7 @@
-use std::{net::SocketAddr, sync::Arc};
+use std::net::SocketAddr;
 
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
-use webdesk_backend::{build_router, config::AppConfig, db, models::AppState, seed};
+use webdesk_backend::{build_router, config::AppConfig, init_app_state};
 
 #[tokio::main]
 async fn main() {
@@ -15,33 +15,71 @@ async fn main() {
         .with(tracing_subscriber::fmt::layer())
         .init();
 
-    let config = AppConfig::from_env();
-    let pool = db::init_db(&config.database_url)
-        .await
-        .expect("failed to initialize SQLite database");
-
-    seed::seed_if_needed(&pool, &config.presets_path)
-        .await
-        .expect("failed to seed preset database records");
-
-    if let Err(err) = std::fs::create_dir_all(&config.upload_dir) {
-        tracing::warn!(error = %err, dir = %config.upload_dir, "Failed to create upload directory");
-    }
+    let config = match AppConfig::try_from_env() {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            tracing::error!("{err}");
+            std::process::exit(1);
+        }
+    };
 
     let bind_addr: SocketAddr = format!("{}:{}", config.host, config.port)
         .parse()
-        .expect("invalid HOST:PORT address");
+        .unwrap_or_else(|err| {
+            tracing::error!(host = %config.host, port = config.port, error = %err, "Invalid HOST:PORT address");
+            std::process::exit(1);
+        });
 
-    let state = Arc::new(AppState::new(pool, config));
+    let state = init_app_state(config).await.unwrap_or_else(|err| {
+        tracing::error!(error = %err, "Failed to initialize application state");
+        std::process::exit(1);
+    });
 
-    let app = build_router(state);
+    let app = build_router(state.clone());
 
     tracing::info!("WebDesk backend listening on http://{}", bind_addr);
 
     let listener = tokio::net::TcpListener::bind(bind_addr)
         .await
         .expect("failed to bind TCP listener");
-    axum::serve(listener, app)
-        .await
-        .expect("server error");
+
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+    .expect("server error");
+
+    tracing::info!("Closing SQLite connection pool...");
+    state.db.close().await;
+    tracing::info!("WebDesk backend shut down cleanly.");
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        tokio::signal::ctrl_c()
+            .await
+            .expect("failed to install Ctrl+C signal handler");
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("failed to install SIGTERM signal handler")
+            .recv()
+            .await;
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {
+            tracing::info!("Received Ctrl+C signal, initiating graceful shutdown...");
+        }
+        _ = terminate => {
+            tracing::info!("Received SIGTERM signal, initiating graceful shutdown...");
+        }
+    }
 }

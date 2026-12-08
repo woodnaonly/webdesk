@@ -1,14 +1,6 @@
-use std::{
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    sync::Arc,
-    time::Duration,
-};
+use std::sync::{Arc, OnceLock};
 
-use axum::{
-    extract::{Query, State},
-    routing::get,
-    Json, Router,
-};
+use axum::{extract::State, routing::get, Json, Router};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sqlx::{QueryBuilder, Sqlite};
@@ -16,17 +8,18 @@ use url::Url;
 
 use crate::{
     db,
-    error::{AppError, AppResult},
+    error::{AppError, AppQuery, AppResult},
     models::{
-        default_desktop_config, ApiResponse, AppState, DirectoryCategoriesResponse,
+        default_desktop_config_from_presets, ApiResponse, AppState, DirectoryCategoriesResponse,
         DirectoryCategory, DirectoryCategoryRow, DirectoryLink, DirectoryLinkRow,
         DirectoryLinksResponse, DirectoryPresetsResponse, RoleCategory,
     },
-    seed::load_presets_with_fallback,
+    net_guard,
 };
 
+pub use crate::net_guard::{is_disallowed_ip, validate_public_http_url};
+
 const FETCH_ICON_MAX_BYTES: usize = 512 * 1024;
-const FETCH_ICON_TIMEOUT_SECS: u64 = 5;
 const FETCH_ICON_CACHE_TTL_OK: i64 = 24 * 3600;
 const FETCH_ICON_CACHE_TTL_FALLBACK: i64 = 10 * 60;
 
@@ -103,7 +96,7 @@ struct DirectoryLinksQuery {
 
 async fn get_links(
     State(state): State<Arc<AppState>>,
-    Query(params): Query<DirectoryLinksQuery>,
+    AppQuery(params): AppQuery<DirectoryLinksQuery>,
 ) -> AppResult<Json<ApiResponse<DirectoryLinksResponse>>> {
     let page = params.page.unwrap_or(1).max(1);
     let limit = params.limit.unwrap_or(40).clamp(1, 200);
@@ -147,6 +140,19 @@ async fn get_links(
     }))
 }
 
+fn escape_like_pattern(raw: &str) -> String {
+    let mut escaped = String::with_capacity(raw.len() + 2);
+    escaped.push('%');
+    for ch in raw.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped.push('%');
+    escaped
+}
+
 fn append_link_filters<'a>(
     qb: &mut QueryBuilder<'a, Sqlite>,
     category: Option<&'a str>,
@@ -162,54 +168,33 @@ fn append_link_filters<'a>(
         qb.push_bind(r);
     }
     if let Some(kw) = keyword {
-        let pattern = format!("%{kw}%");
+        let pattern = escape_like_pattern(kw);
         qb.push(" AND (LOWER(name) LIKE LOWER(");
         qb.push_bind(pattern.clone());
-        qb.push(") OR LOWER(description) LIKE LOWER(");
+        qb.push(") ESCAPE '\\' OR LOWER(description) LIKE LOWER(");
         qb.push_bind(pattern.clone());
-        qb.push(") OR LOWER(url) LIKE LOWER(");
+        qb.push(") ESCAPE '\\' OR LOWER(url) LIKE LOWER(");
         qb.push_bind(pattern.clone());
-        qb.push(") OR LOWER(category_id) LIKE LOWER(");
+        qb.push(") ESCAPE '\\' OR LOWER(category_id) LIKE LOWER(");
         qb.push_bind(pattern.clone());
-        qb.push(") OR LOWER(COALESCE(role_tag, '')) LIKE LOWER(");
+        qb.push(") ESCAPE '\\' OR LOWER(COALESCE(role_tag, '')) LIKE LOWER(");
         qb.push_bind(pattern);
-        qb.push("))");
+        qb.push(") ESCAPE '\\')");
     }
 }
 
 async fn get_presets(
     State(state): State<Arc<AppState>>,
 ) -> AppResult<Json<ApiResponse<DirectoryPresetsResponse>>> {
-    let presets = load_presets_with_fallback(&state.config.presets_path).ok();
-    let fallback_cfg = default_desktop_config(&state.config.presets_path);
+    let p = state.presets.as_ref();
+    let fallback_cfg = default_desktop_config_from_presets(p);
 
-    let resp = match presets {
-        Some(p) => DirectoryPresetsResponse {
-            default_desktop_pages: if p.default_desktop_pages.is_empty() {
-                fallback_cfg.pages
-            } else {
-                p.default_desktop_pages
-            },
-            default_dock: if p.default_dock.is_empty() {
-                fallback_cfg.dock
-            } else {
-                p.default_dock
-            },
-            search_engines: if p.search_engines.is_empty() {
-                fallback_cfg.search_engines
-            } else {
-                p.search_engines
-            },
-            default_settings: p.default_settings.unwrap_or(fallback_cfg.settings),
-            default_widget_data: p.default_widget_data.unwrap_or(fallback_cfg.widget_data),
-        },
-        None => DirectoryPresetsResponse {
-            default_desktop_pages: fallback_cfg.pages,
-            default_dock: fallback_cfg.dock,
-            search_engines: fallback_cfg.search_engines,
-            default_settings: fallback_cfg.settings,
-            default_widget_data: fallback_cfg.widget_data,
-        },
+    let resp = DirectoryPresetsResponse {
+        default_desktop_pages: fallback_cfg.pages,
+        default_dock: fallback_cfg.dock,
+        search_engines: fallback_cfg.search_engines,
+        default_settings: fallback_cfg.settings,
+        default_widget_data: fallback_cfg.widget_data,
     };
 
     Ok(ApiResponse::ok(resp))
@@ -234,7 +219,7 @@ pub struct FetchIconResponse {
 
 async fn fetch_icon(
     State(state): State<Arc<AppState>>,
-    Query(params): Query<FetchIconQuery>,
+    AppQuery(params): AppQuery<FetchIconQuery>,
 ) -> AppResult<Json<ApiResponse<FetchIconResponse>>> {
     let raw_url = params.url.trim();
     if raw_url.is_empty() {
@@ -250,23 +235,6 @@ async fn fetch_icon(
         .host_str()
         .ok_or_else(|| AppError::BadRequest("URL 缺少有效域名".to_string()))?
         .to_ascii_lowercase();
-
-    // Check resolved IPs for SSRF protection (only reject if DNS resolves to private/local IPs)
-    if let Some(port) = parsed.port_or_known_default() {
-        if let Ok(Ok(addrs)) = tokio::time::timeout(
-            Duration::from_secs(2),
-            tokio::net::lookup_host((host.as_str(), port)),
-        )
-        .await
-        {
-            let resolved: Vec<IpAddr> = addrs.map(|a| a.ip()).collect();
-            if !resolved.is_empty() && resolved.iter().any(|ip| is_disallowed_ip(*ip)) {
-                return Err(AppError::BadRequest(
-                    "禁止访问内网或本地地址".to_string(),
-                ));
-            }
-        }
-    }
 
     let normalized_url = parsed.to_string();
     let cache_key = format!("fetch_icon:{normalized_url}");
@@ -290,32 +258,20 @@ async fn fetch_icon(
     let domain_label = domain_display_title(&host);
     let default_icon = format!("{origin}/favicon.ico");
 
-    let fetch_client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(FETCH_ICON_TIMEOUT_SECS))
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            if attempt.previous().len() >= 3 {
-                return attempt.stop();
-            }
-            if validate_public_http_url(attempt.url()).is_err() {
-                return attempt.error("blocked redirect to private or invalid URL");
-            }
-            attempt.follow()
-        }))
-        .build()
-        .unwrap_or_else(|_| state.http_client.clone());
-
     let mut result = FetchIconResponse {
         url: normalized_url.clone(),
         domain: host.clone(),
         title: domain_label.clone(),
-        icon: default_icon.clone(),
-        fallback_color: fallback_color.clone(),
+        icon: default_icon,
+        fallback_color,
         icon_text: make_icon_text(&domain_label, &host),
         fetched: false,
     };
 
-    if let Ok(mut resp) = fetch_client
+    // Reuse shared SSRF-safe `state.icon_http_client` (with SafeDnsResolver + safe redirects).
+    // Fail-closed: if DNS resolution fails or resolves/redirects to a non-public IP, reject with 400!
+    match state
+        .icon_http_client
         .get(parsed.clone())
         .header(
             reqwest::header::ACCEPT,
@@ -324,38 +280,46 @@ async fn fetch_icon(
         .send()
         .await
     {
-        if resp.status().is_success() {
-            let final_url = resp.url().clone();
-            let mut body_bytes = Vec::new();
-            while let Ok(Some(chunk)) = resp.chunk().await {
-                let remaining = FETCH_ICON_MAX_BYTES.saturating_sub(body_bytes.len());
-                if remaining == 0 {
-                    break;
+        Ok(mut resp) => {
+            if resp.status().is_success() {
+                let final_url = resp.url().clone();
+                let mut body_bytes = Vec::new();
+                while let Ok(Some(chunk)) = resp.chunk().await {
+                    let remaining = FETCH_ICON_MAX_BYTES.saturating_sub(body_bytes.len());
+                    if remaining == 0 {
+                        break;
+                    }
+                    if chunk.len() <= remaining {
+                        body_bytes.extend_from_slice(&chunk);
+                    } else {
+                        body_bytes.extend_from_slice(&chunk[..remaining]);
+                        break;
+                    }
                 }
-                if chunk.len() <= remaining {
-                    body_bytes.extend_from_slice(&chunk);
-                } else {
-                    body_bytes.extend_from_slice(&chunk[..remaining]);
-                    break;
-                }
-            }
 
-            let html = String::from_utf8_lossy(&body_bytes);
-            if let Some(title) = extract_html_title(&html) {
-                result.title = title;
+                let html = String::from_utf8_lossy(&body_bytes);
+                if let Some(title) = extract_html_title(&html) {
+                    result.title = title;
+                }
+                if let Some(icon_href) = extract_best_icon(&html, &final_url) {
+                    result.icon = icon_href;
+                } else {
+                    let final_origin = format!(
+                        "{}://{}",
+                        final_url.scheme(),
+                        host_with_optional_port(&final_url)
+                    );
+                    result.icon = format!("{final_origin}/favicon.ico");
+                }
+                result.icon_text = make_icon_text(&result.title, &host);
+                result.fetched = true;
             }
-            if let Some(icon_href) = extract_best_icon(&html, &final_url) {
-                result.icon = icon_href;
-            } else {
-                let final_origin = format!(
-                    "{}://{}",
-                    final_url.scheme(),
-                    host_with_optional_port(&final_url)
-                );
-                result.icon = format!("{final_origin}/favicon.ico");
+        }
+        Err(err) => {
+            if let Some(ssrf_or_dns_err) = net_guard::classify_ssrf_or_dns_error(&err) {
+                return Err(ssrf_or_dns_err);
             }
-            result.icon_text = make_icon_text(&result.title, &host);
-            result.fetched = true;
+            tracing::debug!(url = %normalized_url, error = %err, "fetch-icon HTTP request fell back to default icon");
         }
     }
 
@@ -383,82 +347,26 @@ fn host_with_optional_port(url: &Url) -> String {
     }
 }
 
-pub fn validate_public_http_url(url: &Url) -> AppResult<()> {
-    match url.scheme() {
-        "http" | "https" => {}
-        _ => {
-            return Err(AppError::BadRequest(
-                "仅支持 http:// 或 https:// 协议".to_string(),
-            ))
-        }
-    }
-
-    let host = url
-        .host_str()
-        .ok_or_else(|| AppError::BadRequest("URL 缺少主机名".to_string()))?;
-    let host_lower = host.trim_matches(['[', ']']).to_ascii_lowercase();
-
-    if host_lower == "localhost"
-        || host_lower.ends_with(".localhost")
-        || host_lower.ends_with(".local")
-        || host_lower.ends_with(".internal")
-        || host_lower == "metadata.google.internal"
-    {
-        return Err(AppError::BadRequest(
-            "禁止访问内网或本地地址".to_string(),
-        ));
-    }
-
-    if let Ok(ip) = host_lower.parse::<IpAddr>() {
-        if is_disallowed_ip(ip) {
-            return Err(AppError::BadRequest(
-                "禁止访问内网或本地地址".to_string(),
-            ));
-        }
-    }
-
-    Ok(())
+fn html_title_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?is)<title[^>]*>(.*?)</title>").expect("valid html title regex"))
 }
 
-pub fn is_disallowed_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_disallowed_ipv4(v4),
-        IpAddr::V6(v6) => is_disallowed_ipv6(v6),
-    }
+fn html_link_tag_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?is)<link\b[^>]*>").expect("valid html link tag regex"))
 }
 
-fn is_disallowed_ipv4(ip: Ipv4Addr) -> bool {
-    let [a, b, _, _] = ip.octets();
-    ip.is_private()
-        || ip.is_loopback()
-        || ip.is_link_local()
-        || ip.is_broadcast()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        || ip.is_documentation()
-        // Shared Address Space (CGNAT) 100.64.0.0/10
-        || (a == 100 && (64..=127).contains(&b))
-        // Current network 0.0.0.0/8
-        || a == 0
-}
-
-fn is_disallowed_ipv6(ip: Ipv6Addr) -> bool {
-    if let Some(v4) = ip.to_ipv4_mapped() {
-        return is_disallowed_ipv4(v4);
-    }
-    let seg0 = ip.segments()[0];
-    ip.is_loopback()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        // Unique local address fc00::/7
-        || (seg0 & 0xfe00) == 0xfc00
-        // Link-local fe80::/10
-        || (seg0 & 0xffc0) == 0xfe80
+fn html_attr_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?is)([a-zA-Z0-9_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#)
+            .expect("valid html attribute regex")
+    })
 }
 
 fn extract_html_title(html: &str) -> Option<String> {
-    let re = Regex::new(r"(?is)<title[^>]*>(.*?)</title>").ok()?;
-    let caps = re.captures(html)?;
+    let caps = html_title_regex().captures(html)?;
     let raw = caps.get(1)?.as_str();
     let cleaned = decode_html_entities(raw)
         .split_whitespace()
@@ -473,8 +381,8 @@ fn extract_html_title(html: &str) -> Option<String> {
 }
 
 fn extract_best_icon(html: &str, base_url: &Url) -> Option<String> {
-    let link_re = Regex::new(r"(?is)<link\b[^>]*>").ok()?;
-    let attr_re = Regex::new(r#"(?is)([a-zA-Z0-9_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#).ok()?;
+    let link_re = html_link_tag_regex();
+    let attr_re = html_attr_regex();
 
     let mut best: Option<(u8, String)> = None;
 
@@ -484,7 +392,10 @@ fn extract_best_icon(html: &str, base_url: &Url) -> Option<String> {
         let mut href = String::new();
 
         for cap in attr_re.captures_iter(tag) {
-            let key = cap.get(1).map(|m| m.as_str().to_ascii_lowercase()).unwrap_or_default();
+            let key = cap
+                .get(1)
+                .map(|m| m.as_str().to_ascii_lowercase())
+                .unwrap_or_default();
             let val = cap
                 .get(2)
                 .or_else(|| cap.get(3))

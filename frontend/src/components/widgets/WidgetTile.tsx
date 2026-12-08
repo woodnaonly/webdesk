@@ -5,6 +5,7 @@ import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
 import type { DesktopItem } from '@/types';
 import { formatClockTime, formatMonthDay, formatWeekday } from '@/utils/lunar';
+import { WidgetErrorBoundary } from '@/components/ErrorBoundary';
 import { NotesWidget } from './NotesWidget';
 import { PomodoroWidget } from './PomodoroWidget';
 import { QuickTranslateWidget } from './QuickTranslateWidget';
@@ -131,14 +132,49 @@ const AiQuickCard: React.FC<{ item: DesktopItem }> = ({ item }) => {
 
 /** Built-in mini live clock widget for `widgetType === 'clock'` */
 const MiniClockCard: React.FC<{ item: DesktopItem }> = ({ item }) => {
+  const showSeconds = item.size === '2x2' || item.size === '4x2';
   const [now, setNow] = useState(() => new Date());
 
   useEffect(() => {
-    const timer = window.setInterval(() => setNow(new Date()), 1000);
-    return () => window.clearInterval(timer);
-  }, []);
+    let timerId: number | null = null;
 
-  const { time } = formatClockTime(now, true, item.size === '2x2' || item.size === '4x2');
+    const clearTimer = () => {
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+        timerId = null;
+      }
+    };
+
+    const scheduleNext = () => {
+      clearTimer();
+      if (typeof document !== 'undefined' && document.hidden) {
+        return;
+      }
+      const current = new Date();
+      setNow(current);
+      const delayMs = showSeconds
+        ? 1000 - (current.getTime() % 1000) + 10
+        : (60 - current.getSeconds()) * 1000 - current.getMilliseconds() + 20;
+      timerId = window.setTimeout(scheduleNext, Math.max(200, delayMs));
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.hidden) {
+        clearTimer();
+      } else {
+        scheduleNext();
+      }
+    };
+
+    scheduleNext();
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      clearTimer();
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [showSeconds]);
+
+  const { time } = formatClockTime(now, true, showSeconds);
   const dateStr = `${formatMonthDay(now)} ${formatWeekday(now)}`;
 
   return (
@@ -197,7 +233,13 @@ export const WidgetTile: React.FC<WidgetTileProps> = ({ item, width, height }) =
         opacity,
       }}
     >
-      {renderContent()}
+      <WidgetErrorBoundary
+        widgetId={item.id}
+        widgetName={item.name}
+        compact={item.size === '1x1'}
+      >
+        {renderContent()}
+      </WidgetErrorBoundary>
     </div>
   );
 };

@@ -27,6 +27,8 @@ import {
 import { useAiStore } from '@/store/useAiStore';
 import { useAuthStore } from '@/store/useAuthStore';
 import { useModalStore } from '@/store/useModalStore';
+import type { AiRole } from '@/types';
+import { sanitizeHttpUrl } from '@/utils/urlSafety';
 
 export interface AiChatModalProps {
   onClose: () => void;
@@ -88,7 +90,7 @@ interface CodeBlockProps {
   code: string;
 }
 
-const CodeBlock: React.FC<CodeBlockProps> = ({ language, code }) => {
+const CodeBlock: React.FC<CodeBlockProps> = React.memo(({ language, code }) => {
   const [copied, setCopied] = useState(false);
 
   const handleCopy = async () => {
@@ -119,11 +121,17 @@ const CodeBlock: React.FC<CodeBlockProps> = ({ language, code }) => {
       </pre>
     </div>
   );
-};
+});
 
-/** Renders inline bold, inline code, and links cleanly without external markdown deps */
+CodeBlock.displayName = 'CodeBlock';
+
+/**
+ * Renders inline bold, inline code, and links (including URLs with balanced
+ * parentheses such as Wikipedia articles) cleanly without external deps.
+ */
 function renderInlineMarkdown(text: string): React.ReactNode[] {
-  const regex = /(`[^`]+`|\*\*[^*]+\*\*|\[[^\]]+\]\(https?:\/\/[^)]+\))/g;
+  const regex =
+    /(`[^`]+`|\*\*[^*]+\*\*|\[[^\]]+\]\(https?:\/\/(?:[^\s()]+|\((?:[^\s()]+|\([^\s()]*\))*\))+\))/g;
   const nodes: React.ReactNode[] = [];
   let lastIndex = 0;
   let match: RegExpExecArray | null;
@@ -150,12 +158,15 @@ function renderInlineMarkdown(text: string): React.ReactNode[] {
         </strong>,
       );
     } else if (token.startsWith('[')) {
-      const linkMatch = token.match(/^\[([^\]]+)\]\((https?:\/\/[^)]+)\)$/);
-      if (linkMatch) {
+      const linkMatch = token.match(
+        /^\[([^\]]+)\]\((https?:\/\/(?:[^\s()]+|\((?:[^\s()]+|\([^\s()]*\))*\))+)\)$/,
+      );
+      const safeHref = linkMatch ? sanitizeHttpUrl(linkMatch[2]) : '';
+      if (linkMatch && safeHref) {
         nodes.push(
           <a
             key={keyIdx++}
-            href={linkMatch[2]}
+            href={safeHref}
             target="_blank"
             rel="noopener noreferrer"
             className="text-[#1890ff] underline underline-offset-2 hover:opacity-80"
@@ -176,85 +187,196 @@ function renderInlineMarkdown(text: string): React.ReactNode[] {
   return nodes;
 }
 
-const MarkdownContent: React.FC<{ content: string; isStreaming?: boolean }> = ({
-  content,
-  isStreaming,
-}) => {
-  const segments = useMemo(() => {
-    const parts: Array<{ type: 'text' | 'code'; content: string; language?: string }> = [];
-    const fenceRegex = /```([a-zA-Z0-9_-]*)\r?\n([\s\S]*?)```/g;
-    let lastIndex = 0;
-    let match: RegExpExecArray | null;
+const MarkdownContent: React.FC<{ content: string; isStreaming?: boolean }> = React.memo(
+  ({ content, isStreaming }) => {
+    const segments = useMemo(() => {
+      const parts: Array<{ type: 'text' | 'code'; content: string; language?: string }> = [];
+      const fenceRegex = /```([a-zA-Z0-9_+-]*)[ \t]*\r?\n([\s\S]*?)```/g;
+      let lastIndex = 0;
+      let match: RegExpExecArray | null;
 
-    while ((match = fenceRegex.exec(content)) !== null) {
-      if (match.index > lastIndex) {
-        parts.push({ type: 'text', content: content.slice(lastIndex, match.index) });
-      }
-      parts.push({
-        type: 'code',
-        language: match[1] || 'text',
-        content: match[2].replace(/\r?\n$/, ''),
-      });
-      lastIndex = fenceRegex.lastIndex;
-    }
-
-    if (lastIndex < content.length) {
-      parts.push({ type: 'text', content: content.slice(lastIndex) });
-    }
-    return parts;
-  }, [content]);
-
-  return (
-    <div className="text-[13px] leading-relaxed break-words space-y-1.5">
-      {segments.map((seg, idx) => {
-        if (seg.type === 'code') {
-          return <CodeBlock key={idx} language={seg.language ?? 'text'} code={seg.content} />;
+      while ((match = fenceRegex.exec(content)) !== null) {
+        if (match.index > lastIndex) {
+          parts.push({ type: 'text', content: content.slice(lastIndex, match.index) });
         }
-        const lines = seg.content.split(/\r?\n/);
-        return (
-          <div key={idx} className="space-y-1">
-            {lines.map((line, lIdx) => {
-              if (!line.trim()) return <div key={lIdx} className="h-1.5" />;
-              const h3 = line.match(/^###\s+(.*)/);
-              if (h3) {
+        parts.push({
+          type: 'code',
+          language: match[1] || 'text',
+          content: match[2].replace(/\r?\n$/, ''),
+        });
+        lastIndex = fenceRegex.lastIndex;
+      }
+
+      if (lastIndex < content.length) {
+        const remaining = content.slice(lastIndex);
+        // Support live-streaming unclosed odd ``` code fence
+        const openFenceMatch = /(?:^|\r?\n)```/.exec(remaining);
+        if (openFenceMatch) {
+          const matchPos = openFenceMatch.index;
+          const prefixLen = remaining.startsWith('```')
+            ? 0
+            : remaining[matchPos] === '\r'
+              ? 2
+              : 1;
+          const fenceStart = matchPos + prefixLen;
+          if (fenceStart > 0) {
+            parts.push({ type: 'text', content: remaining.slice(0, fenceStart) });
+          }
+          const afterFence = remaining.slice(fenceStart + 3);
+          const nlIdx = afterFence.indexOf('\n');
+          if (nlIdx === -1) {
+            const langCandidate = afterFence.replace(/\r$/, '').trim();
+            parts.push({
+              type: 'code',
+              language: /^[a-zA-Z0-9_+-]+$/.test(langCandidate) ? langCandidate : 'text',
+              content: '',
+            });
+          } else {
+            const rawLang = afterFence.slice(0, nlIdx).replace(/\r$/, '').trim();
+            const codeBody = afterFence.slice(nlIdx + 1).replace(/\r?\n$/, '');
+            parts.push({
+              type: 'code',
+              language: /^[a-zA-Z0-9_+-]+$/.test(rawLang) ? rawLang : 'text',
+              content: codeBody,
+            });
+          }
+        } else {
+          parts.push({ type: 'text', content: remaining });
+        }
+      }
+      return parts;
+    }, [content]);
+
+    return (
+      <div className="text-[13px] leading-relaxed break-words space-y-1.5">
+        {segments.map((seg, idx) => {
+          if (seg.type === 'code') {
+            return <CodeBlock key={idx} language={seg.language ?? 'text'} code={seg.content} />;
+          }
+          const lines = seg.content.split(/\r?\n/);
+          return (
+            <div key={idx} className="space-y-1">
+              {lines.map((line, lIdx) => {
+                if (!line.trim()) return <div key={lIdx} className="h-1.5" />;
+                const h3 = line.match(/^###\s+(.*)/);
+                if (h3) {
+                  return (
+                    <h4 key={lIdx} className="text-sm font-semibold pt-1">
+                      {renderInlineMarkdown(h3[1])}
+                    </h4>
+                  );
+                }
+                const h2 = line.match(/^##\s+(.*)/);
+                if (h2) {
+                  return (
+                    <h3 key={lIdx} className="text-sm font-bold pt-1">
+                      {renderInlineMarkdown(h2[1])}
+                    </h3>
+                  );
+                }
+                const bullet = line.match(/^[-*]\s+(.*)/);
+                if (bullet) {
+                  return (
+                    <div key={lIdx} className="flex items-start gap-1.5 pl-1">
+                      <span className="mt-1.5 w-1 h-1 rounded-full bg-current opacity-60 shrink-0" />
+                      <span className="flex-1">{renderInlineMarkdown(bullet[1])}</span>
+                    </div>
+                  );
+                }
                 return (
-                  <h4 key={lIdx} className="text-sm font-semibold pt-1">
-                    {renderInlineMarkdown(h3[1])}
-                  </h4>
+                  <p key={lIdx} className="whitespace-pre-wrap">
+                    {renderInlineMarkdown(line)}
+                  </p>
                 );
-              }
-              const h2 = line.match(/^##\s+(.*)/);
-              if (h2) {
-                return (
-                  <h3 key={lIdx} className="text-sm font-bold pt-1">
-                    {renderInlineMarkdown(h2[1])}
-                  </h3>
-                );
-              }
-              const bullet = line.match(/^[-*]\s+(.*)/);
-              if (bullet) {
-                return (
-                  <div key={lIdx} className="flex items-start gap-1.5 pl-1">
-                    <span className="mt-1.5 w-1 h-1 rounded-full bg-current opacity-60 shrink-0" />
-                    <span className="flex-1">{renderInlineMarkdown(bullet[1])}</span>
-                  </div>
-                );
-              }
-              return (
-                <p key={lIdx} className="whitespace-pre-wrap">
-                  {renderInlineMarkdown(line)}
-                </p>
-              );
-            })}
-          </div>
-        );
-      })}
-      {isStreaming && (
-        <span className="inline-block w-2 h-4 ml-0.5 align-middle bg-[#1890ff] animate-pulse rounded-xs" />
-      )}
-    </div>
-  );
-};
+              })}
+            </div>
+          );
+        })}
+        {isStreaming && (
+          <span className="inline-block w-2 h-4 ml-0.5 align-middle bg-[#1890ff] animate-pulse rounded-xs" />
+        )}
+      </div>
+    );
+  },
+);
+
+MarkdownContent.displayName = 'MarkdownContent';
+
+interface ChatMessageBubbleProps {
+  role: AiRole;
+  content: string;
+  isStreaming: boolean;
+}
+
+const ChatMessageBubble: React.FC<ChatMessageBubbleProps> = React.memo(
+  ({ role, content, isStreaming }) => {
+    const [copied, setCopied] = useState(false);
+    const isUser = role === 'user';
+
+    const handleCopy = async () => {
+      if (!content) return;
+      try {
+        await navigator.clipboard.writeText(content);
+        setCopied(true);
+        window.setTimeout(() => setCopied(false), 1500);
+      } catch {
+        // ignore clipboard errors
+      }
+    };
+
+    return (
+      <div className={`flex items-start gap-2.5 ${isUser ? 'flex-row-reverse' : 'flex-row'}`}>
+        <div
+          className={`w-7 h-7 rounded-full flex items-center justify-center shrink-0 mt-0.5 ${
+            isUser
+              ? 'bg-[#1890ff] text-white'
+              : 'bg-gradient-to-br from-indigo-500 to-violet-600 text-white'
+          }`}
+        >
+          {isUser ? <User className="w-3.5 h-3.5" /> : <Bot className="w-3.5 h-3.5" />}
+        </div>
+
+        <div
+          className={`group relative max-w-[82%] rounded-2xl px-3.5 py-2.5 ${
+            isUser
+              ? 'bg-[#1890ff] text-white rounded-tr-sm'
+              : 'bg-mac text-[var(--mac-text-primary)] rounded-tl-sm'
+          }`}
+        >
+          {isUser ? (
+            <div className="text-[13px] leading-relaxed whitespace-pre-wrap break-words">
+              {content}
+            </div>
+          ) : (
+            <MarkdownContent
+              content={content || (isStreaming ? '' : '（空回复）')}
+              isStreaming={isStreaming}
+            />
+          )}
+
+          {!isUser && content && !isStreaming && (
+            <div className="mt-1.5 pt-1 border-t border-[var(--mac-divider)] flex items-center justify-end">
+              <button
+                type="button"
+                onClick={() => void handleCopy()}
+                className="inline-flex items-center gap-1 text-[10px] text-[var(--mac-text-secondary)] hover:text-[#1890ff] cursor-pointer"
+              >
+                {copied ? (
+                  <Check className="w-3 h-3 text-emerald-500" />
+                ) : (
+                  <Copy className="w-3 h-3" />
+                )}
+                {copied ? '已复制' : '复制全文'}
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  },
+);
+
+ChatMessageBubble.displayName = 'ChatMessageBubble';
 
 export const AiChatModal: React.FC<AiChatModalProps> = ({ onClose }) => {
   const sessions = useAiStore((s) => s.sessions);
@@ -286,7 +408,6 @@ export const AiChatModal: React.FC<AiChatModalProps> = ({ onClose }) => {
   const [showApiKey, setShowApiKey] = useState(false);
   const [guestLoginNotice, setGuestLoginNotice] = useState(false);
   const [saveSuccessTip, setSaveSuccessTip] = useState<string | null>(null);
-  const [copiedMsgIdx, setCopiedMsgIdx] = useState<number | null>(null);
 
   // Local draft fields for settings drawer
   const [draftBaseUrl, setDraftBaseUrl] = useState(config.baseUrl);
@@ -415,16 +536,6 @@ export const AiChatModal: React.FC<AiChatModalProps> = ({ onClose }) => {
       window.setTimeout(() => setSaveSuccessTip(null), 3000);
     } catch {
       // Handled by store error
-    }
-  };
-
-  const handleCopyMessage = async (content: string, idx: number) => {
-    try {
-      await navigator.clipboard.writeText(content);
-      setCopiedMsgIdx(idx);
-      window.setTimeout(() => setCopiedMsgIdx(null), 1500);
-    } catch {
-      // ignore
     }
   };
 
@@ -885,62 +996,15 @@ export const AiChatModal: React.FC<AiChatModalProps> = ({ onClose }) => {
                 ) : (
                   <div className="max-w-[760px] mx-auto space-y-4">
                     {(activeSession?.messages ?? []).map((msg, idx) => {
-                      const isUser = msg.role === 'user';
                       const isLastAssistant =
-                        !isUser && idx === (activeSession?.messages.length ?? 0) - 1;
+                        msg.role !== 'user' && idx === (activeSession?.messages.length ?? 0) - 1;
                       return (
-                        <div
+                        <ChatMessageBubble
                           key={idx}
-                          className={`flex items-start gap-2.5 ${
-                            isUser ? 'flex-row-reverse' : 'flex-row'
-                          }`}
-                        >
-                          <div
-                            className={`w-7 h-7 rounded-full flex items-center justify-center shrink-0 mt-0.5 ${
-                              isUser
-                                ? 'bg-[#1890ff] text-white'
-                                : 'bg-gradient-to-br from-indigo-500 to-violet-600 text-white'
-                            }`}
-                          >
-                            {isUser ? <User className="w-3.5 h-3.5" /> : <Bot className="w-3.5 h-3.5" />}
-                          </div>
-
-                          <div
-                            className={`group relative max-w-[82%] rounded-2xl px-3.5 py-2.5 ${
-                              isUser
-                                ? 'bg-[#1890ff] text-white rounded-tr-sm'
-                                : 'bg-mac text-[var(--mac-text-primary)] rounded-tl-sm'
-                            }`}
-                          >
-                            {isUser ? (
-                              <div className="text-[13px] leading-relaxed whitespace-pre-wrap break-words">
-                                {msg.content}
-                              </div>
-                            ) : (
-                              <MarkdownContent
-                                content={msg.content || (isStreaming ? '' : '（空回复）')}
-                                isStreaming={isStreaming && isLastAssistant}
-                              />
-                            )}
-
-                            {!isUser && msg.content && !(isStreaming && isLastAssistant) && (
-                              <div className="mt-1.5 pt-1 border-t border-[var(--mac-divider)] flex items-center justify-end">
-                                <button
-                                  type="button"
-                                  onClick={() => void handleCopyMessage(msg.content, idx)}
-                                  className="inline-flex items-center gap-1 text-[10px] text-[var(--mac-text-secondary)] hover:text-[#1890ff] cursor-pointer"
-                                >
-                                  {copiedMsgIdx === idx ? (
-                                    <Check className="w-3 h-3 text-emerald-500" />
-                                  ) : (
-                                    <Copy className="w-3 h-3" />
-                                  )}
-                                  {copiedMsgIdx === idx ? '已复制' : '复制全文'}
-                                </button>
-                              </div>
-                            )}
-                          </div>
-                        </div>
+                          role={msg.role}
+                          content={msg.content}
+                          isStreaming={Boolean(isStreaming && isLastAssistant)}
+                        />
                       );
                     })}
                     <div ref={messagesEndRef} />

@@ -22,7 +22,11 @@ import {
   exportToNetscapeBookmarks,
   parseNetscapeBookmarks,
 } from '@/utils/bookmarks';
-import { isChromeExtension, readChromeBookmarks } from '@/utils/extensionBridge';
+import {
+  ensureExtensionPermission,
+  isChromeExtension,
+  readChromeBookmarks,
+} from '@/utils/extensionBridge';
 import { MacCloseButton, ModalShell } from './ModalShell';
 
 export interface BookmarksModalProps {
@@ -34,7 +38,7 @@ export const BookmarksModal: React.FC<BookmarksModalProps> = ({ open, onClose })
   const pages = useDesktopStore((s) => s.pages);
   const currentPage = useDesktopStore((s) => s.currentPage);
   const addPage = useDesktopStore((s) => s.addPage);
-  const addItemToDesktop = useDesktopStore((s) => s.addItemToDesktop);
+  const addItemsToDesktop = useDesktopStore((s) => s.addItemsToDesktop);
   const getDesktopConfig = useDesktopStore((s) => s.getDesktopConfig);
 
   const [parsedItems, setParsedItems] = useState<DesktopItem[] | null>(null);
@@ -65,6 +69,14 @@ export const BookmarksModal: React.FC<BookmarksModalProps> = ({ open, onClose })
     setReadingChrome(true);
     setNotice(null);
     try {
+      const granted = await ensureExtensionPermission('bookmarks');
+      if (!granted) {
+        setNotice({
+          type: 'err',
+          text: '未获得书签读取权限。请在浏览器授权弹窗中点击「允许」，或改用下方 HTML 书签文件导入。',
+        });
+        return;
+      }
       const items = await readChromeBookmarks();
       if (items.length === 0) {
         setNotice({
@@ -128,9 +140,7 @@ export const BookmarksModal: React.FC<BookmarksModalProps> = ({ open, onClose })
     const targetPageIndex =
       mode === 'newPage' ? addPage(newPageName.trim() || '导入书签') : currentPage;
 
-    for (const item of parsedItems) {
-      addItemToDesktop(item, targetPageIndex);
-    }
+    addItemsToDesktop(parsedItems, targetPageIndex);
 
     setNotice({
       type: 'ok',
@@ -217,7 +227,7 @@ export const BookmarksModal: React.FC<BookmarksModalProps> = ({ open, onClose })
                   一键直接读取 Chrome 书签
                 </div>
                 <p className="text-xs text-[var(--mac-text-secondary)] mt-0.5">
-                  已检测到 Chrome 扩展权限，无需导出 HTML 文件，直接读取浏览器书签目录并预览导入。
+                  按需授权书签读取权限后，无需导出 HTML 文件，直接读取浏览器书签目录并预览批量导入。
                 </p>
               </div>
             </div>

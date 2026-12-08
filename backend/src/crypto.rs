@@ -21,6 +21,8 @@ pub struct Claims {
     pub username: String,
     pub exp: usize,
     pub iat: usize,
+    #[serde(default)]
+    pub ver: i64,
 }
 
 /// Hash a plaintext password using Argon2id with a cryptographically random salt.
@@ -33,6 +35,13 @@ pub fn hash_password(password: &str) -> AppResult<String> {
         .map_err(|e| AppError::Internal(format!("password hashing failed: {e}")))
 }
 
+/// Offload CPU-heavy Argon2id password hashing onto Tokio's blocking thread pool.
+pub async fn hash_password_async(password: String) -> AppResult<String> {
+    tokio::task::spawn_blocking(move || hash_password(&password))
+        .await
+        .map_err(|e| AppError::Internal(format!("password hashing task panicked: {e}")))?
+}
+
 /// Verify a plaintext password against a stored Argon2id PHC hash string.
 pub fn verify_password(password: &str, password_hash: &str) -> AppResult<bool> {
     let parsed_hash = PasswordHash::new(password_hash)
@@ -42,10 +51,28 @@ pub fn verify_password(password: &str, password_hash: &str) -> AppResult<bool> {
         .is_ok())
 }
 
-/// Sign an HS256 JWT containing user ID (`sub`), `username`, `iat`, and `exp`.
+/// Offload CPU-heavy Argon2id password verification onto Tokio's blocking thread pool.
+pub async fn verify_password_async(password: String, password_hash: String) -> AppResult<bool> {
+    tokio::task::spawn_blocking(move || verify_password(&password, &password_hash))
+        .await
+        .map_err(|e| AppError::Internal(format!("password verification task panicked: {e}")))?
+}
+
+/// Sign an HS256 JWT containing user ID (`sub`), `username`, `ver` (`token_version`), `iat`, and `exp`.
 pub fn sign_jwt(
     user_id: &str,
     username: &str,
+    secret: &str,
+    expires_days: i64,
+) -> AppResult<String> {
+    sign_jwt_with_version(user_id, username, 0, secret, expires_days)
+}
+
+/// Sign an HS256 JWT pinned to a specific `token_version`.
+pub fn sign_jwt_with_version(
+    user_id: &str,
+    username: &str,
+    token_version: i64,
     secret: &str,
     expires_days: i64,
 ) -> AppResult<String> {
@@ -56,6 +83,7 @@ pub fn sign_jwt(
         username: username.to_string(),
         iat: now.timestamp() as usize,
         exp: exp.timestamp() as usize,
+        ver: token_version,
     };
 
     encode(
@@ -162,12 +190,14 @@ mod tests {
     }
 
     #[test]
-    fn test_jwt_sign_and_verify() {
-        let secret = "test-jwt-secret-key";
-        let token = sign_jwt("user-123", "alice", secret, 7).expect("sign should succeed");
+    fn test_jwt_sign_and_verify_with_version() {
+        let secret = "test-jwt-secret-key-with-more-than-32-bytes";
+        let token =
+            sign_jwt_with_version("user-123", "alice", 3, secret, 7).expect("sign should succeed");
         let claims = verify_jwt(&token, secret).expect("verify should succeed");
         assert_eq!(claims.sub, "user-123");
         assert_eq!(claims.username, "alice");
+        assert_eq!(claims.ver, 3);
         assert!(verify_jwt(&token, "wrong-secret").is_err());
     }
 

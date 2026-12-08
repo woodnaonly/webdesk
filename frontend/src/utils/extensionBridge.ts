@@ -11,7 +11,13 @@ import {
 // Constants & Shared Types
 // ============================================================================
 
-export const DEFAULT_EXT_SERVER_URL = 'http://127.0.0.1:3000';
+export const DEFAULT_EXT_SERVER_URL = 'https://webdesk.dyos.top';
+
+const BUILTIN_ALLOWED_HOST_PATTERNS = new Set<string>([
+  'https://webdesk.dyos.top/*',
+  'http://127.0.0.1/*',
+  'http://localhost/*',
+]);
 
 export const EXT_STORAGE_KEYS = {
   SERVER_URL: 'webdesk_server_url',
@@ -118,10 +124,25 @@ interface ChromeManagementExtensionInfo {
   icons?: ChromeManagementIconInfo[];
 }
 
+interface ChromePermissionsRequest {
+  permissions?: string[];
+  origins?: string[];
+}
+
 interface ChromeApiLike {
   runtime?: {
     id?: string;
     lastError?: { message?: string };
+  };
+  permissions?: {
+    contains?: (
+      permissions: ChromePermissionsRequest,
+      callback?: (result: boolean) => void,
+    ) => Promise<boolean> | void;
+    request?: (
+      permissions: ChromePermissionsRequest,
+      callback?: (granted: boolean) => void,
+    ) => Promise<boolean> | void;
   };
   storage?: {
     local?: ChromeStorageArea;
@@ -244,9 +265,34 @@ export function getServerBaseUrl(): string {
   return isChromeExtension() ? DEFAULT_EXT_SERVER_URL : '';
 }
 
+function extractOriginForComparison(baseUrl: string): string {
+  const normalized = normalizeServerBaseUrl(baseUrl);
+  if (!normalized) {
+    if (typeof window !== 'undefined' && window.location?.origin) {
+      return window.location.origin.toLowerCase();
+    }
+    return '';
+  }
+  try {
+    return new URL(normalized).origin.toLowerCase();
+  } catch {
+    return normalized.toLowerCase();
+  }
+}
+
 export function setServerBaseUrl(url: string): void {
+  const previousUrl = getServerBaseUrl();
   const normalized = normalizeServerBaseUrl(url);
   const valueToPersist = normalized || (isChromeExtension() ? DEFAULT_EXT_SERVER_URL : '');
+
+  const prevOrigin = extractOriginForComparison(previousUrl);
+  const nextOrigin = extractOriginForComparison(valueToPersist);
+
+  // Immediately wipe auth token across localStorage and chrome.storage.local
+  // whenever server origin changes so old JWTs are never sent to a new server.
+  if (prevOrigin !== nextOrigin) {
+    setAuthToken(null);
+  }
 
   if (typeof window !== 'undefined') {
     try {
@@ -263,6 +309,103 @@ export function setServerBaseUrl(url: string): void {
   if (isChromeExtension()) {
     chromeStorageSet({ [EXT_STORAGE_KEYS.SERVER_URL]: valueToPersist });
   }
+}
+
+// ============================================================================
+// Optional Extension Permissions & Host Permissions (MV3 Compliance)
+// ============================================================================
+
+function chromePermissionsCall(
+  method: 'contains' | 'request',
+  req: ChromePermissionsRequest,
+): Promise<boolean> {
+  const api = getChromeApi();
+  const fn = api?.permissions?.[method];
+  if (!fn) return Promise.resolve(false);
+
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    const finish = (val: boolean) => {
+      if (!settled) {
+        settled = true;
+        resolve(val);
+      }
+    };
+
+    try {
+      const maybePromise = fn.call(api.permissions, req, (result) => {
+        const lastErr = api?.runtime?.lastError?.message;
+        if (lastErr) {
+          finish(false);
+        } else {
+          finish(Boolean(result));
+        }
+      });
+      if (maybePromise && typeof (maybePromise as Promise<boolean>).then === 'function') {
+        (maybePromise as Promise<boolean>).then(
+          (res) => finish(Boolean(res)),
+          () => finish(false),
+        );
+      }
+    } catch {
+      finish(false);
+    }
+  });
+}
+
+export async function ensureExtensionPermission(
+  permission: 'bookmarks' | 'management',
+): Promise<boolean> {
+  if (!isChromeExtension()) return false;
+  const api = getChromeApi();
+  if (!api?.permissions?.contains || !api?.permissions?.request) {
+    return Boolean(api?.[permission]);
+  }
+
+  const alreadyGranted = await chromePermissionsCall('contains', {
+    permissions: [permission],
+  });
+  if (alreadyGranted) return true;
+
+  return chromePermissionsCall('request', {
+    permissions: [permission],
+  });
+}
+
+export async function ensureExtensionHostPermission(serverUrl: string): Promise<boolean> {
+  if (!isChromeExtension()) return true;
+  const trimmed = serverUrl.trim();
+  if (!trimmed) return true;
+
+  let pattern: string;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return false;
+    }
+    // Chrome MV3 match patterns use `<scheme>://<hostname>/*` without port numbers
+    pattern = `${parsed.protocol}//${parsed.hostname}/*`;
+  } catch {
+    return false;
+  }
+
+  if (BUILTIN_ALLOWED_HOST_PATTERNS.has(pattern.toLowerCase())) {
+    return true;
+  }
+
+  const api = getChromeApi();
+  if (!api?.permissions?.contains || !api?.permissions?.request) {
+    return true;
+  }
+
+  const alreadyGranted = await chromePermissionsCall('contains', {
+    origins: [pattern],
+  });
+  if (alreadyGranted) return true;
+
+  return chromePermissionsCall('request', {
+    origins: [pattern],
+  });
 }
 
 export function resolveAssetUrl(url?: string | null): string {
@@ -380,11 +523,28 @@ export function subscribeExtensionStorageChanges(handlers: {
     if (areaName !== 'local') return;
 
     if (EXT_STORAGE_KEYS.SERVER_URL in changes) {
+      const prevRaw = changes[EXT_STORAGE_KEYS.SERVER_URL]?.oldValue;
+      const prevUrl =
+        typeof prevRaw === 'string' && prevRaw.trim()
+          ? normalizeServerBaseUrl(prevRaw)
+          : getServerBaseUrl();
       const next = changes[EXT_STORAGE_KEYS.SERVER_URL]?.newValue;
       const normalized =
         typeof next === 'string' && next.trim()
           ? normalizeServerBaseUrl(next)
           : DEFAULT_EXT_SERVER_URL;
+
+      if (extractOriginForComparison(prevUrl) !== extractOriginForComparison(normalized)) {
+        if (typeof window !== 'undefined') {
+          try {
+            window.localStorage.removeItem(EXT_STORAGE_KEYS.AUTH_TOKEN);
+          } catch {
+            // ignore
+          }
+        }
+        chromeStorageRemove(EXT_STORAGE_KEYS.AUTH_TOKEN);
+      }
+
       if (typeof window !== 'undefined') {
         try {
           window.localStorage.setItem(EXT_STORAGE_KEYS.SERVER_URL, normalized);
@@ -491,19 +651,42 @@ export function consumePendingExtensionAdds(
   }
 
   const processedIds = new Set<string>();
+  let cleanupChain: Promise<void> = Promise.resolve();
+
+  const removeConsumedFromStorage = (batchIds: Set<string>) => {
+    cleanupChain = cleanupChain.then(async () => {
+      const latestData = await chromeStorageGet([EXT_STORAGE_KEYS.PENDING_ADDS]);
+      const latestRaw = latestData[EXT_STORAGE_KEYS.PENDING_ADDS];
+      if (!Array.isArray(latestRaw) || latestRaw.length === 0) return;
+
+      const remaining = latestRaw.filter(
+        (item) =>
+          isValidPendingBookmark(item) &&
+          !batchIds.has(item.id) &&
+          !processedIds.has(item.id),
+      );
+
+      if (remaining.length !== latestRaw.length) {
+        chromeStorageSet({ [EXT_STORAGE_KEYS.PENDING_ADDS]: remaining });
+      }
+    });
+  };
 
   const drainEntries = (rawList: unknown) => {
     if (!Array.isArray(rawList) || rawList.length === 0) return;
 
     const validEntries = rawList.filter(isValidPendingBookmark);
-    // Clear queue immediately to prevent duplicate delivery across tabs/reloads
-    chromeStorageSet({ [EXT_STORAGE_KEYS.PENDING_ADDS]: [] });
+    const batchIds = new Set<string>();
 
     for (const entry of validEntries) {
+      batchIds.add(entry.id);
       if (processedIds.has(entry.id)) continue;
       processedIds.add(entry.id);
       onAdd(entry);
     }
+
+    // Remove only the IDs observed in this read batch so concurrent additions are preserved
+    removeConsumedFromStorage(batchIds);
   };
 
   // 1. Drain any pending items queued while New Tab was closed

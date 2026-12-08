@@ -14,6 +14,7 @@ import {
 import { authApi, uploadApi } from '@/api/endpoints';
 import { useAuthStore } from '@/store/useAuthStore';
 import { resolveAssetUrl } from '@/utils/extensionBridge';
+import { sanitizeHttpUrl } from '@/utils/urlSafety';
 import { MacCloseButton, ModalShell, formatDateTime } from './ModalShell';
 
 export interface AuthModalProps {
@@ -247,9 +248,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({ open, onClose }) => {
             {/* User Header Card */}
             <div className="bg-mac p-4 flex items-center gap-3.5">
               <div className="relative group shrink-0">
-                {user.avatar ? (
+                {user.avatar && sanitizeHttpUrl(resolveAssetUrl(user.avatar), true) ? (
                   <img
-                    src={resolveAssetUrl(user.avatar)}
+                    src={sanitizeHttpUrl(resolveAssetUrl(user.avatar), true)}
                     alt={user.nickname}
                     className="w-14 h-14 rounded-full object-cover border-2 border-white/60 shadow"
                   />

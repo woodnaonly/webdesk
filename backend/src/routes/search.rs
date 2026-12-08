@@ -1,7 +1,7 @@
 use std::{sync::Arc, time::Duration};
 
 use axum::{
-    extract::{Query, State},
+    extract::State,
     routing::{get, post},
     Json, Router,
 };
@@ -11,9 +11,8 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     db,
-    error::{AppError, AppResult},
+    error::{AppError, AppJson, AppQuery, AppResult},
     models::{ApiResponse, AppState, SearchEngine},
-    seed::load_presets_with_fallback,
 };
 
 const SUGGEST_TIMEOUT_SECS: u64 = 3;
@@ -37,9 +36,8 @@ struct SearchEnginesResponse {
 async fn get_engines(
     State(state): State<Arc<AppState>>,
 ) -> AppResult<Json<ApiResponse<SearchEnginesResponse>>> {
-    let presets = load_presets_with_fallback(&state.config.presets_path)?;
     Ok(ApiResponse::ok(SearchEnginesResponse {
-        engines: presets.search_engines,
+        engines: state.presets.search_engines.clone(),
     }))
 }
 
@@ -61,7 +59,7 @@ struct SearchSuggestResponse {
 
 async fn search_suggest(
     State(state): State<Arc<AppState>>,
-    Query(params): Query<SuggestQuery>,
+    AppQuery(params): AppQuery<SuggestQuery>,
 ) -> AppResult<Json<ApiResponse<SearchSuggestResponse>>> {
     let query = params.q.trim().to_string();
     let engine = match params
@@ -83,17 +81,10 @@ async fn search_suggest(
         }));
     }
 
+    // High-frequency keystroke suggestions stay strictly in bounded memory cache (never hit SQLite disk writes)
     let cache_key = format!("search_suggest:{}:{}", engine, query.to_lowercase());
     if let Some(val) = state.mem_cache_get(&cache_key).await {
         if let Ok(resp) = serde_json::from_value::<SearchSuggestResponse>(val) {
-            return Ok(ApiResponse::ok(resp));
-        }
-    }
-    if let Some(raw) = db::cache_get(&state.db, &cache_key).await {
-        if let Ok(resp) = serde_json::from_str::<SearchSuggestResponse>(&raw) {
-            if let Ok(val) = serde_json::to_value(&resp) {
-                state.mem_cache_set(cache_key, val, SUGGEST_CACHE_TTL_SECS).await;
-            }
             return Ok(ApiResponse::ok(resp));
         }
     }
@@ -106,9 +97,6 @@ async fn search_suggest(
     };
 
     if !resp.suggestions.is_empty() {
-        if let Ok(raw) = serde_json::to_string(&resp) {
-            let _ = db::cache_set(&state.db, &cache_key, &raw, SUGGEST_CACHE_TTL_SECS).await;
-        }
         if let Ok(val) = serde_json::to_value(&resp) {
             state.mem_cache_set(cache_key, val, SUGGEST_CACHE_TTL_SECS).await;
         }
@@ -218,7 +206,7 @@ struct TranslateResponse {
 
 async fn translate_text(
     State(state): State<Arc<AppState>>,
-    Json(req): Json<TranslateRequest>,
+    AppJson(req): AppJson<TranslateRequest>,
 ) -> AppResult<Json<ApiResponse<TranslateResponse>>> {
     let text = req.text.trim().to_string();
     if text.is_empty() {

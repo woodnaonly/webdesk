@@ -1,4 +1,5 @@
-import { ICON_FALLBACK_COLORS } from '@/data/defaultPresets';
+import { pickFallbackColor } from '@/data/constants';
+import { sanitizeHttpUrl } from './urlSafety';
 import type { ItemSize } from '@/types';
 
 export const ITEM_SIZES: readonly ItemSize[] = ['1x1', '2x1', '1x2', '2x2', '4x2'];
@@ -147,13 +148,7 @@ export function extractDomain(rawUrl: string): string {
 }
 
 export function getFallbackColor(seed: string): string {
-  if (!seed) return ICON_FALLBACK_COLORS[0];
-  let hash = 0;
-  for (let i = 0; i < seed.length; i += 1) {
-    hash = (hash * 31 + seed.charCodeAt(i)) | 0;
-  }
-  const index = Math.abs(hash) % ICON_FALLBACK_COLORS.length;
-  return ICON_FALLBACK_COLORS[index];
+  return pickFallbackColor(seed);
 }
 
 export function getFallbackIconText(name: string, url?: string): string {
@@ -186,11 +181,11 @@ export function getFaviconUrl(rawUrl: string): string {
 }
 
 export function openUrl(url: string, newTab: boolean): void {
-  const normalized = normalizeUrl(url);
-  if (!normalized) return;
+  const safeUrl = sanitizeHttpUrl(normalizeUrl(url));
+  if (!safeUrl) return;
   if (newTab) {
-    window.open(normalized, '_blank', 'noopener,noreferrer');
+    window.open(safeUrl, '_blank', 'noopener,noreferrer');
   } else {
-    window.location.href = normalized;
+    window.location.href = safeUrl;
   }
 }

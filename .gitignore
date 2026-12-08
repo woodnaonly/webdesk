@@ -11,6 +11,8 @@ node_modules/
 /frontend/dist/
 /frontend/dist-ssr/
 /extension/dist/
+/extension/*.zip
+/extension/store-assets/*.zip
 *.local
 
 # Runtime data & local SQLite databases
