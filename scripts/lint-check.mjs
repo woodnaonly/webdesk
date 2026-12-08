@@ -890,7 +890,7 @@ export function checkRustToolchainParity(baseDir = rootDir) {
     }
     const text = fs.readFileSync(absPath, 'utf8');
     const match = text.match(spec.regex);
-    if (!match || !match[1]) {
+    if (!match?.[1]) {
       parityErrors.push(`Failed to parse Rust version from ${spec.label}`);
       continue;
     }

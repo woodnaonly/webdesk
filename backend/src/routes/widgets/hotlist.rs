@@ -13,11 +13,11 @@ use crate::{
 
 mod parsers;
 
+use parsers::{fetch_from_daily_hot_api, fetch_native_hot_items};
 pub use parsers::{
     parse_bilibili_hot, parse_daily_hot_api_payload, parse_github_hot, parse_hackernews_hot,
     parse_juejin_hot, parse_sspai_hot, parse_v2ex_hot, parse_weibo_hot, parse_zhihu_hot,
 };
-use parsers::{fetch_from_daily_hot_api, fetch_native_hot_items};
 
 const HOT_MEM_CACHE_TTL_SECS: i64 = 15 * 60;
 const HOT_DB_CACHE_TTL_SECS: i64 = 30 * 60;

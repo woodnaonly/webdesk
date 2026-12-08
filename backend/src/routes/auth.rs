@@ -585,9 +585,7 @@ async fn delete_me(
     tx.commit().await?;
 
     if deleted_res.rows_affected() == 0 {
-        return Err(AppError::Unauthorized(
-            "用户不存在或登录已过期".to_string(),
-        ));
+        return Err(AppError::Unauthorized("用户不存在或登录已过期".to_string()));
     }
 
     state

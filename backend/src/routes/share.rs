@@ -316,7 +316,10 @@ mod tests {
             keep_notes.widget_data.weather_coords.is_none(),
             "weatherCoords must always be stripped"
         );
-        assert_eq!(keep_notes.extra, Some(serde_json::json!({ "schemaRev": 2 })));
+        assert_eq!(
+            keep_notes.extra,
+            Some(serde_json::json!({ "schemaRev": 2 }))
+        );
         assert_eq!(keep_notes.widget_data.notes.len(), 1);
         assert_eq!(keep_notes.widget_data.todos.len(), 1);
 

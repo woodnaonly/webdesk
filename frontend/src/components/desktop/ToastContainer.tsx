@@ -1,78 +1,18 @@
 import type React from 'react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertCircle, AlertTriangle, CheckCircle2, Info, X } from 'lucide-react';
+import {
+  subscribeToast,
+  type ToastAction,
+  type ToastItem,
+  type ToastListener,
+  type ToastOptions,
+  type ToastType,
+  toast,
+} from '@/utils/toastBus';
 
-export type ToastType = 'success' | 'error' | 'info' | 'warning';
-
-export interface ToastAction {
-  label: string;
-  onClick: () => void;
-}
-
-export interface ToastOptions {
-  duration?: number;
-  action?: ToastAction;
-}
-
-export interface ToastItem {
-  id: string;
-  type: ToastType;
-  message: string;
-  duration: number;
-  action?: ToastAction;
-}
-
-type ToastListener = (toast: ToastItem) => void;
-
-const listeners = new Set<ToastListener>();
-let toastCounter = 0;
-
-function resolveToastOptions(
-  durationOrOptions: number | ToastOptions | undefined,
-  defaultDuration: number,
-): { duration: number; action?: ToastAction } {
-  if (typeof durationOrOptions === 'number') {
-    return { duration: durationOrOptions };
-  }
-  if (durationOrOptions && typeof durationOrOptions === 'object') {
-    return {
-      duration: durationOrOptions.duration ?? defaultDuration,
-      action: durationOrOptions.action,
-    };
-  }
-  return { duration: defaultDuration };
-}
-
-function emitToast(
-  type: ToastType,
-  message: string,
-  durationOrOptions?: number | ToastOptions,
-  defaultDuration = 2600,
-): void {
-  toastCounter += 1;
-  const { duration, action } = resolveToastOptions(durationOrOptions, defaultDuration);
-  const item: ToastItem = {
-    id: `toast-${Date.now()}-${toastCounter}`,
-    type,
-    message,
-    duration,
-    action,
-  };
-  listeners.forEach((fn) => {
-    fn(item);
-  });
-}
-
-export const toast = {
-  success: (message: string, durationOrOptions?: number | ToastOptions) =>
-    emitToast('success', message, durationOrOptions, 2600),
-  error: (message: string, durationOrOptions?: number | ToastOptions) =>
-    emitToast('error', message, durationOrOptions, 3400),
-  info: (message: string, durationOrOptions?: number | ToastOptions) =>
-    emitToast('info', message, durationOrOptions, 2600),
-  warning: (message: string, durationOrOptions?: number | ToastOptions) =>
-    emitToast('warning', message, durationOrOptions, 3000),
-};
+export { toast };
+export type { ToastAction, ToastItem, ToastOptions, ToastType };
 
 export const ToastContainer: React.FC = () => {
   const [items, setItems] = useState<ToastItem[]>([]);
@@ -110,9 +50,9 @@ export const ToastContainer: React.FC = () => {
       }, item.duration);
       timers.set(item.id, timer);
     };
-    listeners.add(onToast);
+    const unsubscribe = subscribeToast(onToast);
     return () => {
-      listeners.delete(onToast);
+      unsubscribe();
       timers.forEach((timer) => {
         window.clearTimeout(timer);
       });

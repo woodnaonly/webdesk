@@ -64,12 +64,6 @@ function getRankBadgeClass(index: number): string {
   return 'bg-white/10 text-white/65 font-medium';
 }
 
-type HotApiWithSignal = (
-  source: HotSourceId,
-  refresh?: boolean,
-  options?: { signal?: AbortSignal },
-) => Promise<HotListResponse>;
-
 function isAbortError(err: unknown): boolean {
   return err instanceof Error && err.name === 'AbortError';
 }
@@ -143,8 +137,7 @@ export const HotListWidget: React.FC<HotListWidgetProps> = ({ item }) => {
     setErrorMsg(null);
 
     try {
-      const fetchHot = widgetsApi.hot as HotApiWithSignal;
-      const res = await fetchHot(source, force, { signal: controller.signal });
+      const res = await widgetsApi.hot(source, force, { signal: controller.signal });
       if (seq !== reqSeqRef.current || controller.signal.aborted) return;
       HOT_MEM_CACHE.set(source, { data: res, fetchedAt: Date.now() });
       setData(res);

@@ -26,11 +26,11 @@ use crate::{
 };
 
 mod helpers;
-pub use helpers::{normalize_chat_completions_url, redact_ai_secrets};
 use helpers::{
     extract_upstream_error_message, is_local_host, read_response_bytes_capped, same_url_origin,
     validate_ai_base_url, validate_ai_chat_messages, AiMessage,
 };
+pub use helpers::{normalize_chat_completions_url, redact_ai_secrets};
 
 const DEFAULT_AI_BASE_URL: &str = "https://api.openai.com/v1";
 const DEFAULT_AI_MODEL: &str = "gpt-4o-mini";

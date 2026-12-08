@@ -39,7 +39,7 @@
     "check:presets": "node scripts/sync-boot-presets.mjs --check",
     "check:constants": "node scripts/check-shared-constants.mjs --check",
     "lint:web": "node scripts/lint-check.mjs",
-    "lint:biome": "biome lint .",
+    "lint:biome": "biome lint --error-on-warnings .",
     "lint:backend": "cargo clippy --locked --manifest-path backend/Cargo.toml --all-targets -- -D warnings",
     "lint": "pnpm lint:web && pnpm lint:biome && pnpm lint:backend",
     "check": "pnpm check:presets && pnpm check:constants && pnpm fmt:backend && pnpm lint && pnpm typecheck && pnpm test && pnpm build && pnpm audit:extension"

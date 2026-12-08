@@ -1,18 +1,16 @@
 import type React from 'react';
 import { useEffect, useState } from 'react';
 import { AlertTriangle, Check, Loader2, Server, Wifi } from 'lucide-react';
-import { DEFAULT_OFFICIAL_SERVER_URL } from '@webdesk/shared';
+import { DEFAULT_OFFICIAL_SERVER_URL, validateServerUrlInput } from '@webdesk/shared';
 import { type ServerConnectionTestResult, testServerConnection } from '@/api/client';
 import { useAuthStore } from '@/store/useAuthStore';
 import {
   getServerBaseUrl,
   isNonLoopbackHttpServerUrl,
-  normalizeServerBaseUrl,
   requestServerHostPermission,
   subscribeExtensionStorageChanges,
   switchServerEndpointWithCleanup,
 } from '@/utils/extensionBridge';
-import { sanitizeHttpUrl } from '@/utils/urlSafety';
 
 export interface ServerConfigSectionProps {
   inExtension: boolean;
@@ -43,26 +41,29 @@ export const ServerConfigSection: React.FC<ServerConfigSectionProps> = ({ inExte
     });
   }, [inExtension]);
 
-  const draftCandidateUrl =
-    normalizeServerBaseUrl(serverUrlInput) ||
-    (inExtension ? DEFAULT_OFFICIAL_SERVER_URL : '');
-  const requiresInsecureHttpConfirm = isNonLoopbackHttpServerUrl(draftCandidateUrl);
+  const validationOptions = {
+    emptyFallbackUrl: inExtension ? DEFAULT_OFFICIAL_SERVER_URL : '',
+    checkExtensionHostPermission: inExtension,
+  };
+  const draftValidation = validateServerUrlInput(serverUrlInput, validationOptions);
+  const requiresInsecureHttpConfirm = draftValidation.ok
+    ? draftValidation.requiresInsecureHttpConfirm
+    : false;
 
   const handleSaveServerUrl = async () => {
     if (savingServer) return;
     setServerErrorMsg(null);
     setServerSavedMsg(null);
 
-    const trimmed = serverUrlInput.trim();
-    if (trimmed && !sanitizeHttpUrl(trimmed)) {
-      setServerErrorMsg('请输入有效的 HTTP / HTTPS 后端服务器地址');
+    const validated = validateServerUrlInput(serverUrlInput, validationOptions);
+    if (!validated.ok) {
+      setServerErrorMsg(validated.error);
       return;
     }
 
-    const targetUrl =
-      normalizeServerBaseUrl(trimmed) || (inExtension ? DEFAULT_OFFICIAL_SERVER_URL : '');
+    const targetUrl = validated.url;
 
-    if (isNonLoopbackHttpServerUrl(targetUrl) && !insecureHttpConfirmed) {
+    if (validated.requiresInsecureHttpConfirm && !insecureHttpConfirmed) {
       setServerErrorMsg('非本机回环的明文 HTTP 地址存在凭证泄露风险，请先勾选下方安全风险确认项后再保存');
       return;
     }
@@ -119,14 +120,13 @@ export const ServerConfigSection: React.FC<ServerConfigSectionProps> = ({ inExte
     setServerSavedMsg(null);
     setServerErrorMsg(null);
 
-    const trimmed = serverUrlInput.trim();
-    if (trimmed && !sanitizeHttpUrl(trimmed)) {
-      setServerErrorMsg('请输入有效的 HTTP / HTTPS 后端服务器地址');
+    const validated = validateServerUrlInput(serverUrlInput, validationOptions);
+    if (!validated.ok) {
+      setServerErrorMsg(validated.error);
       return;
     }
 
-    const target =
-      normalizeServerBaseUrl(trimmed) || (inExtension ? DEFAULT_OFFICIAL_SERVER_URL : '');
+    const target = validated.url;
 
     // CRITICAL: Request host permission synchronously on click stack before any `await`
     const permissionPromise =

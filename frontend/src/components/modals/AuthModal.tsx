@@ -3,6 +3,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { Check, Sparkles } from 'lucide-react';
 import { authApi, uploadApi } from '@/api/endpoints';
 import { useAuthStore } from '@/store/useAuthStore';
+import { toast } from '@/utils/toastBus';
 import { LoginForm } from './auth/LoginForm';
 import { ProfilePanel } from './auth/ProfilePanel';
 import { RegisterForm } from './auth/RegisterForm';
@@ -21,6 +22,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({ open, onClose }) => {
   const login = useAuthStore((s) => s.login);
   const register = useAuthStore((s) => s.register);
   const logout = useAuthStore((s) => s.logout);
+  const deleteAccount = useAuthStore((s) => s.deleteAccount);
   const updateProfile = useAuthStore((s) => s.updateProfile);
   const clearError = useAuthStore((s) => s.clearError);
 
@@ -57,6 +59,15 @@ export const AuthModal: React.FC<AuthModalProps> = ({ open, onClose }) => {
       await authApi.updatePassword(payload);
     },
     [],
+  );
+
+  const handleDeleteAccount = useCallback(
+    async (currentPassword: string) => {
+      await deleteAccount(currentPassword);
+      toast.success('账号及云端数据已永久注销');
+      onClose();
+    },
+    [deleteAccount, onClose],
   );
 
   return (
@@ -107,6 +118,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({ open, onClose }) => {
             onUpdateProfile={updateProfile}
             onUploadAvatar={handleUploadAvatar}
             onUpdatePassword={handleUpdatePassword}
+            onDeleteAccount={handleDeleteAccount}
             onLogout={handleLogout}
             onError={setFormError}
             onSuccess={setSuccessMsg}

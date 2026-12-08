@@ -80,9 +80,7 @@ impl ShardedInstantTable {
     fn new(shard_count: usize, total_capacity: usize) -> Self {
         let count = shard_count.max(1);
         let max_keys_per_shard = total_capacity.div_ceil(count).max(1);
-        let shards = (0..count)
-            .map(|_| StdMutex::new(HashMap::new()))
-            .collect();
+        let shards = (0..count).map(|_| StdMutex::new(HashMap::new())).collect();
         Self {
             shards,
             hasher: RandomState::new(),
@@ -94,7 +92,13 @@ impl ShardedInstantTable {
         (self.hasher.hash_one(key) as usize) % self.shards.len()
     }
 
-    fn check_allowed(&self, key: &str, window: Duration, max_failures: usize, now: Instant) -> bool {
+    fn check_allowed(
+        &self,
+        key: &str,
+        window: Duration,
+        max_failures: usize,
+        now: Instant,
+    ) -> bool {
         let idx = self.shard_index(key);
         let mut map = self.shards[idx].lock().unwrap_or_else(|e| e.into_inner());
         check_bucket_allowed(&mut map, key, window, max_failures, now)
@@ -106,7 +110,13 @@ impl ShardedInstantTable {
         record_bucket_event(&mut map, key, window, self.max_keys_per_shard, now);
     }
 
-    fn check_and_record(&self, key: String, window: Duration, max_attempts: usize, now: Instant) -> bool {
+    fn check_and_record(
+        &self,
+        key: String,
+        window: Duration,
+        max_attempts: usize,
+        now: Instant,
+    ) -> bool {
         let idx = self.shard_index(&key);
         let mut map = self.shards[idx].lock().unwrap_or_else(|e| e.into_inner());
         if !map.contains_key(&key) && map.len() >= self.max_keys_per_shard {

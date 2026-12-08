@@ -55,7 +55,7 @@ describe('lint-check.mjs: stripCommentsAndStrings & Rust toolchain parity', () =
       '   new Function("return 1")',
       '*/',
       "const b = 'document.write(2)';",
-      'const c = `prefix ${realCall()} suffix debugger`;',
+      `${'const c = `prefix $'}{realCall()} suffix debugger\`;`,
     ].join('\n');
 
     const stripped = stripCommentsAndStrings(source, false);

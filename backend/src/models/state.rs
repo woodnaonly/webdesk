@@ -45,7 +45,13 @@ fn exceeds_json_byte_limit(root: &serde_json::Value, limit: usize) -> bool {
     while let Some(node) = stack.pop() {
         let delta = match node {
             serde_json::Value::Null => 4,
-            serde_json::Value::Bool(b) => if *b { 4 } else { 5 },
+            serde_json::Value::Bool(b) => {
+                if *b {
+                    4
+                } else {
+                    5
+                }
+            }
             serde_json::Value::Number(_) => 16,
             serde_json::Value::String(s) => s.len().saturating_add(2),
             serde_json::Value::Array(items) => {
@@ -838,12 +844,16 @@ mod tests {
             Arc::new(PresetsFile::default()),
         );
 
-        assert!(state
-            .share_rate_limiter
-            .check_and_record("share:1.2.3.4", Duration::from_secs(60), 1));
-        assert!(!state
-            .share_rate_limiter
-            .check_and_record("share:1.2.3.4", Duration::from_secs(60), 1));
+        assert!(state.share_rate_limiter.check_and_record(
+            "share:1.2.3.4",
+            Duration::from_secs(60),
+            1
+        ));
+        assert!(!state.share_rate_limiter.check_and_record(
+            "share:1.2.3.4",
+            Duration::from_secs(60),
+            1
+        ));
         assert!(state.search_rate_limiter.check_and_record(
             "search_suggest:1.2.3.4",
             Duration::from_millis(10),

@@ -360,8 +360,8 @@ fn test_production_env_rejects_dev_mode_on_loopback_and_trust_proxy_requires_str
 }
 
 #[tokio::test]
-async fn test_ai_non_stream_concurrency_local_port_whitelist_secret_redaction_and_slow_error_timeout()
-{
+async fn test_ai_non_stream_concurrency_local_port_whitelist_secret_redaction_and_slow_error_timeout(
+) {
     // 1. Secret redaction helper
     let redacted = redact_ai_secrets(
         "Upstream rejected Authorization: Bearer eyJhbGciOi.secret.tok with key sk-proj-abc123456789",
@@ -539,7 +539,9 @@ fn test_svg_css_comment_and_hex_escape_bypass_blocked_and_url_validator_blocks_a
     // 3. url.rs strictly allows `/uploads/` and rejects `/api/`
     assert!(is_safe_relative_asset_path("/uploads/icon-123.png"));
     assert!(!is_safe_relative_asset_path("/api/v1/user/me"));
-    assert!(!is_safe_relative_asset_path("/api/v1/directory/fetch-icon?url=https://evil.com"));
+    assert!(!is_safe_relative_asset_path(
+        "/api/v1/directory/fetch-icon?url=https://evil.com"
+    ));
     assert!(validate_safe_link_or_font_url("/api/v1/user/me", "link").is_err());
     assert!(validate_safe_icon_value("/api/v1/user/me", "icon").is_err());
     assert!(validate_safe_wallpaper_value("/api/v1/user/me", Some("image"), "wallpaper").is_err());

@@ -110,7 +110,7 @@ function hasOwnKey<T extends Record<string, true>>(
   map: T,
   key: string | undefined,
 ): key is keyof T & string {
-  return typeof key === 'string' && Object.prototype.hasOwnProperty.call(map, key);
+  return typeof key === 'string' && Object.hasOwn(map, key);
 }
 
 export function toItemType(value: string): ItemType {

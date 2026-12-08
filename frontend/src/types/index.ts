@@ -287,7 +287,7 @@ export function isDesktopWidgetItem<W extends WidgetType = WidgetType>(
   item: DesktopItem | null | undefined,
   expectedWidgetType?: W,
 ): item is TypedWidgetDesktopItem<W> {
-  if (!item || item.type !== 'widget' || !isWidgetType(item.widgetType)) {
+  if (item?.type !== 'widget' || !isWidgetType(item.widgetType)) {
     return false;
   }
   return expectedWidgetType === undefined || item.widgetType === expectedWidgetType;

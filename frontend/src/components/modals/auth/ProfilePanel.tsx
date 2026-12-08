@@ -18,6 +18,7 @@ export interface ProfilePanelProps {
   }) => Promise<unknown>;
   onUploadAvatar: (file: File) => Promise<{ url: string }>;
   onUpdatePassword: (payload: { currentPassword: string; newPassword: string }) => Promise<unknown>;
+  onDeleteAccount?: (currentPassword: string) => Promise<unknown>;
   onLogout: () => Promise<unknown>;
   onError: (msg: string | null) => void;
   onSuccess: (msg: string | null) => void;
@@ -31,6 +32,7 @@ export const ProfilePanel: React.FC<ProfilePanelProps> = ({
   onUpdateProfile,
   onUploadAvatar,
   onUpdatePassword,
+  onDeleteAccount,
   onLogout,
   onError,
   onSuccess,
@@ -180,6 +182,7 @@ export const ProfilePanel: React.FC<ProfilePanelProps> = ({
       {showPwdPanel && (
         <PasswordPanel
           onUpdatePassword={onUpdatePassword}
+          onDeleteAccount={onDeleteAccount}
           onSuccess={(msg) => {
             setShowPwdPanel(false);
             onSuccess(msg);
