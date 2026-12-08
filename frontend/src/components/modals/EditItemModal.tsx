@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Pencil,
   Wand2,
@@ -33,9 +33,13 @@ import {
   normalizeUrl,
 } from '@/utils/layout';
 import { isIdbAssetUrl, sanitizeHttpUrl } from '@/utils/urlSafety';
-import { IconifyPicker } from './IconifyPicker';
+import { lazyWithRetry } from '@/components/ErrorBoundary';
 import { MacCloseButton, MacColorPicker, ModalShell } from './ModalShell';
 import { SchemaConfigForm } from './SchemaConfigForm';
+
+const IconifyPicker = lazyWithRetry(() =>
+  import('./IconifyPicker').then((m) => ({ default: m.IconifyPicker })),
+);
 
 export interface EditItemModalProps {
   open: boolean;
@@ -703,24 +707,32 @@ export const EditItemModal: React.FC<EditItemModalProps> = ({ open, onClose }) =
                 />
               </div>
             ) : (
-              <IconifyPicker
-                initialIconifyId={currentIconifyId}
-                initialColor={currentIconifyColor}
-                previewBgColor={bgColor}
-                onPreviewBgColorChange={setBgColor}
-                onSelect={({ dataUri, iconifyId, iconifyColor }) => {
-                  setIcon(dataUri);
-                  setConfigState((prev) => ({
-                    ...prev,
-                    iconifyId,
-                    iconifyColor,
-                  }));
-                  setNotice({
-                    type: 'ok',
-                    text: `已应用矢量图标 ${iconifyId} 并安全光栅化为 2x 高清位图`,
-                  });
-                }}
-              />
+              <Suspense
+                fallback={
+                  <div className="flex items-center justify-center py-12 text-xs text-[var(--mac-text-secondary)]">
+                    正在加载图标库选择器…
+                  </div>
+                }
+              >
+                <IconifyPicker
+                  initialIconifyId={currentIconifyId}
+                  initialColor={currentIconifyColor}
+                  previewBgColor={bgColor}
+                  onPreviewBgColorChange={setBgColor}
+                  onSelect={({ dataUri, iconifyId, iconifyColor }) => {
+                    setIcon(dataUri);
+                    setConfigState((prev) => ({
+                      ...prev,
+                      iconifyId,
+                      iconifyColor,
+                    }));
+                    setNotice({
+                      type: 'ok',
+                      text: `已应用矢量图标 ${iconifyId} 并安全光栅化为 2x 高清位图`,
+                    });
+                  }}
+                />
+              </Suspense>
             )}
           </div>
         </div>

@@ -63,10 +63,13 @@ function AppContent() {
     void useAuthStore.getState().initAuth();
   }, []);
 
-  // Consume pending bookmarks queued by the companion Chrome Extension Popup / Context Menu
+  // Consume pending bookmarks queued by the companion Chrome Extension Popup / Context Menu.
+  // Pause consumption while in preview sandbox mode so queued bookmarks are never dropped.
   useEffect(() => {
+    if (isPreviewMode) return;
     return consumePendingExtensionAdds((entry) => {
-      useDesktopStore.getState().applyPendingExtensionBookmark(entry);
+      const applied = useDesktopStore.getState().applyPendingExtensionBookmark(entry);
+      if (!applied) return false;
       const dest =
         entry.targetType === 'dock'
           ? 'Dock'
@@ -74,8 +77,9 @@ function AppContent() {
             ? '文件夹'
             : '桌面';
       toast.success(`已收藏「${entry.title || entry.url}」到${dest}`);
+      return true;
     });
-  }, []);
+  }, [isPreviewMode]);
 
   // Keep DOM CSS variables & light/dark/auto/sunset theme tokens synchronized
   useEffect(() => {

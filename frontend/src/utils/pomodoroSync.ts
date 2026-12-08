@@ -34,7 +34,11 @@ export const TAB_ID: string = createId('tab');
 
 let sharedChannel: BroadcastChannel | null = null;
 let activeTabListenersInitialized = false;
+let activeSubscriberCount = 0;
+let isRuntimeRunning = false;
 let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+let boundOnVisibleOrFocus: (() => void) | null = null;
+let boundOnPageHide: (() => void) | null = null;
 
 function getChannel(): BroadcastChannel | null {
   if (typeof BroadcastChannel === 'undefined') return null;
@@ -46,6 +50,64 @@ function getChannel(): BroadcastChannel | null {
     }
   }
   return sharedChannel;
+}
+
+function closeSharedChannel(): void {
+  if (sharedChannel) {
+    try {
+      sharedChannel.close();
+    } catch {
+      // Ignore close errors
+    }
+    sharedChannel = null;
+  }
+}
+
+function postChannelMessage(message: PomodoroBroadcastMessage): void {
+  if (typeof BroadcastChannel === 'undefined') return;
+  if (activeSubscriberCount > 0) {
+    try {
+      getChannel()?.postMessage(message);
+    } catch {
+      // Ignore broadcast errors
+    }
+    return;
+  }
+  // No active subscribers: send via ephemeral channel and close immediately to avoid leaking handles
+  let ephemeral: BroadcastChannel | null = null;
+  try {
+    ephemeral = new BroadcastChannel(POMODORO_CHANNEL_NAME);
+    ephemeral.postMessage(message);
+  } catch {
+    // Ignore broadcast errors
+  } finally {
+    try {
+      ephemeral?.close();
+    } catch {
+      // Ignore close errors
+    }
+  }
+}
+
+function stopHeartbeatTimer(): void {
+  if (heartbeatTimer !== null) {
+    clearInterval(heartbeatTimer);
+    heartbeatTimer = null;
+  }
+}
+
+function syncHeartbeatTimer(running: boolean): void {
+  isRuntimeRunning = running;
+  if (typeof window === 'undefined' || activeSubscriberCount <= 0 || !running) {
+    stopHeartbeatTimer();
+    return;
+  }
+  if (heartbeatTimer === null) {
+    writeHeartbeatNow();
+    heartbeatTimer = setInterval(() => {
+      writeHeartbeatNow();
+    }, HEARTBEAT_INTERVAL_MS);
+  }
 }
 
 function writeHeartbeatNow(): void {
@@ -67,10 +129,10 @@ export function claimActivePomodoroTab(): void {
   try {
     window.localStorage.setItem(ACTIVE_TAB_STORAGE_KEY, TAB_ID);
     window.localStorage.setItem(ACTIVE_TAB_HEARTBEAT_KEY, String(Date.now()));
-    getChannel()?.postMessage({
+    postChannelMessage({
       type: 'leader',
       tabId: TAB_ID,
-    } satisfies PomodoroBroadcastMessage);
+    });
   } catch {
     // Ignore storage errors
   }
@@ -102,8 +164,10 @@ export function isActivePomodoroTab(allowStaleTakeover = false): boolean {
   }
 }
 
-function ensureTabElectionLifecycle(): void {
-  if (activeTabListenersInitialized || typeof window === 'undefined') return;
+function acquireTabElectionLifecycle(): void {
+  if (typeof window === 'undefined') return;
+  activeSubscriberCount += 1;
+  if (activeTabListenersInitialized) return;
   activeTabListenersInitialized = true;
 
   if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
@@ -112,26 +176,15 @@ function ensureTabElectionLifecycle(): void {
     claimActivePomodoroTab();
   }
 
-  const onVisibleOrFocus = () => {
+  boundOnVisibleOrFocus = () => {
     if (typeof document === 'undefined' || document.visibilityState === 'visible') {
       claimActivePomodoroTab();
     }
   };
 
-  window.addEventListener('focus', onVisibleOrFocus);
-  if (typeof document !== 'undefined') {
-    document.addEventListener('visibilitychange', onVisibleOrFocus);
-  }
-
-  heartbeatTimer = setInterval(() => {
-    writeHeartbeatNow();
-  }, HEARTBEAT_INTERVAL_MS);
-
-  window.addEventListener('pagehide', () => {
-    if (heartbeatTimer !== null) {
-      clearInterval(heartbeatTimer);
-      heartbeatTimer = null;
-    }
+  boundOnPageHide = () => {
+    stopHeartbeatTimer();
+    closeSharedChannel();
     try {
       if (window.localStorage.getItem(ACTIVE_TAB_STORAGE_KEY) === TAB_ID) {
         window.localStorage.removeItem(ACTIVE_TAB_STORAGE_KEY);
@@ -139,7 +192,65 @@ function ensureTabElectionLifecycle(): void {
     } catch {
       // Ignore
     }
-  });
+  };
+
+  window.addEventListener('focus', boundOnVisibleOrFocus);
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', boundOnVisibleOrFocus);
+  }
+  window.addEventListener('pagehide', boundOnPageHide);
+}
+
+function releaseTabElectionLifecycle(): void {
+  if (typeof window === 'undefined') return;
+  activeSubscriberCount = Math.max(0, activeSubscriberCount - 1);
+  if (activeSubscriberCount > 0) return;
+
+  stopHeartbeatTimer();
+  closeSharedChannel();
+  isRuntimeRunning = false;
+
+  if (activeTabListenersInitialized) {
+    if (boundOnVisibleOrFocus) {
+      window.removeEventListener('focus', boundOnVisibleOrFocus);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', boundOnVisibleOrFocus);
+      }
+      boundOnVisibleOrFocus = null;
+    }
+    if (boundOnPageHide) {
+      window.removeEventListener('pagehide', boundOnPageHide);
+      boundOnPageHide = null;
+    }
+    activeTabListenersInitialized = false;
+  }
+
+  try {
+    if (window.localStorage.getItem(ACTIVE_TAB_STORAGE_KEY) === TAB_ID) {
+      window.localStorage.removeItem(ACTIVE_TAB_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore
+  }
+}
+
+/**
+ * Snapshot of internal lifecycle state for diagnostics & unit tests.
+ */
+export function getPomodoroSyncLifecycleSnapshot(): {
+  activeSubscribers: number;
+  hasHeartbeatTimer: boolean;
+  hasSharedChannel: boolean;
+  isRuntimeRunning: boolean;
+  listenersAttached: boolean;
+} {
+  return {
+    activeSubscribers: activeSubscriberCount,
+    hasHeartbeatTimer: heartbeatTimer !== null,
+    hasSharedChannel: sharedChannel !== null,
+    isRuntimeRunning,
+    listenersAttached: activeTabListenersInitialized,
+  };
 }
 
 function isValidMode(mode: unknown): mode is PomodoroMode {
@@ -213,16 +324,13 @@ export function writePomodoroRuntime(
       // Ignore storage write errors
     }
   }
+  syncHeartbeatTimer(normalized.isRunning);
   if (broadcast) {
-    try {
-      getChannel()?.postMessage({
-        type: 'state',
-        tabId: TAB_ID,
-        state: normalized,
-      } satisfies PomodoroBroadcastMessage);
-    } catch {
-      // Ignore broadcast errors
-    }
+    postChannelMessage({
+      type: 'state',
+      tabId: TAB_ID,
+      state: normalized,
+    });
   }
   return normalized;
 }
@@ -244,7 +352,6 @@ export function startPomodoroRuntime(
   fallbackDurationSec = 25 * 60,
   modeOverride?: PomodoroMode,
 ): PomodoroRuntimeState {
-  ensureTabElectionLifecycle();
   claimActivePomodoroTab();
   const current = readPomodoroRuntime(Math.round(fallbackDurationSec / 60));
   const mode = modeOverride ?? current.mode;
@@ -267,7 +374,6 @@ export function startPomodoroRuntime(
 }
 
 export function pausePomodoroRuntime(defaultFocusMinutes = 25): PomodoroRuntimeState {
-  ensureTabElectionLifecycle();
   claimActivePomodoroTab();
   const current = readPomodoroRuntime(defaultFocusMinutes);
   const remaining = getPomodoroRemainingSeconds(current);
@@ -283,7 +389,6 @@ export function resetPomodoroRuntime(
   mode: PomodoroMode,
   durationSec: number,
 ): PomodoroRuntimeState {
-  ensureTabElectionLifecycle();
   claimActivePomodoroTab();
   const current = readPomodoroRuntime();
   return writePomodoroRuntime({
@@ -325,7 +430,7 @@ export function subscribePomodoroSync(options: PomodoroSyncSubscriptionOptions):
     return () => {};
   }
 
-  ensureTabElectionLifecycle();
+  acquireTabElectionLifecycle();
   const defaultFocus = options.defaultFocusMinutes ?? 25;
   let handledEndTs: number | null = null;
   let completionTimer: ReturnType<typeof setTimeout> | null = null;
@@ -393,17 +498,13 @@ export function subscribePomodoroSync(options: PomodoroSyncSubscriptionOptions):
       true,
     );
 
-    try {
-      getChannel()?.postMessage({
-        type: 'complete',
-        tabId: TAB_ID,
-        state: nextState,
-        completedMode,
-        completedEndTs: expectedEndTs,
-      } satisfies PomodoroBroadcastMessage);
-    } catch {
-      // Ignore
-    }
+    postChannelMessage({
+      type: 'complete',
+      tabId: TAB_ID,
+      state: nextState,
+      completedMode,
+      completedEndTs: expectedEndTs,
+    });
 
     options.onStateChange(nextState);
     options.onLeaderComplete?.(completedMode, nextState);
@@ -426,6 +527,7 @@ export function subscribePomodoroSync(options: PomodoroSyncSubscriptionOptions):
 
   const syncFromCurrent = (incoming?: PomodoroRuntimeState) => {
     const state = incoming ?? readPomodoroRuntime(defaultFocus);
+    syncHeartbeatTimer(state.isRunning);
     options.onStateChange(state);
     scheduleCompletionWatch(state);
   };
@@ -458,9 +560,13 @@ export function subscribePomodoroSync(options: PomodoroSyncSubscriptionOptions):
     }
   }
 
+  let unsubscribed = false;
   return () => {
+    if (unsubscribed) return;
+    unsubscribed = true;
     clearCompletionTimer();
     window.removeEventListener('storage', onStorage);
     localBc?.close();
+    releaseTabElectionLifecycle();
   };
 }

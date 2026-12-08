@@ -1,5 +1,6 @@
 import React from 'react';
 import { AlertTriangle, Download, RefreshCw, RotateCcw, X } from 'lucide-react';
+import { EXTENSION_STORAGE_KEYS, WEB_STORAGE_KEYS } from '@webdesk/shared';
 
 import {
   BOUND_USER_ID_STORAGE_KEY,
@@ -13,13 +14,13 @@ import {
 const EMERGENCY_CLEAR_KEYS = [
   GUEST_CONFIG_STORAGE_KEY,
   BOUND_USER_ID_STORAGE_KEY,
-  'webdesk_guest_dirty',
-  'webdesk_cloud_dirty',
-  'webdesk_ai_config_v1',
-  'webdesk_ai_sessions_v1',
+  WEB_STORAGE_KEYS.GUEST_DIRTY,
+  WEB_STORAGE_KEYS.CLOUD_DIRTY,
+  WEB_STORAGE_KEYS.AI_CONFIG,
+  WEB_STORAGE_KEYS.AI_SESSIONS,
   'webdesk_note_colors_v1',
   'webdesk_last_bing_rotate_date',
-  'webdesk_potato_detect_v1',
+  WEB_STORAGE_KEYS.POTATO_DETECT,
   'webdesk_custom_css',
 ] as const;
 
@@ -27,9 +28,9 @@ function shouldPurgeEmergencyKey(key: string): boolean {
   return (
     key.startsWith(USER_CONFIG_STORAGE_PREFIX) ||
     key.startsWith(CLOUD_DIRTY_USER_PREFIX) ||
-    key.startsWith('webdesk_ai_config_v1:') ||
-    key.startsWith('webdesk_ai_sessions_v1:') ||
-    key.startsWith('webdesk_pending_add:') ||
+    key.startsWith(WEB_STORAGE_KEYS.AI_CONFIG_USER_PREFIX) ||
+    key.startsWith(WEB_STORAGE_KEYS.AI_SESSIONS_USER_PREFIX) ||
+    key.startsWith(EXTENSION_STORAGE_KEYS.PENDING_ADD_PREFIX) ||
     key.startsWith('webdesk_custom_css')
   );
 }
@@ -143,8 +144,8 @@ function clearLocalCacheAndReload(): void {
         new Set<string>([
           ...EMERGENCY_CLEAR_KEYS,
           ...scopedKeysToRemove,
-          'webdesk_meta',
-          'webdesk_pending_adds',
+          EXTENSION_STORAGE_KEYS.META,
+          EXTENSION_STORAGE_KEYS.PENDING_ADDS,
         ]),
       );
 
@@ -464,26 +465,24 @@ export class WidgetErrorBoundary extends React.Component<
  * (e.g. transient offline state), clicking "重试加载" inside `ModalErrorBoundary`
  * creates a fresh uninitialized lazy target instead of re-throwing a cached rejection.
  */
-export function lazyWithRetry<T extends React.FC<never>>(
+type LazyComponentConstraint =
+  Parameters<typeof React.lazy>[0] extends () => Promise<{ default: infer C }> ? C : never;
+
+export function lazyWithRetry<T extends LazyComponentConstraint>(
   importer: () => Promise<{ default: T }>,
-): T {
-  const createTarget = () =>
-    React.lazy(
-      () =>
-        importer().catch((err: unknown) => {
-          LazyTarget = createTarget();
-          throw err;
-        }) as unknown as Promise<{
-          default: React.ComponentType<Record<string, unknown>>;
-        }>,
-    );
+): React.FC<React.ComponentProps<T>> {
+  const load = (): Promise<{ default: T }> =>
+    importer().catch((err: unknown) => {
+      LazyTarget = React.lazy(load);
+      throw err;
+    });
 
-  let LazyTarget = createTarget();
+  let LazyTarget: React.LazyExoticComponent<T> = React.lazy(load);
 
-  const RetryableLazyModal = ((props: Record<string, unknown>) =>
-    React.createElement(LazyTarget, props)) as unknown as T;
+  const RetryableLazyComponent: React.FC<React.ComponentProps<T>> = (props) =>
+    React.createElement(LazyTarget, props);
 
-  return RetryableLazyModal;
+  return RetryableLazyComponent;
 }
 
 function isChunkLoadFailure(error: Error | null): boolean {

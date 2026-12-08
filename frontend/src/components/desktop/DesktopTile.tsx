@@ -100,11 +100,13 @@ export const DesktopTile: React.FC<DesktopTileProps> = React.memo(
 
     const [isHovered, setIsHovered] = useState(false);
     const [isResizing, setIsResizing] = useState(false);
+    const [previewSize, setPreviewSize] = useState<ItemSize | null>(null);
 
     const tileRootRef = useRef<HTMLDivElement>(null);
     const longPressTimerRef = useRef<number | null>(null);
     const pressOriginRef = useRef<{ x: number; y: number } | null>(null);
     const suppressNextClickRef = useRef(false);
+    const resizeCleanupRef = useRef<(() => void) | null>(null);
 
     const clearLongPress = useCallback(() => {
       if (longPressTimerRef.current !== null) {
@@ -121,7 +123,11 @@ export const DesktopTile: React.FC<DesktopTileProps> = React.memo(
     }, [clearLongPress, isDragging]);
 
     useEffect(() => {
-      return () => clearLongPress();
+      return () => {
+        clearLongPress();
+        resizeCleanupRef.current?.();
+        resizeCleanupRef.current = null;
+      };
     }, [clearLongPress]);
 
     useEffect(() => {
@@ -136,13 +142,15 @@ export const DesktopTile: React.FC<DesktopTileProps> = React.memo(
       iconSettings.nameFontSize,
     );
 
+    const effectiveSize: ItemSize = previewSize ?? item.size;
+
     const rawDims = getTileDimensions(
-      item.size,
+      effectiveSize,
       iconSettings.size,
       iconSettings.gapX,
       effectiveGapY,
     );
-    const parsedSize = parseItemSize(item.size);
+    const parsedSize = parseItemSize(effectiveSize);
     const clampedCols =
       typeof maxCols === 'number' && maxCols > 0
         ? Math.min(parsedSize.cols, maxCols)
@@ -157,7 +165,7 @@ export const DesktopTile: React.FC<DesktopTileProps> = React.memo(
           }
         : rawDims;
 
-    const isMultiSize = item.size !== '1x1';
+    const isMultiSize = effectiveSize !== '1x1';
     const shouldShowExternalLabel =
       item.type === 'folder' || (item.type !== 'widget' && !isMultiSize);
     const tileRadius = Math.min(
@@ -323,6 +331,10 @@ export const DesktopTile: React.FC<DesktopTileProps> = React.memo(
       e.stopPropagation();
       e.preventDefault();
 
+      // Clean up any stale listener from an interrupted gesture
+      resizeCleanupRef.current?.();
+      resizeCleanupRef.current = null;
+
       const allowedSizes =
         item.type === 'widget'
           ? (getWidgetRegistryEntry(item.widgetType)?.supportedSizes ?? ITEM_SIZES)
@@ -338,6 +350,15 @@ export const DesktopTile: React.FC<DesktopTileProps> = React.memo(
       let latestSize: ItemSize = item.size;
 
       setIsResizing(true);
+
+      const cleanupListeners = () => {
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', onCancel);
+        if (resizeCleanupRef.current === cleanupListeners) {
+          resizeCleanupRef.current = null;
+        }
+      };
 
       const onMove = (ev: PointerEvent) => {
         const dx = ev.clientX - startX;
@@ -355,27 +376,35 @@ export const DesktopTile: React.FC<DesktopTileProps> = React.memo(
         const snapped = snapColsRowsToValidSize(estCols, estRows, allowedSizes);
         if (snapped !== latestSize) {
           latestSize = snapped;
-          resizeItem(item.id, snapped, pageIndex);
+          setPreviewSize(snapped);
         }
       };
 
       const onUp = () => {
-        window.removeEventListener('pointermove', onMove);
-        window.removeEventListener('pointerup', onUp);
-        window.removeEventListener('pointercancel', onUp);
+        cleanupListeners();
         setIsResizing(false);
+        setPreviewSize(null);
 
         if (!moved) {
           // Simple click on resize handle cycles through allowed sizes
           const currIdx = allowedSizes.indexOf(item.size);
           const nextSize = allowedSizes[(currIdx + 1) % allowedSizes.length] ?? '1x1';
           resizeItem(item.id, nextSize, pageIndex);
+        } else if (latestSize !== item.size) {
+          resizeItem(item.id, latestSize, pageIndex);
         }
       };
 
+      const onCancel = () => {
+        cleanupListeners();
+        setIsResizing(false);
+        setPreviewSize(null);
+      };
+
+      resizeCleanupRef.current = cleanupListeners;
       window.addEventListener('pointermove', onMove);
       window.addEventListener('pointerup', onUp);
-      window.addEventListener('pointercancel', onUp);
+      window.addEventListener('pointercancel', onCancel);
     };
 
     const labelWidth = dims.width + Math.min(iconSettings.gapX, 24);
@@ -399,12 +428,12 @@ export const DesktopTile: React.FC<DesktopTileProps> = React.memo(
 
       // 2. Folder Tile with Adaptive Miniature Thumbnail Grid & item.shell overrides
       if (item.type === 'folder') {
-        const layout = getFolderPreviewLayout(item.size);
+        const layout = getFolderPreviewLayout(effectiveSize);
         const children = (item.children ?? []).slice(0, layout.maxCount);
         const miniRadius = Math.max(4, Math.round(iconSettings.borderRadius / 2));
 
-        const padPx = item.size === '1x1' ? 12 : item.size === '4x2' ? 32 : 20;
-        const gapPx = item.size === '1x1' ? 4 : item.size === '4x2' ? 12 : 8;
+        const padPx = effectiveSize === '1x1' ? 12 : effectiveSize === '4x2' ? 32 : 20;
+        const gapPx = effectiveSize === '1x1' ? 4 : effectiveSize === '4x2' ? 12 : 8;
         const availW = dims.width - padPx - gapPx * (layout.cols - 1);
         const availH = dims.height - padPx - gapPx * (layout.rows - 1);
         const miniSize = Math.max(
@@ -511,7 +540,7 @@ export const DesktopTile: React.FC<DesktopTileProps> = React.memo(
               <div className="tile-label-shadow truncate text-[13px] font-semibold text-white">
                 {item.name}
               </div>
-              {(item.description || item.url) && item.size !== '1x2' && (
+              {(item.description || item.url) && effectiveSize !== '1x2' && (
                 <div className="mt-0.5 line-clamp-2 text-[11px] leading-snug text-white/75">
                   {item.description || (item.url ? extractDomain(item.url) : '')}
                 </div>
@@ -668,15 +697,15 @@ export const DesktopTile: React.FC<DesktopTileProps> = React.memo(
                 type="button"
                 onPointerDown={handleResizeHandlePointerDown}
                 onClick={(e) => e.stopPropagation()}
-                title={`当前尺寸 ${item.size}（拖拽自由缩放，或单击循环切换 1x1~4x2）`}
-                aria-label={`调整 ${item.name} 尺寸（当前 ${item.size}）`}
+                title={`当前尺寸 ${effectiveSize}（拖拽自由缩放，或单击循环切换 1x1~4x2）`}
+                aria-label={`调整 ${item.name} 尺寸（当前 ${effectiveSize}）`}
                 className={`animate-modal-in absolute -right-2 -bottom-2 z-30 flex h-5 items-center gap-0.5 rounded-full border border-white/60 px-1.5 text-[10px] font-bold text-white shadow-md transition-transform hover:scale-110 ${
                   isResizing
                     ? 'scale-110 cursor-nwse-resize bg-[#1677ff]'
                     : 'cursor-nwse-resize bg-zinc-900/88 hover:bg-[#1890ff]'
                 }`}
               >
-                <span>{item.size}</span>
+                <span>{effectiveSize}</span>
                 <MoveDiagonal2 className="h-2.5 w-2.5 rotate-90" />
               </button>
             </>

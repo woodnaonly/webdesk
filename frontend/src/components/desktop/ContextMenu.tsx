@@ -46,16 +46,16 @@ const ContextMenuOpen: React.FC<{ contextMenu: ContextMenuState }> = ({ contextM
   }, [contextMenu, inlineEditing, layoutTick]);
 
   useEffect(() => {
-    const onPointerDown = (e: MouseEvent) => {
+    const onPointerDown = (e: PointerEvent) => {
       if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
         closeContextMenu();
       }
     };
     const onResize = () => closeContextMenu();
-    window.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('pointerdown', onPointerDown);
     window.addEventListener('resize', onResize);
     return () => {
-      window.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('pointerdown', onPointerDown);
       window.removeEventListener('resize', onResize);
     };
   }, [closeContextMenu]);

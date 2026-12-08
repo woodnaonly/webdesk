@@ -543,7 +543,7 @@ export interface ResetConfigResponse {
   updatedAt: string;
 }
 
-export type BackupSource = 'manual' | 'auto' | 'pre-restore';
+export type BackupSource = 'manual' | 'auto' | 'pre-restore' | 'pre-reset';
 
 export interface BackupRecord {
   id: string;

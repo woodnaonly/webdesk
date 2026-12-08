@@ -66,11 +66,13 @@ export const TopBar: React.FC = () => {
   const syncTitle =
     syncStatus === 'syncing'
       ? '正在同步配置到云端...'
-      : syncStatus === 'error'
-        ? `同步失败：${syncError || '网络异常'}（点击重试）`
-        : lastSyncedAt
-          ? `云端已同步（${new Date(lastSyncedAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}），点击立即同步`
-          : '点击立即云端同步';
+      : syncStatus === 'offline'
+        ? '离线待同步：网络恢复后将自动同步（点击重试）'
+        : syncStatus === 'error'
+          ? `同步失败：${syncError || '网络异常'}（点击重试）`
+          : lastSyncedAt
+            ? `云端已同步（${new Date(lastSyncedAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}），点击立即同步`
+            : '点击立即云端同步';
 
   return (
     <header
@@ -84,14 +86,19 @@ export const TopBar: React.FC = () => {
           type="button"
           onClick={() => void handleManualSync()}
           title={syncTitle}
+          aria-label={syncTitle}
           className={`flex h-8 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium backdrop-blur-md transition-all duration-150 ${
             syncStatus === 'error'
               ? 'border-rose-400/40 bg-rose-500/25 text-rose-100 hover:bg-rose-500/35'
-              : 'border-white/25 bg-black/22 text-white/90 hover:bg-black/35'
+              : syncStatus === 'offline'
+                ? 'border-amber-400/40 bg-amber-500/25 text-amber-100 hover:bg-amber-500/35'
+                : 'border-white/25 bg-black/22 text-white/90 hover:bg-black/35'
           }`}
         >
           {syncStatus === 'syncing' ? (
             <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-300" />
+          ) : syncStatus === 'offline' ? (
+            <CloudOff className="h-3.5 w-3.5 text-amber-300" />
           ) : syncStatus === 'error' ? (
             <CloudOff className="h-3.5 w-3.5 text-rose-300" />
           ) : syncStatus === 'synced' ? (
@@ -105,9 +112,11 @@ export const TopBar: React.FC = () => {
           <span className="hidden sm:inline">
             {syncStatus === 'syncing'
               ? '同步中'
-              : syncStatus === 'error'
-                ? '同步失败'
-                : '云同步'}
+              : syncStatus === 'offline'
+                ? '离线待同步'
+                : syncStatus === 'error'
+                  ? '同步失败'
+                  : '云同步'}
           </span>
         </button>
       )}
@@ -117,6 +126,7 @@ export const TopBar: React.FC = () => {
         type="button"
         onClick={() => openModal('aiChat')}
         title="打开 AI 快捷助手"
+        aria-label="打开 AI 快捷助手"
         className="flex h-8 items-center gap-1.5 rounded-full border border-white/25 bg-black/22 px-3 text-xs font-medium text-white/95 backdrop-blur-md transition-all duration-150 hover:bg-black/38 active:scale-95"
       >
         <Sparkles className="h-3.5 w-3.5 text-indigo-300" />
@@ -128,6 +138,7 @@ export const TopBar: React.FC = () => {
         type="button"
         onClick={() => openModal('extensions')}
         title="扩展管理 / 配套 Chrome 插件"
+        aria-label="扩展管理"
         className="flex h-8 items-center gap-1.5 rounded-full border border-white/25 bg-black/22 px-3 text-xs font-medium text-white/95 backdrop-blur-md transition-all duration-150 hover:bg-black/38 active:scale-95"
       >
         <Puzzle className="h-3.5 w-3.5 text-emerald-300" />
@@ -140,6 +151,7 @@ export const TopBar: React.FC = () => {
           type="button"
           onClick={handleToggleIconName}
           aria-pressed={showIconName}
+          aria-label={showIconName ? '隐藏桌面图标名称' : '显示桌面图标名称'}
           title={showIconName ? '隐藏桌面图标名称' : '显示桌面图标名称'}
           className={`flex h-8 items-center gap-1.5 rounded-full border px-3 text-xs font-medium backdrop-blur-md transition-all duration-150 active:scale-95 ${
             showIconName
@@ -160,6 +172,7 @@ export const TopBar: React.FC = () => {
       <button
         type="button"
         onClick={handleToggleMode}
+        aria-label={layoutMode === 'widget' ? '切换到极简模式' : '切换到组件模式'}
         title={layoutMode === 'widget' ? '切换到极简模式' : '切换到组件模式'}
         className="flex h-8 items-center gap-1.5 rounded-full border border-white/25 bg-black/22 px-3 text-xs font-medium text-white/95 backdrop-blur-md transition-all duration-150 hover:bg-black/38 active:scale-95"
       >

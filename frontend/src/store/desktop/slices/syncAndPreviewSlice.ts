@@ -175,7 +175,7 @@ export function createSyncAndPreviewSlice(
       }
     },
 
-    resetAfterLogout: () => {
+    resetAfterLogout: (options) => {
       const prevBound = get().boundUserId;
       if (prevBound !== null && hasPendingLocalPersistence() && !get().isPreviewMode) {
         // Persist outgoing logged-in user's pending keystroke to their isolated user cache before unbinding
@@ -190,7 +190,9 @@ export function createSyncAndPreviewSlice(
       refs.lastDeletedSnapshot = null;
       refs.stashedAuthenticatedRemote = null;
       refs.stashedCloudSyncIntent = false;
-      clearCloudDirtyFlag(prevBound);
+      if (!options?.preserveCloudDirty) {
+        clearCloudDirtyFlag(prevBound);
+      }
       writePersistedBoundUserId(null);
       markSequenceSyncedToCurrent();
 
@@ -366,9 +368,9 @@ export function createSyncAndPreviewSlice(
     },
 
     applyPendingExtensionBookmark: (entry) => {
-      if (get().isPreviewMode) return;
+      if (get().isPreviewMode) return false;
       const url = normalizeUrl(entry.url);
-      if (!url) return;
+      if (!url) return false;
       const name = entry.title?.trim() || url;
       const icon = entry.icon?.trim() || getFaviconUrl(url);
       const iconText = getFallbackIconText(name, url);
@@ -383,7 +385,7 @@ export function createSyncAndPreviewSlice(
           iconText,
           bgColor,
         });
-        return;
+        return true;
       }
 
       const pages = get().pages;
@@ -405,7 +407,7 @@ export function createSyncAndPreviewSlice(
             },
             folderPageIdx,
           );
-          return;
+          return true;
         }
       }
 
@@ -426,6 +428,7 @@ export function createSyncAndPreviewSlice(
         },
         resolvedPageIdx,
       );
+      return true;
     },
 
     setEditMode: (enabled) => {

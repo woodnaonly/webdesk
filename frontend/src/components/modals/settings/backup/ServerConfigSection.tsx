@@ -7,7 +7,7 @@ import {
   getServerBaseUrl,
   isNonLoopbackHttpServerUrl,
   normalizeServerBaseUrl,
-  requestExtensionHostPermission,
+  requestServerHostPermission,
   subscribeExtensionStorageChanges,
   switchServerEndpointWithCleanup,
 } from '@/utils/extensionBridge';
@@ -69,15 +69,16 @@ export const ServerConfigSection: React.FC<ServerConfigSectionProps> = ({ inExte
     // CRITICAL: Request host permission synchronously on click stack before any `await`
     const permissionPromise =
       inExtension && targetUrl
-        ? requestExtensionHostPermission(targetUrl)
-        : Promise.resolve(true);
+        ? requestServerHostPermission(targetUrl)
+        : Promise.resolve({ granted: true } as { granted: boolean; error?: string });
 
     setSavingServer(true);
     try {
-      const granted = await permissionPromise;
-      if (!granted) {
+      const permResult = await permissionPromise;
+      if (!permResult.granted) {
         setServerErrorMsg(
-          '未获得该服务器域名的访问权限，请在浏览器授权弹窗中点击「允许」后再保存',
+          permResult.error ||
+            '未获得该服务器域名的访问权限，请在浏览器授权弹窗中点击「允许」后再保存',
         );
         return;
       }
@@ -128,13 +129,17 @@ export const ServerConfigSection: React.FC<ServerConfigSectionProps> = ({ inExte
 
     // CRITICAL: Request host permission synchronously on click stack before any `await`
     const permissionPromise =
-      inExtension && target ? requestExtensionHostPermission(target) : Promise.resolve(true);
+      inExtension && target
+        ? requestServerHostPermission(target)
+        : Promise.resolve({ granted: true } as { granted: boolean; error?: string });
 
     setTestingServer(true);
     try {
-      const granted = await permissionPromise;
-      if (!granted) {
-        setServerErrorMsg('测试连接前需在浏览器弹窗中允许访问该服务器域名');
+      const permResult = await permissionPromise;
+      if (!permResult.granted) {
+        setServerErrorMsg(
+          permResult.error || '测试连接前需在浏览器弹窗中允许访问该服务器域名',
+        );
         return;
       }
       const res = await testServerConnection(target);

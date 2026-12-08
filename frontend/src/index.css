@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *, [data-theme="dark"], [data-theme="dark"] *));
 
 /* ============================================================================
  * WebDesk Cloud Desktop — Global Design Tokens & Glassmorphism Styles
@@ -525,4 +526,9 @@ html.dark .search-suggest-item[data-active="true"] {
 .nav-card-lift:hover {
   transform: translateY(-3px);
   box-shadow: 0 8px 20px rgba(0, 0, 0, 0.08);
+}
+
+/* Suppress @dnd-kit sort transforms via O(1) parent attribute during folder-merge center hover */
+[data-suppress-sort="1"] [data-sortable-tile="1"] {
+  transform: none !important;
 }

@@ -30,9 +30,6 @@ export default defineConfig({
             if (normalized.includes('/node_modules/@dnd-kit/')) {
               return 'vendor-dnd';
             }
-            if (normalized.includes('/node_modules/lucide-react/')) {
-              return 'vendor-icons';
-            }
             if (
               normalized.includes('/node_modules/qrcode/') ||
               normalized.includes('/node_modules/dijkstrajs/')

@@ -159,6 +159,7 @@ export interface MacSliderProps {
   formatValue?: (val: number) => string;
   onChange: (val: number) => void;
   className?: string;
+  ariaLabel?: string;
 }
 
 export const MacSlider: React.FC<MacSliderProps> = ({
@@ -170,6 +171,7 @@ export const MacSlider: React.FC<MacSliderProps> = ({
   formatValue,
   onChange,
   className = '',
+  ariaLabel,
 }) => {
   const pct = max > min ? Math.max(0, Math.min(100, ((value - min) / (max - min)) * 100)) : 0;
   const display = formatValue ? formatValue(value) : `${value}${unit}`;
@@ -189,6 +191,11 @@ export const MacSlider: React.FC<MacSliderProps> = ({
           max={max}
           step={step}
           value={value}
+          aria-label={ariaLabel}
+          aria-valuemin={min}
+          aria-valuemax={max}
+          aria-valuenow={value}
+          aria-valuetext={display}
           onChange={(e) => onChange(Number(e.target.value))}
           className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
         />
@@ -209,6 +216,7 @@ export interface MacColorPickerProps {
   swatches: readonly string[];
   onChange: (color: string) => void;
   allowCustom?: boolean;
+  ariaLabel?: string;
 }
 
 export const MacColorPicker: React.FC<MacColorPickerProps> = ({
@@ -216,12 +224,13 @@ export const MacColorPicker: React.FC<MacColorPickerProps> = ({
   swatches,
   onChange,
   allowCustom = true,
+  ariaLabel = '颜色选择',
 }) => {
   const normalizedValue = value.toLowerCase();
   const isHexColor = /^#[0-9a-f]{6}$/i.test(value);
 
   return (
-    <div className="flex flex-wrap items-center gap-2">
+    <div role="radiogroup" aria-label={ariaLabel} className="flex flex-wrap items-center gap-2">
       {swatches.map((swatch) => {
         const isTransparent = swatch === 'transparent';
         const isSelected = normalizedValue === swatch.toLowerCase();
@@ -229,6 +238,9 @@ export const MacColorPicker: React.FC<MacColorPickerProps> = ({
           <button
             key={swatch}
             type="button"
+            role="radio"
+            aria-checked={isSelected}
+            aria-label={isTransparent ? '透明' : `选择颜色 ${swatch}`}
             onClick={() => onChange(swatch)}
             title={isTransparent ? '透明' : swatch}
             className={`relative w-6 h-6 rounded-full border transition-transform hover:scale-110 flex items-center justify-center cursor-pointer ${
@@ -271,6 +283,7 @@ export const MacColorPicker: React.FC<MacColorPickerProps> = ({
         >
           <input
             type="color"
+            aria-label="自定义颜色"
             value={isHexColor ? value : '#1890ff'}
             onChange={(e) => onChange(e.target.value)}
             className="opacity-0 w-full h-full cursor-pointer"

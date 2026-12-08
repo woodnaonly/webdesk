@@ -1,5 +1,5 @@
 import React, { Suspense, useMemo } from 'react';
-import { WidgetErrorBoundary } from '@/components/ErrorBoundary';
+import { WidgetErrorBoundary, lazyWithRetry } from '@/components/ErrorBoundary';
 import { getWidgetRegistryEntry } from '@/registry/widgetRegistry';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import type { DesktopItem, WidgetType } from '@/types';
@@ -11,39 +11,41 @@ export interface WidgetTileProps {
   height: number;
 }
 
-type LazyWidgetComponent = React.LazyExoticComponent<
-  React.ComponentType<{ item: DesktopItem; width: number; height: number }>
->;
+type LazyWidgetComponent = React.ComponentType<{
+  item: DesktopItem;
+  width: number;
+  height: number;
+}>;
 
 const LAZY_WIDGET_MAP: Record<WidgetType, LazyWidgetComponent> = {
-  weather: React.lazy(() =>
+  weather: lazyWithRetry(() =>
     import('./WeatherWidget').then((m) => ({ default: m.WeatherWidget })),
   ),
-  todo: React.lazy(() =>
+  todo: lazyWithRetry(() =>
     import('./TodoWidget').then((m) => ({ default: m.TodoWidget })),
   ),
-  notes: React.lazy(() =>
+  notes: lazyWithRetry(() =>
     import('./NotesWidget').then((m) => ({ default: m.NotesWidget })),
   ),
-  pomodoro: React.lazy(() =>
+  pomodoro: lazyWithRetry(() =>
     import('./PomodoroWidget').then((m) => ({ default: m.PomodoroWidget })),
   ),
-  translate: React.lazy(() =>
+  translate: lazyWithRetry(() =>
     import('./QuickTranslateWidget').then((m) => ({ default: m.QuickTranslateWidget })),
   ),
-  ai: React.lazy(() =>
+  ai: lazyWithRetry(() =>
     import('./AiQuickWidget').then((m) => ({ default: m.AiQuickWidget })),
   ),
-  clock: React.lazy(() =>
+  clock: lazyWithRetry(() =>
     import('./WorldClockWidget').then((m) => ({ default: m.WorldClockWidget })),
   ),
-  countdown: React.lazy(() =>
+  countdown: lazyWithRetry(() =>
     import('./CountdownWidget').then((m) => ({ default: m.CountdownWidget })),
   ),
-  hotlist: React.lazy(() =>
+  hotlist: lazyWithRetry(() =>
     import('./HotListWidget').then((m) => ({ default: m.HotListWidget })),
   ),
-  quotes: React.lazy(() =>
+  quotes: lazyWithRetry(() =>
     import('./QuotesWidget').then((m) => ({ default: m.QuotesWidget })),
   ),
 };

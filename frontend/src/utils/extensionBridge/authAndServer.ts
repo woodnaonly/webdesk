@@ -1,0 +1,516 @@
+import {
+  API_BASE_PATH,
+  DEFAULT_OFFICIAL_SERVER_URL,
+  EXTENSION_STORAGE_KEYS,
+  UPLOADS_BASE_PATH,
+  chromeStorageLocalGet,
+  chromeStorageLocalGetDetailed,
+  chromeStorageLocalRemoveAsync,
+  chromeStorageLocalSetAsync,
+} from '@webdesk/shared';
+import {
+  chromeStorageRemove,
+  chromeStorageSet,
+  extractOriginForComparison,
+  getChromeApi,
+  isChromeExtension,
+  normalizeServerBaseUrl,
+  setLastMirroredUser,
+  type ChromeStorageChange,
+  type ExtensionMetadata,
+  type WebDeskPreloadGlobal,
+  type WebDeskPreloadPayload,
+} from './chromeRuntime.ts';
+import { removeExtensionHostPermission } from './hostPermissions.ts';
+
+let inMemoryAuthToken: string | null = null;
+let hydrationPromise: Promise<{
+  serverUrl: string;
+  token: string | null;
+}> | null = null;
+
+function purgePlaintextLocalStorageToken(): void {
+  if (typeof window === 'undefined' || !window.localStorage) {
+    return;
+  }
+  try {
+    window.localStorage.removeItem(EXTENSION_STORAGE_KEYS.AUTH_TOKEN);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+// Immediately purge any historical plaintext JWT in localStorage on module evaluation
+purgePlaintextLocalStorageToken();
+
+export function getAuthToken(): string | null {
+  purgePlaintextLocalStorageToken();
+  return inMemoryAuthToken;
+}
+
+export function setAuthToken(token: string | null): void {
+  const clean = token?.trim() || null;
+  inMemoryAuthToken = clean;
+
+  // Never store plaintext JWT in window.localStorage in either Web or Extension mode;
+  // actively purge any legacy plaintext entry.
+  purgePlaintextLocalStorageToken();
+
+  if (!isChromeExtension()) {
+    // Web mode relies on HttpOnly session cookies across reloads
+    return;
+  }
+
+  if (clean) {
+    chromeStorageSet({ [EXTENSION_STORAGE_KEYS.AUTH_TOKEN]: clean });
+  } else {
+    setLastMirroredUser(null);
+    chromeStorageRemove(EXTENSION_STORAGE_KEYS.AUTH_TOKEN);
+  }
+}
+
+export const getStoredAuthToken = getAuthToken;
+export const setStoredAuthToken = setAuthToken;
+
+export function getServerBaseUrl(): string {
+  if (typeof window !== 'undefined') {
+    try {
+      const stored = window.localStorage.getItem(EXTENSION_STORAGE_KEYS.SERVER_URL);
+      if (stored !== null) {
+        const normalized = normalizeServerBaseUrl(stored);
+        if (normalized) return normalized;
+        if (!isChromeExtension()) return '';
+      }
+    } catch {
+      // Ignore storage read errors
+    }
+  }
+
+  return isChromeExtension() ? DEFAULT_OFFICIAL_SERVER_URL : '';
+}
+
+export function setServerBaseUrl(url: string): void {
+  const previousUrl = getServerBaseUrl();
+  const normalized = normalizeServerBaseUrl(url);
+  const valueToPersist =
+    normalized || (isChromeExtension() ? DEFAULT_OFFICIAL_SERVER_URL : '');
+
+  const prevOrigin = extractOriginForComparison(previousUrl);
+  const nextOrigin = extractOriginForComparison(valueToPersist);
+
+  // Immediately wipe auth token across memory and chrome.storage.local
+  // whenever server origin changes so old JWTs are never sent to a new server.
+  if (prevOrigin !== nextOrigin) {
+    setAuthToken(null);
+  }
+
+  if (typeof window !== 'undefined') {
+    try {
+      if (valueToPersist) {
+        window.localStorage.setItem(EXTENSION_STORAGE_KEYS.SERVER_URL, valueToPersist);
+      } else {
+        window.localStorage.removeItem(EXTENSION_STORAGE_KEYS.SERVER_URL);
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  }
+
+  if (isChromeExtension()) {
+    chromeStorageSet({ [EXTENSION_STORAGE_KEYS.SERVER_URL]: valueToPersist });
+  }
+}
+
+export function resolveAssetUrl(url?: string | null): string {
+  if (!url) return '';
+  const trimmed = url.trim();
+  if (!trimmed) return '';
+  if (
+    trimmed.startsWith(`${UPLOADS_BASE_PATH}/`) ||
+    trimmed.startsWith('/api/')
+  ) {
+    const base = getServerBaseUrl();
+    return base ? `${base}${trimmed}` : trimmed;
+  }
+  return trimmed;
+}
+
+function createAbortTimeoutSignal(timeoutMs: number): AbortSignal {
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+    return AbortSignal.timeout(timeoutMs);
+  }
+  const controller = new AbortController();
+  setTimeout(() => controller.abort(), timeoutMs);
+  return controller.signal;
+}
+
+/**
+ * Best-effort remote session revocation (`POST /api/v1/auth/logout`) with a short timeout.
+ * Never throws so callers can always complete local credential & host permission cleanup.
+ */
+export async function revokeRemoteSessionBestEffort(
+  serverUrl: string,
+  token?: string | null,
+  options?: {
+    includeCookies?: boolean;
+    timeoutMs?: number;
+  },
+): Promise<boolean> {
+  if (typeof fetch !== 'function') return false;
+  const cleanServer = normalizeServerBaseUrl(serverUrl);
+  const cleanToken = token?.trim() || null;
+  const includeCookies = Boolean(options?.includeCookies);
+
+  if (!cleanToken && !includeCookies) {
+    return false;
+  }
+  // In extension mode, never send relative `/api/v1/auth/logout` against `chrome-extension://`
+  if (!cleanServer && isChromeExtension()) {
+    return false;
+  }
+
+  const endpoint = `${cleanServer}${API_BASE_PATH}/auth/logout`;
+  const headers: Record<string, string> = {};
+  if (cleanToken) {
+    headers.Authorization = `Bearer ${cleanToken}`;
+  }
+
+  try {
+    await fetch(endpoint, {
+      method: 'POST',
+      credentials: includeCookies ? 'include' : 'omit',
+      headers,
+      signal: createAbortTimeoutSignal(options?.timeoutMs ?? 2500),
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Clear the mirrored user profile inside `chrome.storage.local['webdesk_meta']` while
+ * preserving mirrored desktop pages/folders. Shared by `switchServerEndpointWithCleanup` and `OptionsApp`.
+ */
+export async function clearExtensionStoredMetadataUser(
+  fallbackMeta: ExtensionMetadata | null = null,
+): Promise<ExtensionMetadata | null> {
+  if (!isChromeExtension()) return null;
+  const stored = await chromeStorageLocalGet([EXTENSION_STORAGE_KEYS.META]);
+  const raw = stored[EXTENSION_STORAGE_KEYS.META] as ExtensionMetadata | undefined;
+  const baseMeta =
+    raw && typeof raw === 'object' ? raw : fallbackMeta;
+
+  const nextMeta: ExtensionMetadata =
+    baseMeta && typeof baseMeta === 'object'
+      ? {
+          ...baseMeta,
+          pages: Array.isArray(baseMeta.pages) ? baseMeta.pages : [],
+          user: null,
+        }
+      : {
+          pages: [],
+          user: null,
+          updatedAt: 0,
+        };
+
+  setLastMirroredUser(null);
+  await chromeStorageLocalSetAsync({ [EXTENSION_STORAGE_KEYS.META]: nextMeta }).catch(() => {});
+  return baseMeta ? nextMeta : null;
+}
+
+/**
+ * Unified server switching & resetting protocol shared by `BackupAndSharePanel` and `OptionsApp`:
+ * 1. If server origin changed and an active session exists, sends best-effort `POST /api/v1/auth/logout`
+ *    to the OLD server with a short timeout (failures never block switching).
+ * 2. Persists the new server URL and wipes local auth tokens & mirrored user metadata.
+ * 3. Calls `removeExtensionHostPermission(previousUrl, persistedUrl)` to reclaim the old custom
+ *    domain's `optional_host_permissions`.
+ */
+export async function switchServerEndpointWithCleanup(
+  nextRawUrl: string,
+  options?: {
+    previousServerUrl?: string;
+    currentAuthToken?: string | null;
+    isWebCookieAuthenticated?: boolean;
+    logoutTimeoutMs?: number;
+  },
+): Promise<{
+  previousUrl: string;
+  persistedUrl: string;
+  originChanged: boolean;
+  hostPermissionRemoved: boolean;
+  clearedMeta: ExtensionMetadata | null;
+}> {
+  const inExtension = isChromeExtension();
+  let previousUrl =
+    options?.previousServerUrl !== undefined
+      ? normalizeServerBaseUrl(options.previousServerUrl)
+      : getServerBaseUrl();
+
+  if (inExtension && !previousUrl) {
+    const stored = await chromeStorageLocalGet([EXTENSION_STORAGE_KEYS.SERVER_URL]);
+    const rawStoredUrl = stored[EXTENSION_STORAGE_KEYS.SERVER_URL];
+    previousUrl =
+      typeof rawStoredUrl === 'string' && rawStoredUrl.trim()
+        ? normalizeServerBaseUrl(rawStoredUrl)
+        : DEFAULT_OFFICIAL_SERVER_URL;
+  }
+
+  const normalizedNext = normalizeServerBaseUrl(nextRawUrl);
+  const persistedUrl = normalizedNext || (inExtension ? DEFAULT_OFFICIAL_SERVER_URL : '');
+  const originChanged =
+    extractOriginForComparison(previousUrl) !== extractOriginForComparison(persistedUrl);
+
+  let hostPermissionRemoved = false;
+  let clearedMeta: ExtensionMetadata | null = null;
+
+  if (originChanged) {
+    let oldToken = options?.currentAuthToken?.trim() || getAuthToken();
+    if (!oldToken && inExtension) {
+      const storedAuth = await chromeStorageLocalGet([EXTENSION_STORAGE_KEYS.AUTH_TOKEN]);
+      const rawTok = storedAuth[EXTENSION_STORAGE_KEYS.AUTH_TOKEN];
+      if (typeof rawTok === 'string' && rawTok.trim()) {
+        oldToken = rawTok.trim();
+      }
+    }
+
+    try {
+      if (oldToken || (!inExtension && options?.isWebCookieAuthenticated)) {
+        await revokeRemoteSessionBestEffort(previousUrl, oldToken, {
+          includeCookies: !inExtension && Boolean(options?.isWebCookieAuthenticated),
+          timeoutMs: options?.logoutTimeoutMs ?? 2500,
+        });
+      }
+    } finally {
+      setServerBaseUrl(persistedUrl);
+      setAuthToken(null);
+      if (inExtension) {
+        await chromeStorageLocalSetAsync({
+          [EXTENSION_STORAGE_KEYS.SERVER_URL]: persistedUrl,
+        }).catch(() => {});
+        await chromeStorageLocalRemoveAsync(EXTENSION_STORAGE_KEYS.AUTH_TOKEN).catch(() => {});
+        clearedMeta = await clearExtensionStoredMetadataUser();
+        hostPermissionRemoved = await removeExtensionHostPermission(previousUrl, persistedUrl);
+      }
+    }
+  } else {
+    setServerBaseUrl(persistedUrl);
+    if (inExtension) {
+      await chromeStorageLocalSetAsync({
+        [EXTENSION_STORAGE_KEYS.SERVER_URL]: persistedUrl,
+      }).catch(() => {});
+    }
+  }
+
+  return {
+    previousUrl,
+    persistedUrl,
+    originChanged,
+    hostPermissionRemoved,
+    clearedMeta,
+  };
+}
+
+/**
+ * Hydrate server URL and auth token from `globalThis.__WEBDESK_PRELOAD__` (or `chrome.storage.local`)
+ * so changes made in the Extension Options or Popup take effect immediately on New Tab boot.
+ */
+export function hydrateExtensionStorage(): Promise<{
+  serverUrl: string;
+  token: string | null;
+}> {
+  if (!isChromeExtension()) {
+    purgePlaintextLocalStorageToken();
+    return Promise.resolve({ serverUrl: getServerBaseUrl(), token: getAuthToken() });
+  }
+
+  if (hydrationPromise !== null) {
+    return hydrationPromise;
+  }
+
+  hydrationPromise = (async () => {
+    const preloadGlobal = globalThis as unknown as WebDeskPreloadGlobal;
+    const preloadPromise = preloadGlobal.__WEBDESK_PRELOAD__;
+    let preloadedObj: WebDeskPreloadPayload | null = null;
+    let data: Record<string, unknown> = {};
+    let readFailed = false;
+
+    try {
+      if (preloadPromise && typeof preloadPromise.then === 'function') {
+        try {
+          const preloaded = await preloadPromise;
+          if (preloaded && typeof preloaded === 'object') {
+            preloadedObj = preloaded;
+            if (preloaded.__preloadError === true) {
+              const fallback = await chromeStorageLocalGetDetailed([
+                EXTENSION_STORAGE_KEYS.SERVER_URL,
+                EXTENSION_STORAGE_KEYS.AUTH_TOKEN,
+              ]);
+              if (
+                !fallback.hasError &&
+                (EXTENSION_STORAGE_KEYS.SERVER_URL in fallback.data ||
+                  EXTENSION_STORAGE_KEYS.AUTH_TOKEN in fallback.data)
+              ) {
+                data = fallback.data;
+                readFailed = false;
+              } else {
+                readFailed = true;
+              }
+            } else {
+              data = preloaded;
+              readFailed = false;
+            }
+          } else {
+            readFailed = true;
+          }
+        } catch {
+          const fallback = await chromeStorageLocalGetDetailed([
+            EXTENSION_STORAGE_KEYS.SERVER_URL,
+            EXTENSION_STORAGE_KEYS.AUTH_TOKEN,
+          ]);
+          data = fallback.data;
+          readFailed = fallback.hasError;
+        }
+      } else {
+        const direct = await chromeStorageLocalGetDetailed([
+          EXTENSION_STORAGE_KEYS.SERVER_URL,
+          EXTENSION_STORAGE_KEYS.AUTH_TOKEN,
+        ]);
+        data = direct.data;
+        readFailed = direct.hasError;
+      }
+
+      const rawServerUrl = data[EXTENSION_STORAGE_KEYS.SERVER_URL];
+      if (typeof rawServerUrl === 'string' && rawServerUrl.trim()) {
+        const normalized = normalizeServerBaseUrl(rawServerUrl);
+        if (normalized && typeof window !== 'undefined') {
+          try {
+            window.localStorage.setItem(EXTENSION_STORAGE_KEYS.SERVER_URL, normalized);
+          } catch {
+            // ignore
+          }
+        }
+      } else if (!readFailed && !(EXTENSION_STORAGE_KEYS.SERVER_URL in data)) {
+        // Genuine fresh install (no read error and SERVER_URL key truly absent):
+        // seed default server URL into chrome.storage.local for Popup/Background.
+        chromeStorageSet({ [EXTENSION_STORAGE_KEYS.SERVER_URL]: getServerBaseUrl() });
+      }
+
+      purgePlaintextLocalStorageToken();
+
+      if (!readFailed || EXTENSION_STORAGE_KEYS.AUTH_TOKEN in data) {
+        const rawToken = data[EXTENSION_STORAGE_KEYS.AUTH_TOKEN];
+        if (typeof rawToken === 'string' && rawToken.trim()) {
+          inMemoryAuthToken = rawToken.trim();
+        } else {
+          inMemoryAuthToken = null;
+        }
+      }
+
+      return { serverUrl: getServerBaseUrl(), token: inMemoryAuthToken };
+    } finally {
+      // Purge sensitive references from __WEBDESK_PRELOAD__ only AFTER hydration completes
+      if (preloadedObj) {
+        if (typeof preloadedObj.clearSensitive === 'function') {
+          try {
+            preloadedObj.clearSensitive();
+          } catch {
+            // ignore
+          }
+        }
+        if (typeof preloadedObj.__clearSensitive === 'function') {
+          try {
+            preloadedObj.__clearSensitive();
+          } catch {
+            // ignore
+          }
+        }
+        try {
+          delete preloadedObj[EXTENSION_STORAGE_KEYS.AUTH_TOKEN];
+        } catch {
+          // ignore if object is frozen
+        }
+      }
+      if (preloadGlobal.__WEBDESK_PRELOAD__ === preloadPromise) {
+        if (typeof preloadGlobal.__WEBDESK_CLEAR_PRELOAD__ === 'function') {
+          try {
+            preloadGlobal.__WEBDESK_CLEAR_PRELOAD__();
+          } catch {
+            // ignore
+          }
+        }
+        preloadGlobal.__WEBDESK_PRELOAD__ = undefined;
+      }
+    }
+  })().finally(() => {
+    hydrationPromise = null;
+  });
+
+  return hydrationPromise;
+}
+
+export function subscribeExtensionStorageChanges(handlers: {
+  onServerUrlChange?: (url: string) => void;
+  onAuthTokenChange?: (token: string | null) => void;
+}): () => void {
+  const api = getChromeApi();
+  const onChanged = api?.storage?.onChanged;
+  if (!isChromeExtension() || !onChanged) {
+    return () => {};
+  }
+
+  const listener = (changes: Record<string, ChromeStorageChange>, areaName: string) => {
+    if (areaName !== 'local') return;
+
+    if (EXTENSION_STORAGE_KEYS.SERVER_URL in changes) {
+      const prevRaw = changes[EXTENSION_STORAGE_KEYS.SERVER_URL]?.oldValue;
+      const prevUrl =
+        typeof prevRaw === 'string' && prevRaw.trim()
+          ? normalizeServerBaseUrl(prevRaw)
+          : getServerBaseUrl();
+      const next = changes[EXTENSION_STORAGE_KEYS.SERVER_URL]?.newValue;
+      const normalized =
+        typeof next === 'string' && next.trim()
+          ? normalizeServerBaseUrl(next)
+          : DEFAULT_OFFICIAL_SERVER_URL;
+
+      if (extractOriginForComparison(prevUrl) !== extractOriginForComparison(normalized)) {
+        inMemoryAuthToken = null;
+        if (typeof window !== 'undefined') {
+          try {
+            window.localStorage.removeItem(EXTENSION_STORAGE_KEYS.AUTH_TOKEN);
+          } catch {
+            // ignore
+          }
+        }
+        chromeStorageRemove(EXTENSION_STORAGE_KEYS.AUTH_TOKEN);
+      }
+
+      if (typeof window !== 'undefined') {
+        try {
+          window.localStorage.setItem(EXTENSION_STORAGE_KEYS.SERVER_URL, normalized);
+        } catch {
+          // ignore
+        }
+      }
+      handlers.onServerUrlChange?.(normalized);
+    }
+
+    if (EXTENSION_STORAGE_KEYS.AUTH_TOKEN in changes) {
+      const next = changes[EXTENSION_STORAGE_KEYS.AUTH_TOKEN]?.newValue;
+      const clean = typeof next === 'string' && next.trim() ? next.trim() : null;
+      inMemoryAuthToken = clean;
+      if (!clean) {
+        setLastMirroredUser(null);
+      }
+      purgePlaintextLocalStorageToken();
+      handlers.onAuthTokenChange?.(clean);
+    }
+  };
+
+  onChanged.addListener(listener);
+  return () => {
+    onChanged.removeListener(listener);
+  };
+}

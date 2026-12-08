@@ -15,13 +15,12 @@ interface SortableTileWrapperProps {
   item: DesktopItem;
   pageIndex: number;
   isMergeTarget: boolean;
-  suppressSortTransform: boolean;
   shortcutBadge?: number;
   maxCols: number;
 }
 
 const SortableTileWrapper: React.FC<SortableTileWrapperProps> = React.memo(
-  ({ item, pageIndex, isMergeTarget, suppressSortTransform, shortcutBadge, maxCols }) => {
+  ({ item, pageIndex, isMergeTarget, shortcutBadge, maxCols }) => {
     const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
       id: `grid:${item.id}`,
       data: {
@@ -34,13 +33,12 @@ const SortableTileWrapper: React.FC<SortableTileWrapperProps> = React.memo(
 
     const { cols, rows } = parseItemSize(item.size);
     const effectiveCols = Math.max(1, Math.min(cols, maxCols));
-    const effectiveTransform = suppressSortTransform ? null : transform;
 
     const style: React.CSSProperties = {
       gridColumn: `span ${effectiveCols}`,
       gridRow: `span ${rows}`,
       maxWidth: '100%',
-      transform: CSS.Translate.toString(effectiveTransform),
+      transform: CSS.Translate.toString(transform),
       transition: transition ?? 'transform 150ms cubic-bezier(0.4, 0, 0.2, 1)',
       zIndex: isDragging ? 40 : isMergeTarget ? 25 : undefined,
     };
@@ -75,6 +73,7 @@ const SortableTileWrapper: React.FC<SortableTileWrapperProps> = React.memo(
     return (
       <div
         ref={setNodeRef}
+        data-sortable-tile="1"
         style={style}
         {...attributes}
         {...listeners}
@@ -326,6 +325,7 @@ export const DesktopGrid: React.FC = () => {
           <div
             key={page?.id ?? safePageIndex}
             data-grid-canvas="1"
+            data-suppress-sort={suppressSortTransform ? '1' : undefined}
             className="mx-auto grid max-w-full justify-center transition-all duration-300 ease-out"
             style={{
               maxWidth: `${iconSettings.maxWidth}px`,
@@ -342,7 +342,6 @@ export const DesktopGrid: React.FC = () => {
                 item={item}
                 pageIndex={safePageIndex}
                 isMergeTarget={mergeTargetId === item.id}
-                suppressSortTransform={suppressSortTransform}
                 shortcutBadge={
                   altBadgesVisible && !openFolderId && idx < 9 ? idx + 1 : undefined
                 }

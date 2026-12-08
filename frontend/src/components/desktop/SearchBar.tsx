@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ChevronDown, Languages, Search, X } from 'lucide-react';
 import { searchApi } from '@/api/endpoints';
 import { useOmniSearch, type OmniSearchHit } from '@/hooks/useOmniSearch';
+import { useResolvedDarkTheme } from '@/hooks/useResolvedDarkTheme';
 import {
   buildExternalTranslateUrl,
   resolveTranslateTargetLang,
@@ -124,17 +125,17 @@ export const SearchBar: React.FC = () => {
     [enabledEngines, activeEngineId],
   );
 
-  // Close popovers on outside click
+  // Close popovers on outside pointer interaction (mouse & touch)
   useEffect(() => {
-    const onPointerDown = (e: MouseEvent) => {
+    const onPointerDown = (e: PointerEvent) => {
       if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
         setIsFocused(false);
         setEngineMenuOpen(false);
         setTranslateOpen(false);
       }
     };
-    document.addEventListener('mousedown', onPointerDown);
-    return () => document.removeEventListener('mousedown', onPointerDown);
+    document.addEventListener('pointerdown', onPointerDown);
+    return () => document.removeEventListener('pointerdown', onPointerDown);
   }, []);
 
   // Close engine switcher, translate panel, or search dropdown on Escape
@@ -633,11 +634,7 @@ export const SearchBar: React.FC = () => {
 
   if (!searchBar.visible) return null;
 
-  const isDark =
-    theme === 'dark' ||
-    ((theme === 'auto' || theme === 'sunset') &&
-      typeof document !== 'undefined' &&
-      document.documentElement.classList.contains('dark'));
+  const isDark = useResolvedDarkTheme(theme);
 
   const computedOpacity = Math.min(0.96, searchBar.opacity + (isHovered || isFocused ? 0.1 : 0));
   const barBackground = isDark
@@ -700,6 +697,9 @@ export const SearchBar: React.FC = () => {
             setEngineMenuOpen((v) => !v);
             setTranslateOpen(false);
           }}
+          aria-label={`切换搜索引擎（当前：${activeEngine?.name ?? '百度'}）`}
+          aria-haspopup="menu"
+          aria-expanded={engineMenuOpen}
           title={`当前引擎：${activeEngine?.name ?? '百度'}（Tab 正向切换 / Shift+Tab 反向切换）`}
           className="flex h-full shrink-0 items-center gap-1.5 pr-2 pl-4 transition-opacity hover:opacity-80"
         >
@@ -720,6 +720,11 @@ export const SearchBar: React.FC = () => {
         <input
           ref={inputRef}
           type="text"
+          role="combobox"
+          aria-label="搜索网页、本地书签或输入网址"
+          aria-autocomplete="list"
+          aria-expanded={showingOmniDropdown || showingHistory}
+          aria-haspopup="listbox"
           value={query}
           onChange={(e) => {
             setQuery(e.target.value);

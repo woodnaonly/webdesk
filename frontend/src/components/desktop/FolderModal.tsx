@@ -62,29 +62,33 @@ const SortableFolderChild: React.FC<SortableFolderChildProps> = React.memo(
 
     const toolId = typeof child.config?.toolId === 'string' ? child.config.toolId : undefined;
 
+    // Strip role="button" from dnd-kit attributes since we attach them directly to the native <button>
+    const { role: _dndRole, ...buttonDndAttributes } = attributes;
+
     return (
       <div
         ref={setNodeRef}
         style={style}
-        {...attributes}
-        {...listeners}
-        onKeyDown={(e) => {
-          listeners?.onKeyDown?.(e);
-          if (!e.defaultPrevented && e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
-            e.preventDefault();
-            onClick(child);
-          }
-        }}
-        className={`relative flex flex-col items-center rounded-2xl outline-none select-none focus-visible:ring-2 focus-visible:ring-[#1890ff] ${
+        className={`relative flex flex-col items-center select-none ${
           isDragging ? 'opacity-30' : 'opacity-100'
         }`}
       >
         <button
           type="button"
+          {...buttonDndAttributes}
+          {...listeners}
+          aria-label={child.name}
           onClick={() => onClick(child)}
           onContextMenu={(e) => onContextMenu(e, child)}
+          onKeyDown={(e) => {
+            listeners?.onKeyDown?.(e);
+            if (!e.defaultPrevented && (e.key === 'Enter' || e.key === ' ')) {
+              e.preventDefault();
+              onClick(child);
+            }
+          }}
           title={child.description ? `${child.name} — ${child.description}` : child.name}
-          className="group relative flex cursor-pointer flex-col items-center outline-none"
+          className="group relative flex cursor-pointer flex-col items-center rounded-2xl outline-none focus-visible:ring-2 focus-visible:ring-[#1890ff]"
         >
           <div
             className={`relative rounded-[inherit] transition-transform duration-150 group-hover:scale-[1.07] group-active:scale-95 ${

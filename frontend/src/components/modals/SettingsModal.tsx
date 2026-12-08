@@ -1,5 +1,6 @@
-import React, { useEffect } from 'react';
+import React, { Suspense, useEffect } from 'react';
 import { SlidersHorizontal, User } from 'lucide-react';
+import { lazyWithRetry } from '@/components/ErrorBoundary';
 import { useAuthStore } from '@/store/useAuthStore';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
@@ -7,12 +8,15 @@ import type { SettingsTabId } from '@/types';
 import { resolveAssetUrl } from '@/utils/extensionBridge';
 import { sanitizeHttpUrl } from '@/utils/urlSafety';
 import { MacCloseButton, MacSwitch, ModalShell } from './ModalShell';
-import { BackupAndSharePanel } from './settings/BackupAndSharePanel';
 import { ClockPanel, DockPanel, OpenModePanel, SearchBarPanel } from './settings/GeneralPanels';
 import { IconSettingsPanel, LayoutSettingsPanel } from './settings/IconAndLayoutPanels';
 import { AboutSettingsPanel, ResetSettingsPanel } from './settings/ResetAndAboutPanels';
 import { CATEGORIES } from './settings/SettingsShared';
 import { WallpaperSettingsPanel } from './settings/WallpaperSettingsPanel';
+
+const BackupAndSharePanel = lazyWithRetry(() =>
+  import('./settings/BackupAndSharePanel').then((m) => ({ default: m.BackupAndSharePanel })),
+);
 
 export interface SettingsModalProps {
   open: boolean;
@@ -60,7 +64,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose, ini
       case 'layout':
         return <LayoutSettingsPanel />;
       case 'backup':
-        return <BackupAndSharePanel onClose={onClose} />;
+        return (
+          <Suspense
+            fallback={
+              <div className="flex items-center justify-center py-12 text-xs text-[var(--mac-text-secondary)]">
+                正在加载备份与分享面板…
+              </div>
+            }
+          >
+            <BackupAndSharePanel onClose={onClose} />
+          </Suspense>
+        );
       case 'reset':
         return <ResetSettingsPanel />;
       case 'about':

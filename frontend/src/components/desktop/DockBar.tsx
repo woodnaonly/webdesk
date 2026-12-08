@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useDroppable } from '@dnd-kit/core';
 import {
   SortableContext,
@@ -24,91 +24,99 @@ interface SortableDockItemProps {
   onContextMenu: (e: React.MouseEvent, item: DockItem) => void;
 }
 
-const SortableDockItem: React.FC<SortableDockItemProps> = ({
-  item,
-  index,
-  iconSize,
-  iconRadius,
-  showLabels,
-  openInNewTab,
-  onContextMenu,
-}) => {
-  const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
-    id: `dock:${item.id}`,
-    data: {
-      zone: 'dock',
-      itemId: item.id,
-      dockItem: item,
-      index,
-    },
-  });
+const SortableDockItem: React.FC<SortableDockItemProps> = React.memo(
+  ({
+    item,
+    index,
+    iconSize,
+    iconRadius,
+    showLabels,
+    openInNewTab,
+    onContextMenu,
+  }) => {
+    const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
+      id: `dock:${item.id}`,
+      data: {
+        zone: 'dock',
+        itemId: item.id,
+        dockItem: item,
+        index,
+      },
+    });
 
-  const isHighlighted = useModalStore((s) => s.highlightedItemId === item.id);
+    const isHighlighted = useModalStore((s) => s.highlightedItemId === item.id);
 
-  const style: React.CSSProperties = {
-    transform: CSS.Transform.toString(transform),
-    transition: transition ?? 'transform 150ms cubic-bezier(0.4, 0, 0.2, 1)',
-    zIndex: isDragging ? 50 : undefined,
-  };
+    const style: React.CSSProperties = {
+      transform: CSS.Transform.toString(transform),
+      transition: transition ?? 'transform 150ms cubic-bezier(0.4, 0, 0.2, 1)',
+      zIndex: isDragging ? 50 : undefined,
+    };
 
-  const handleClick = (e: React.MouseEvent) => {
-    e.stopPropagation();
-    if (item.type === 'system' || item.type === 'tool') {
-      triggerSystemAction(item.action);
-      return;
-    }
-    if (item.url) {
-      openUrl(item.url, openInNewTab);
-    }
-  };
+    const handleClick = (e: React.MouseEvent) => {
+      e.stopPropagation();
+      if (item.type === 'system' || item.type === 'tool') {
+        triggerSystemAction(item.action);
+        return;
+      }
+      if (item.url) {
+        openUrl(item.url, openInNewTab);
+      }
+    };
 
-  return (
-    <div
-      ref={setNodeRef}
-      style={style}
-      {...attributes}
-      {...listeners}
-      className={`group relative flex flex-col items-center outline-none select-none ${
-        isDragging ? 'opacity-40' : ''
-      }`}
-    >
-      {/* Hover Tooltip */}
-      {!showLabels && !isDragging && (
-        <div className="pointer-events-none absolute -top-9 left-1/2 z-40 -translate-x-1/2 scale-90 rounded-[10px] border border-white/40 bg-[#eee5e6]/85 px-2.5 py-1 text-[11px] font-medium whitespace-nowrap text-[#222] opacity-0 shadow-md backdrop-blur-xl transition-all duration-150 group-hover:-translate-y-1 group-hover:scale-100 group-hover:opacity-100 dark:border-white/15 dark:bg-zinc-900/85 dark:text-zinc-100">
-          {item.name}
-        </div>
-      )}
+    // Strip role="button" from dnd-kit attributes since we apply them directly to a native <button>
+    const { role: _dndRole, ...buttonDndAttributes } = attributes;
 
-      <button
-        type="button"
-        onClick={handleClick}
-        onContextMenu={(e) => onContextMenu(e, item)}
-        className={`flex cursor-pointer flex-col items-center rounded-[inherit] outline-none transition-transform duration-150 ease-out hover:-translate-y-1.5 hover:scale-110 active:scale-95 ${
-          isHighlighted ? 'tile-highlight-pulse' : ''
+    return (
+      <div
+        ref={setNodeRef}
+        style={style}
+        className={`group relative flex flex-col items-center select-none ${
+          isDragging ? 'opacity-40' : ''
         }`}
-        style={{ borderRadius: iconRadius }}
       >
-        <TileIconVisual
-          id={item.id}
-          type={item.type}
-          name={item.name}
-          url={item.url}
-          icon={resolveAssetUrl(item.icon)}
-          iconText={item.iconText}
-          bgColor={item.bgColor}
-          action={item.action}
-          size={iconSize}
-          borderRadius={iconRadius}
-        />
-        {showLabels && (
-          <span className="tile-label-shadow mt-1 max-w-[56px] truncate text-[10px] leading-tight text-white">
+        {/* Hover Tooltip */}
+        {!showLabels && !isDragging && (
+          <div className="pointer-events-none absolute -top-9 left-1/2 z-40 -translate-x-1/2 scale-90 rounded-[10px] border border-white/40 bg-[#eee5e6]/85 px-2.5 py-1 text-[11px] font-medium whitespace-nowrap text-[#222] opacity-0 shadow-md backdrop-blur-xl transition-all duration-150 group-hover:-translate-y-1 group-hover:scale-100 group-hover:opacity-100 dark:border-white/15 dark:bg-zinc-900/85 dark:text-zinc-100">
             {item.name}
-          </span>
+          </div>
         )}
-      </button>
-    </div>
-  );
-};
+
+        <button
+          type="button"
+          {...buttonDndAttributes}
+          {...listeners}
+          aria-label={item.name}
+          onClick={handleClick}
+          onContextMenu={(e) => onContextMenu(e, item)}
+          className={`flex cursor-pointer flex-col items-center rounded-[inherit] outline-none transition-transform duration-150 ease-out hover:-translate-y-1.5 hover:scale-110 active:scale-95 focus-visible:ring-2 focus-visible:ring-[#1890ff] focus-visible:ring-offset-2 focus-visible:ring-offset-transparent ${
+            isHighlighted ? 'tile-highlight-pulse' : ''
+          }`}
+          style={{ borderRadius: iconRadius }}
+        >
+          <TileIconVisual
+            id={item.id}
+            type={item.type}
+            name={item.name}
+            url={item.url}
+            icon={resolveAssetUrl(item.icon)}
+            iconText={item.iconText}
+            bgColor={item.bgColor}
+            action={item.action}
+            size={iconSize}
+            borderRadius={iconRadius}
+          />
+          {showLabels && (
+            <span className="tile-label-shadow mt-1 max-w-[56px] truncate text-[10px] leading-tight text-white">
+              {item.name}
+            </span>
+          )}
+        </button>
+      </div>
+    );
+  },
+);
+
+SortableDockItem.displayName = 'SortableDockItem';
 
 export const DockBar: React.FC = () => {
   const dock = useDesktopStore((s) => s.dock);
@@ -120,6 +128,19 @@ export const DockBar: React.FC = () => {
   const activeDrag = useActiveDrag();
   const { isDockDropActive } = useDesktopOverlayDnd();
   const [hovered, setHovered] = useState(false);
+  const dockContainerRef = useRef<HTMLDivElement | null>(null);
+
+  // Dismiss touch-revealed autoHide dock when tapping outside
+  useEffect(() => {
+    if (!dockSettings.autoHide || !hovered) return;
+    const onOutsidePointerDown = (e: PointerEvent) => {
+      if (dockContainerRef.current && !dockContainerRef.current.contains(e.target as Node)) {
+        setHovered(false);
+      }
+    };
+    document.addEventListener('pointerdown', onOutsidePointerDown);
+    return () => document.removeEventListener('pointerdown', onOutsidePointerDown);
+  }, [dockSettings.autoHide, hovered]);
 
   const { setNodeRef: setDockDropRef } = useDroppable({
     id: 'zone:dock-bar',
@@ -141,6 +162,21 @@ export const DockBar: React.FC = () => {
 
   const dockSortableIds = useMemo(() => dock.map((d) => `dock:${d.id}`), [dock]);
 
+  const handleDockContextMenu = useCallback(
+    (e: React.MouseEvent, item: DockItem) => {
+      if (e.altKey || e.ctrlKey) {
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      openContextMenu(e.clientX, e.clientY, {
+        type: 'dock',
+        item,
+      });
+    },
+    [openContextMenu],
+  );
+
   if (!dockSettings.visible || (dock.length === 0 && !isDraggingDockCompatible)) {
     return null;
   }
@@ -150,32 +186,30 @@ export const DockBar: React.FC = () => {
 
   const dockIconRadius = Math.max(8, Math.round((iconRadius / 64) * dockSettings.iconSize));
 
-  const handleDockContextMenu = (e: React.MouseEvent, item: DockItem) => {
-    if (e.altKey || e.ctrlKey) {
-      return;
-    }
-    e.preventDefault();
-    e.stopPropagation();
-    openContextMenu(e.clientX, e.clientY, {
-      type: 'dock',
-      item,
-    });
-  };
-
   const isRevealed =
     !dockSettings.autoHide || hovered || isDraggingDockCompatible || isDraggingFromDock;
 
   return (
     <>
-      {/* Bottom invisible trigger strip when autoHide is active */}
-      {dockSettings.autoHide && (
+      {/* Bottom trigger strip & subtle touch handle when autoHide is active */}
+      {dockSettings.autoHide && !isRevealed && (
         <div
           onMouseEnter={() => setHovered(true)}
-          className="fixed right-0 bottom-0 left-0 z-30 h-3"
-        />
+          onPointerDown={() => setHovered(true)}
+          onTouchStart={() => setHovered(true)}
+          className="fixed right-0 bottom-0 left-0 z-30 flex h-5 items-end justify-center pb-1"
+        >
+          <button
+            type="button"
+            aria-label="显示 Dock 栏"
+            onClick={() => setHovered(true)}
+            className="h-1 w-14 rounded-full bg-white/35 transition-colors hover:bg-white/60"
+          />
+        </div>
       )}
 
       <div
+        ref={dockContainerRef}
         onMouseEnter={() => setHovered(true)}
         onMouseLeave={() => setHovered(false)}
         className="fixed bottom-2 left-1/2 z-30 transition-transform duration-200 ease-out"

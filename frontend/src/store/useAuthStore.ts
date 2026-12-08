@@ -295,7 +295,7 @@ export const useAuthStore = create<AuthStoreState>((set, get) => ({
       if (err instanceof ApiError && err.status === 401) {
         setAuthToken(null);
         if (hadPriorSession) {
-          useDesktopStore.getState().resetAfterLogout();
+          useDesktopStore.getState().resetAfterLogout({ preserveCloudDirty: true });
           useAiStore.getState().resetOnLogout();
           const now = Date.now();
           if (now - lastSessionExpiredToastAt > 3000) {
@@ -506,9 +506,19 @@ registerInitialHydrationHandler(async () => {
 registerSessionExpiredHandler((message) => {
   if (isSilentAuthCheckInProgress) return;
   const wasAuthenticated = useAuthStore.getState().isAuthenticated;
+  const hasBoundSession =
+    wasAuthenticated ||
+    useDesktopStore.getState().boundUserId !== null ||
+    useAiStore.getState().boundUserId !== null;
 
   clearInitialHydrationTracking();
-  useDesktopStore.getState().setCloudSyncEnabled(false);
+  setAuthToken(null);
+  if (hasBoundSession) {
+    useDesktopStore.getState().resetAfterLogout({ preserveCloudDirty: true });
+    useAiStore.getState().resetOnLogout();
+  } else {
+    useDesktopStore.getState().setCloudSyncEnabled(false);
+  }
   syncExtensionMetadata(useDesktopStore.getState().pages, null);
   useAuthStore.setState({
     user: null,

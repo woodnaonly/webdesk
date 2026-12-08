@@ -74,7 +74,7 @@ export interface DesktopStoreState {
   // Helpers & Sync
   getDesktopConfig: () => DesktopConfig;
   setBoundUserId: (userId: BoundUserId | null, options?: { hydrateUserCache?: boolean }) => void;
-  resetAfterLogout: () => void;
+  resetAfterLogout: (options?: { preserveCloudDirty?: boolean }) => void;
   flushLocalPersistence: () => void;
   setCloudSyncEnabled: (enabled: boolean) => void;
   setConfigVersion: (version: number) => void;
@@ -86,7 +86,7 @@ export interface DesktopStoreState {
   ) => void;
   hydrateFromCloud: (config: DesktopConfig, version?: number, updatedAt?: string) => void;
   importConfig: (config: DesktopConfig) => void;
-  applyPendingExtensionBookmark: (entry: PendingExtensionBookmark) => void;
+  applyPendingExtensionBookmark: (entry: PendingExtensionBookmark) => boolean;
 
   // Transient Edit Mode & Preview Sandbox Controls
   setEditMode: (enabled: boolean) => void;

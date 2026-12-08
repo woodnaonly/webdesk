@@ -49,9 +49,8 @@ import {
   apiRequest,
   apiUpload,
   buildApiUrl,
-  isAuthFlowPath,
-  isSessionAuthenticated,
   notifySessionExpired,
+  shouldTriggerSessionExpired,
 } from './client.ts';
 import { getAuthToken, isChromeExtension } from '../utils/extensionBridge.ts';
 
@@ -398,11 +397,7 @@ export const aiApi = {
             // keep default message
           }
         }
-        if (
-          response.status === 401 &&
-          (hadToken || (!isChromeExtension() && isSessionAuthenticated())) &&
-          !isAuthFlowPath(path)
-        ) {
+        if (shouldTriggerSessionExpired(response.status, path, hadToken)) {
           notifySessionExpired(message);
         }
         throw new ApiError(message, response.status);

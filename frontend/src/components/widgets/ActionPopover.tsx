@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { useFocusTrap } from '@/components/modals/useFocusTrap';
 
 export interface ActionPopoverProps {
   open: boolean;
@@ -19,6 +20,8 @@ export interface ActionPopoverProps {
   className?: string;
   /** Optional subtle dim backdrop */
   showBackdrop?: boolean;
+  /** Accessible dialog label */
+  ariaLabel?: string;
   children: React.ReactNode;
 }
 
@@ -52,9 +55,11 @@ export const ActionPopover: React.FC<ActionPopoverProps> = ({
   preferPlacement = 'auto',
   className = '',
   showBackdrop = true,
+  ariaLabel = '快捷操作面板',
   children,
 }) => {
   const panelRef = useRef<HTMLDivElement | null>(null);
+  useFocusTrap(panelRef, open);
   const [entered, setEntered] = useState(false);
   const [layout, setLayout] = useState<ComputedLayout>({
     left: 0,
@@ -224,6 +229,8 @@ export const ActionPopover: React.FC<ActionPopoverProps> = ({
         ref={panelRef}
         role="dialog"
         aria-modal="true"
+        aria-label={ariaLabel}
+        tabIndex={-1}
         onPointerDown={stopPointer}
         onClick={stopPointer}
         style={{
