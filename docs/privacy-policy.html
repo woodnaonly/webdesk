@@ -362,7 +362,7 @@
       <h2>WebDesk 云桌面隐私权政策</h2>
 
       <div class="callout">
-        <strong>核心原则：</strong>WebDesk 云桌面采用<strong>「本地优先 + 可选账号云同步」</strong>架构。未登录账号时，您的桌面图标布局、文件夹、待办事项、便签与外观偏好默认保存在本机浏览器存储中；扩展默认连接官方服务端（<code>https://webdesk.dyos.top</code>，支持切换自建服务器）以提供天气、搜索联想、图标解析、翻译等在线辅助功能，且仅在您主动注册/登录账号后才会通过 HTTPS 同步桌面配置。<strong>我们遵循最小权限原则，绝不收集无关浏览历史，不内置任何第三方广告或跨站追踪 SDK，亦绝不出售或向无关第三方共享您的个人数据。</strong>
+        <strong>核心原则：</strong>WebDesk 云桌面采用<strong>「本地优先 + 可选账号云同步」</strong>架构。未登录账号时，您的桌面图标布局、文件夹、待办事项、便签与外观偏好默认保存在本机浏览器存储中；扩展默认连接官方服务端（<code>https://webdesk.dyos.top</code>，支持切换自建服务器）以提供天气、热榜与一言、搜索联想、图标解析、小窗嵌入安全预检、翻译、免登录短码分享等在线辅助功能，且仅在您主动注册/登录账号后才会通过 HTTPS 同步账号桌面配置。<strong>我们遵循最小权限原则，绝不收集无关浏览历史，不内置任何第三方广告或跨站追踪 SDK，亦绝不出售或向无关第三方共享您的个人数据。</strong>
       </div>
 
       <h3>1. 适用范围</h3>
@@ -380,7 +380,10 @@
             <li><strong>搜索关键词联想</strong>：在您于桌面搜索框输入关键词时获取实时搜索建议；</li>
             <li><strong>目标网址图标与标题解析</strong>：仅在您添加/编辑快捷方式并主动请求自动获取站点信息时，由服务端解析您所输入目标网址的网页标题与图标地址；</li>
             <li><strong>在线文本翻译</strong>：仅在您打开桌面内置翻译工具并提交待翻译文本时发送请求；</li>
-            <li><strong>用户主动触发的 AI 对话代理</strong>：仅在您打开 AI 助手并主动发送对话消息时，通过服务端代理转发至您所配置或选择的 AI 模型接口以获取回复。</li>
+            <li><strong>用户主动触发的 AI 对话代理</strong>：仅在您打开 AI 助手并主动发送对话消息时，通过服务端代理转发至您所配置或选择的 AI 模型接口以获取回复；</li>
+            <li><strong>免登录 6 位短码桌面快传分享（<code>/api/v1/share</code>）</strong>：仅在您主动点击生成桌面分享码时，才将脱敏后的桌面布局配置（默认自动剥离搜索历史、便签与待办事项，仅在您显式勾选时才会包含便签/待办）上传至服务端临时缓存，并严格按您所选有效期（15 分钟 / 24 小时 / 7 天）到期后自动物理清除；</li>
+            <li><strong>页内小窗嵌入安全预检（<code>/api/v1/directory/check-embed</code>）</strong>：仅在您使用「小窗速览」打开网页时，向服务端发送目标 URL 以检测 <code>X-Frame-Options</code> / <code>CSP</code> 响应头兼容性，不记录您的浏览历史；</li>
+            <li><strong>全网热榜与每日一言小组件聚合（<code>/api/v1/widgets/hot</code>、<code>/api/v1/widgets/quote</code>）</strong>：仅拉取公开榜单与名言数据，不携带任何个人身份信息。</li>
           </ul>
           上述请求仅传输完成对应单次功能所必需的参数，<strong>不会在后台静默采集或上报您的网页浏览历史</strong>。
         </li>
@@ -402,10 +405,9 @@
             <tr>
               <td>
                 <code>storage</code><br />
-                <code>unlimitedStorage</code><br />
                 <span class="perm-tag">默认必需</span>
               </td>
-              <td>在浏览器本地安全保存桌面多页图标布局、文件夹、待办事项、便签、待同步收藏队列、服务端地址及壁纸外观偏好。<code>unlimitedStorage</code> 用于确保当您管理大量网站图标与自定义配置时不受默认小容量存储配额限制。</td>
+              <td>在浏览器本地安全保存桌面多页图标布局、文件夹、待办事项、便签、待同步收藏队列、服务端地址及壁纸外观偏好。</td>
             </tr>
             <tr>
               <td>
@@ -425,11 +427,9 @@
               <td>
                 默认服务端主机权限<br />
                 <code>https://webdesk.dyos.top/*</code><br />
-                <code>http://127.0.0.1/*</code><br />
-                <code>http://localhost/*</code><br />
                 <span class="perm-tag">默认主机权限</span>
               </td>
-              <td>用于连接 WebDesk 默认官方服务端（或本机自建服务端）以请求天气、搜索联想、网址标题/图标解析、在线翻译、AI 对话代理及可选登录后的账号云同步接口。扩展不向任何第三方网页注入内容脚本（Content Scripts），也不篡改任何第三方网页内容。</td>
+              <td>用于连接 WebDesk 默认官方服务端以请求天气、热榜与每日一言、搜索联想、网址标题/图标解析、页内小窗嵌入预检、在线翻译、免登录桌面短码快传、AI 对话代理及可选登录后的账号云同步接口。扩展不向任何第三方网页注入内容脚本（Content Scripts），也不篡改任何第三方网页内容。</td>
             </tr>
             <tr>
               <td>
@@ -452,7 +452,7 @@
                 (<code>https://*/*</code>, <code>http://*/*</code>)<br />
                 <span class="perm-tag optional">可选主机权限 · 按需申请</span>
               </td>
-              <td>默认不拥有全网主机访问权限。仅当您在「扩展设置」中主动填写并保存非默认的自建服务器地址时，扩展才会按需弹窗请求该特定服务器域名的网络访问授权；若您拒绝授权，扩展将不会连接该域名。</td>
+              <td>默认不拥有全网或本机回环常驻主机访问权限。仅当您在「扩展设置」中主动填写并保存非默认官方的自建服务器或本机开发地址（如私有域名、<code>http://localhost:3000</code> 或 <code>http://127.0.0.1:3000</code>）时，扩展才会按需弹窗请求该特定服务器地址的网络访问授权；若您拒绝授权，扩展将不会连接该地址。</td>
             </tr>
           </tbody>
         </table>
@@ -461,7 +461,7 @@
       <h3>4. 第三方网站访问与本地代码安全</h3>
       <ul>
         <li>当您在云桌面展示已收藏网站的图标、加载外链壁纸、使用搜索框跳转外部搜索引擎（如 Google、Bing、百度等）或点击桌面快捷方式访问目标网站时，您的浏览器会直接连接对应第三方网站，该等交互适用各目标网站自身的隐私权政策。</li>
-        <li>扩展所有可执行脚本与界面代码均完整打包于扩展程序本地运行，<strong>绝不加载或执行任何远程托管代码</strong>，内容安全策略严格锁定为 <code>script-src 'self'; object-src 'self'</code>。</li>
+        <li>扩展所有可执行脚本与界面代码均完整打包于扩展程序本地运行，<strong>绝不加载或执行任何远程托管代码</strong>，内容安全策略严格锁定为 <code>script-src 'self'; object-src 'none'; base-uri 'self'</code>。</li>
       </ul>
 
       <h3>5. Chrome 应用商店有限使用承诺（Limited Use）</h3>
@@ -510,7 +510,7 @@
       <h2>WebDesk Privacy Policy</h2>
 
       <div class="callout">
-        <strong>Core Commitment:</strong> WebDesk follows a <strong>Local-First with Optional Cloud Sync</strong> architecture. When you are not signed in, your desktop layout, folders, to-dos, notes, and visual preferences stay in your browser's local storage by default. WebDesk connects to its official backend (<code>https://webdesk.dyos.top</code>, or a self-hosted server you configure) to power online utilities (weather, search suggestions, URL icon/title resolution, translation, and user-initiated AI chat proxy), and transmits workspace configs via HTTPS <strong>only if you voluntarily register and sign in</strong>. <strong>We follow strict least-privilege permissions, never collect unrelated browsing history, embed zero advertising or tracking SDKs, and never sell or share user data with unrelated third parties.</strong>
+        <strong>Core Commitment:</strong> WebDesk follows a <strong>Local-First with Optional Cloud Sync</strong> architecture. When you are not signed in, your desktop layout, folders, to-dos, notes, and visual preferences stay in your browser's local storage by default. WebDesk connects to its official backend (<code>https://webdesk.dyos.top</code>, or a self-hosted server you configure) to power online utilities (weather, trending feeds &amp; daily quotes, search suggestions, URL icon/title resolution, mini-window embed prechecks, translation, sign-in-free quick share codes, and user-initiated AI chat proxy), and syncs account workspace configs via HTTPS <strong>only if you voluntarily register and sign in</strong>. <strong>We follow strict least-privilege permissions, never collect unrelated browsing history, embed zero advertising or tracking SDKs, and never sell or share user data with unrelated third parties.</strong>
       </div>
 
       <h3>1. Scope</h3>
@@ -528,7 +528,10 @@
             <li><strong>Search Keyword Suggestions:</strong> Retrieves autocomplete suggestions while you type in the New Tab search bar;</li>
             <li><strong>Target URL Title &amp; Icon Resolution:</strong> Resolves a webpage's title and favicon URL via the server only when you add/edit a shortcut and request metadata fetching;</li>
             <li><strong>Online Translation:</strong> Translates text only when you explicitly submit text in the built-in translation tool;</li>
-            <li><strong>User-Initiated AI Chat Proxy:</strong> Forwards prompts you actively send in the AI Assistant panel to your configured or selected AI model endpoint.</li>
+            <li><strong>User-Initiated AI Chat Proxy:</strong> Forwards prompts you actively send in the AI Assistant panel to your configured or selected AI model endpoint;</li>
+            <li><strong>Sign-In-Free 6-Character Quick Desktop Share (<code>/api/v1/share</code>):</strong> Uploads a sanitized desktop layout configuration to temporary server cache strictly when you actively click to generate a desktop share code (search history, sticky notes, and to-dos are stripped by default, and notes/to-dos are included only when you explicitly opt in), and physically purges the cached payload automatically after your chosen expiration period (15 minutes / 24 hours / 7 days);</li>
+            <li><strong>In-Page Mini-Window Embed Safety Precheck (<code>/api/v1/directory/check-embed</code>):</strong> Sends the target URL to the server strictly when you open a webpage in Mini-Window Quick Peek to inspect <code>X-Frame-Options</code> / <code>CSP</code> response header compatibility, without logging your browsing history;</li>
+            <li><strong>Trending Feeds &amp; Daily Quote Widget Aggregation (<code>/api/v1/widgets/hot</code>, <code>/api/v1/widgets/quote</code>):</strong> Fetches public trending lists and daily quotes only, without carrying any personally identifiable information (PII).</li>
           </ul>
           Only the minimal parameters required to fulfill each user-triggered action are sent. <strong>WebDesk never silently records or uploads your general browsing history.</strong>
         </li>
@@ -550,10 +553,9 @@
             <tr>
               <td>
                 <code>storage</code><br />
-                <code>unlimitedStorage</code><br />
                 <span class="perm-tag">Required</span>
               </td>
-              <td>Persists desktop pages, folders, notes, to-dos, pending bookmark queue, server URL, and visual settings locally in <code>chrome.storage.local</code>. <code>unlimitedStorage</code> ensures large bookmark collections and workspace layouts are not truncated by default storage quotas.</td>
+              <td>Persists desktop pages, folders, notes, to-dos, pending bookmark queue, server URL, and visual settings locally in <code>chrome.storage.local</code>.</td>
             </tr>
             <tr>
               <td>
@@ -571,13 +573,11 @@
             </tr>
             <tr>
               <td>
-                Default Server Host Permissions<br />
+                Default Server Host Permission<br />
                 <code>https://webdesk.dyos.top/*</code><br />
-                <code>http://127.0.0.1/*</code><br />
-                <code>http://localhost/*</code><br />
                 <span class="perm-tag">Default Host Access</span>
               </td>
-              <td>Allows communication with the official WebDesk server (or a local self-hosted server) for weather, search suggestions, URL metadata lookup, translation, user-triggered AI proxy, and optional signed-in cloud sync. WebDesk injects zero content scripts into third-party websites.</td>
+              <td>Allows communication with the official WebDesk server for weather, trending feeds &amp; daily quotes, search suggestions, URL metadata lookup, mini-window embed prechecks, translation, sign-in-free quick desktop share, user-triggered AI proxy, and optional signed-in cloud sync. WebDesk injects zero content scripts into third-party websites.</td>
             </tr>
             <tr>
               <td>
@@ -600,7 +600,7 @@
                 (<code>https://*/*</code>, <code>http://*/*</code>)<br />
                 <span class="perm-tag optional">Optional · On-Demand</span>
               </td>
-              <td>Inactive by default (no blanket access to all websites). Requested for a specific origin only when you enter and save a custom self-hosted backend URL in Extension Options; if declined, WebDesk will not connect to that custom server.</td>
+              <td>Inactive by default (no blanket access to all websites or resident localhost access). Requested for a specific origin only when you enter and save a self-hosted or local development backend URL (e.g., a custom domain, <code>http://localhost:3000</code>, or <code>http://127.0.0.1:3000</code>) in Extension Options; if declined, WebDesk will not connect to that server.</td>
             </tr>
           </tbody>
         </table>
@@ -609,7 +609,7 @@
       <h3>4. Third-Party Websites and Local Code Security</h3>
       <ul>
         <li>When your browser loads favicons of bookmarked sites, external wallpapers, search engine results, or websites you open from your desktop tiles, your browser connects directly to those third-party sites under their respective privacy policies.</li>
-        <li>All executable code in WebDesk is bundled locally inside the extension package. <strong>No remotely hosted executable code is ever loaded or run</strong>, enforced by <code>script-src 'self'; object-src 'self'</code>.</li>
+        <li>All executable code in WebDesk is bundled locally inside the extension package. <strong>No remotely hosted executable code is ever loaded or run</strong>, enforced by <code>script-src 'self'; object-src 'none'; base-uri 'self'</code>.</li>
       </ul>
 
       <h3>5. Chrome Web Store Limited Use Compliance</h3>

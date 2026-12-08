@@ -11,7 +11,7 @@ import { useModalStore } from '@/store/useModalStore';
 import type { DockItem } from '@/types';
 import { resolveAssetUrl } from '@/utils/extensionBridge';
 import { openUrl } from '@/utils/layout';
-import { useDesktopDnd } from './DesktopDndCoordinator';
+import { useActiveDrag, useDesktopOverlayDnd } from './DesktopDndCoordinator';
 import { TileIconVisual, triggerSystemAction } from './TileVisual';
 
 interface SortableDockItemProps {
@@ -114,11 +114,11 @@ export const DockBar: React.FC = () => {
   const dock = useDesktopStore((s) => s.dock);
   const dockSettings = useDesktopStore((s) => s.settings.dock);
   const iconRadius = useDesktopStore((s) => s.settings.icon.borderRadius);
-  const theme = useDesktopStore((s) => s.settings.layout.theme);
   const openInNewTab = useDesktopStore((s) => s.settings.openMode.iconOpenInNewTab);
   const openContextMenu = useModalStore((s) => s.openContextMenu);
 
-  const { activeDrag, isDockDropActive } = useDesktopDnd();
+  const activeDrag = useActiveDrag();
+  const { isDockDropActive } = useDesktopOverlayDnd();
   const [hovered, setHovered] = useState(false);
 
   const { setNodeRef: setDockDropRef } = useDroppable({
@@ -145,15 +145,8 @@ export const DockBar: React.FC = () => {
     return null;
   }
 
-  const isDark =
-    theme === 'dark' ||
-    ((theme === 'auto' || theme === 'sunset') &&
-      typeof document !== 'undefined' &&
-      document.documentElement.classList.contains('dark'));
-
-  const dockBg = isDark
-    ? `rgba(24, 24, 27, ${Math.max(0.2, dockSettings.opacity)})`
-    : `rgba(255, 255, 255, ${dockSettings.opacity})`;
+  const dockOpacity = Math.max(0, Math.min(1, dockSettings.opacity));
+  const dockBg = `rgba(var(--dock-bg-rgb), ${dockOpacity})`;
 
   const dockIconRadius = Math.max(8, Math.round((iconRadius / 64) * dockSettings.iconSize));
 

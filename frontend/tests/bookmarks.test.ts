@@ -5,6 +5,7 @@ import {
   exportToNetscapeBookmarks,
   parseConfigFromJson,
   parseNetscapeBookmarks,
+  sanitizeTodoItems,
 } from '../src/utils/bookmarks.ts';
 import type { DesktopPage } from '../src/types/index.ts';
 
@@ -237,5 +238,50 @@ describe('bookmarks Netscape HTML & JSON config import/export', () => {
     const exported = exportConfigToJson(parsed);
     const roundTripped = parseConfigFromJson(exported);
     assert.equal(roundTripped.pages[0].items.length, 2);
+  });
+
+  it('normalizes dirty widgetData.todos elements via sanitizeTodoItems without crashing', () => {
+    const dirtyTodos: unknown = [
+      null,
+      undefined,
+      42,
+      'raw-string',
+      ['array-entry'],
+      { id: 'empty-text', text: '   ', done: false },
+      { id: 999, text: '  修复待办白屏  ', done: 'true', priority: 'invalid-prio', createdAt: '' },
+      { id: 'todo-valid', text: '正常高优任务', done: true, priority: 'high', createdAt: '2026-12-08T00:00:00Z' },
+    ];
+
+    const cleaned = sanitizeTodoItems(dirtyTodos);
+    assert.equal(cleaned.length, 2);
+
+    assert.equal(typeof cleaned[0].id, 'string');
+    assert.ok(cleaned[0].id.length > 0);
+    assert.equal(cleaned[0].text, '修复待办白屏');
+    assert.equal(cleaned[0].done, false);
+    assert.equal(cleaned[0].priority, 'medium');
+    assert.equal(typeof cleaned[0].createdAt, 'string');
+
+    assert.equal(cleaned[1].id, 'todo-valid');
+    assert.equal(cleaned[1].text, '正常高优任务');
+    assert.equal(cleaned[1].done, true);
+    assert.equal(cleaned[1].priority, 'high');
+
+    // Non-array falls back cleanly
+    const fallback = sanitizeTodoItems({ broken: true }, [cleaned[1]]);
+    assert.equal(fallback.length, 1);
+    assert.equal(fallback[0].id, 'todo-valid');
+
+    // Also verify parseConfigFromJson applies sanitizeTodoItems end-to-end
+    const imported = parseConfigFromJson(
+      JSON.stringify({
+        widgetData: {
+          todos: dirtyTodos,
+        },
+      }),
+    );
+    assert.equal(imported.widgetData.todos.length, 2);
+    assert.equal(imported.widgetData.todos[0].text, '修复待办白屏');
+    assert.equal(imported.widgetData.todos[1].priority, 'high');
   });
 });

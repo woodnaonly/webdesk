@@ -64,21 +64,8 @@ export default defineConfig({
             return undefined;
           }
 
-          if (
-            normalized.endsWith('/docs/presets.json') ||
-            normalized.includes('/frontend/src/data/defaultPresets')
-          ) {
-            return 'desktop-presets';
-          }
-
-          if (
-            normalized.includes('/frontend/src/utils/extensionBridge') ||
-            normalized.includes('/frontend/src/utils/layout') ||
-            normalized.includes('/frontend/src/utils/urlSafety') ||
-            normalized.includes('/frontend/src/api/client') ||
-            normalized.includes('/frontend/src/data/constants')
-          ) {
-            return 'ext-shared';
+          if (normalized.endsWith('/docs/presets.json')) {
+            return 'presets-data';
           }
 
           return undefined;

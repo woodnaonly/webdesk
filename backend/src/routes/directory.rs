@@ -1,6 +1,15 @@
-use std::sync::{Arc, OnceLock};
+use std::{
+    net::SocketAddr,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
-use axum::{extract::State, routing::get, Json, Router};
+use axum::{
+    extract::{ConnectInfo, State},
+    http::HeaderMap,
+    routing::get,
+    Extension, Json, Router,
+};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -10,12 +19,14 @@ use url::Url;
 use crate::{
     db,
     error::{AppError, AppQuery, AppResult},
+    middleware::auth::OptionalAuthUser,
     models::{
         default_desktop_config_from_presets, ApiResponse, AppState, DirectoryCategoriesResponse,
         DirectoryCategory, DirectoryCategoryRow, DirectoryLink, DirectoryLinkRow,
-        DirectoryLinksResponse, DirectoryPresetsResponse, RoleCategory,
+        DirectoryLinksResponse, DirectoryPresetsResponse, RoleCategory, MAX_MEMORY_CACHE_TTL_SECS,
     },
     net_guard,
+    utils::{extract_client_ip, normalize_rate_limit_ip},
 };
 
 pub use crate::net_guard::{is_disallowed_ip, validate_public_http_url};
@@ -25,6 +36,7 @@ const FETCH_ICON_CACHE_TTL_OK: i64 = 24 * 3600;
 const FETCH_ICON_CACHE_TTL_FALLBACK: i64 = 10 * 60;
 const CHECK_EMBED_CACHE_TTL_SECS: i64 = 24 * 3600;
 const CHECK_EMBED_ERR_CACHE_TTL_SECS: i64 = 5 * 60;
+const MAX_DIRECTORY_PAGE: i64 = 10_000;
 
 const FALLBACK_COLORS: &[&str] = &[
     "#3B82F6", "#6366F1", "#8B5CF6", "#EC4899", "#EF4444", "#F97316", "#F59E0B", "#10B981",
@@ -58,11 +70,7 @@ async fn get_categories(
 
     for row in rows {
         if row.kind == "role" {
-            let clean_id = row
-                .id
-                .strip_prefix("role:")
-                .unwrap_or(&row.id)
-                .to_string();
+            let clean_id = row.id.strip_prefix("role:").unwrap_or(&row.id).to_string();
             roles.push(RoleCategory {
                 id: clean_id,
                 name: row.name,
@@ -102,9 +110,9 @@ async fn get_links(
     State(state): State<Arc<AppState>>,
     AppQuery(params): AppQuery<DirectoryLinksQuery>,
 ) -> AppResult<Json<ApiResponse<DirectoryLinksResponse>>> {
-    let page = params.page.unwrap_or(1).max(1);
+    let page = params.page.unwrap_or(1).clamp(1, MAX_DIRECTORY_PAGE);
     let limit = params.limit.unwrap_or(40).clamp(1, 200);
-    let offset = (page - 1) * limit;
+    let offset = page.saturating_sub(1).saturating_mul(limit);
 
     let category = params
         .category
@@ -221,10 +229,60 @@ pub struct FetchIconResponse {
     pub fetched: bool,
 }
 
+async fn check_directory_proxy_rate_limit(
+    state: &AppState,
+    action: &str,
+    headers: &HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
+    maybe_user: Option<&crate::middleware::auth::AuthUser>,
+) -> AppResult<()> {
+    let subject = match maybe_user {
+        Some(u) => format!("user:{}", u.user_id),
+        None => {
+            let ip = extract_client_ip(
+                headers,
+                conn.map(|Extension(ConnectInfo(a))| a),
+                &state.config,
+            );
+            let rate_ip = normalize_rate_limit_ip(&ip);
+            format!("ip:{rate_ip}")
+        }
+    };
+    let mut limiter = state.proxy_rate_limiter.lock().await;
+    if !limiter.check_and_record_with_window(
+        format!("{action}:{subject}"),
+        Duration::from_secs(60),
+        state.config.directory_proxy_rate_limit_per_min,
+    ) {
+        tracing::warn!(
+            event = "directory.proxy.rate_limited",
+            action = %action,
+            subject = %subject,
+            "Directory outbound proxy rate limit exceeded (429)"
+        );
+        return Err(AppError::TooManyRequests(
+            "请求过于频繁，请稍后再试".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 async fn fetch_icon(
     State(state): State<Arc<AppState>>,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
+    req_headers: HeaderMap,
+    OptionalAuthUser(maybe_user): OptionalAuthUser,
     AppQuery(params): AppQuery<FetchIconQuery>,
 ) -> AppResult<Json<ApiResponse<FetchIconResponse>>> {
+    check_directory_proxy_rate_limit(
+        &state,
+        "fetch_icon",
+        &req_headers,
+        conn,
+        maybe_user.as_ref(),
+    )
+    .await?;
+
     let raw_url = params.url.trim();
     if raw_url.is_empty() {
         return Err(AppError::BadRequest("url 参数不能为空".to_string()));
@@ -243,18 +301,16 @@ async fn fetch_icon(
     let normalized_url = parsed.to_string();
     let cache_key = format!("fetch_icon:{normalized_url}");
 
-    if let Some(cached) = state.mem_cache_get(&cache_key).await {
-        if let Ok(resp) = serde_json::from_value::<FetchIconResponse>(cached) {
-            return Ok(ApiResponse::ok(resp));
-        }
+    if let Some(cached) = get_cached_fetch_icon(&state, &cache_key).await {
+        return Ok(ApiResponse::ok(cached));
     }
-    if let Some(cached_str) = db::cache_get(&state.db, &cache_key).await {
-        if let Ok(resp) = serde_json::from_str::<FetchIconResponse>(&cached_str) {
-            if let Ok(val) = serde_json::to_value(&resp) {
-                state.mem_cache_set(cache_key, val, 300).await;
-            }
-            return Ok(ApiResponse::ok(resp));
-        }
+
+    // Singleflight coalescing: prevent concurrent thundering-herd icon scrapes on the same target URL
+    let flight_lock = state.acquire_singleflight(&cache_key);
+    let _flight_guard = flight_lock.lock().await;
+
+    if let Some(cached) = get_cached_fetch_icon(&state, &cache_key).await {
+        return Ok(ApiResponse::ok(cached));
     }
 
     let origin = format!("{}://{}", parsed.scheme(), host_with_optional_port(&parsed));
@@ -343,6 +399,26 @@ async fn fetch_icon(
     Ok(ApiResponse::ok(result))
 }
 
+async fn get_cached_fetch_icon(state: &AppState, cache_key: &str) -> Option<FetchIconResponse> {
+    if let Some(cached) = state.mem_cache_get(cache_key).await {
+        if let Ok(resp) = serde_json::from_value::<FetchIconResponse>(cached) {
+            return Some(resp);
+        }
+    }
+    if let Some((cached_str, remaining_ttl)) = db::cache_get_with_ttl(&state.db, cache_key).await {
+        if let Ok(resp) = serde_json::from_str::<FetchIconResponse>(&cached_str) {
+            if let Ok(val) = serde_json::to_value(&resp) {
+                let mem_ttl = (remaining_ttl.min(MAX_MEMORY_CACHE_TTL_SECS as u64) as i64).max(1);
+                state
+                    .mem_cache_set(cache_key.to_string(), val, mem_ttl)
+                    .await;
+            }
+            return Some(resp);
+        }
+    }
+    None
+}
+
 fn host_with_optional_port(url: &Url) -> String {
     let host = url.host_str().unwrap_or_default();
     match url.port() {
@@ -353,7 +429,9 @@ fn host_with_optional_port(url: &Url) -> String {
 
 fn html_title_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?is)<title[^>]*>(.*?)</title>").expect("valid html title regex"))
+    RE.get_or_init(|| {
+        Regex::new(r"(?is)<title[^>]*>(.*?)</title>").expect("valid html title regex")
+    })
 }
 
 fn html_link_tag_regex() -> &'static Regex {
@@ -429,7 +507,7 @@ fn extract_best_icon(html: &str, base_url: &Url) -> Option<String> {
         };
 
         let resolved = match base_url.join(&href) {
-            Ok(u) if matches!(u.scheme(), "http" | "https") => u.to_string(),
+            Ok(u) if validate_public_http_url(&u).is_ok() => u.to_string(),
             _ => continue,
         };
 
@@ -442,21 +520,51 @@ fn extract_best_icon(html: &str, base_url: &Url) -> Option<String> {
     best.map(|(_, url)| url)
 }
 
+fn html_numeric_entity_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)&#(?:x([0-9a-f]{1,6})|([0-9]{1,7}));?")
+            .expect("valid html numeric entity regex")
+    })
+}
+
 fn decode_html_entities(input: &str) -> String {
-    input
-        .replace("&amp;", "&")
+    let decoded_numeric =
+        html_numeric_entity_regex().replace_all(input, |caps: &regex::Captures| {
+            let code = if let Some(hex) = caps.get(1) {
+                u32::from_str_radix(hex.as_str(), 16).ok()
+            } else if let Some(dec) = caps.get(2) {
+                dec.as_str().parse::<u32>().ok()
+            } else {
+                None
+            };
+
+            match code.and_then(char::from_u32) {
+                Some(ch) if ch != '\0' && (!ch.is_control() || ch.is_whitespace()) => {
+                    ch.to_string()
+                }
+                _ => " ".to_string(),
+            }
+        });
+
+    decoded_numeric
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
-        .replace("&#39;", "'")
         .replace("&apos;", "'")
         .replace("&nbsp;", " ")
+        .replace("&mdash;", "—")
+        .replace("&ndash;", "–")
+        .replace("&hellip;", "…")
+        .replace("&copy;", "©")
+        .replace("&reg;", "®")
+        .replace("&amp;", "&")
 }
 
 fn color_for_domain(domain: &str) -> String {
-    let hash: usize = domain
-        .bytes()
-        .fold(5381usize, |acc, b| acc.wrapping_mul(33).wrapping_add(b as usize));
+    let hash: usize = domain.bytes().fold(5381usize, |acc, b| {
+        acc.wrapping_mul(33).wrapping_add(b as usize)
+    });
     FALLBACK_COLORS[hash % FALLBACK_COLORS.len()].to_string()
 }
 
@@ -537,7 +645,9 @@ pub fn evaluate_embed_headers(headers: &axum::http::HeaderMap) -> CheckEmbedResp
             {
                 return CheckEmbedResponse {
                     embeddable: false,
-                    reason: Some("目标站点 CSP frame-ancestors 设为 'none'，禁止被嵌入".to_string()),
+                    reason: Some(
+                        "目标站点 CSP frame-ancestors 设为 'none'，禁止被嵌入".to_string(),
+                    ),
                 };
             }
 
@@ -578,7 +688,8 @@ pub fn evaluate_embed_headers(headers: &axum::http::HeaderMap) -> CheckEmbedResp
                     return CheckEmbedResponse {
                         embeddable: false,
                         reason: Some(
-                            "目标站点设置了 X-Frame-Options: DENY，禁止在页内小窗中嵌入".to_string(),
+                            "目标站点设置了 X-Frame-Options: DENY，禁止在页内小窗中嵌入"
+                                .to_string(),
                         ),
                     };
                 }
@@ -612,8 +723,20 @@ pub fn evaluate_embed_headers(headers: &axum::http::HeaderMap) -> CheckEmbedResp
 
 async fn check_embed(
     State(state): State<Arc<AppState>>,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
+    req_headers: HeaderMap,
+    OptionalAuthUser(maybe_user): OptionalAuthUser,
     AppQuery(params): AppQuery<CheckEmbedQuery>,
 ) -> AppResult<Json<ApiResponse<CheckEmbedResponse>>> {
+    check_directory_proxy_rate_limit(
+        &state,
+        "check_embed",
+        &req_headers,
+        conn,
+        maybe_user.as_ref(),
+    )
+    .await?;
+
     let raw_url = params.url.trim();
     if raw_url.is_empty() {
         return Err(AppError::BadRequest("url 参数不能为空".to_string()));
@@ -645,20 +768,15 @@ async fn check_embed(
     hasher.update(normalized_url.as_bytes());
     let cache_key = format!("embed:v1:{:x}", hasher.finalize());
 
-    if let Some(cached) = state.mem_cache_get(&cache_key).await {
-        if let Ok(resp) = serde_json::from_value::<CheckEmbedResponse>(cached) {
-            return Ok(ApiResponse::ok(resp));
-        }
+    if let Some(cached) = get_cached_check_embed(&state, &cache_key).await {
+        return Ok(ApiResponse::ok(cached));
     }
-    if let Some(cached_str) = db::cache_get(&state.db, &cache_key).await {
-        if let Ok(resp) = serde_json::from_str::<CheckEmbedResponse>(&cached_str) {
-            if let Ok(val) = serde_json::to_value(&resp) {
-                state
-                    .mem_cache_set(cache_key, val, CHECK_EMBED_CACHE_TTL_SECS)
-                    .await;
-            }
-            return Ok(ApiResponse::ok(resp));
-        }
+
+    let flight_lock = state.acquire_singleflight(&cache_key);
+    let _flight_guard = flight_lock.lock().await;
+
+    if let Some(cached) = get_cached_check_embed(&state, &cache_key).await {
+        return Ok(ApiResponse::ok(cached));
     }
 
     // Step 1: Send HEAD request via SSRF-guarded `icon_http_client` to inspect headers without body transfer.
@@ -674,7 +792,10 @@ async fn check_embed(
                         .headers()
                         .contains_key(axum::http::header::CONTENT_SECURITY_POLICY)) =>
         {
-            (evaluate_embed_headers(resp.headers()), CHECK_EMBED_CACHE_TTL_SECS)
+            (
+                evaluate_embed_headers(resp.headers()),
+                CHECK_EMBED_CACHE_TTL_SECS,
+            )
         }
         Ok(_) => {
             match state
@@ -693,7 +814,10 @@ async fn check_embed(
                     drop(get_resp);
                     (evaluated, CHECK_EMBED_CACHE_TTL_SECS)
                 }
-                Err(err) => (classify_embed_fetch_error(&err), CHECK_EMBED_ERR_CACHE_TTL_SECS),
+                Err(err) => (
+                    classify_embed_fetch_error(&err),
+                    CHECK_EMBED_ERR_CACHE_TTL_SECS,
+                ),
             }
         }
         Err(err) => {
@@ -741,6 +865,26 @@ async fn check_embed(
     Ok(ApiResponse::ok(result))
 }
 
+async fn get_cached_check_embed(state: &AppState, cache_key: &str) -> Option<CheckEmbedResponse> {
+    if let Some(cached) = state.mem_cache_get(cache_key).await {
+        if let Ok(resp) = serde_json::from_value::<CheckEmbedResponse>(cached) {
+            return Some(resp);
+        }
+    }
+    if let Some((cached_str, remaining_ttl)) = db::cache_get_with_ttl(&state.db, cache_key).await {
+        if let Ok(resp) = serde_json::from_str::<CheckEmbedResponse>(&cached_str) {
+            if let Ok(val) = serde_json::to_value(&resp) {
+                let mem_ttl = (remaining_ttl.min(MAX_MEMORY_CACHE_TTL_SECS as u64) as i64).max(1);
+                state
+                    .mem_cache_set(cache_key.to_string(), val, mem_ttl)
+                    .await;
+            }
+            return Some(resp);
+        }
+    }
+    None
+}
+
 fn classify_embed_fetch_error(err: &reqwest::Error) -> CheckEmbedResponse {
     if let Some(ssrf_or_dns) = net_guard::classify_ssrf_or_dns_error(err) {
         return CheckEmbedResponse {
@@ -748,15 +892,11 @@ fn classify_embed_fetch_error(err: &reqwest::Error) -> CheckEmbedResponse {
             reason: Some(ssrf_or_dns.to_string()),
         };
     }
-    if err.is_timeout() {
-        return CheckEmbedResponse {
-            embeddable: false,
-            reason: Some("目标站点响应超时，建议在新标签页中打开".to_string()),
-        };
-    }
+    // Obscure timeout vs connection-refused differences so check-embed cannot act as a third-party port-liveness oracle
+    tracing::debug!(error = %err, "check-embed upstream probe failed");
     CheckEmbedResponse {
         embeddable: false,
-        reason: Some("目标站点网络不可达或拒绝连接".to_string()),
+        reason: Some("目标站点无法连接或响应异常，建议在新标签页中打开".to_string()),
     }
 }
 
@@ -825,5 +965,45 @@ mod tests {
         );
         csp_wildcard.insert("x-frame-options", HeaderValue::from_static("SAMEORIGIN"));
         assert!(evaluate_embed_headers(&csp_wildcard).embeddable);
+    }
+
+    #[test]
+    fn extract_best_icon_filters_out_intranet_and_non_public_urls() {
+        let base = Url::parse("https://example.com/page").unwrap();
+        let html_intranet_and_public = r#"
+            <html>
+              <head>
+                <link rel="apple-touch-icon" href="http://127.0.0.1:8080/internal.png">
+                <link rel="shortcut icon" href="http://169.254.169.254/latest/meta-data">
+                <link rel="icon" href="http://[64:ff9b::192.168.1.1]/icon.ico">
+                <link rel="icon" href="/assets/public-icon.png">
+              </head>
+            </html>
+        "#;
+        assert_eq!(
+            extract_best_icon(html_intranet_and_public, &base).as_deref(),
+            Some("https://example.com/assets/public-icon.png")
+        );
+
+        let html_only_intranet = r#"
+            <link rel="icon" href="http://192.168.1.1/favicon.ico">
+            <link rel="apple-touch-icon" href="http://localhost:3000/apple.png">
+        "#;
+        assert_eq!(extract_best_icon(html_only_intranet, &base), None);
+    }
+
+    #[test]
+    fn decode_html_entities_supports_decimal_and_hex_numeric_entities() {
+        assert_eq!(
+            decode_html_entities(
+                "&#20013;&#25991; &mdash; &#x4E2D;&#x6587; &#39;Rust&#x27; &amp;lt;ok&amp;gt;"
+            ),
+            "中文 — 中文 'Rust' &lt;ok&gt;"
+        );
+        assert_eq!(
+            extract_html_title("<title>  &#x4E91;&#26700;&#38754; &amp; WebDesk  </title>")
+                .as_deref(),
+            Some("云桌面 & WebDesk")
+        );
     }
 }

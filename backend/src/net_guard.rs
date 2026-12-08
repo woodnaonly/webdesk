@@ -85,15 +85,16 @@ impl Resolve for SafeDnsResolver {
                 || host_lower.ends_with(".internal")
                 || host_lower == "metadata.google.internal"
             {
-                return Err(Box::new(SafeDnsError::DisallowedHost(host))
-                    as Box<dyn StdError + Send + Sync>);
+                return Err(
+                    Box::new(SafeDnsError::DisallowedHost(host)) as Box<dyn StdError + Send + Sync>
+                );
             }
 
-            if !allow_loopback
-                && (host_lower == "localhost" || host_lower.ends_with(".localhost"))
+            if !allow_loopback && (host_lower == "localhost" || host_lower.ends_with(".localhost"))
             {
-                return Err(Box::new(SafeDnsError::DisallowedHost(host))
-                    as Box<dyn StdError + Send + Sync>);
+                return Err(
+                    Box::new(SafeDnsError::DisallowedHost(host)) as Box<dyn StdError + Send + Sync>
+                );
             }
 
             let lookup = tokio::time::timeout(
@@ -132,12 +133,50 @@ impl Resolve for SafeDnsResolver {
     }
 }
 
+pub fn is_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    }
+}
+
+pub fn is_loopback_url_target(url: &Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host_lower = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    if host_lower == "localhost" || host_lower.ends_with(".localhost") {
+        return true;
+    }
+    host_lower
+        .parse::<IpAddr>()
+        .map(is_loopback_ip)
+        .unwrap_or(false)
+}
+
 /// Validate a URL statically before sending an outbound HTTP(S) request.
 pub fn validate_public_http_url(url: &Url) -> AppResult<()> {
     validate_http_url_with_policy(url, false)
 }
 
 pub fn validate_http_url_with_policy(url: &Url, allow_loopback: bool) -> AppResult<()> {
+    validate_http_url_internal(url, allow_loopback, false)
+}
+
+/// Validate an administrator-configured upstream service URL (such as `DAILY_HOT_API_URL`),
+/// allowing loopback or public hosts on explicit custom service ports (e.g. `:6688`) while still
+/// rejecting private LAN, link-local, and cloud metadata addresses.
+pub fn validate_admin_configured_service_url(url: &Url, allow_loopback: bool) -> AppResult<()> {
+    validate_http_url_internal(url, allow_loopback, true)
+}
+
+fn validate_http_url_internal(
+    url: &Url,
+    allow_loopback: bool,
+    allow_public_custom_port: bool,
+) -> AppResult<()> {
     match url.scheme() {
         "http" | "https" => {}
         _ => {
@@ -156,23 +195,30 @@ pub fn validate_http_url_with_policy(url: &Url, allow_loopback: bool) -> AppResu
         || host_lower.ends_with(".internal")
         || host_lower == "metadata.google.internal"
     {
-        return Err(AppError::BadRequest(
-            "禁止访问内网或本地地址".to_string(),
-        ));
+        return Err(AppError::BadRequest("禁止访问内网或本地地址".to_string()));
     }
 
-    if !allow_loopback && (host_lower == "localhost" || host_lower.ends_with(".localhost")) {
-        return Err(AppError::BadRequest(
-            "禁止访问内网或本地地址".to_string(),
-        ));
+    let is_loopback_name = host_lower == "localhost" || host_lower.ends_with(".localhost");
+    if !allow_loopback && is_loopback_name {
+        return Err(AppError::BadRequest("禁止访问内网或本地地址".to_string()));
     }
 
+    let mut is_loopback_addr = false;
     if let Ok(ip) = host_lower.parse::<IpAddr>() {
         if is_disallowed_ip_with_policy(ip, allow_loopback) {
-            return Err(AppError::BadRequest(
-                "禁止访问内网或本地地址".to_string(),
-            ));
+            return Err(AppError::BadRequest("禁止访问内网或本地地址".to_string()));
         }
+        is_loopback_addr = is_loopback_ip(ip);
+    }
+
+    let target_is_loopback = is_loopback_name || is_loopback_addr;
+    let can_use_custom_port =
+        (allow_loopback && target_is_loopback) || (allow_public_custom_port && !target_is_loopback);
+
+    if !can_use_custom_port && !matches!(url.port_or_known_default(), Some(80 | 443)) {
+        return Err(AppError::BadRequest(
+            "仅允许访问标准 HTTP/HTTPS 端口（80 或 443）".to_string(),
+        ));
     }
 
     Ok(())
@@ -247,6 +293,11 @@ fn is_disallowed_ipv6(ip: Ipv6Addr, allow_loopback: bool) -> bool {
         // Teredo 2001:0000::/32 & 6to4 2002::/16 (can embed private IPv4)
         || (seg0 == 0x2001 && seg1 == 0x0000)
         || seg0 == 0x2002
+        // NAT64 Well-Known Prefix 64:ff9b::/96 (RFC 6052) & Local-Use 64:ff9b:1::/48 (RFC 8215)
+        || (seg0 == 0x0064 && seg1 == 0xff9b && segs[2..6] == [0, 0, 0, 0])
+        || (seg0 == 0x0064 && seg1 == 0xff9b && segs[2] == 0x0001)
+        // Discard-Only Prefix 100::/64 (RFC 6666)
+        || (seg0 == 0x0100 && segs[1..4] == [0, 0, 0])
 }
 
 fn safe_redirect_policy(max_hops: usize) -> reqwest::redirect::Policy {
@@ -326,6 +377,13 @@ mod tests {
             "fe80::1",
             "::ffff:127.0.0.1",
             "::ffff:169.254.169.254",
+            "64:ff9b::1",
+            "64:ff9b::192.168.1.1",
+            "64:ff9b::169.254.169.254",
+            "64:ff9b:1::1",
+            "64:ff9b:1:abcd::10.0.0.1",
+            "100::1",
+            "100::dead:beef",
         ] {
             let ip: IpAddr = blocked.parse().unwrap();
             assert!(
@@ -341,9 +399,103 @@ mod tests {
         }
 
         // Loopback allowed ONLY when allow_loopback=true; RFC1918/metadata STILL blocked
-        assert!(!is_disallowed_ip_with_policy("127.0.0.1".parse().unwrap(), true));
+        assert!(!is_disallowed_ip_with_policy(
+            "127.0.0.1".parse().unwrap(),
+            true
+        ));
         assert!(!is_disallowed_ip_with_policy("::1".parse().unwrap(), true));
-        assert!(is_disallowed_ip_with_policy("169.254.169.254".parse().unwrap(), true));
-        assert!(is_disallowed_ip_with_policy("192.168.1.1".parse().unwrap(), true));
+        assert!(is_disallowed_ip_with_policy(
+            "169.254.169.254".parse().unwrap(),
+            true
+        ));
+        assert!(is_disallowed_ip_with_policy(
+            "192.168.1.1".parse().unwrap(),
+            true
+        ));
+        assert!(is_disallowed_ip_with_policy(
+            "64:ff9b::127.0.0.1".parse().unwrap(),
+            true
+        ));
+        assert!(is_disallowed_ip_with_policy(
+            "64:ff9b:1::1".parse().unwrap(),
+            true
+        ));
+        assert!(is_disallowed_ip_with_policy(
+            "100::1".parse().unwrap(),
+            true
+        ));
+    }
+
+    #[test]
+    fn test_validate_http_url_restricts_non_standard_ports_unless_allow_loopback() {
+        assert!(validate_public_http_url(&Url::parse("https://example.com/path").unwrap()).is_ok());
+        assert!(validate_public_http_url(&Url::parse("http://93.184.216.34/").unwrap()).is_ok());
+        assert!(
+            validate_public_http_url(&Url::parse("https://93.184.216.34:443/").unwrap()).is_ok()
+        );
+
+        for non_std in [
+            "http://93.184.216.34:6379/",
+            "http://93.184.216.34:3306/",
+            "http://93.184.216.34:22/",
+            "https://example.com:8443/api",
+        ] {
+            let parsed = Url::parse(non_std).unwrap();
+            assert!(
+                validate_http_url_with_policy(&parsed, false).is_err(),
+                "expected non-standard port {non_std} to be blocked when allow_loopback=false"
+            );
+        }
+
+        // When allow_loopback=true (e.g. local Ollama / mock server), custom ports on loopback ONLY are allowed
+        for local_custom in [
+            "http://127.0.0.1:11434/v1",
+            "http://localhost:11434/v1",
+            "http://ollama.localhost:11434/v1",
+            "http://[::1]:11434/v1",
+        ] {
+            let parsed = Url::parse(local_custom).unwrap();
+            assert!(
+                validate_http_url_with_policy(&parsed, true).is_ok(),
+                "expected loopback custom port {local_custom} to be allowed when allow_loopback=true"
+            );
+        }
+
+        // Public domains and public IPs on non-80/443 ports MUST STILL be blocked even when allow_loopback=true!
+        for public_non_std in [
+            "http://93.184.216.34:6379/",
+            "http://93.184.216.34:3306/",
+            "https://example.com:8443/v1",
+            "http://localtest.me:6379/v1",
+        ] {
+            let parsed = Url::parse(public_non_std).unwrap();
+            assert!(
+                validate_http_url_with_policy(&parsed, true).is_err(),
+                "expected public non-standard port {public_non_std} to be blocked even when allow_loopback=true"
+            );
+        }
+
+        // Standard 80/443 on public hosts still pass when allow_loopback=true
+        assert!(validate_http_url_with_policy(
+            &Url::parse("https://api.openai.com/v1").unwrap(),
+            true
+        )
+        .is_ok());
+
+        // Admin-configured service URL allows self-hosted public custom port (e.g. :6688) while blocking RFC1918
+        assert!(validate_admin_configured_service_url(
+            &Url::parse("https://hot.example.com:6688").unwrap(),
+            true
+        )
+        .is_ok());
+        assert!(validate_admin_configured_service_url(
+            &Url::parse("http://192.168.1.10:6688").unwrap(),
+            true
+        )
+        .is_err());
+
+        // Intranet IP on custom port still fails with intranet reason even when allow_loopback=true
+        let lan_url = Url::parse("http://192.168.1.1:8080/").unwrap();
+        assert!(validate_http_url_with_policy(&lan_url, true).is_err());
     }
 }

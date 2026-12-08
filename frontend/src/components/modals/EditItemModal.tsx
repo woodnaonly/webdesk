@@ -12,8 +12,9 @@ import {
   Sparkles,
   Wrench,
 } from 'lucide-react';
-import { directoryApi, uploadApi } from '@/api/endpoints';
+import { directoryApi } from '@/api/endpoints';
 import { CUSTOM_ICON_BG_SWATCHES } from '@/data/defaultPresets';
+import { useIconFileUpload } from '@/hooks/useIconFileUpload';
 import { useIdbAssetUrl } from '@/hooks/useIdbAssetUrl';
 import {
   SHELL_CONFIG_SCHEMA,
@@ -32,7 +33,6 @@ import {
   normalizeUrl,
 } from '@/utils/layout';
 import { isIdbAssetUrl, sanitizeHttpUrl } from '@/utils/urlSafety';
-import { saveLocalIconToIdb } from '@/utils/wallpaperCache';
 import { IconifyPicker } from './IconifyPicker';
 import { MacCloseButton, MacColorPicker, ModalShell } from './ModalShell';
 import { SchemaConfigForm } from './SchemaConfigForm';
@@ -128,9 +128,24 @@ export const EditItemModal: React.FC<EditItemModalProps> = ({ open, onClose }) =
   const [shellValues, setShellValues] = useState<Record<string, unknown>>(DEFAULT_SHELL_VALUES);
 
   const [fetching, setFetching] = useState(false);
-  const [uploadingIcon, setUploadingIcon] = useState(false);
   const [notice, setNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const stripIconifyMeta = (prev: Record<string, unknown>): Record<string, unknown> => {
+    const next = { ...prev };
+    delete next.iconifyId;
+    delete next.iconifyColor;
+    return next;
+  };
+
+  const { uploadingIcon, handleIconInputChange: handleLocalIconUpload } = useIconFileUpload({
+    isAuthenticated,
+    onSuccess: (nextIcon) => {
+      setIcon(nextIcon);
+      setConfigState(stripIconifyMeta);
+    },
+    onNotice: setNotice,
+  });
 
   const targetItemId = editingItem?.item.id ?? '';
 
@@ -185,13 +200,6 @@ export const EditItemModal: React.FC<EditItemModalProps> = ({ open, onClose }) =
   const currentIconifyColor =
     typeof configState.iconifyColor === 'string' ? configState.iconifyColor : undefined;
 
-  const stripIconifyMeta = (prev: Record<string, unknown>): Record<string, unknown> => {
-    const next = { ...prev };
-    delete next.iconifyId;
-    delete next.iconifyColor;
-    return next;
-  };
-
   const handleFetchIcon = async () => {
     const normalized = normalizeUrl(url);
     if (!normalized) {
@@ -219,54 +227,6 @@ export const EditItemModal: React.FC<EditItemModalProps> = ({ open, onClose }) =
       setNotice({ type: 'ok', text: '已使用站点默认 Favicon' });
     } finally {
       setFetching(false);
-    }
-  };
-
-  const handleLocalIconUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-
-    if (!file.type.startsWith('image/')) {
-      setNotice({ type: 'err', text: '请选择有效的图片文件（PNG / WebP / JPG / SVG / ICO）' });
-      return;
-    }
-
-    setUploadingIcon(true);
-    setNotice(null);
-    try {
-      const isSvg = file.type === 'image/svg+xml' || file.name.toLowerCase().endsWith('.svg');
-      if (!isAuthenticated || isSvg || file.size > 6 * 1024) {
-        // Guest or SVG or >6KB: rasterize & store safely via saveLocalIconToIdb (<=6KB inline DataURI, >6KB idb://icon-*)
-        const localHandleOrDataUri = await saveLocalIconToIdb(file);
-        setIcon(localHandleOrDataUri);
-        setConfigState(stripIconifyMeta);
-        setNotice({
-          type: 'ok',
-          text: isIdbAssetUrl(localHandleOrDataUri)
-            ? '高清图标已离线缓存至本地 IndexedDB'
-            : '图标已光栅化优化并内联保存',
-        });
-      } else {
-        try {
-          const uploaded = await uploadApi.uploadImage(file, 'icon');
-          setIcon(uploaded.url);
-          setConfigState(stripIconifyMeta);
-          setNotice({ type: 'ok', text: '图标已上传并支持云端多端同步' });
-        } catch {
-          const fallbackLocal = await saveLocalIconToIdb(file);
-          setIcon(fallbackLocal);
-          setConfigState(stripIconifyMeta);
-          setNotice({ type: 'ok', text: '云端不可达，已自动转为本地离线图标保存' });
-        }
-      }
-    } catch (err) {
-      setNotice({
-        type: 'err',
-        text: err instanceof Error ? err.message : '处理本地图标失败',
-      });
-    } finally {
-      setUploadingIcon(false);
     }
   };
 

@@ -1,16 +1,16 @@
 import React, { useEffect, useState } from 'react';
 import {
-  Settings,
-  Image as ImageIcon,
-  Plus,
+  AppWindow,
   BookOpen,
   Bookmark,
   Braces,
-  QrCode,
-  Sparkles,
+  Image as ImageIcon,
   Languages,
+  Plus,
   Puzzle,
-  AppWindow,
+  QrCode,
+  Settings,
+  Sparkles,
 } from 'lucide-react';
 import { useIdbAssetUrl } from '@/hooks/useIdbAssetUrl';
 import { executeRegisteredTool, getToolRegistryEntry } from '@/registry/toolRegistry';
@@ -19,30 +19,12 @@ import type { SystemAction } from '@/types';
 import { resolveAssetUrl } from '@/utils/extensionBridge';
 import { getFallbackColor, getFallbackIconText, getFaviconUrl } from '@/utils/layout';
 import { isIdbAssetUrl, sanitizeHttpUrl } from '@/utils/urlSafety';
-
-type LucideGlyph = React.ComponentType<{
-  className?: string;
-  strokeWidth?: number;
-  style?: React.CSSProperties;
-}>;
+import { REGISTRY_LUCIDE_ICONS, type LucideGlyph } from './lucideIcons';
 
 interface SystemIconSpec {
   icon: LucideGlyph;
   gradient: string;
 }
-
-const LUCIDE_ICON_BY_NAME: Record<string, LucideGlyph> = {
-  Settings,
-  Image: ImageIcon,
-  Plus,
-  BookOpen,
-  Bookmark,
-  Braces,
-  QrCode,
-  Sparkles,
-  Languages,
-  Puzzle,
-};
 
 const SYSTEM_ICON_MAP: Record<SystemAction, SystemIconSpec> = {
   settings: {
@@ -182,7 +164,7 @@ export const TileIconVisual: React.FC<TileIconVisualProps> = React.memo(
       const regEntry = getToolRegistryEntry(toolId || action);
       const spec = action ? SYSTEM_ICON_MAP[action] : undefined;
       const Glyph =
-        (regEntry ? LUCIDE_ICON_BY_NAME[regEntry.iconName] : undefined) ??
+        (regEntry ? REGISTRY_LUCIDE_ICONS[regEntry.iconName] : undefined) ??
         spec?.icon ??
         AppWindow;
       const background =

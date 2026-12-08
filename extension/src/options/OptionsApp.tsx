@@ -1,8 +1,11 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
+  AlertTriangle,
   Bookmark,
+  Check,
   CheckCircle2,
   Cloud,
+  Copy,
   ExternalLink,
   Keyboard,
   Loader2,
@@ -18,17 +21,27 @@ import {
   XCircle,
 } from 'lucide-react';
 import {
-  DEFAULT_EXT_SERVER_URL,
-  EXT_STORAGE_KEYS,
-  ensureExtensionHostPermission,
+  DEFAULT_OFFICIAL_SERVER_URL,
+  EXTENSION_STORAGE_KEYS,
+} from '@webdesk/shared';
+import {
+  clearExtensionStoredMetadataUser,
+  hasExtensionHostPermission,
+  isDefaultPermittedServer,
+  isNonLoopbackHttpServerUrl,
   normalizeServerBaseUrl,
-  setServerBaseUrl,
+  requestServerHostPermission,
+  resolveHostPermissionTarget,
+  revokeRemoteSessionBestEffort,
+  setAuthToken as setBridgeAuthToken,
+  switchServerEndpointWithCleanup,
   type ExtensionMetadata,
 } from '@/utils/extensionBridge';
 import { testServerConnection, type ServerConnectionTestResult } from '@/api/client';
+import { openOrFocusWebDeskTab } from '../shared/extensionUx.ts';
 
 const PRESET_SERVERS = [
-  { label: '线上 webdesk.dyos.top', url: 'https://webdesk.dyos.top' },
+  { label: '线上 webdesk.dyos.top', url: DEFAULT_OFFICIAL_SERVER_URL },
   { label: '本机 127.0.0.1:3000', url: 'http://127.0.0.1:3000' },
   { label: '本机 localhost:3000', url: 'http://localhost:3000' },
 ];
@@ -40,53 +53,48 @@ function getChromeSafe(): typeof chrome | null {
   return null;
 }
 
-function extractServerOrigin(rawUrl: string): string {
-  try {
-    return new URL(rawUrl).origin.toLowerCase();
-  } catch {
-    return normalizeServerBaseUrl(rawUrl).toLowerCase();
-  }
-}
-
-function isDefaultPermittedServer(rawUrl: string): boolean {
-  try {
-    const parsed = new URL(rawUrl);
-    if (parsed.protocol === 'https:' && parsed.hostname === 'webdesk.dyos.top') {
-      return true;
-    }
-    if (
-      parsed.protocol === 'http:' &&
-      (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost')
-    ) {
-      return true;
-    }
-    return false;
-  } catch {
-    return false;
-  }
-}
-
 export default function OptionsApp() {
-  const [serverInput, setServerInput] = useState(DEFAULT_EXT_SERVER_URL);
-  const [savedServerUrl, setSavedServerUrl] = useState(DEFAULT_EXT_SERVER_URL);
+  const [serverInput, setServerInput] = useState<string>(DEFAULT_OFFICIAL_SERVER_URL);
+  const [savedServerUrl, setSavedServerUrl] = useState<string>(DEFAULT_OFFICIAL_SERVER_URL);
   const [authToken, setAuthToken] = useState<string | null>(null);
   const [meta, setMeta] = useState<ExtensionMetadata | null>(null);
+  const [insecureHttpConfirmed, setInsecureHttpConfirmed] = useState(false);
 
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<ServerConnectionTestResult | null>(null);
   const [saving, setSaving] = useState(false);
+  const [clearingAuth, setClearingAuth] = useState(false);
   const [saveNotice, setSaveNotice] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [copiedExtId, setCopiedExtId] = useState(false);
 
-  const runConnectionTest = useCallback(async (targetUrl: string, interactive = false) => {
-    const clean = normalizeServerBaseUrl(targetUrl) || DEFAULT_EXT_SERVER_URL;
-    if (interactive && !isDefaultPermittedServer(clean)) {
-      const granted = await ensureExtensionHostPermission(clean);
-      if (!granted) {
+  const chromeApi = getChromeSafe();
+  const extensionId = chromeApi?.runtime?.id ?? '';
+  const manifestVersion = chromeApi?.runtime?.getManifest?.().version ?? '1.0.0';
+
+  const normalizedDraftUrl =
+    normalizeServerBaseUrl(serverInput) || DEFAULT_OFFICIAL_SERVER_URL;
+  const requiresInsecureHttpConfirm = isNonLoopbackHttpServerUrl(normalizedDraftUrl);
+
+  const runConnectionTest = useCallback(async (targetUrl: string) => {
+    const clean = normalizeServerBaseUrl(targetUrl) || DEFAULT_OFFICIAL_SERVER_URL;
+    const resolved = resolveHostPermissionTarget(clean);
+    if (!resolved.ok) {
+      setTestResult({
+        ok: false,
+        latencyMs: 0,
+        error: resolved.error || '服务器地址格式无效',
+      });
+      return;
+    }
+
+    if (!isDefaultPermittedServer(clean)) {
+      const hasPerm = await hasExtensionHostPermission(clean);
+      if (!hasPerm) {
         setTestResult({
           ok: false,
           latencyMs: 0,
-          error: '未授予该服务器域名的访问权限，请在权限弹窗中点击「允许」后再试',
+          error: '尚未授予该服务器地址访问权限，请点击「测试连接」或「保存」一键完成浏览器授权',
         });
         return;
       }
@@ -97,31 +105,56 @@ export default function OptionsApp() {
     setTesting(false);
   }, []);
 
+  const handleInteractiveTest = async () => {
+    const clean = normalizeServerBaseUrl(serverInput) || DEFAULT_OFFICIAL_SERVER_URL;
+    // CRITICAL: Request host permission synchronously inside click handler before any `await`
+    const permissionPromise = !isDefaultPermittedServer(clean)
+      ? requestServerHostPermission(clean)
+      : Promise.resolve({ granted: true as const });
+
+    const permOutcome = await permissionPromise;
+    if (!permOutcome.granted) {
+      setTestResult({
+        ok: false,
+        latencyMs: 0,
+        error:
+          permOutcome.error ||
+          '未授予该服务器域名的访问权限，请在权限弹窗中点击「允许」后再试',
+      });
+      return;
+    }
+
+    setTesting(true);
+    const res = await testServerConnection(clean);
+    setTestResult(res);
+    setTesting(false);
+  };
+
   useEffect(() => {
     let mounted = true;
     const api = getChromeSafe();
 
     const load = async () => {
-      let currentUrl = DEFAULT_EXT_SERVER_URL;
+      let currentUrl: string = DEFAULT_OFFICIAL_SERVER_URL;
 
       if (api?.storage?.local) {
         try {
           const data = await api.storage.local.get([
-            EXT_STORAGE_KEYS.SERVER_URL,
-            EXT_STORAGE_KEYS.AUTH_TOKEN,
-            EXT_STORAGE_KEYS.META,
+            EXTENSION_STORAGE_KEYS.SERVER_URL,
+            EXTENSION_STORAGE_KEYS.AUTH_TOKEN,
+            EXTENSION_STORAGE_KEYS.META,
           ]);
           if (!mounted) return;
 
-          const rawUrl = data[EXT_STORAGE_KEYS.SERVER_URL];
+          const rawUrl = data[EXTENSION_STORAGE_KEYS.SERVER_URL];
           if (typeof rawUrl === 'string' && rawUrl.trim()) {
-            currentUrl = normalizeServerBaseUrl(rawUrl);
+            currentUrl = normalizeServerBaseUrl(rawUrl) || DEFAULT_OFFICIAL_SERVER_URL;
           }
 
-          const rawToken = data[EXT_STORAGE_KEYS.AUTH_TOKEN];
+          const rawToken = data[EXTENSION_STORAGE_KEYS.AUTH_TOKEN];
           setAuthToken(typeof rawToken === 'string' && rawToken.trim() ? rawToken.trim() : null);
 
-          const rawMeta = data[EXT_STORAGE_KEYS.META] as ExtensionMetadata | undefined;
+          const rawMeta = data[EXTENSION_STORAGE_KEYS.META] as ExtensionMetadata | undefined;
           if (rawMeta) {
             setMeta(rawMeta);
           }
@@ -133,6 +166,7 @@ export default function OptionsApp() {
       if (!mounted) return;
       setServerInput(currentUrl);
       setSavedServerUrl(currentUrl);
+      setInsecureHttpConfirmed(isNonLoopbackHttpServerUrl(currentUrl));
       void runConnectionTest(currentUrl);
     };
 
@@ -143,12 +177,34 @@ export default function OptionsApp() {
       areaName: string,
     ) => {
       if (areaName !== 'local') return;
-      if (EXT_STORAGE_KEYS.AUTH_TOKEN in changes) {
-        const next = changes[EXT_STORAGE_KEYS.AUTH_TOKEN]?.newValue;
+
+      if (EXTENSION_STORAGE_KEYS.SERVER_URL in changes) {
+        const nextRaw = changes[EXTENSION_STORAGE_KEYS.SERVER_URL]?.newValue;
+        const nextUrl =
+          typeof nextRaw === 'string' && nextRaw.trim()
+            ? normalizeServerBaseUrl(nextRaw) || DEFAULT_OFFICIAL_SERVER_URL
+            : DEFAULT_OFFICIAL_SERVER_URL;
+        setSavedServerUrl((prevSaved) => {
+          setServerInput((prevInput) =>
+            normalizeServerBaseUrl(prevInput) === normalizeServerBaseUrl(prevSaved)
+              ? nextUrl
+              : prevInput,
+          );
+          return nextUrl;
+        });
+        setInsecureHttpConfirmed(isNonLoopbackHttpServerUrl(nextUrl));
+        void runConnectionTest(nextUrl);
+      }
+
+      if (EXTENSION_STORAGE_KEYS.AUTH_TOKEN in changes) {
+        const next = changes[EXTENSION_STORAGE_KEYS.AUTH_TOKEN]?.newValue;
         setAuthToken(typeof next === 'string' && next.trim() ? next.trim() : null);
       }
-      if (EXT_STORAGE_KEYS.META in changes) {
-        const next = changes[EXT_STORAGE_KEYS.META]?.newValue as ExtensionMetadata | undefined;
+
+      if (EXTENSION_STORAGE_KEYS.META in changes) {
+        const next = changes[EXTENSION_STORAGE_KEYS.META]?.newValue as
+          | ExtensionMetadata
+          | undefined;
         setMeta(next ?? null);
       }
     };
@@ -162,87 +218,150 @@ export default function OptionsApp() {
 
   const handleSaveServer = async (e?: React.FormEvent) => {
     e?.preventDefault();
-    const normalized = normalizeServerBaseUrl(serverInput) || DEFAULT_EXT_SERVER_URL;
+    const normalized = normalizeServerBaseUrl(serverInput) || DEFAULT_OFFICIAL_SERVER_URL;
     setSaveNotice(null);
     setSaveError(null);
 
-    let parsedUrl: URL;
-    try {
-      parsedUrl = new URL(normalized);
-      if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
-        setSaveError('服务器地址仅支持 http:// 或 https:// 协议');
-        return;
-      }
-    } catch {
-      setSaveError('请输入有效的服务器地址（例如 https://webdesk.dyos.top）');
+    const resolvedTarget = resolveHostPermissionTarget(normalized);
+    if (!resolvedTarget.ok) {
+      setSaveError(
+        resolvedTarget.error ||
+          `请输入有效的服务器地址（例如 ${DEFAULT_OFFICIAL_SERVER_URL}）`,
+      );
       return;
     }
 
+    if (isNonLoopbackHttpServerUrl(normalized) && !insecureHttpConfirmed) {
+      setSaveError('非本机回环的明文 HTTP 地址存在凭证泄露风险，请先勾选下方安全风险确认项后再保存。');
+      return;
+    }
+
+    // CRITICAL: Request host permission synchronously on submit stack before any `await`
+    const permissionPromise = !isDefaultPermittedServer(normalized)
+      ? requestServerHostPermission(normalized)
+      : Promise.resolve({ granted: true as const });
+
     setSaving(true);
     try {
-      if (!isDefaultPermittedServer(normalized)) {
-        const granted = await ensureExtensionHostPermission(normalized);
-        if (!granted) {
-          setSaveError('未授予该服务器域名的访问权限，需允许访问该服务器域名后才能保存。');
-          return;
-        }
+      const permOutcome = await permissionPromise;
+      if (!permOutcome.granted) {
+        setSaveError(
+          permOutcome.error || '未授予该服务器域名的访问权限，需允许访问该服务器域名后才能保存。',
+        );
+        return;
       }
 
-      const domainChanged =
-        extractServerOrigin(normalized) !== extractServerOrigin(savedServerUrl);
+      const switched = await switchServerEndpointWithCleanup(normalized, {
+        previousServerUrl: savedServerUrl,
+        currentAuthToken: authToken,
+      });
 
-      setServerBaseUrl(normalized);
-
-      const api = getChromeSafe();
-      if (api?.storage?.local) {
-        await api.storage.local.set({ [EXT_STORAGE_KEYS.SERVER_URL]: normalized });
-        if (domainChanged) {
-          await api.storage.local.remove(EXT_STORAGE_KEYS.AUTH_TOKEN);
-        }
-      }
-
-      if (domainChanged) {
+      if (switched.originChanged) {
+        setMeta(switched.clearedMeta);
         setAuthToken(null);
       }
 
-      setServerInput(normalized);
-      setSavedServerUrl(normalized);
+      setServerInput(switched.persistedUrl);
+      setSavedServerUrl(switched.persistedUrl);
       setSaveNotice(
-        domainChanged
-          ? '后端服务器地址已切换并同步至所有 WebDesk 标签页；原账号会话已安全退出，请在新服务器重新登录。'
+        switched.originChanged
+          ? '后端服务器地址已切换并同步至所有 WebDesk 标签页；原账号会话已安全退出并回收旧域名权限，请在新服务器重新登录。'
           : '后端服务器地址已保存，已自动同步至所有 WebDesk 标签页',
       );
-      void runConnectionTest(normalized);
+      void runConnectionTest(switched.persistedUrl);
     } finally {
       setSaving(false);
     }
   };
 
-  const handleResetDefault = () => {
-    setServerInput(DEFAULT_EXT_SERVER_URL);
+  const handleResetDefault = async () => {
+    if (saving) return;
     setSaveNotice(null);
     setSaveError(null);
+    setInsecureHttpConfirmed(false);
+    setSaving(true);
+
+    try {
+      const switched = await switchServerEndpointWithCleanup(DEFAULT_OFFICIAL_SERVER_URL, {
+        previousServerUrl: savedServerUrl,
+        currentAuthToken: authToken,
+      });
+
+      if (switched.originChanged) {
+        setMeta(switched.clearedMeta);
+        setAuthToken(null);
+      }
+
+      setServerInput(switched.persistedUrl);
+      setSavedServerUrl(switched.persistedUrl);
+      setSaveNotice(
+        switched.originChanged
+          ? `已恢复默认地址 (${DEFAULT_OFFICIAL_SERVER_URL})，原服务器会话已安全退出并回收旧自定义域名权限。`
+          : `已恢复默认地址 (${DEFAULT_OFFICIAL_SERVER_URL})`,
+      );
+      void runConnectionTest(switched.persistedUrl);
+    } finally {
+      setSaving(false);
+    }
   };
 
   const handleClearAuth = async () => {
+    if (clearingAuth) return;
+    setClearingAuth(true);
     const api = getChromeSafe();
-    if (api?.storage?.local) {
-      await api.storage.local.remove(EXT_STORAGE_KEYS.AUTH_TOKEN);
+    const targetServerUrl =
+      normalizeServerBaseUrl(savedServerUrl) || DEFAULT_OFFICIAL_SERVER_URL;
+
+    let oldToken = authToken;
+    if (!oldToken && api?.storage?.local) {
+      try {
+        const stored = await api.storage.local.get(EXTENSION_STORAGE_KEYS.AUTH_TOKEN);
+        const rawToken = stored[EXTENSION_STORAGE_KEYS.AUTH_TOKEN];
+        if (typeof rawToken === 'string' && rawToken.trim()) {
+          oldToken = rawToken.trim();
+        }
+      } catch {
+        // Ignore storage read error
+      }
     }
+
     try {
-      window.localStorage.removeItem(EXT_STORAGE_KEYS.AUTH_TOKEN);
-    } catch {
-      // ignore
+      if (oldToken) {
+        await revokeRemoteSessionBestEffort(targetServerUrl, oldToken, { timeoutMs: 3000 });
+      }
+    } finally {
+      setBridgeAuthToken(null);
+      if (api?.storage?.local) {
+        await api.storage.local.remove(EXTENSION_STORAGE_KEYS.AUTH_TOKEN);
+      }
+      try {
+        window.localStorage.removeItem(EXTENSION_STORAGE_KEYS.AUTH_TOKEN);
+      } catch {
+        // ignore
+      }
+      const clearedMeta = await clearExtensionStoredMetadataUser(meta);
+      setMeta(clearedMeta);
+      setAuthToken(null);
+      setClearingAuth(false);
     }
-    setAuthToken(null);
   };
 
   const handleOpenNewTab = () => {
-    const api = getChromeSafe();
-    if (api?.tabs?.create) {
-      void api.tabs.create({ url: 'chrome://newtab' });
-    } else {
-      window.open('./newtab.html', '_blank', 'noopener,noreferrer');
+    void openOrFocusWebDeskTab().then((res) => {
+      if (res.action === 'fallback') {
+        window.open('./newtab.html', '_blank', 'noopener,noreferrer');
+      }
+    });
+  };
+
+  const handleCopyExtensionId = async () => {
+    if (!extensionId) return;
+    try {
+      await navigator.clipboard.writeText(extensionId);
+      setCopiedExtId(true);
+      setTimeout(() => setCopiedExtId(false), 1800);
+    } catch {
+      // Ignore clipboard write failures
     }
   };
 
@@ -268,7 +387,7 @@ export default function OptionsApp() {
                   WebDesk 云桌面 · 扩展设置
                 </h1>
                 <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-blue-500/20 text-blue-200 border border-blue-400/30">
-                  MV3 v1.0.0
+                  MV3 v{manifestVersion}
                 </span>
               </div>
               <p className="mt-0.5 text-xs text-slate-300">
@@ -309,17 +428,19 @@ export default function OptionsApp() {
                 type="url"
                 value={serverInput}
                 onChange={(e) => {
-                  setServerInput(e.target.value);
+                  const nextVal = e.target.value;
+                  setServerInput(nextVal);
+                  setInsecureHttpConfirmed(false);
                   setSaveNotice(null);
                   setSaveError(null);
                 }}
-                placeholder={DEFAULT_EXT_SERVER_URL}
+                placeholder={DEFAULT_OFFICIAL_SERVER_URL}
                 className="ext-input flex-1 h-10 px-3.5 rounded-xl text-sm font-mono"
               />
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => void runConnectionTest(serverInput, true)}
+                  onClick={() => void handleInteractiveTest()}
                   disabled={testing}
                   className="h-10 px-3.5 rounded-xl bg-white/10 hover:bg-white/15 border border-white/14 text-xs font-medium text-white flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
                 >
@@ -332,8 +453,8 @@ export default function OptionsApp() {
                 </button>
                 <button
                   type="submit"
-                  disabled={saving}
-                  className="h-10 px-4 rounded-xl bg-blue-500 hover:bg-blue-400 text-xs font-semibold text-white flex items-center gap-1.5 shadow-md shadow-blue-500/25 transition-colors cursor-pointer disabled:opacity-50"
+                  disabled={saving || (requiresInsecureHttpConfirm && !insecureHttpConfirmed)}
+                  className="h-10 px-4 rounded-xl bg-blue-500 hover:bg-blue-400 text-xs font-semibold text-white flex items-center gap-1.5 shadow-md shadow-blue-500/25 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   {saving ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -345,6 +466,37 @@ export default function OptionsApp() {
               </div>
             </div>
 
+            {requiresInsecureHttpConfirm && (
+              <div className="rounded-xl p-3.5 bg-amber-500/15 border border-amber-400/40 space-y-2 text-xs text-amber-100">
+                <div className="flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0 text-amber-300 mt-0.5" />
+                  <div className="space-y-1 leading-relaxed">
+                    <div className="font-semibold text-amber-200">
+                      安全风险警告：检测到非本机回环的明文 HTTP 服务器地址
+                    </div>
+                    <p className="text-[11px] text-amber-100/90">
+                      在局域网或公网使用未加密的 <code className="font-mono">http://</code>{' '}
+                      传输时，您的账号登录凭证（JWT）与第三方 AI 密钥可能被中间人嗅探或劫持。强烈建议配置 HTTPS（TLS）反向代理。
+                    </p>
+                  </div>
+                </div>
+                <label className="pt-1 flex items-center gap-2 cursor-pointer select-none text-[11px] font-medium text-white">
+                  <input
+                    type="checkbox"
+                    checked={insecureHttpConfirmed}
+                    onChange={(e) => {
+                      setInsecureHttpConfirmed(e.target.checked);
+                      if (e.target.checked) {
+                        setSaveError(null);
+                      }
+                    }}
+                    className="rounded accent-amber-400 cursor-pointer"
+                  />
+                  <span>我知晓明文 HTTP 会暴露登录凭证与 AI 密钥风险</span>
+                </label>
+              </div>
+            )}
+
             {/* Quick Presets & Restore Default */}
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
               <div className="flex flex-wrap items-center gap-1.5">
@@ -355,6 +507,7 @@ export default function OptionsApp() {
                     type="button"
                     onClick={() => {
                       setServerInput(preset.url);
+                      setInsecureHttpConfirmed(false);
                       setSaveNotice(null);
                       setSaveError(null);
                     }}
@@ -366,11 +519,12 @@ export default function OptionsApp() {
               </div>
               <button
                 type="button"
-                onClick={handleResetDefault}
-                className="inline-flex items-center gap-1 text-slate-400 hover:text-white transition-colors cursor-pointer"
+                disabled={saving}
+                onClick={() => void handleResetDefault()}
+                className="inline-flex items-center gap-1 text-slate-400 hover:text-white transition-colors cursor-pointer disabled:opacity-50"
               >
                 <RotateCcw className="w-3 h-3" />
-                <span>恢复默认 ({DEFAULT_EXT_SERVER_URL})</span>
+                <span>恢复默认 ({DEFAULT_OFFICIAL_SERVER_URL})</span>
               </button>
             </div>
           </form>
@@ -415,6 +569,47 @@ export default function OptionsApp() {
               <span>{saveNotice}</span>
             </div>
           )}
+
+          {/* Extension Runtime ID & Self-Hosted CORS Whitelist Guide */}
+          <div className="ext-glass-card rounded-xl p-3.5 space-y-2">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+              <div className="min-w-0 flex items-center gap-2 flex-wrap">
+                <span className="text-[11px] font-medium text-slate-300 shrink-0">
+                  当前扩展 ID：
+                </span>
+                <code className="px-2 py-0.5 rounded-md bg-black/30 border border-white/10 font-mono text-xs text-sky-200 select-all break-all">
+                  {extensionId || '非扩展运行时环境'}
+                </code>
+              </div>
+
+              {extensionId && (
+                <button
+                  type="button"
+                  onClick={() => void handleCopyExtensionId()}
+                  className="shrink-0 h-7.5 px-3 rounded-lg bg-white/10 hover:bg-white/15 border border-white/14 text-[11px] font-medium text-white inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                >
+                  {copiedExtId ? (
+                    <>
+                      <Check className="w-3.5 h-3.5 text-emerald-300" />
+                      <span>已复制扩展 ID</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3.5 h-3.5 text-sky-300" />
+                      <span>一键复制扩展 ID</span>
+                    </>
+                  )}
+                </button>
+              )}
+            </div>
+            <p className="text-[11px] text-slate-400 leading-relaxed">
+              自建生产环境后端请将此 ID 加入{' '}
+              <code className="px-1.5 py-0.5 rounded bg-white/10 font-mono text-[10px] text-slate-200">
+                ALLOWED_EXTENSION_IDS
+              </code>{' '}
+              环境变量以放行 CORS。
+            </p>
+          </div>
         </section>
 
         {/* Section 2: Auth & Sync Metadata */}
@@ -435,10 +630,15 @@ export default function OptionsApp() {
             {authToken && (
               <button
                 type="button"
+                disabled={clearingAuth}
                 onClick={() => void handleClearAuth()}
-                className="h-8 px-3 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-400/30 text-xs text-rose-200 flex items-center gap-1.5 transition-colors cursor-pointer"
+                className="h-8 px-3 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-400/30 text-xs text-rose-200 flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
               >
-                <LogOut className="w-3.5 h-3.5" />
+                {clearingAuth ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <LogOut className="w-3.5 h-3.5" />
+                )}
                 <span>清除登录凭证</span>
               </button>
             )}
@@ -513,7 +713,7 @@ export default function OptionsApp() {
               {
                 icon: MousePointerClick,
                 title: '弹窗 & 右键一键收藏',
-                desc: '点击右上角插件图标可选择目标页面、文件夹、Dock 与尺寸；网页或链接右键亦可一键收藏。',
+                desc: '点击右上角插件图标可选择目标页面、文件夹、Dock 与尺寸；网页或链接右键亦可直达指定分页或 Dock。',
               },
               {
                 icon: Bookmark,
@@ -542,7 +742,7 @@ export default function OptionsApp() {
           <div className="ext-glass-card rounded-xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-300">
             <div className="flex items-center gap-2">
               <Keyboard className="w-4 h-4 text-violet-300 shrink-0" />
-              <span>全局快捷打开云桌面：</span>
+              <span>全局快捷打开/聚焦云桌面：</span>
               <kbd className="px-2 py-0.5 rounded-md bg-white/10 border border-white/20 font-mono text-[11px] text-white">
                 Alt + Shift + W
               </kbd>

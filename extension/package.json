@@ -8,12 +8,15 @@
     "dev": "vite",
     "generate:icons": "node scripts/generate-icons.mjs",
     "typecheck": "tsc --noEmit",
-    "build": "node scripts/generate-icons.mjs && tsc --noEmit && vite build"
+    "test": "node --experimental-strip-types --test \"tests/**/*.test.ts\"",
+    "build": "node scripts/generate-icons.mjs && tsc --noEmit && vite build",
+    "build:watch": "node scripts/generate-icons.mjs && vite build --watch"
   },
   "dependencies": {
     "@dnd-kit/core": "^6.3.1",
     "@dnd-kit/sortable": "^10.0.0",
     "@dnd-kit/utilities": "^3.2.2",
+    "@webdesk/shared": "workspace:*",
     "clsx": "^2.1.1",
     "lucide-react": "^0.511.0",
     "qrcode": "^1.5.4",

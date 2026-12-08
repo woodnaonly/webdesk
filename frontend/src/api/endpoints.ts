@@ -32,6 +32,7 @@ import type {
   UpdateAiSettingsRequest,
   UpdatePasswordRequest,
   UpdateProfileRequest,
+  UploadListResponse,
   UploadPurpose,
   UploadResponse,
   UserConfigResponse,
@@ -42,15 +43,17 @@ import type {
   WallpaperListResponse,
   WeatherCitiesResponse,
   WeatherResponse,
-} from '@/types';
+} from '../types/index.ts';
 import {
   ApiError,
   apiRequest,
   apiUpload,
   buildApiUrl,
+  isAuthFlowPath,
+  isSessionAuthenticated,
   notifySessionExpired,
-} from './client';
-import { getAuthToken } from '@/utils/extensionBridge';
+} from './client.ts';
+import { getAuthToken, isChromeExtension } from '../utils/extensionBridge.ts';
 
 // ============================================================================
 // Health
@@ -147,8 +150,11 @@ export const directoryApi = {
 
 export const searchApi = {
   getEngines: () => apiRequest<SearchEnginesResponse>('/search/engines'),
-  suggest: (q: string, engine = 'baidu') =>
-    apiRequest<SearchSuggestResponse>('/search/suggest', { query: { q, engine } }),
+  suggest: (q: string, engine = 'baidu', options?: { signal?: AbortSignal }) =>
+    apiRequest<SearchSuggestResponse>('/search/suggest', {
+      query: { q, engine },
+      signal: options?.signal,
+    }),
   translate: (req: TranslateRequest) =>
     apiRequest<TranslateResponse>('/search/translate', { method: 'POST', body: req }),
 };
@@ -176,12 +182,25 @@ export const wallpaperApi = {
 // ============================================================================
 
 export const uploadApi = {
-  uploadImage: (file: File, purpose: UploadPurpose = 'wallpaper') => {
+  uploadImage: (
+    file: File,
+    purpose: UploadPurpose = 'wallpaper',
+    options?: { signal?: AbortSignal; timeoutMs?: number },
+  ) => {
     const formData = new FormData();
     formData.append('file', file);
     formData.append('purpose', purpose);
-    return apiUpload<UploadResponse>('/upload', formData);
+    return apiUpload<UploadResponse>('/upload', formData, options);
   },
+  listUploads: (options?: { signal?: AbortSignal }) =>
+    apiRequest<UploadListResponse>('/uploads', {
+      signal: options?.signal,
+    }),
+  deleteUpload: (id: string) =>
+    apiRequest<{ deleted?: boolean; id?: string } | void>(
+      `/upload/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    ),
 };
 
 // ============================================================================
@@ -348,7 +367,9 @@ export const aiApi = {
         'Content-Type': 'application/json',
         Accept: 'text/event-stream',
       };
+      const path = '/ai/chat';
       const authToken = getAuthToken();
+      const hadToken = Boolean(authToken);
       if (authToken) {
         headers.Authorization = `Bearer ${authToken}`;
       }
@@ -356,7 +377,7 @@ export const aiApi = {
       resetIdleTimer();
       const response = await fetch(url, {
         method: 'POST',
-        credentials: 'include',
+        credentials: isChromeExtension() ? 'omit' : 'include',
         headers,
         body: JSON.stringify({ ...req, stream: true }),
         signal: streamController.signal,
@@ -377,7 +398,11 @@ export const aiApi = {
             // keep default message
           }
         }
-        if (response.status === 401 && authToken) {
+        if (
+          response.status === 401 &&
+          (hadToken || (!isChromeExtension() && isSessionAuthenticated())) &&
+          !isAuthFlowPath(path)
+        ) {
           notifySessionExpired(message);
         }
         throw new ApiError(message, response.status);

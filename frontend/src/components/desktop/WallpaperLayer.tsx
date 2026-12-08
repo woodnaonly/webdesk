@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { wallpaperApi } from '@/api/endpoints';
 import { useIdbAssetUrl } from '@/hooks/useIdbAssetUrl';
 import { useDesktopStore } from '@/store/useDesktopStore';
+import { isSafeColorOrGradient } from '@/utils/tileStyleSafety';
 import { resolveAssetUrl } from '@/utils/extensionBridge';
 import { applyWallpaperCssTokens } from '@/utils/themeTokens';
 import { escapeCssUrl, isIdbAssetUrl, sanitizeHttpUrl } from '@/utils/urlSafety';
@@ -29,18 +30,16 @@ function isGradientOrColor(val: string): boolean {
   );
 }
 
+function formatLocalCalendarDate(date = new Date()): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
 export const WallpaperLayer: React.FC = () => {
   const wallpaper = useDesktopStore((s) => s.settings.wallpaper);
   const setWallpaper = useDesktopStore((s) => s.setWallpaper);
-
-  // 0ms synchronous tiny poster from localStorage to eliminate cold-boot purple-orange flash
-  const [tinyPoster, setTinyPoster] = useState<string | null>(() => getTinyWallpaperPoster());
-  const [cachedRemoteHandle, setCachedRemoteHandle] = useState<{
-    sourceUrl: string;
-    idbHandle: string;
-  } | null>(null);
-  const [loadedUrl, setLoadedUrl] = useState<string | null>(null);
-  const [failedUrl, setFailedUrl] = useState<string | null>(null);
 
   const isImageMode =
     (wallpaper.type === 'image' || wallpaper.type === 'bing') &&
@@ -52,10 +51,24 @@ export const WallpaperLayer: React.FC = () => {
   const rawResolvedUrl = isImageMode ? resolveAssetUrl(wallpaper.value) : '';
   const directIsIdb = isIdbAssetUrl(rawResolvedUrl);
 
-  // Refresh tiny poster whenever wallpaper value changes (e.g. after user uploads a local wallpaper in WallpaperModal)
+  // 0ms synchronous URL-scoped tiny poster from localStorage to eliminate cold-boot flash
+  // while strictly preventing cross-account / post-reset stale wallpaper bleed
+  const [tinyPoster, setTinyPoster] = useState<string | null>(() =>
+    isImageMode && rawResolvedUrl ? getTinyWallpaperPoster(rawResolvedUrl) : null,
+  );
+  const [cachedRemoteHandle, setCachedRemoteHandle] = useState<{
+    sourceUrl: string;
+    idbHandle: string;
+  } | null>(null);
+  const [loadedUrl, setLoadedUrl] = useState<string | null>(null);
+  const [failedUrl, setFailedUrl] = useState<string | null>(null);
+
+  // Refresh tiny poster whenever wallpaper value or mode changes (e.g. account switch, reset, or new upload)
   useEffect(() => {
-    setTinyPoster(getTinyWallpaperPoster());
-  }, [wallpaper.value, wallpaper.type]);
+    setTinyPoster(
+      isImageMode && rawResolvedUrl ? getTinyWallpaperPoster(rawResolvedUrl) : null,
+    );
+  }, [isImageMode, rawResolvedUrl]);
 
   // Look up existing IndexedDB dual-resolution cache for remote wallpapers
   useEffect(() => {
@@ -147,7 +160,7 @@ export const WallpaperLayer: React.FC = () => {
   // Optional auto-rotate daily Bing wallpaper once per calendar day
   useEffect(() => {
     if (!wallpaper.autoRotateBing && wallpaper.type !== 'bing') return;
-    const today = new Date().toISOString().slice(0, 10);
+    const today = formatLocalCalendarDate();
     const lastRotated = window.localStorage.getItem(BING_ROTATE_DATE_KEY);
     if (wallpaper.type !== 'bing' && lastRotated === today) return;
     if (wallpaper.type === 'bing' && wallpaper.value && lastRotated === today) return;
@@ -195,7 +208,10 @@ export const WallpaperLayer: React.FC = () => {
           background: DEFAULT_FALLBACK_GRADIENT,
         }
     : {
-        background: wallpaper.value || DEFAULT_FALLBACK_GRADIENT,
+        background:
+          wallpaper.value && isSafeColorOrGradient(wallpaper.value)
+            ? wallpaper.value
+            : DEFAULT_FALLBACK_GRADIENT,
       };
 
   const hasBlur = wallpaper.blur > 0;

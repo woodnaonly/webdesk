@@ -3,12 +3,23 @@ export type { AuthStoreState, ConfigMergeStrategy, PendingConfigMerge } from './
 
 export {
   useDesktopStore,
+  flushDirtyCloudConfigOnHide,
+  flushLocalPersistence,
   isGuestConfigDirty,
   clearGuestDirtyFlag,
   isCloudConfigDirty,
   clearCloudDirtyFlag,
+  mergeWithDefaults,
 } from './useDesktopStore';
-export type { DesktopStoreState, PartialUserSettings, SyncStatus } from './useDesktopStore';
+export type {
+  BoundUserId,
+  ConfigConflictHandler,
+  ConfigConflictPayload,
+  DesktopStoreState,
+  PartialUserSettings,
+  PreviewSourceMeta,
+  SyncStatus,
+} from './useDesktopStore';
 
 export { useModalStore } from './useModalStore';
 export type {

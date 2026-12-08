@@ -261,7 +261,7 @@ export function detectDirectUrl(rawInput: string): string | null {
   return null;
 }
 
-function buildSearchIndex(
+export function buildFlatSearchIndex(
   pages: DesktopPage[],
   dock: DockItem[],
   notes: NoteItem[],
@@ -570,20 +570,28 @@ function scoreEntry(entry: IndexedOmniSearchItem, fullQueryLower: string, tokens
   return score;
 }
 
+const EMPTY_PAGES: DesktopPage[] = [];
+const EMPTY_DOCK: DockItem[] = [];
+const EMPTY_NOTES: NoteItem[] = [];
+const EMPTY_TODOS: TodoItem[] = [];
+const EMPTY_SEARCH_INDEX: IndexedOmniSearchItem[] = [];
+
 export interface OmniSearchResult {
   directUrl: string | null;
   localHits: OmniSearchHit[];
 }
 
 export function useOmniSearch(query: string, maxResults = 6): OmniSearchResult {
-  const pages = useDesktopStore((s) => s.pages);
-  const dock = useDesktopStore((s) => s.dock);
-  const notes = useDesktopStore((s) => s.widgetData.notes);
-  const todos = useDesktopStore((s) => s.widgetData.todos);
+  const hasQuery = query.trim().length > 0;
+  // Gate Zustand selectors when search input is empty so typing in Notes/Todos never wakes SearchBar or rebuilds index
+  const pages = useDesktopStore((s) => (hasQuery ? s.pages : EMPTY_PAGES));
+  const dock = useDesktopStore((s) => (hasQuery ? s.dock : EMPTY_DOCK));
+  const notes = useDesktopStore((s) => (hasQuery ? s.widgetData.notes : EMPTY_NOTES));
+  const todos = useDesktopStore((s) => (hasQuery ? s.widgetData.todos : EMPTY_TODOS));
 
   const flatIndex = useMemo(
-    () => buildSearchIndex(pages, dock, notes, todos),
-    [pages, dock, notes, todos],
+    () => (hasQuery ? buildFlatSearchIndex(pages, dock, notes, todos) : EMPTY_SEARCH_INDEX),
+    [hasQuery, pages, dock, notes, todos],
   );
 
   return useMemo(() => {

@@ -1,6 +1,11 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { escapeCssUrl, sanitizeHttpUrl } from '../src/utils/urlSafety.ts';
+import {
+  escapeCssUrl,
+  isSameOriginPreviewUrl,
+  resolveIframeSandboxAttr,
+  sanitizeHttpUrl,
+} from '../src/utils/urlSafety.ts';
 
 const SAMPLE_PNG_DATA_URI =
   'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
@@ -84,6 +89,25 @@ describe('urlSafety security sanitizers', () => {
       assert.equal(escapeCssUrl('vbscript:alert(1)'), '');
       assert.equal(escapeCssUrl('data:image/svg+xml;base64,PHN2Zy8+'), '');
       assert.equal(escapeCssUrl('data:text/html;base64,PGgxPnhzczwvaDE+'), '');
+    });
+  });
+
+  describe('resolveIframeSandboxAttr', () => {
+    it('strips allow-same-origin for same-origin preview URLs and preserves it for cross-origin URLs', () => {
+      const hostOrigin = 'https://desk.example.com';
+
+      assert.equal(isSameOriginPreviewUrl('https://desk.example.com/tools', hostOrigin), true);
+      assert.equal(isSameOriginPreviewUrl('/uploads/doc.html', hostOrigin), true);
+      assert.equal(
+        resolveIframeSandboxAttr('https://desk.example.com/tools', hostOrigin),
+        'allow-scripts allow-forms allow-popups',
+      );
+
+      assert.equal(isSameOriginPreviewUrl('https://developer.mozilla.org/zh-CN/', hostOrigin), false);
+      assert.equal(
+        resolveIframeSandboxAttr('https://developer.mozilla.org/zh-CN/', hostOrigin),
+        'allow-scripts allow-same-origin allow-forms allow-popups',
+      );
     });
   });
 });

@@ -16,25 +16,8 @@ const OUTPUT_DIR = path.resolve(__dirname, '../public/icons');
 const SIZES = [16, 32, 48, 128];
 
 // ============================================================================
-// Minimal Standard PNG Encoder (RGBA 8-bit, CRC32 + zlib deflate)
+// Minimal Standard PNG Encoder (RGBA 8-bit, built-in zlib.crc32 + deflate)
 // ============================================================================
-
-const CRC_TABLE = new Uint32Array(256);
-for (let n = 0; n < 256; n += 1) {
-  let c = n;
-  for (let k = 0; k < 8; k += 1) {
-    c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
-  }
-  CRC_TABLE[n] = c >>> 0;
-}
-
-function crc32(buf) {
-  let c = 0xffffffff;
-  for (let i = 0; i < buf.length; i += 1) {
-    c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
-  }
-  return (c ^ 0xffffffff) >>> 0;
-}
 
 function makeChunk(type, data) {
   const typeBuf = Buffer.from(type, 'ascii');
@@ -43,7 +26,7 @@ function makeChunk(type, data) {
 
   const crcInput = Buffer.concat([typeBuf, data]);
   const crcBuf = Buffer.alloc(4);
-  crcBuf.writeUInt32BE(crc32(crcInput), 0);
+  crcBuf.writeUInt32BE(zlib.crc32(crcInput) >>> 0, 0);
 
   return Buffer.concat([lenBuf, typeBuf, data, crcBuf]);
 }
@@ -346,7 +329,27 @@ function renderIcon(size) {
   return encodePng(size, size, rgba);
 }
 
+function allTargetIconsExist() {
+  return SIZES.every((size) => {
+    const filePath = path.join(OUTPUT_DIR, `icon-${size}.png`);
+    try {
+      const stat = fs.statSync(filePath);
+      return stat.isFile() && stat.size > 0;
+    } catch {
+      return false;
+    }
+  });
+}
+
 function main() {
+  const forceRegenerate = process.argv.slice(2).includes('--force');
+  if (!forceRegenerate && allTargetIconsExist()) {
+    console.log(
+      `[generate-icons] Skipped — all target icons (${SIZES.map((s) => `icon-${s}.png`).join(', ')}) already exist (pass --force to regenerate).`,
+    );
+    return;
+  }
+
   fs.mkdirSync(OUTPUT_DIR, { recursive: true });
   for (const size of SIZES) {
     const pngBuffer = renderIcon(size);

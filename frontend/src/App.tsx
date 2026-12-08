@@ -1,29 +1,18 @@
-import React, { useEffect } from 'react';
-import { AppErrorBoundary } from '@/components/ErrorBoundary';
-import {
-  ClockWidget,
-  ContextMenu,
-  DesktopDndCoordinator,
-  DesktopGrid,
-  DockBar,
-  FolderModal,
-  PageDots,
-  PreviewBanner,
-  RescueModal,
-  SearchBar,
-  ToastContainer,
-  TopBar,
-  WallpaperLayer,
-  toast,
-} from '@/components/desktop';
+import React, { Suspense, useEffect } from 'react';
+import { AppErrorBoundary, lazyWithRetry } from '@/components/ErrorBoundary';
+import { ClockWidget } from '@/components/desktop/ClockWidget';
+import { DesktopDndCoordinator } from '@/components/desktop/DesktopDndCoordinator';
+import { DesktopGrid } from '@/components/desktop/DesktopGrid';
+import { DockBar } from '@/components/desktop/DockBar';
+import { PageDots } from '@/components/desktop/PageDots';
+import { SearchBar } from '@/components/desktop/SearchBar';
+import { ToastContainer, toast } from '@/components/desktop/ToastContainer';
+import { TopBar } from '@/components/desktop/TopBar';
+import { WallpaperLayer } from '@/components/desktop/WallpaperLayer';
+import { isEditableElement } from '@/components/desktop/desktopHelpers';
 import { ModalHost } from '@/components/modals/ModalHost';
 import { ToolsHost } from '@/components/tools/ToolsHost';
-import {
-  SUN_TIMES_STORAGE_KEY,
-  fetchSharedWeather,
-  parseTimeMinutes,
-  type CachedSunTimes,
-} from '@/components/widgets/weatherCache';
+import { fetchSharedWeather } from '@/components/widgets/weatherCache';
 import { useAuthStore } from '@/store/useAuthStore';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
@@ -31,62 +20,23 @@ import { applyCustomCssToDom } from '@/utils/cssSafety';
 import { consumePendingExtensionAdds } from '@/utils/extensionBridge';
 import { applyCustomFont } from '@/utils/fontLoader';
 import { applyPotatoMode } from '@/utils/potatoMode';
-import { applyDomThemeTokens, subscribeSystemColorScheme } from '@/utils/themeTokens';
+import {
+  applyDomThemeTokens,
+  subscribeSystemColorScheme,
+} from '@/utils/themeTokens';
 
-function isEditableElement(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) return false;
-  const tag = target.tagName;
-  return (
-    tag === 'INPUT' ||
-    tag === 'TEXTAREA' ||
-    tag === 'SELECT' ||
-    target.isContentEditable
-  );
-}
-
-/**
- * Seasonal local sunrise/sunset fallback (in minutes since midnight) when offline or no cached weather exists,
- * refined seamlessly by real astronomical `sunrise`/`sunset` in `localStorage['webdesk_sun_times_v1']`.
- */
-function getSeasonalSunWindowMinutes(date: Date): { sunriseMin: number; sunsetMin: number } {
-  const month = date.getMonth() + 1;
-  if (month >= 5 && month <= 8) {
-    // Summer: ~05:45 - 19:15
-    return { sunriseMin: 5 * 60 + 45, sunsetMin: 19 * 60 + 15 };
-  }
-  if (month === 11 || month === 12 || month === 1 || month === 2) {
-    // Winter: ~06:50 - 17:45
-    return { sunriseMin: 6 * 60 + 50, sunsetMin: 17 * 60 + 45 };
-  }
-  // Spring / Autumn: 06:30 - 18:30
-  return { sunriseMin: 6 * 60 + 30, sunsetMin: 18 * 60 + 30 };
-}
-
-function resolveSunsetIsDark(now = new Date()): boolean {
-  const seasonal = getSeasonalSunWindowMinutes(now);
-  let sunriseMin = seasonal.sunriseMin;
-  let sunsetMin = seasonal.sunsetMin;
-
-  if (typeof window !== 'undefined') {
-    try {
-      const raw = window.localStorage.getItem(SUN_TIMES_STORAGE_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw) as Partial<CachedSunTimes>;
-        if (parsed.sunrise) {
-          sunriseMin = parseTimeMinutes(parsed.sunrise, seasonal.sunriseMin);
-        }
-        if (parsed.sunset) {
-          sunsetMin = parseTimeMinutes(parsed.sunset, seasonal.sunsetMin);
-        }
-      }
-    } catch {
-      // Fall back to seasonal sun window
-    }
-  }
-
-  const nowMinutes = now.getHours() * 60 + now.getMinutes();
-  return nowMinutes < sunriseMin || nowMinutes >= sunsetMin;
-}
+const PreviewBanner = lazyWithRetry(() =>
+  import('@/components/desktop/PreviewBanner').then((m) => ({ default: m.PreviewBanner })),
+);
+const FolderModal = lazyWithRetry(() =>
+  import('@/components/desktop/FolderModal').then((m) => ({ default: m.FolderModal })),
+);
+const ContextMenu = lazyWithRetry(() =>
+  import('@/components/desktop/ContextMenu').then((m) => ({ default: m.ContextMenu })),
+);
+const RescueModal = lazyWithRetry(() =>
+  import('@/components/desktop/RescueModal').then((m) => ({ default: m.RescueModal })),
+);
 
 function AppContent() {
   const layoutMode = useDesktopStore((s) => s.settings.layout.mode);
@@ -104,6 +54,8 @@ function AppContent() {
   const previewCustomCssApproved = useDesktopStore((s) => s.previewCustomCssApproved);
 
   const openFolderId = useModalStore((s) => s.openFolderId);
+  const hasContextMenu = useModalStore((s) => s.contextMenu !== null);
+  const rescueModalOpen = useModalStore((s) => s.rescueModalOpen);
   const openContextMenu = useModalStore((s) => s.openContextMenu);
 
   // Initialize auth & hydrate remote config if session cookie is present
@@ -133,12 +85,6 @@ function AppContent() {
         dock,
         layout: { theme },
       });
-
-      if (theme === 'sunset' && typeof document !== 'undefined') {
-        const isDark = resolveSunsetIsDark(new Date());
-        document.documentElement.classList.toggle('dark', isDark);
-        document.documentElement.setAttribute('data-theme', isDark ? 'dark' : 'light');
-      }
     };
 
     applyTokens();
@@ -227,6 +173,7 @@ function AppContent() {
 
       // Escape closes rescue modal, context menu, folder overlay, or desktop edit mode
       if (e.key === 'Escape') {
+        if (e.defaultPrevented) return;
         if (modalState.rescueModalOpen) {
           modalState.setRescueModalOpen(false);
           return;
@@ -307,8 +254,12 @@ function AppContent() {
       {/* Dynamic Dual-Resolution Wallpaper Layer */}
       <WallpaperLayer />
 
-      {/* Sandbox Preview Mode Banner (mounted only in ?preview= sandbox) */}
-      {isPreviewMode && <PreviewBanner />}
+      {/* Sandbox Preview Mode Banner (lazy-mounted only in ?preview= sandbox) */}
+      {isPreviewMode && (
+        <Suspense fallback={null}>
+          <PreviewBanner />
+        </Suspense>
+      )}
 
       {/* Top-Right Controls */}
       <TopBar />
@@ -332,15 +283,27 @@ function AppContent() {
         <PageDots />
         <DockBar />
 
-        {/* Folder Overlay (mounted on demand only when openFolderId is active) */}
-        {openFolderId && <FolderModal />}
+        {/* Folder Overlay (lazy-mounted on demand only when openFolderId is active) */}
+        {openFolderId && (
+          <Suspense fallback={null}>
+            <FolderModal />
+          </Suspense>
+        )}
       </DesktopDndCoordinator>
 
       {/* Context Menu, Modals, Built-in Tools, Emergency Rescue Cabin & Toasts */}
-      <ContextMenu />
+      {hasContextMenu && (
+        <Suspense fallback={null}>
+          <ContextMenu />
+        </Suspense>
+      )}
       <ModalHost />
       <ToolsHost />
-      <RescueModal />
+      {rescueModalOpen && (
+        <Suspense fallback={null}>
+          <RescueModal />
+        </Suspense>
+      )}
       <ToastContainer />
     </div>
   );

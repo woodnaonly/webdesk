@@ -22,11 +22,11 @@ import {
   exportToNetscapeBookmarks,
   parseNetscapeBookmarks,
 } from '@/utils/bookmarks';
+import { isChromeExtension } from '@/utils/extensionBridge';
 import {
-  ensureExtensionPermission,
-  isChromeExtension,
   readChromeBookmarks,
-} from '@/utils/extensionBridge';
+  requestExtensionPermission,
+} from '@/utils/extensionOptionalApis';
 import { MacCloseButton, ModalShell } from './ModalShell';
 
 export interface BookmarksModalProps {
@@ -66,10 +66,13 @@ export const BookmarksModal: React.FC<BookmarksModalProps> = ({ open, onClose })
   }, [parsedItems]);
 
   const handleReadChromeBookmarks = async () => {
+    // CRITICAL: Invoke chrome.permissions.request synchronously on the click call stack
+    // before any `await` so Transient User Activation is strictly preserved.
+    const permissionPromise = requestExtensionPermission('bookmarks');
     setReadingChrome(true);
     setNotice(null);
     try {
-      const granted = await ensureExtensionPermission('bookmarks');
+      const granted = await permissionPromise;
       if (!granted) {
         setNotice({
           type: 'err',

@@ -11,13 +11,19 @@ node_modules/
 /frontend/dist/
 /frontend/dist-ssr/
 /extension/dist/
+extension/release/
+/extension/release/
+extension/*.zip
 /extension/*.zip
 /extension/store-assets/*.zip
+*.tsbuildinfo
+coverage/
 *.local
 
 # Runtime data & local SQLite databases
 /backend/data/
 /data/
+/backups/
 *.db
 *.db-shm
 *.db-wal

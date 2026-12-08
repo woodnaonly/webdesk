@@ -1,14 +1,15 @@
-import React, { useMemo, useRef } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useDroppable } from '@dnd-kit/core';
 import { SortableContext, rectSortingStrategy, useSortable } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
 import { Plus } from 'lucide-react';
+import { useProgressiveList } from '@/hooks/useProgressiveList';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
 import type { DesktopItem } from '@/types';
 import { getEffectiveRowGap, parseItemSize } from '@/utils/layout';
-import { useDesktopDnd } from './DesktopDndCoordinator';
-import { DesktopTile } from './DesktopTile';
+import { useActiveDrag, useDesktopGridDnd } from './DesktopDndCoordinator';
+import { DesktopTile, isInteractiveKeyboardTarget } from './DesktopTile';
 
 interface SortableTileWrapperProps {
   item: DesktopItem;
@@ -16,10 +17,11 @@ interface SortableTileWrapperProps {
   isMergeTarget: boolean;
   suppressSortTransform: boolean;
   shortcutBadge?: number;
+  maxCols: number;
 }
 
 const SortableTileWrapper: React.FC<SortableTileWrapperProps> = React.memo(
-  ({ item, pageIndex, isMergeTarget, suppressSortTransform, shortcutBadge }) => {
+  ({ item, pageIndex, isMergeTarget, suppressSortTransform, shortcutBadge, maxCols }) => {
     const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
       id: `grid:${item.id}`,
       data: {
@@ -31,14 +33,43 @@ const SortableTileWrapper: React.FC<SortableTileWrapperProps> = React.memo(
     });
 
     const { cols, rows } = parseItemSize(item.size);
+    const effectiveCols = Math.max(1, Math.min(cols, maxCols));
     const effectiveTransform = suppressSortTransform ? null : transform;
 
     const style: React.CSSProperties = {
-      gridColumn: `span ${cols}`,
+      gridColumn: `span ${effectiveCols}`,
       gridRow: `span ${rows}`,
+      maxWidth: '100%',
       transform: CSS.Translate.toString(effectiveTransform),
       transition: transition ?? 'transform 150ms cubic-bezier(0.4, 0, 0.2, 1)',
       zIndex: isDragging ? 40 : isMergeTarget ? 25 : undefined,
+    };
+
+    const handleWrapperKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+      listeners?.onKeyDown?.(e);
+      if (e.defaultPrevented) return;
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+
+      // Never intercept Enter/Space inside editable fields or inner buttons (e.g. Note textarea, Todo input, Edit badges)
+      if (
+        isInteractiveKeyboardTarget(e.target, e.currentTarget) ||
+        isInteractiveKeyboardTarget(document.activeElement, e.currentTarget)
+      ) {
+        return;
+      }
+
+      e.preventDefault();
+      const tileEl = e.currentTarget.querySelector<HTMLElement>('[data-desktop-tile-root="1"]');
+      if (tileEl) {
+        tileEl.dispatchEvent(
+          new MouseEvent('click', {
+            bubbles: true,
+            cancelable: true,
+            ctrlKey: e.ctrlKey,
+            metaKey: e.metaKey,
+          }),
+        );
+      }
     };
 
     return (
@@ -47,7 +78,9 @@ const SortableTileWrapper: React.FC<SortableTileWrapperProps> = React.memo(
         style={style}
         {...attributes}
         {...listeners}
-        className="relative flex items-start justify-center outline-none hover:z-30"
+        aria-label={item.name}
+        onKeyDown={handleWrapperKeyDown}
+        className="relative flex items-start justify-center rounded-2xl outline-none focus-visible:ring-2 focus-visible:ring-[#1890ff] focus-visible:ring-offset-2 focus-visible:ring-offset-transparent hover:z-30"
       >
         <DesktopTile
           item={item}
@@ -55,6 +88,7 @@ const SortableTileWrapper: React.FC<SortableTileWrapperProps> = React.memo(
           isDragging={isDragging}
           isMergeTarget={isMergeTarget}
           shortcutBadge={shortcutBadge}
+          maxCols={maxCols}
         />
       </div>
     );
@@ -73,20 +107,92 @@ export const DesktopGrid: React.FC = () => {
   const setCurrentPage = useDesktopStore((s) => s.setCurrentPage);
 
   const openFolderId = useModalStore((s) => s.openFolderId);
+  const highlightedItemId = useModalStore((s) => s.highlightedItemId);
   const openContextMenu = useModalStore((s) => s.openContextMenu);
   const openModal = useModalStore((s) => s.openModal);
 
-  const { mergeTargetId, centerHoverTargetId, altBadgesVisible, activeDrag } = useDesktopDnd();
+  const { mergeTargetId, centerHoverTargetId, altBadgesVisible } = useDesktopGridDnd();
+  const activeDrag = useActiveDrag();
 
   const wheelLockRef = useRef<number>(0);
   const touchStartXRef = useRef<number | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const [gridAvailableWidth, setGridAvailableWidth] = useState<number>(() =>
+    typeof window !== 'undefined' ? Math.floor(window.innerWidth * 0.9) : 1200,
+  );
+
+  useEffect(() => {
+    const updateWidth = () => {
+      const el = scrollContainerRef.current;
+      if (el) {
+        const style = window.getComputedStyle(el);
+        const padLeft = parseFloat(style.paddingLeft) || 0;
+        const padRight = parseFloat(style.paddingRight) || 0;
+        const contentWidth = Math.max(0, el.clientWidth - padLeft - padRight);
+        if (contentWidth > 0) {
+          setGridAvailableWidth(contentWidth);
+          return;
+        }
+      }
+      setGridAvailableWidth(Math.floor(window.innerWidth * 0.9));
+    };
+
+    updateWidth();
+
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined' && scrollContainerRef.current) {
+      observer = new ResizeObserver(updateWidth);
+      observer.observe(scrollContainerRef.current);
+    }
+    window.addEventListener('resize', updateWidth);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener('resize', updateWidth);
+    };
+  }, [layoutSettings.mode]);
 
   const safePageIndex = Math.max(0, Math.min(currentPage, Math.max(0, pages.length - 1)));
   const page = pages[safePageIndex];
   const items = page?.items ?? [];
 
-  const sortableIds = useMemo(() => items.map((it) => `grid:${it.id}`), [items]);
+  const progressive = useProgressiveList(items, {
+    threshold: 80,
+    initialCount: 80,
+    batchSize: 60,
+    resetKey: String(page?.id ?? safePageIndex),
+  });
+
+  const isDragActive = activeDrag !== null;
+  const renderedItems = useMemo(() => {
+    if (isDragActive || !progressive.isProgressive) {
+      return items;
+    }
+    if (highlightedItemId) {
+      const targetIdx = items.findIndex((it) => it.id === highlightedItemId);
+      if (targetIdx >= progressive.visibleItems.length) {
+        return items.slice(0, targetIdx + 1);
+      }
+    }
+    return progressive.visibleItems;
+  }, [
+    highlightedItemId,
+    isDragActive,
+    items,
+    progressive.isProgressive,
+    progressive.visibleItems,
+  ]);
+
+  const showLoadMoreSentinel =
+    !isDragActive && progressive.isProgressive && renderedItems.length < items.length;
+
+  const sortableIds = useMemo(() => renderedItems.map((it) => `grid:${it.id}`), [renderedItems]);
+
+  // Responsive max column span protection so 4x2 tiles never overflow horizontally on < 400px screens
+  const availableCols = useMemo(() => {
+    const effectiveWidth = Math.min(gridAvailableWidth, iconSettings.maxWidth);
+    const trackStep = Math.max(1, iconSettings.size + iconSettings.gapX);
+    return Math.max(1, Math.floor((effectiveWidth + iconSettings.gapX) / trackStep));
+  }, [gridAvailableWidth, iconSettings.maxWidth, iconSettings.size, iconSettings.gapX]);
 
   const { setNodeRef: setGridStageDropRef } = useDroppable({
     id: 'zone:grid-stage',
@@ -150,7 +256,6 @@ export const DesktopGrid: React.FC = () => {
 
   const handleEmptyClick = (e: React.MouseEvent<HTMLDivElement>) => {
     if (!isEditMode) return;
-    // Exit edit mode when clicking empty desktop canvas (outside tiles)
     if (e.target === e.currentTarget || (e.target as HTMLElement).dataset.gridCanvas === '1') {
       setEditMode(false);
     }
@@ -184,12 +289,13 @@ export const DesktopGrid: React.FC = () => {
   return (
     <section
       ref={setCombinedSectionRef}
+      data-progressive-scroll-root="1"
       onWheel={handleWheel}
       onTouchStart={handleTouchStart}
       onTouchEnd={handleTouchEnd}
       onClick={handleEmptyClick}
       onContextMenu={handleEmptyContextMenu}
-      className="desktop-scrollbar relative z-10 mt-6 w-full flex-1 overflow-y-auto px-[5%] pt-3 pb-32 transition-opacity duration-300"
+      className="desktop-scrollbar relative z-10 mt-6 w-full flex-1 overflow-x-hidden overflow-y-auto px-[5%] pt-3 pb-32 transition-opacity duration-300"
     >
       <SortableContext items={sortableIds} strategy={rectSortingStrategy}>
         {items.length === 0 ? (
@@ -220,17 +326,17 @@ export const DesktopGrid: React.FC = () => {
           <div
             key={page?.id ?? safePageIndex}
             data-grid-canvas="1"
-            className="mx-auto grid justify-center transition-all duration-300 ease-out"
+            className="mx-auto grid max-w-full justify-center transition-all duration-300 ease-out"
             style={{
               maxWidth: `${iconSettings.maxWidth}px`,
               gridAutoFlow: 'dense',
-              gridTemplateColumns: `repeat(auto-fill, ${iconSettings.size}px)`,
+              gridTemplateColumns: `repeat(auto-fill, minmax(0, ${iconSettings.size}px))`,
               gridAutoRows: `${iconSettings.size}px`,
               columnGap: `${iconSettings.gapX}px`,
               rowGap: `${effectiveGapY}px`,
             }}
           >
-            {items.map((item, idx) => (
+            {renderedItems.map((item, idx) => (
               <SortableTileWrapper
                 key={item.id}
                 item={item}
@@ -240,11 +346,24 @@ export const DesktopGrid: React.FC = () => {
                 shortcutBadge={
                   altBadgesVisible && !openFolderId && idx < 9 ? idx + 1 : undefined
                 }
+                maxCols={availableCols}
               />
             ))}
           </div>
         )}
       </SortableContext>
+
+      {showLoadMoreSentinel && (
+        <div ref={progressive.sentinelRef} className="mt-6 flex justify-center">
+          <button
+            type="button"
+            onClick={progressive.loadMore}
+            className="cursor-pointer rounded-full border border-white/25 bg-black/22 px-4 py-1.5 text-xs text-white/85 backdrop-blur-md transition hover:bg-black/35 hover:text-white"
+          >
+            已展示 {renderedItems.length} / {items.length} 项 · 向下滚动或点击加载更多
+          </button>
+        </div>
+      )}
     </section>
   );
 };

@@ -95,7 +95,7 @@ CREATE INDEX IF NOT EXISTS idx_wallpaper_favorites_user
 -- 8. 上传文件记录表
 CREATE TABLE IF NOT EXISTS uploads (
     id            TEXT PRIMARY KEY,
-    user_id       TEXT, -- 可空，支持游客与登录用户上传
+    user_id       TEXT, -- 归属登录用户 ID（上传接口强制鉴权；用户删除时置空以便后续清理）
     purpose       TEXT NOT NULL DEFAULT 'wallpaper', -- 'wallpaper' | 'icon' | 'avatar'
     filename      TEXT NOT NULL UNIQUE,
     original_name TEXT NOT NULL,

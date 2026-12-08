@@ -1,7 +1,8 @@
-use std::{net::SocketAddr, sync::Arc};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::{
     extract::{ConnectInfo, Path, State},
+    http::HeaderMap,
     routing::{get, post},
     Extension, Json, Router,
 };
@@ -12,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     error::{AppError, AppJson, AppResult},
     models::{ApiResponse, AppState, DesktopConfig},
+    utils::{extract_client_ip, normalize_rate_limit_ip},
 };
 
 /// 32 unambiguous uppercase alphanumeric characters (excludes I, O, 0, 1).
@@ -19,6 +21,7 @@ pub const SHARE_CODE_CHARSET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 pub const SHARE_CODE_LEN: usize = 6;
 pub const MAX_SHARE_CONFIG_BYTES: usize = 256 * 1024; // 256 KB limit for serialized shared DesktopConfig
 const MAX_CODE_COLLISION_RETRIES: usize = 10;
+const SHARE_GET_RATE_LIMIT_PER_MIN: usize = 30;
 
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
@@ -52,9 +55,8 @@ pub struct GetShareResponse {
     pub expires_at: String,
 }
 
-fn extract_client_ip(conn: Option<Extension<ConnectInfo<SocketAddr>>>) -> String {
-    conn.map(|Extension(ConnectInfo(addr))| addr.ip().to_string())
-        .unwrap_or_else(|| "local".to_string())
+fn socket_addr(conn: Option<Extension<ConnectInfo<SocketAddr>>>) -> Option<SocketAddr> {
+    conn.map(|Extension(ConnectInfo(addr))| addr)
 }
 
 pub fn parse_share_ttl(raw: Option<&str>) -> AppResult<(&'static str, i64)> {
@@ -79,10 +81,7 @@ pub fn generate_share_code() -> String {
 }
 
 pub fn is_valid_share_code(code: &str) -> bool {
-    code.len() == SHARE_CODE_LEN
-        && code
-            .bytes()
-            .all(|b| SHARE_CODE_CHARSET.contains(&b))
+    code.len() == SHARE_CODE_LEN && code.bytes().all(|b| SHARE_CODE_CHARSET.contains(&b))
 }
 
 /// Server-side mandatory privacy stripping before persisting any shared `DesktopConfig`.
@@ -97,12 +96,14 @@ pub fn sanitize_shared_config(config: &mut DesktopConfig, include_notes_todos: b
 async fn create_share(
     State(state): State<Arc<AppState>>,
     conn: Option<Extension<ConnectInfo<SocketAddr>>>,
+    req_headers: HeaderMap,
     AppJson(mut req): AppJson<CreateShareRequest>,
 ) -> AppResult<Json<ApiResponse<CreateShareResponse>>> {
-    let client_ip = extract_client_ip(conn);
+    let client_ip = extract_client_ip(&req_headers, socket_addr(conn), &state.config);
+    let rate_ip = normalize_rate_limit_ip(&client_ip);
     {
         let mut limiter = state.share_rate_limiter.lock().await;
-        if !limiter.check_and_record(format!("share:{client_ip}")) {
+        if !limiter.check_and_record(format!("share:{rate_ip}")) {
             tracing::warn!(
                 event = "share.create.rate_limited",
                 client_ip = %client_ip,
@@ -172,8 +173,30 @@ async fn create_share(
 
 async fn get_share(
     State(state): State<Arc<AppState>>,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
+    req_headers: HeaderMap,
     Path(raw_code): Path<String>,
 ) -> AppResult<Json<ApiResponse<GetShareResponse>>> {
+    let client_ip = extract_client_ip(&req_headers, socket_addr(conn), &state.config);
+    let rate_ip = normalize_rate_limit_ip(&client_ip);
+    if !state
+        .check_rate_limit(
+            format!("share_get:{rate_ip}"),
+            Duration::from_secs(60),
+            SHARE_GET_RATE_LIMIT_PER_MIN,
+        )
+        .await
+    {
+        tracing::warn!(
+            event = "share.get.rate_limited",
+            client_ip = %client_ip,
+            "Share code lookup rate limit exceeded (429)"
+        );
+        return Err(AppError::TooManyRequests(
+            "分享查询过于频繁，请稍后再试".to_string(),
+        ));
+    }
+
     let code = raw_code.trim().to_ascii_uppercase();
     if !is_valid_share_code(&code) {
         return Err(AppError::NotFound("分享码不存在或已过期".to_string()));
@@ -208,7 +231,6 @@ async fn get_share(
 mod tests {
     use super::*;
     use crate::models::{NoteItem, ShareRateLimiter, TodoItem};
-    use std::time::Duration;
 
     #[test]
     fn share_code_uses_unambiguous_6_char_uppercase_alphabet() {
@@ -253,7 +275,10 @@ mod tests {
 
         let mut keep_notes = cfg.clone();
         sanitize_shared_config(&mut keep_notes, true);
-        assert!(keep_notes.search_history.is_empty(), "searchHistory must always be stripped");
+        assert!(
+            keep_notes.search_history.is_empty(),
+            "searchHistory must always be stripped"
+        );
         assert_eq!(keep_notes.widget_data.notes.len(), 1);
         assert_eq!(keep_notes.widget_data.todos.len(), 1);
 

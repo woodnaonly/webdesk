@@ -1,9 +1,80 @@
 import type { DockSettings, ThemeMode, UserSettings, WallpaperSettings } from '../types/index.ts';
 
+export const SUN_TIMES_STORAGE_KEY = 'webdesk_sun_times_v1';
+
+export interface CachedSunTimes {
+  sunrise: string;
+  sunset: string;
+  date: string;
+  city: string;
+  updatedAt: number;
+}
+
 export interface DomThemeTokenInput {
   wallpaper: Pick<WallpaperSettings, 'blur' | 'maskOpacity'>;
   dock: Pick<DockSettings, 'visible' | 'autoHide' | 'iconSize'>;
   layout: Pick<UserSettings['layout'], 'theme'>;
+}
+
+/**
+ * Parse an ISO datetime (`2026-12-08T17:18`) or `HH:MM` string into minutes since midnight.
+ */
+export function parseTimeMinutes(rawTime?: string | null, fallbackMinutes = 18 * 60 + 30): number {
+  if (!rawTime || typeof rawTime !== 'string') return fallbackMinutes;
+  const trimmed = rawTime.trim();
+  const timePart = trimmed.includes('T') ? trimmed.split('T')[1] : trimmed;
+  const match = /^(\d{1,2}):(\d{2})/.exec(timePart ?? '');
+  if (!match) return fallbackMinutes;
+  const h = Number(match[1]);
+  const m = Number(match[2]);
+  if (!Number.isFinite(h) || !Number.isFinite(m) || h < 0 || h > 23 || m < 0 || m > 59) {
+    return fallbackMinutes;
+  }
+  return h * 60 + m;
+}
+
+/**
+ * Seasonal local sunrise/sunset fallback (in minutes since midnight) when offline or no cached weather exists,
+ * refined seamlessly by real astronomical `sunrise`/`sunset` in `localStorage['webdesk_sun_times_v1']`.
+ */
+export function getSeasonalSunWindowMinutes(date: Date): { sunriseMin: number; sunsetMin: number } {
+  const month = date.getMonth() + 1;
+  if (month >= 5 && month <= 8) {
+    // Summer: ~05:45 - 19:15
+    return { sunriseMin: 5 * 60 + 45, sunsetMin: 19 * 60 + 15 };
+  }
+  if (month === 11 || month === 12 || month === 1 || month === 2) {
+    // Winter: ~06:50 - 17:45
+    return { sunriseMin: 6 * 60 + 50, sunsetMin: 17 * 60 + 45 };
+  }
+  // Spring / Autumn: 06:30 - 18:30
+  return { sunriseMin: 6 * 60 + 30, sunsetMin: 18 * 60 + 30 };
+}
+
+export function resolveSunsetIsDark(now = new Date()): boolean {
+  const seasonal = getSeasonalSunWindowMinutes(now);
+  let sunriseMin = seasonal.sunriseMin;
+  let sunsetMin = seasonal.sunsetMin;
+
+  if (typeof window !== 'undefined') {
+    try {
+      const raw = window.localStorage.getItem(SUN_TIMES_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<CachedSunTimes>;
+        if (parsed.sunrise) {
+          sunriseMin = parseTimeMinutes(parsed.sunrise, seasonal.sunriseMin);
+        }
+        if (parsed.sunset) {
+          sunsetMin = parseTimeMinutes(parsed.sunset, seasonal.sunsetMin);
+        }
+      }
+    } catch {
+      // Fall back to seasonal sun window
+    }
+  }
+
+  const nowMinutes = now.getHours() * 60 + now.getMinutes();
+  return nowMinutes < sunriseMin || nowMinutes >= sunsetMin;
 }
 
 export function computeDotsBottomOffset(
@@ -12,7 +83,14 @@ export function computeDotsBottomOffset(
   return dock.visible && !dock.autoHide ? dock.iconSize + 36 : 24;
 }
 
-export function resolveIsDarkTheme(theme: ThemeMode, systemPrefersDark = false): boolean {
+export function resolveIsDarkTheme(
+  theme: ThemeMode,
+  systemPrefersDark = false,
+  now = new Date(),
+): boolean {
+  if (theme === 'sunset') {
+    return resolveSunsetIsDark(now);
+  }
   return theme === 'dark' || (theme === 'auto' && systemPrefersDark);
 }
 
@@ -25,7 +103,7 @@ export function applyWallpaperCssTokens(
   root.style.setProperty('--bg-mask', String(wallpaper.maskOpacity));
 }
 
-export function applyDomThemeTokens(input: DomThemeTokenInput): void {
+export function applyDomThemeTokens(input: DomThemeTokenInput, now = new Date()): void {
   if (typeof document === 'undefined') return;
   const root = document.documentElement;
 
@@ -35,7 +113,7 @@ export function applyDomThemeTokens(input: DomThemeTokenInput): void {
   const prefersDark =
     typeof window !== 'undefined' &&
     Boolean(window.matchMedia?.('(prefers-color-scheme: dark)').matches);
-  const shouldDark = resolveIsDarkTheme(input.layout.theme, prefersDark);
+  const shouldDark = resolveIsDarkTheme(input.layout.theme, prefersDark, now);
 
   root.classList.toggle('dark', shouldDark);
   root.setAttribute('data-theme', shouldDark ? 'dark' : 'light');

@@ -1,4 +1,11 @@
-import type { DesktopItem, HotSourceId, ItemSize, WidgetType } from '@/types';
+import {
+  getTypedWidgetConfig,
+  type DesktopItem,
+  type HotSourceId,
+  type ItemSize,
+  type WidgetConfigMap,
+  type WidgetType,
+} from '@/types';
 import { createId } from '@/utils/layout';
 
 export type ConfigFieldType =
@@ -264,6 +271,7 @@ export const WIDGET_REGISTRY: Record<WidgetType, WidgetRegistryEntry> = {
     defaultConfig: {
       showDailyCount: true,
       muted: false,
+      showInTitle: true,
     },
     configSchema: [
       {
@@ -271,6 +279,13 @@ export const WIDGET_REGISTRY: Record<WidgetType, WidgetRegistryEntry> = {
         label: '显示今日完成番茄数',
         type: 'boolean',
         defaultValue: true,
+      },
+      {
+        key: 'showInTitle',
+        label: '在标签页标题显示倒计时',
+        type: 'boolean',
+        defaultValue: true,
+        description: '专注或休息计时运行中，在浏览器标签页标题实时同步剩余时间',
       },
       {
         key: 'muted',
@@ -582,4 +597,21 @@ export function createWidgetDesktopItem(
   overrides?: Partial<DesktopItem>,
 ): DesktopItem {
   return WIDGET_REGISTRY[type].createDesktopItem(overrides);
+}
+
+export function resolveWidgetConfigWithDefaults<K extends WidgetType>(
+  type: K,
+  config?: Record<string, unknown>,
+): WidgetConfigMap[K] {
+  return {
+    ...WIDGET_REGISTRY[type].defaultConfig,
+    ...(config ?? {}),
+  } as WidgetConfigMap[K];
+}
+
+export function resolveDesktopWidgetConfig<K extends WidgetType>(
+  item: DesktopItem | null | undefined,
+  type: K,
+): WidgetConfigMap[K] {
+  return resolveWidgetConfigWithDefaults(type, getTypedWidgetConfig(item, type));
 }

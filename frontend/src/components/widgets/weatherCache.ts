@@ -1,15 +1,12 @@
 import { widgetApi } from '@/api/endpoints';
 import type { WeatherCoords, WeatherResponse } from '@/types';
+import {
+  SUN_TIMES_STORAGE_KEY,
+  parseTimeMinutes,
+  type CachedSunTimes,
+} from '@/utils/themeTokens';
 
-export const SUN_TIMES_STORAGE_KEY = 'webdesk_sun_times_v1';
-
-export interface CachedSunTimes {
-  sunrise: string;
-  sunset: string;
-  date: string;
-  city: string;
-  updatedAt: number;
-}
+export { SUN_TIMES_STORAGE_KEY, parseTimeMinutes, type CachedSunTimes };
 
 const WEATHER_MEM_CACHE = new Map<string, { data: WeatherResponse; fetchedAt: number }>();
 const IN_FLIGHT_REQUESTS = new Map<string, Promise<WeatherResponse>>();
@@ -174,21 +171,4 @@ export function convertTemp(celsius: number, unit: TempUnit): number {
     return Math.round((celsius * 9) / 5 + 32);
   }
   return Math.round(celsius);
-}
-
-/**
- * Parse an ISO datetime (`2026-12-08T17:18`) or `HH:MM` string into minutes since midnight.
- */
-export function parseTimeMinutes(rawTime?: string | null, fallbackMinutes = 18 * 60 + 30): number {
-  if (!rawTime || typeof rawTime !== 'string') return fallbackMinutes;
-  const trimmed = rawTime.trim();
-  const timePart = trimmed.includes('T') ? trimmed.split('T')[1] : trimmed;
-  const match = /^(\d{1,2}):(\d{2})/.exec(timePart ?? '');
-  if (!match) return fallbackMinutes;
-  const h = Number(match[1]);
-  const m = Number(match[2]);
-  if (!Number.isFinite(h) || !Number.isFinite(m) || h < 0 || h > 23 || m < 0 || m > 59) {
-    return fallbackMinutes;
-  }
-  return h * 60 + m;
 }

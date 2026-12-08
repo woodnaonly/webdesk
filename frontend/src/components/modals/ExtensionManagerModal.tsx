@@ -18,14 +18,17 @@ import {
   Download,
   Lock,
 } from 'lucide-react';
+import { isChromeExtension } from '@/utils/extensionBridge';
 import {
   type ChromeExtensionInfo,
-  ensureExtensionPermission,
-  isChromeExtension,
+  hasExtensionPermission,
+  isSafeExtensionOptionsUrl,
   listChromeExtensions,
+  openExtensionOptionsUrl,
+  requestExtensionPermission,
   setChromeExtensionEnabled,
   uninstallChromeExtension,
-} from '@/utils/extensionBridge';
+} from '@/utils/extensionOptionalApis';
 import { sanitizeHttpUrl } from '@/utils/urlSafety';
 import { MacCloseButton, MacSwitch, ModalShell } from './ModalShell';
 
@@ -98,7 +101,8 @@ export const ExtensionManagerModal: React.FC<ExtensionManagerModalProps> = ({ op
     setLoading(true);
     setNotice(null);
     try {
-      const granted = await ensureExtensionPermission('management');
+      // Read-only permission check: safe inside useEffect without requiring a user gesture
+      const granted = await hasExtensionPermission('management');
       setPermissionGranted(granted);
       if (!granted) {
         setExtensions([]);
@@ -115,6 +119,36 @@ export const ExtensionManagerModal: React.FC<ExtensionManagerModalProps> = ({ op
       setLoading(false);
     }
   }, [inExtension]);
+
+  const handleRequestManagementPermission = async () => {
+    if (!inExtension) return;
+    // CRITICAL: Trigger chrome.permissions.request synchronously on the click call stack
+    // before any `await` so Transient User Activation is never lost.
+    const permissionPromise = requestExtensionPermission('management');
+    setLoading(true);
+    setNotice(null);
+    try {
+      const granted = await permissionPromise;
+      setPermissionGranted(granted);
+      if (!granted) {
+        setExtensions([]);
+        setNotice({
+          type: 'err',
+          text: '未获得扩展管理授权，请在浏览器弹出的权限确认框中点击「允许」',
+        });
+        return;
+      }
+      const list = await listChromeExtensions();
+      setExtensions(list);
+    } catch (err) {
+      setNotice({
+        type: 'err',
+        text: err instanceof Error ? err.message : '申请扩展管理权限失败',
+      });
+    } finally {
+      setLoading(false);
+    }
+  };
 
   useEffect(() => {
     if (open && inExtension) {
@@ -146,10 +180,11 @@ export const ExtensionManagerModal: React.FC<ExtensionManagerModalProps> = ({ op
 
   const handleToggleEnabled = async (ext: ChromeExtensionInfo, next: boolean) => {
     if (ext.isSelf || !ext.mayDisable) return;
+    const permissionPromise = requestExtensionPermission('management');
     setTogglingId(ext.id);
     setNotice(null);
     try {
-      const granted = await ensureExtensionPermission('management');
+      const granted = await permissionPromise;
       if (!granted) {
         setPermissionGranted(false);
         setNotice({ type: 'err', text: '需要授予扩展管理权限后才能启用或禁用扩展' });
@@ -175,10 +210,11 @@ export const ExtensionManagerModal: React.FC<ExtensionManagerModalProps> = ({ op
 
   const handleUninstall = async (ext: ChromeExtensionInfo) => {
     if (ext.isSelf || !ext.mayDisable) return;
+    const permissionPromise = requestExtensionPermission('management');
     setUninstallingId(ext.id);
     setNotice(null);
     try {
-      const granted = await ensureExtensionPermission('management');
+      const granted = await permissionPromise;
       if (!granted) {
         setPermissionGranted(false);
         setNotice({ type: 'err', text: '需要授予扩展管理权限后才能卸载扩展' });
@@ -256,7 +292,7 @@ export const ExtensionManagerModal: React.FC<ExtensionManagerModalProps> = ({ op
               <button
                 type="button"
                 disabled={loading}
-                onClick={() => void loadExtensions()}
+                onClick={() => void handleRequestManagementPermission()}
                 className="inline-flex items-center justify-center gap-1.5 px-5 py-2.5 rounded-xl text-xs font-semibold bg-[#1890ff] hover:bg-[#1677ff] text-white shadow-sm transition-colors cursor-pointer disabled:opacity-50"
               >
                 {loading ? (
@@ -264,7 +300,7 @@ export const ExtensionManagerModal: React.FC<ExtensionManagerModalProps> = ({ op
                 ) : (
                   <ShieldCheck className="w-4 h-4" />
                 )}
-                授权并开启扩展管理
+                {notice ? '重新授权扩展管理' : '立即授权并开启扩展管理'}
               </button>
             </div>
           </div>
@@ -367,10 +403,7 @@ export const ExtensionManagerModal: React.FC<ExtensionManagerModalProps> = ({ op
                   {filteredExtensions.map((ext) => {
                     const isBusy = togglingId === ext.id || uninstallingId === ext.id;
                     const confirming = confirmUninstallId === ext.id;
-                    const canOpenExtOptions =
-                      Boolean(ext.optionsUrl) &&
-                      (/^(chrome-extension|moz-extension|edge):\/\//i.test(ext.optionsUrl!) ||
-                        Boolean(sanitizeHttpUrl(ext.optionsUrl)));
+                    const canOpenExtOptions = isSafeExtensionOptionsUrl(ext.optionsUrl);
 
                     return (
                       <div
@@ -425,16 +458,15 @@ export const ExtensionManagerModal: React.FC<ExtensionManagerModalProps> = ({ op
                         <div className="pt-2.5 border-t border-[var(--mac-divider)] flex items-center justify-between gap-2">
                           <div className="flex items-center gap-1.5">
                             {canOpenExtOptions && ext.optionsUrl && (
-                              <a
-                                href={ext.optionsUrl}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium bg-white/75 dark:bg-white/10 border border-[var(--mac-card-border)] hover:border-[#1890ff] text-[var(--mac-text-primary)] transition-colors"
+                              <button
+                                type="button"
+                                onClick={() => openExtensionOptionsUrl(ext.optionsUrl!)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium bg-white/75 dark:bg-white/10 border border-[var(--mac-card-border)] hover:border-[#1890ff] text-[var(--mac-text-primary)] transition-colors cursor-pointer"
                               >
                                 <Settings className="w-3 h-3" />
                                 选项
                                 <ExternalLink className="w-2.5 h-2.5 opacity-60" />
-                              </a>
+                              </button>
                             )}
 
                             {!ext.isSelf &&

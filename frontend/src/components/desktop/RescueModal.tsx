@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useRef } from 'react';
 import {
   Download,
   Gauge,
@@ -8,7 +8,12 @@ import {
   Type,
   X,
 } from 'lucide-react';
-import { GUEST_CONFIG_STORAGE_KEY, useDesktopStore } from '@/store/useDesktopStore';
+import { useFocusTrap } from '@/components/modals/useFocusTrap';
+import {
+  GUEST_CONFIG_STORAGE_KEY,
+  getConfigStorageKeyForUser,
+  useDesktopStore,
+} from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
 import { downloadTextFile, exportConfigToJson } from '@/utils/bookmarks';
 import { applyCustomCssToDom } from '@/utils/cssSafety';
@@ -39,6 +44,9 @@ export const RescueModal: React.FC = () => {
   const setEditMode = useDesktopStore((s) => s.setEditMode);
   const exitPreviewMode = useDesktopStore((s) => s.exitPreviewMode);
   const getDesktopConfig = useDesktopStore((s) => s.getDesktopConfig);
+  const dialogRef = useRef<HTMLDivElement>(null);
+
+  useFocusTrap(dialogRef, rescueModalOpen);
 
   if (!rescueModalOpen) return null;
 
@@ -105,9 +113,12 @@ export const RescueModal: React.FC = () => {
       toast.success('已导出当前桌面完整备份 JSON');
     } catch {
       // Fallback: dump raw localStorage string directly if store serialization failed
+      const activeKey = getConfigStorageKeyForUser(useDesktopStore.getState().boundUserId);
       const raw =
         typeof window !== 'undefined'
-          ? window.localStorage.getItem(GUEST_CONFIG_STORAGE_KEY) || '{}'
+          ? window.localStorage.getItem(activeKey) ||
+            window.localStorage.getItem(GUEST_CONFIG_STORAGE_KEY) ||
+            '{}'
           : '{}';
       downloadTextFile('webdesk-raw-localstorage-rescue.json', raw);
       toast.info('已导出本地存储原始 JSON 快照');
@@ -116,6 +127,8 @@ export const RescueModal: React.FC = () => {
 
   return (
     <div
+      ref={dialogRef}
+      tabIndex={-1}
       role="dialog"
       aria-modal="true"
       aria-label="WebDesk 紧急自救舱"

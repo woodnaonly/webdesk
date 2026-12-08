@@ -1,10 +1,18 @@
 import { create } from 'zustand';
-import { aiApi } from '@/api/endpoints';
-import type { AiCloudSettings, AiMessage, LocalAiConfig } from '@/types';
-import { createId } from '@/utils/layout';
+import { aiApi } from '../api/endpoints.ts';
+import type { AiCloudSettings, AiMessage, LocalAiConfig } from '../types/index.ts';
+import {
+  clearAccountScopedSessionAiKey,
+  normalizeBoundUserId,
+  readAccountScopedAiConfig,
+  readAccountScopedAiSessions,
+  readPersistedBoundUserId,
+  saveAccountScopedAiConfig,
+  saveAccountScopedAiSessions,
+  type BoundUserId,
+} from '../utils/accountStorage.ts';
+import { createId } from '../utils/layout.ts';
 
-const AI_CONFIG_STORAGE_KEY = 'webdesk_ai_config_v1';
-const AI_SESSIONS_STORAGE_KEY = 'webdesk_ai_sessions_v1';
 const STREAM_PERSIST_INTERVAL_MS = 1500;
 const STREAM_FALLBACK_THROTTLE_MS = 40;
 
@@ -21,6 +29,7 @@ const DEFAULT_AI_CONFIG: LocalAiConfig = {
   model: 'gpt-4o-mini',
   syncEnabled: false,
   systemPrompt: '你是 WebDesk 云桌面内置的 AI 助手，请用简洁、清晰、准确的中文回答问题。',
+  persistKeyLocally: false,
 };
 
 function createEmptySession(): AiChatSession {
@@ -32,50 +41,27 @@ function createEmptySession(): AiChatSession {
   };
 }
 
-function loadLocalAiConfig(): LocalAiConfig {
-  if (typeof window === 'undefined') return DEFAULT_AI_CONFIG;
-  try {
-    const raw = window.localStorage.getItem(AI_CONFIG_STORAGE_KEY);
-    if (!raw) return DEFAULT_AI_CONFIG;
-    return { ...DEFAULT_AI_CONFIG, ...(JSON.parse(raw) as Partial<LocalAiConfig>) };
-  } catch {
-    return DEFAULT_AI_CONFIG;
-  }
+function loadLocalAiConfig(boundUserId: BoundUserId | null): LocalAiConfig {
+  return readAccountScopedAiConfig(boundUserId, DEFAULT_AI_CONFIG);
 }
 
-function saveLocalAiConfig(config: LocalAiConfig): void {
-  if (typeof window === 'undefined') return;
-  try {
-    window.localStorage.setItem(AI_CONFIG_STORAGE_KEY, JSON.stringify(config));
-  } catch {
-    // Ignore quota errors
-  }
+function saveLocalAiConfig(config: LocalAiConfig, boundUserId: BoundUserId | null): void {
+  saveAccountScopedAiConfig(config, boundUserId);
 }
 
-function loadLocalSessions(): AiChatSession[] {
-  if (typeof window === 'undefined') return [createEmptySession()];
-  try {
-    const raw = window.localStorage.getItem(AI_SESSIONS_STORAGE_KEY);
-    if (!raw) return [createEmptySession()];
-    const parsed = JSON.parse(raw) as AiChatSession[];
-    return Array.isArray(parsed) && parsed.length > 0 ? parsed : [createEmptySession()];
-  } catch {
-    return [createEmptySession()];
-  }
+function loadLocalSessions(boundUserId: BoundUserId | null): AiChatSession[] {
+  const valid = readAccountScopedAiSessions(boundUserId);
+  return valid.length > 0 ? valid : [createEmptySession()];
 }
 
-function saveLocalSessions(sessions: AiChatSession[]): void {
-  if (typeof window === 'undefined') return;
-  try {
-    window.localStorage.setItem(AI_SESSIONS_STORAGE_KEY, JSON.stringify(sessions.slice(0, 30)));
-  } catch {
-    // Ignore quota errors
-  }
+function saveLocalSessions(sessions: AiChatSession[], boundUserId: BoundUserId | null): void {
+  saveAccountScopedAiSessions(sessions, boundUserId);
 }
 
 let activeAbortController: AbortController | null = null;
 
 export interface AiStoreState {
+  boundUserId: BoundUserId | null;
   sessions: AiChatSession[];
   activeSessionId: string;
   config: LocalAiConfig;
@@ -84,6 +70,7 @@ export interface AiStoreState {
   isSavingSettings: boolean;
   error: string | null;
 
+  bindAccount: (userId: BoundUserId | null) => void;
   createSession: () => string;
   selectSession: (id: string) => void;
   deleteSession: (id: string) => void;
@@ -97,14 +84,17 @@ export interface AiStoreState {
   loadCloudSettings: () => Promise<AiCloudSettings | null>;
   syncCloudSettings: (override?: Partial<LocalAiConfig>) => Promise<AiCloudSettings>;
   clearCloudSettings: () => Promise<void>;
+  resetOnLogout: () => void;
 }
 
-const initialSessions = loadLocalSessions();
+const initialBoundUserId = readPersistedBoundUserId();
+const initialSessions = loadLocalSessions(initialBoundUserId);
 
 export const useAiStore = create<AiStoreState>((set, get) => ({
+  boundUserId: initialBoundUserId,
   sessions: initialSessions,
   activeSessionId: initialSessions[0].id,
-  config: loadLocalAiConfig(),
+  config: loadLocalAiConfig(initialBoundUserId),
   cloudSettings: null,
   isStreaming: false,
   isSavingSettings: false,
@@ -112,11 +102,38 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
 
   clearError: () => set({ error: null }),
 
+  bindAccount: (userId) => {
+    const nextBound = normalizeBoundUserId(userId);
+    const prevBound = get().boundUserId;
+    if (String(prevBound ?? '') === String(nextBound ?? '')) {
+      return;
+    }
+
+    if (activeAbortController) {
+      activeAbortController.abort();
+      activeAbortController = null;
+    }
+
+    const nextSessions = loadLocalSessions(nextBound);
+    const nextConfig = loadLocalAiConfig(nextBound);
+
+    set({
+      boundUserId: nextBound,
+      sessions: nextSessions,
+      activeSessionId: nextSessions[0].id,
+      config: nextConfig,
+      cloudSettings: null,
+      isStreaming: false,
+      isSavingSettings: false,
+      error: null,
+    });
+  },
+
   createSession: () => {
     const created = createEmptySession();
     set((state) => {
       const sessions = [created, ...state.sessions];
-      saveLocalSessions(sessions);
+      saveLocalSessions(sessions, state.boundUserId);
       return { sessions, activeSessionId: created.id, error: null };
     });
     return created.id;
@@ -133,7 +150,7 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
       const nextSessions = remaining.length > 0 ? remaining : [createEmptySession()];
       const nextActive =
         state.activeSessionId === id ? nextSessions[0].id : state.activeSessionId;
-      saveLocalSessions(nextSessions);
+      saveLocalSessions(nextSessions, state.boundUserId);
       return { sessions: nextSessions, activeSessionId: nextActive };
     });
   },
@@ -146,7 +163,7 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
           ? { ...s, title: '新对话', messages: [], updatedAt: new Date().toISOString() }
           : s,
       );
-      saveLocalSessions(sessions);
+      saveLocalSessions(sessions, state.boundUserId);
       return { sessions, error: null };
     });
   },
@@ -154,7 +171,7 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
   updateConfig: (patch) => {
     set((state) => {
       const config = { ...state.config, ...patch };
-      saveLocalAiConfig(config);
+      saveLocalAiConfig(config, state.boundUserId);
       return { config };
     });
   },
@@ -171,7 +188,7 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
     const trimmed = content.trim();
     if (!trimmed || get().isStreaming) return;
 
-    const { config, cloudSettings, activeSessionId } = get();
+    const { config, cloudSettings, activeSessionId, boundUserId: requestBoundUserId } = get();
     const useCloudKey = Boolean(
       config.syncEnabled && cloudSettings?.hasCloudKey && !config.apiKey.trim(),
     );
@@ -197,7 +214,7 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
         messages: nextMessages,
         updatedAt: new Date().toISOString(),
       };
-      saveLocalSessions(sessions);
+      saveLocalSessions(sessions, state.boundUserId);
       return { sessions, isStreaming: true, error: null };
     });
 
@@ -214,8 +231,15 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
     let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
     let lastPersistAt = Date.now();
 
+    const isStillSameAccount = () =>
+      String(get().boundUserId ?? '') === String(requestBoundUserId ?? '');
+
     const cancelScheduledFrame = () => {
-      if (rafId !== null && typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
+      if (
+        rafId !== null &&
+        typeof window !== 'undefined' &&
+        typeof window.cancelAnimationFrame === 'function'
+      ) {
         window.cancelAnimationFrame(rafId);
         rafId = null;
       }
@@ -227,6 +251,10 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
 
     const flushPendingDelta = (forcePersist: boolean) => {
       cancelScheduledFrame();
+      if (!isStillSameAccount()) {
+        pendingDelta = '';
+        return;
+      }
 
       if (pendingDelta) {
         const chunkToApply = pendingDelta;
@@ -260,7 +288,7 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
       const now = Date.now();
       if (forcePersist || now - lastPersistAt >= STREAM_PERSIST_INTERVAL_MS) {
         lastPersistAt = now;
-        saveLocalSessions(get().sessions);
+        saveLocalSessions(get().sessions, requestBoundUserId);
       }
     };
 
@@ -293,16 +321,19 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
         useCloudKey,
       },
       (delta) => {
+        if (!isStillSameAccount()) return;
         pendingDelta += delta;
         scheduleDeltaFlush();
       },
       () => {
         activeAbortController = null;
+        if (!isStillSameAccount()) return;
         flushPendingDelta(true);
         set({ isStreaming: false });
       },
       (err) => {
         activeAbortController = null;
+        if (!isStillSameAccount()) return;
         flushPendingDelta(false);
         // Remove empty assistant placeholder if nothing streamed
         set((state) => {
@@ -321,7 +352,7 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
           }
           const sessions = state.sessions.slice();
           sessions[idx] = { ...target, messages: msgs };
-          saveLocalSessions(sessions);
+          saveLocalSessions(sessions, state.boundUserId);
           return {
             sessions,
             isStreaming: false,
@@ -334,8 +365,12 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
   },
 
   loadCloudSettings: async () => {
+    const targetUser = get().boundUserId;
     try {
       const cloud = await aiApi.getSettings();
+      if (String(get().boundUserId ?? '') !== String(targetUser ?? '')) {
+        return null;
+      }
       set((state) => {
         const nextConfig: LocalAiConfig = {
           ...state.config,
@@ -343,7 +378,7 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
           baseUrl: cloud.baseUrl || state.config.baseUrl,
           model: cloud.model || state.config.model,
         };
-        saveLocalAiConfig(nextConfig);
+        saveLocalAiConfig(nextConfig, state.boundUserId);
         return { cloudSettings: cloud, config: nextConfig };
       });
       return cloud;
@@ -353,6 +388,7 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
   },
 
   syncCloudSettings: async (override) => {
+    const targetUser = get().boundUserId;
     const merged = { ...get().config, ...(override ?? {}) };
     const keyToUpload =
       merged.syncEnabled && merged.apiKey.trim() ? merged.apiKey.trim() : undefined;
@@ -384,12 +420,14 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
               model: saved.model || merged.model,
             };
 
-      saveLocalAiConfig(nextLocalConfig);
-      set({
-        config: nextLocalConfig,
-        cloudSettings: saved,
-        isSavingSettings: false,
-      });
+      if (String(get().boundUserId ?? '') === String(targetUser ?? '')) {
+        saveLocalAiConfig(nextLocalConfig, targetUser);
+        set({
+          config: nextLocalConfig,
+          cloudSettings: saved,
+          isSavingSettings: false,
+        });
+      }
       return saved;
     } catch (err) {
       const msg = err instanceof Error ? err.message : '保存云端 AI 设置失败';
@@ -399,18 +437,62 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
   },
 
   clearCloudSettings: async () => {
+    const targetUser = get().boundUserId;
     set({ isSavingSettings: true, error: null });
     try {
       await aiApi.deleteSettings();
-      set((state) => {
-        const config = { ...state.config, syncEnabled: false };
-        saveLocalAiConfig(config);
-        return { cloudSettings: null, config, isSavingSettings: false };
-      });
+      if (String(get().boundUserId ?? '') === String(targetUser ?? '')) {
+        set((state) => {
+          const config = { ...state.config, syncEnabled: false };
+          saveLocalAiConfig(config, state.boundUserId);
+          return { cloudSettings: null, config, isSavingSettings: false };
+        });
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : '清除云端 AI 设置失败';
       set({ isSavingSettings: false, error: msg });
       throw err;
     }
+  },
+
+  resetOnLogout: () => {
+    if (activeAbortController) {
+      activeAbortController.abort();
+      activeAbortController = null;
+    }
+
+    const prevState = get();
+    if (prevState.boundUserId !== null) {
+      // Wipe unmanaged local plaintext apiKey and disable cloud sync flag for the outgoing account cache on logout
+      clearAccountScopedSessionAiKey(prevState.boundUserId);
+      const scrubbedAccountConfig: LocalAiConfig = {
+        ...prevState.config,
+        syncEnabled: false,
+        apiKey: '',
+      };
+      saveLocalAiConfig(scrubbedAccountConfig, prevState.boundUserId);
+    }
+
+    // Switch back to a clean guest namespace: fresh empty session and zero leaked apiKey in memory or guest storage
+    clearAccountScopedSessionAiKey(null);
+    const freshGuestSession = createEmptySession();
+    const cleanGuestConfig: LocalAiConfig = {
+      ...DEFAULT_AI_CONFIG,
+      syncEnabled: false,
+      apiKey: '',
+    };
+    saveLocalAiConfig(cleanGuestConfig, null);
+    saveLocalSessions([freshGuestSession], null);
+
+    set({
+      boundUserId: null,
+      sessions: [freshGuestSession],
+      activeSessionId: freshGuestSession.id,
+      config: cleanGuestConfig,
+      cloudSettings: null,
+      isStreaming: false,
+      isSavingSettings: false,
+      error: null,
+    });
   },
 }));

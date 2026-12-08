@@ -4,7 +4,7 @@ import { Pin, Plus } from 'lucide-react';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
 import type { DesktopPage } from '@/types';
-import { useDesktopDnd } from './DesktopDndCoordinator';
+import { useActiveDrag, useDesktopOverlayDnd } from './DesktopDndCoordinator';
 import { toast } from './ToastContainer';
 
 interface DroppablePageDotProps {
@@ -101,7 +101,8 @@ export const PageDots: React.FC = () => {
   const addPage = useDesktopStore((s) => s.addPage);
   const openContextMenu = useModalStore((s) => s.openContextMenu);
 
-  const { hoveredPageDotIndex, activeDrag } = useDesktopDnd();
+  const activeDrag = useActiveDrag();
+  const { hoveredPageDotIndex } = useDesktopOverlayDnd();
 
   if (layout.mode === 'minimal' || !layout.showPageIndicator) {
     return null;

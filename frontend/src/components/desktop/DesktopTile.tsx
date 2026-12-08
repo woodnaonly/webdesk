@@ -1,23 +1,23 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { MoveDiagonal2, X } from 'lucide-react';
+import { MoveDiagonal2, Pencil, X } from 'lucide-react';
 import { WidgetTile } from '@/components/widgets';
 import { getWidgetRegistryEntry } from '@/registry/widgetRegistry';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
 import type { DesktopItem, ItemSize } from '@/types';
-import { isSafeColorOrGradient } from '@/utils/bookmarks';
+import { isSafeColorOrGradient } from '@/utils/tileStyleSafety';
+import { sanitizeHttpUrl } from '@/utils/urlSafety';
 import {
   ITEM_SIZES,
   extractDomain,
   getEffectiveRowGap,
   getFolderPreviewLayout,
   getTileDimensions,
-  normalizeUrl,
   openUrl,
+  parseItemSize,
 } from '@/utils/layout';
-import { sanitizeHttpUrl } from '@/utils/urlSafety';
+import { openFolderUrlsInBackground } from './desktopHelpers';
 import { TileIconVisual, triggerSystemAction } from './TileVisual';
-import { toast } from './ToastContainer';
 
 export interface DesktopTileProps {
   item: DesktopItem;
@@ -26,6 +26,7 @@ export interface DesktopTileProps {
   isMergeTarget?: boolean;
   isOverlay?: boolean;
   shortcutBadge?: number;
+  maxCols?: number;
 }
 
 const LONG_PRESS_EDIT_MS = 550;
@@ -60,6 +61,19 @@ function isInteractiveInnerTarget(target: EventTarget | null): boolean {
   );
 }
 
+export function isInteractiveKeyboardTarget(
+  target: EventTarget | null,
+  tileContainer?: HTMLElement | null,
+): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  if (tileContainer && target === tileContainer) return false;
+  const interactive = target.closest(
+    'input, textarea, select, button, [contenteditable="true"], a[href]',
+  );
+  if (!interactive) return false;
+  return interactive !== tileContainer;
+}
+
 export const DesktopTile: React.FC<DesktopTileProps> = React.memo(
   ({
     item,
@@ -68,6 +82,7 @@ export const DesktopTile: React.FC<DesktopTileProps> = React.memo(
     isMergeTarget = false,
     isOverlay = false,
     shortcutBadge,
+    maxCols,
   }) => {
     const iconSettings = useDesktopStore((s) => s.settings.icon);
     const openInNewTab = useDesktopStore((s) => s.settings.openMode.iconOpenInNewTab);
@@ -77,6 +92,7 @@ export const DesktopTile: React.FC<DesktopTileProps> = React.memo(
     const resizeItem = useDesktopStore((s) => s.resizeItem);
 
     const openFolder = useModalStore((s) => s.openFolder);
+    const openEditItem = useModalStore((s) => s.openEditItem);
     const openContextMenu = useModalStore((s) => s.openContextMenu);
     const isHighlighted = useModalStore(
       (s) => !isOverlay && s.highlightedItemId === item.id,
@@ -120,12 +136,26 @@ export const DesktopTile: React.FC<DesktopTileProps> = React.memo(
       iconSettings.nameFontSize,
     );
 
-    const dims = getTileDimensions(
+    const rawDims = getTileDimensions(
       item.size,
       iconSettings.size,
       iconSettings.gapX,
       effectiveGapY,
     );
+    const parsedSize = parseItemSize(item.size);
+    const clampedCols =
+      typeof maxCols === 'number' && maxCols > 0
+        ? Math.min(parsedSize.cols, maxCols)
+        : parsedSize.cols;
+    const dims =
+      clampedCols < parsedSize.cols
+        ? {
+            width:
+              clampedCols * iconSettings.size +
+              Math.max(0, clampedCols - 1) * iconSettings.gapX,
+            height: rawDims.height,
+          }
+        : rawDims;
 
     const isMultiSize = item.size !== '1x1';
     const shouldShowExternalLabel =
@@ -152,46 +182,9 @@ export const DesktopTile: React.FC<DesktopTileProps> = React.memo(
           )
         : tileRadius;
 
-    const openAllFolderUrlsInBackground = useCallback(() => {
+    const handleOpenAllFolderUrls = useCallback(() => {
       if (item.type !== 'folder') return;
-      const urls = (item.children ?? [])
-        .filter((c) => c.type === 'link' && Boolean(c.url))
-        .map((c) => sanitizeHttpUrl(normalizeUrl(c.url!)))
-        .filter((u): u is string => Boolean(u));
-
-      if (urls.length === 0) {
-        toast.info(`「${item.name}」内暂无可批量打开的网址`);
-        return;
-      }
-
-      if (
-        urls.length > 10 &&
-        !window.confirm(`确定要在后台一次性打开「${item.name}」内的全部 ${urls.length} 个网页吗？`)
-      ) {
-        return;
-      }
-
-      const chromeTabsCreate = (
-        globalThis as {
-          chrome?: {
-            tabs?: {
-              create?: (createProperties: { url: string; active?: boolean }) => void;
-            };
-          };
-        }
-      ).chrome?.tabs?.create;
-
-      if (typeof chromeTabsCreate === 'function') {
-        for (const url of urls) {
-          chromeTabsCreate({ url, active: false });
-        }
-      } else {
-        for (const url of urls) {
-          window.open(url, '_blank', 'noopener,noreferrer');
-        }
-      }
-
-      toast.success(`已在后台打开「${item.name}」中的 ${urls.length} 个网页`);
+      openFolderUrlsInBackground(item.name, item.children);
     }, [item]);
 
     const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -219,6 +212,43 @@ export const DesktopTile: React.FC<DesktopTileProps> = React.memo(
       }
     };
 
+    const activateTile = useCallback(
+      (ctrlOrMeta = false) => {
+        if (item.type === 'folder') {
+          if (ctrlOrMeta) {
+            handleOpenAllFolderUrls();
+            return;
+          }
+          openFolder(item.id);
+          return;
+        }
+
+        if (isEditMode && item.type !== 'widget') {
+          return;
+        }
+
+        if (item.type === 'system' || item.type === 'tool') {
+          triggerSystemAction(item.action, toolId);
+          return;
+        }
+
+        if (item.type === 'link' && item.url) {
+          openUrl(item.url, openInNewTab);
+        }
+      },
+      [
+        isEditMode,
+        item.action,
+        item.id,
+        item.type,
+        item.url,
+        handleOpenAllFolderUrls,
+        openFolder,
+        openInNewTab,
+        toolId,
+      ],
+    );
+
     const handleClick = (e: React.MouseEvent) => {
       if (isOverlay) return;
       e.stopPropagation();
@@ -228,43 +258,49 @@ export const DesktopTile: React.FC<DesktopTileProps> = React.memo(
         return;
       }
 
-      if (item.type === 'folder') {
-        if (e.ctrlKey || e.metaKey) {
-          e.preventDefault();
-          openAllFolderUrlsInBackground();
-          return;
-        }
-        openFolder(item.id);
+      if (item.type === 'folder' && (e.ctrlKey || e.metaKey)) {
+        e.preventDefault();
+      }
+      activateTile(e.ctrlKey || e.metaKey);
+    };
+
+    const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+      if (isOverlay) return;
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      if (
+        isInteractiveKeyboardTarget(e.target, tileRootRef.current) ||
+        isInteractiveKeyboardTarget(document.activeElement, tileRootRef.current)
+      ) {
         return;
       }
-
-      if (isEditMode && item.type !== 'widget') {
-        return;
-      }
-
-      if (item.type === 'system' || item.type === 'tool') {
-        triggerSystemAction(item.action, toolId);
-        return;
-      }
-
-      if (item.type === 'link' && item.url) {
-        openUrl(item.url, openInNewTab);
-      }
+      e.preventDefault();
+      e.stopPropagation();
+      activateTile(e.ctrlKey || e.metaKey);
     };
 
     const handleMouseDown = (e: React.MouseEvent) => {
-      if (!isOverlay && item.type === 'folder' && e.button === 1) {
+      if (isOverlay || e.button !== 1) return;
+      if (item.type === 'folder' || (!isEditMode && item.type === 'link' && item.url)) {
         // Prevent browser middle-click autoscroll cursor
         e.preventDefault();
       }
     };
 
     const handleAuxClick = (e: React.MouseEvent) => {
-      if (isOverlay) return;
-      if (item.type === 'folder' && e.button === 1) {
+      if (isOverlay || e.button !== 1) return;
+      if (item.type === 'folder') {
         e.preventDefault();
         e.stopPropagation();
-        openAllFolderUrlsInBackground();
+        handleOpenAllFolderUrls();
+        return;
+      }
+      if (!isEditMode && item.type === 'link' && item.url) {
+        const safeUrl = sanitizeHttpUrl(item.url, false);
+        if (safeUrl) {
+          e.preventDefault();
+          e.stopPropagation();
+          window.open(safeUrl, '_blank', 'noopener,noreferrer');
+        }
       }
     };
 
@@ -527,6 +563,7 @@ export const DesktopTile: React.FC<DesktopTileProps> = React.memo(
     return (
       <div
         ref={tileRootRef}
+        data-desktop-tile-root="1"
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={clearLongPress}
@@ -534,6 +571,7 @@ export const DesktopTile: React.FC<DesktopTileProps> = React.memo(
         onMouseDown={handleMouseDown}
         onAuxClick={handleAuxClick}
         onClick={handleClick}
+        onKeyDown={handleKeyDown}
         onContextMenu={handleContextMenu}
         onMouseEnter={() => {
           if (!iconSettings.showName && !isOverlay) setIsHovered(true);
@@ -595,6 +633,21 @@ export const DesktopTile: React.FC<DesktopTileProps> = React.memo(
           {/* Edit Mode Controls (ONLY rendered when isEditMode === true) */}
           {isEditMode && !isOverlay && (
             <>
+              {/* Top-Left Quick Edit / Configure Badge (touch-friendly entry in edit mode) */}
+              <button
+                type="button"
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  openEditItem({ item, pageIndex });
+                }}
+                title={item.type === 'widget' ? `配置「${item.name}」` : `编辑「${item.name}」`}
+                aria-label={item.type === 'widget' ? `配置 ${item.name}` : `编辑 ${item.name}`}
+                className="animate-modal-in absolute -top-2 -left-2 z-30 flex h-5 w-5 items-center justify-center rounded-full border border-white/60 bg-[#1890ff] text-white shadow-md transition-transform hover:scale-110 hover:bg-[#1677ff] active:scale-95"
+              >
+                <Pencil className="h-2.5 w-2.5 stroke-[2.5]" />
+              </button>
+
               {/* Top-Right Quick Delete Badge */}
               <button
                 type="button"

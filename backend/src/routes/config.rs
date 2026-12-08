@@ -159,9 +159,7 @@ async fn save_config(
 
     let version: i64 = match req.expected_version {
         Some(exp) if exp < 0 => {
-            return Err(AppError::Conflict(
-                "配置版本冲突，请刷新后重试".to_string(),
-            ));
+            return Err(AppError::Conflict("配置版本冲突，请刷新后重试".to_string()));
         }
         Some(0) => {
             let res = sqlx::query(
@@ -174,9 +172,7 @@ async fn save_config(
             .await?;
 
             if res.rows_affected() == 0 {
-                return Err(AppError::Conflict(
-                    "配置版本冲突，请刷新后重试".to_string(),
-                ));
+                return Err(AppError::Conflict("配置版本冲突，请刷新后重试".to_string()));
             }
             1
         }
@@ -199,9 +195,7 @@ async fn save_config(
             match updated_ver {
                 Some(v) => v,
                 None => {
-                    return Err(AppError::Conflict(
-                        "配置版本冲突，请刷新后重试".to_string(),
-                    ));
+                    return Err(AppError::Conflict("配置版本冲突，请刷新后重试".to_string()));
                 }
             }
         }
@@ -231,6 +225,37 @@ async fn save_config(
     }))
 }
 
+/// Save an automatic safety snapshot (`pre-reset` or `pre-restore`) before destructive config overwrite.
+async fn save_safety_backup_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    user_id: &str,
+    note: &str,
+    source: &str,
+    config_json: &str,
+) -> Result<(), sqlx::Error> {
+    let pre_id = Uuid::new_v4().to_string();
+    let pre_size = config_json.len() as i64;
+    let pre_now = Utc::now().to_rfc3339();
+    sqlx::query(
+        r#"
+        INSERT INTO config_backups (id, user_id, note, source, config_json, size_bytes, created_at)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+        "#,
+    )
+    .bind(&pre_id)
+    .bind(user_id)
+    .bind(note)
+    .bind(source)
+    .bind(config_json)
+    .bind(pre_size)
+    .bind(&pre_now)
+    .execute(&mut **tx)
+    .await?;
+
+    prune_old_backups_tx(tx, user_id).await?;
+    Ok(())
+}
+
 async fn reset_settings(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
@@ -243,9 +268,26 @@ async fn reset_settings(
             .fetch_optional(&mut *tx)
             .await?;
 
+    if let Some(ref curr_json) = existing_json {
+        save_safety_backup_tx(
+            &mut tx,
+            &auth.user_id,
+            "重置设置前自动备份",
+            "pre-reset",
+            curr_json,
+        )
+        .await?;
+    }
+
     let mut config = match existing_json {
-        Some(raw) => serde_json::from_str::<DesktopConfig>(&raw)
-            .unwrap_or_else(|_| default_desktop_config_from_presets(&state.presets)),
+        Some(raw) => serde_json::from_str::<DesktopConfig>(&raw).unwrap_or_else(|err| {
+            tracing::warn!(
+                user_id = %auth.user_id,
+                error = %err,
+                "Failed to deserialize stored user_configs JSON during reset_settings; falling back to preset defaults"
+            );
+            default_desktop_config_from_presets(&state.presets)
+        }),
         None => default_desktop_config_from_presets(&state.presets),
     };
 
@@ -276,9 +318,26 @@ async fn reset_icons(
             .fetch_optional(&mut *tx)
             .await?;
 
+    if let Some(ref curr_json) = existing_json {
+        save_safety_backup_tx(
+            &mut tx,
+            &auth.user_id,
+            "重置图标前自动备份",
+            "pre-reset",
+            curr_json,
+        )
+        .await?;
+    }
+
     let mut config = match existing_json {
-        Some(raw) => serde_json::from_str::<DesktopConfig>(&raw)
-            .unwrap_or_else(|_| default_desktop_config_from_presets(&state.presets)),
+        Some(raw) => serde_json::from_str::<DesktopConfig>(&raw).unwrap_or_else(|err| {
+            tracing::warn!(
+                user_id = %auth.user_id,
+                error = %err,
+                "Failed to deserialize stored user_configs JSON during reset_icons; falling back to preset defaults"
+            );
+            default_desktop_config_from_presets(&state.presets)
+        }),
         None => default_desktop_config_from_presets(&state.presets),
     };
 
@@ -339,7 +398,9 @@ async fn create_backup(
         .unwrap_or("手动备份")
         .to_string();
     if note.chars().count() > 120 {
-        return Err(AppError::BadRequest("备份备注不能超过 120 个字符".to_string()));
+        return Err(AppError::BadRequest(
+            "备份备注不能超过 120 个字符".to_string(),
+        ));
     }
 
     let source = match req.source.as_deref().map(str::trim) {
@@ -355,12 +416,11 @@ async fn create_backup(
     let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
 
     // Fetch current `user_configs` without mutating it or bumping its optimistic-lock `version`!
-    let current_row: Option<(String, i64)> = sqlx::query_as(
-        "SELECT config_json, version FROM user_configs WHERE user_id = ?1",
-    )
-    .bind(&auth.user_id)
-    .fetch_optional(&mut *tx)
-    .await?;
+    let current_row: Option<(String, i64)> =
+        sqlx::query_as("SELECT config_json, version FROM user_configs WHERE user_id = ?1")
+            .bind(&auth.user_id)
+            .fetch_optional(&mut *tx)
+            .await?;
 
     let current_version = current_row.as_ref().map(|(_, v)| *v).unwrap_or(0);
 
@@ -442,25 +502,14 @@ async fn restore_backup(
             .await?;
 
     if let Some(curr_json) = current_json {
-        let pre_id = Uuid::new_v4().to_string();
-        let pre_size = curr_json.len() as i64;
-        let pre_now = Utc::now().to_rfc3339();
-        sqlx::query(
-            r#"
-            INSERT INTO config_backups (id, user_id, note, source, config_json, size_bytes, created_at)
-            VALUES (?1, ?2, ?3, 'pre-restore', ?4, ?5, ?6)
-            "#,
+        save_safety_backup_tx(
+            &mut tx,
+            &auth.user_id,
+            "恢复前自动备份",
+            "pre-restore",
+            &curr_json,
         )
-        .bind(&pre_id)
-        .bind(&auth.user_id)
-        .bind("恢复前自动备份")
-        .bind(&curr_json)
-        .bind(pre_size)
-        .bind(&pre_now)
-        .execute(&mut *tx)
         .await?;
-
-        prune_old_backups_tx(&mut tx, &auth.user_id).await?;
     }
 
     let (version, updated_at) =
@@ -499,12 +548,11 @@ async fn latest_backup_time(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
 ) -> AppResult<Json<ApiResponse<LatestBackupTimeResponse>>> {
-    let row: (Option<String>, i64) = sqlx::query_as(
-        "SELECT MAX(created_at), COUNT(*) FROM config_backups WHERE user_id = ?1",
-    )
-    .bind(&auth.user_id)
-    .fetch_one(&state.db)
-    .await?;
+    let row: (Option<String>, i64) =
+        sqlx::query_as("SELECT MAX(created_at), COUNT(*) FROM config_backups WHERE user_id = ?1")
+            .bind(&auth.user_id)
+            .fetch_one(&state.db)
+            .await?;
 
     Ok(ApiResponse::ok(LatestBackupTimeResponse {
         latest_backup_at: row.0,

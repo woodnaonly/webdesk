@@ -1,10 +1,12 @@
 import { createDefaultDesktopConfig } from '../data/defaultPresets.ts';
 import type { DesktopConfig, DesktopItem, DesktopPage, DockItem } from '../types/index.ts';
 import { parseConfigFromJson } from './bookmarks.ts';
+import {
+  PREVIEW_SESSION_STORAGE_KEY,
+  type PreviewPresetId,
+} from './previewQuery.ts';
 
-export const PREVIEW_SESSION_STORAGE_KEY = 'webdesk_preview_config_v1';
-
-export type PreviewPresetId = 'zen' | 'developer' | 'efficiency' | 'creative';
+export * from './previewQuery.ts';
 
 export interface PreviewPresetDefinition {
   id: PreviewPresetId;
@@ -13,14 +15,6 @@ export interface PreviewPresetDefinition {
   tagline: string;
   accentGradient: string;
   buildConfig: () => DesktopConfig;
-}
-
-export interface ParsedPreviewQuery {
-  raw: string;
-  kind: 'preset' | 'share';
-  presetId?: PreviewPresetId;
-  shareCode?: string;
-  label: string;
 }
 
 function buildZenPreset(): DesktopConfig {
@@ -574,48 +568,6 @@ export function getPreviewPresetById(rawId: string): PreviewPresetDefinition | n
 }
 
 /**
- * Parse `?preview=<codeOrPresetId>` from `window.location.search` (or custom search string).
- */
-export function parsePreviewQuery(search?: string): ParsedPreviewQuery | null {
-  const rawSearch =
-    search !== undefined
-      ? search
-      : typeof window !== 'undefined'
-        ? window.location.search
-        : '';
-  if (!rawSearch) return null;
-
-  try {
-    const params = new URLSearchParams(rawSearch);
-    const rawVal = params.get('preview')?.trim() ?? '';
-    if (!rawVal) return null;
-
-    const preset = getPreviewPresetById(rawVal);
-    if (preset) {
-      return {
-        raw: rawVal,
-        kind: 'preset',
-        presetId: preset.id,
-        label: `预设主题 · ${preset.name}`,
-      };
-    }
-
-    if (/^[a-zA-Z0-9_-]{4,16}$/.test(rawVal)) {
-      const code = rawVal.toUpperCase();
-      return {
-        raw: rawVal,
-        kind: 'share',
-        shareCode: code,
-        label: `分享桌面 · #${code}`,
-      };
-    }
-  } catch {
-    // Ignore malformed query string
-  }
-  return null;
-}
-
-/**
  * Read isolated preview `DesktopConfig` from `sessionStorage['webdesk_preview_config_v1']`.
  */
 export function readPreviewSessionConfig(): DesktopConfig | null {
@@ -626,46 +578,5 @@ export function readPreviewSessionConfig(): DesktopConfig | null {
     return parseConfigFromJson(raw);
   } catch {
     return null;
-  }
-}
-
-/**
- * Write isolated preview `DesktopConfig` to `sessionStorage['webdesk_preview_config_v1']`.
- */
-export function writePreviewSessionConfig(config: DesktopConfig): void {
-  if (typeof window === 'undefined') return;
-  try {
-    window.sessionStorage.setItem(PREVIEW_SESSION_STORAGE_KEY, JSON.stringify(config));
-  } catch {
-    // Ignore sessionStorage quota errors
-  }
-}
-
-/**
- * Clear isolated preview `DesktopConfig` from `sessionStorage`.
- */
-export function clearPreviewSessionConfig(): void {
-  if (typeof window === 'undefined') return;
-  try {
-    window.sessionStorage.removeItem(PREVIEW_SESSION_STORAGE_KEY);
-  } catch {
-    // Ignore
-  }
-}
-
-/**
- * Remove `?preview=...` parameter from the current browser URL via `history.replaceState`
- * without triggering a full page reload.
- */
-export function removePreviewQueryFromLocation(): void {
-  if (typeof window === 'undefined') return;
-  try {
-    const url = new URL(window.location.href);
-    if (url.searchParams.has('preview')) {
-      url.searchParams.delete('preview');
-      window.history.replaceState(window.history.state, '', url.toString());
-    }
-  } catch {
-    // Ignore URL errors
   }
 }

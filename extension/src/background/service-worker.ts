@@ -1,10 +1,25 @@
-import { pickFallbackColor } from '@/data/constants';
-import { EXT_STORAGE_KEYS, type PendingExtensionBookmark } from '@/utils/extensionBridge';
+import {
+  EXTENSION_STORAGE_KEYS,
+  QUOTA_LIMITS,
+  chromeStorageLocalGet,
+  enqueuePendingBookmark,
+  pickFallbackColor,
+  type PendingExtensionBookmark,
+} from '@webdesk/shared';
+import {
+  buildContextMenuDefinitions,
+  computeContextMenuPagesSignature,
+  extractValidMetaPages,
+  openOrFocusWebDeskTab,
+  parseContextMenuClickTarget,
+  syncPendingQueueActionBadge,
+} from '../shared/extensionUx.ts';
+import {
+  extractWebHostname,
+  sanitizeBookmarkFaviconUrl,
+  validateAndNormalizeWebUrl,
+} from '../shared/urlUtils.ts';
 
-const STORAGE_KEY_PENDING_ADDS = EXT_STORAGE_KEYS.PENDING_ADDS;
-
-const MENU_ID_ADD_PAGE = 'webdesk-add-page';
-const MENU_ID_ADD_LINK = 'webdesk-add-link';
 const COMMAND_OPEN_WEBDESK = 'open-webdesk';
 
 function createBookmarkId(): string {
@@ -14,141 +29,196 @@ function createBookmarkId(): string {
   return `ext-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
 }
 
-function isSupportedWebUrl(rawUrl: string): boolean {
-  return /^https?:\/\//i.test(rawUrl.trim());
-}
-
-function extractHostname(url: string): string {
-  try {
-    return new URL(url).hostname.replace(/^www\./i, '');
-  } catch {
-    return url;
-  }
-}
-
-function getDefaultFavicon(url: string): string {
-  try {
-    const parsed = new URL(url);
-    return `${parsed.origin}/favicon.ico`;
-  } catch {
-    return '';
-  }
-}
-
 let badgeClearTimer: ReturnType<typeof setTimeout> | null = null;
 
-function notifyActionFeedback(ok: boolean, title: string, message: string): void {
+function notifyActionFeedback(ok: boolean): void {
   try {
     if (chrome.action?.setBadgeText) {
-      void chrome.action.setBadgeBackgroundColor?.({
-        color: ok ? '#10B981' : '#EF4444',
+      chrome.action.setBadgeBackgroundColor?.(
+        {
+          color: ok ? '#10B981' : '#EF4444',
+        },
+        () => {
+          void chrome.runtime?.lastError;
+        },
+      );
+      chrome.action.setBadgeText({ text: ok ? '✓' : '!' }, () => {
+        void chrome.runtime?.lastError;
       });
-      void chrome.action.setBadgeText({ text: ok ? '✓' : '!' });
-      if (badgeClearTimer) {
+      if (badgeClearTimer !== null) {
         clearTimeout(badgeClearTimer);
       }
       badgeClearTimer = setTimeout(() => {
-        void chrome.action?.setBadgeText?.({ text: '' });
         badgeClearTimer = null;
+        void syncPendingQueueActionBadge();
       }, 2500);
     }
   } catch {
     // Ignore action badge errors
   }
-
-  try {
-    if (chrome.notifications?.create) {
-      chrome.notifications.create({
-        type: 'basic',
-        iconUrl: chrome.runtime.getURL('icons/icon-128.png'),
-        title,
-        message,
-      });
-    }
-  } catch {
-    // Ignore notification permission / platform errors
-  }
 }
 
-function registerContextMenus(): void {
-  chrome.contextMenus.removeAll(() => {
-    void chrome.runtime.lastError;
-    chrome.contextMenus.create({
-      id: MENU_ID_ADD_PAGE,
-      title: '添加到 WebDesk 云桌面',
-      contexts: ['page'],
-    });
-    chrome.contextMenus.create({
-      id: MENU_ID_ADD_LINK,
-      title: '收藏此链接到 WebDesk',
-      contexts: ['link'],
-    });
+function createContextMenuItemSafe(props: chrome.contextMenus.CreateProperties): Promise<void> {
+  return new Promise((resolve) => {
+    try {
+      chrome.contextMenus.create(props, () => {
+        // Consume lastError to prevent duplicate-ID console warnings on concurrent SW wakeups
+        void chrome.runtime?.lastError;
+        resolve();
+      });
+    } catch {
+      resolve();
+    }
   });
 }
 
+function removeAllContextMenusSafe(): Promise<void> {
+  return new Promise((resolve) => {
+    if (!chrome.contextMenus?.removeAll) {
+      resolve();
+      return;
+    }
+    try {
+      chrome.contextMenus.removeAll(() => {
+        void chrome.runtime?.lastError;
+        resolve();
+      });
+    } catch {
+      resolve();
+    }
+  });
+}
+
+let lastAppliedMenuSignature: string | null = null;
+let menuRebuildChain: Promise<void> = Promise.resolve();
+
+function rebuildContextMenusFromMeta(rawMeta: unknown, force = false): Promise<void> {
+  const nextTask = async () => {
+    if (!chrome.contextMenus?.create) return;
+
+    const pages = extractValidMetaPages(rawMeta);
+    const signature = computeContextMenuPagesSignature(pages);
+    if (!force && signature === lastAppliedMenuSignature) {
+      return;
+    }
+
+    await removeAllContextMenusSafe();
+    const definitions = buildContextMenuDefinitions(pages);
+    // Create sequentially so parent menu items are always registered before submenu children
+    for (const def of definitions) {
+      await createContextMenuItemSafe({
+        id: def.id,
+        parentId: def.parentId,
+        title: def.title,
+        type: def.type,
+        contexts: def.contexts,
+      });
+    }
+    lastAppliedMenuSignature = signature;
+  };
+
+  menuRebuildChain = menuRebuildChain.then(nextTask, nextTask);
+  return menuRebuildChain;
+}
+
+async function refreshContextMenusFromStorage(force = false): Promise<void> {
+  const stored = await chromeStorageLocalGet([EXTENSION_STORAGE_KEYS.META]);
+  await rebuildContextMenusFromMeta(stored[EXTENSION_STORAGE_KEYS.META], force);
+}
+
 async function appendPendingBookmark(entry: PendingExtensionBookmark): Promise<void> {
-  const stored = await chrome.storage.local.get([STORAGE_KEY_PENDING_ADDS]);
-  const existing = Array.isArray(stored[STORAGE_KEY_PENDING_ADDS])
-    ? (stored[STORAGE_KEY_PENDING_ADDS] as PendingExtensionBookmark[])
-    : [];
-  const next = [...existing, entry];
-  await chrome.storage.local.set({ [STORAGE_KEY_PENDING_ADDS]: next });
+  await enqueuePendingBookmark(entry, QUOTA_LIMITS.MAX_PENDING_BOOKMARKS);
 }
 
 chrome.runtime.onInstalled.addListener(() => {
-  registerContextMenus();
+  void syncPendingQueueActionBadge();
+  void refreshContextMenusFromStorage(true);
+});
+
+chrome.runtime.onStartup.addListener(() => {
+  void syncPendingQueueActionBadge();
+  void refreshContextMenusFromStorage(true);
+});
+
+chrome.storage?.onChanged?.addListener((changes, areaName) => {
+  if (areaName !== 'local') return;
+
+  if (EXTENSION_STORAGE_KEYS.META in changes) {
+    const nextMeta = changes[EXTENSION_STORAGE_KEYS.META]?.newValue;
+    void rebuildContextMenusFromMeta(nextMeta, false);
+  }
+
+  const pendingPrefix = EXTENSION_STORAGE_KEYS.PENDING_ADD_PREFIX;
+  let hasPendingMutation = false;
+  let hasPendingRemoval = false;
+
+  for (const [key, change] of Object.entries(changes)) {
+    if (key.startsWith(pendingPrefix) || key === EXTENSION_STORAGE_KEYS.PENDING_ADDS) {
+      hasPendingMutation = true;
+      if (change?.newValue === undefined) {
+        hasPendingRemoval = true;
+      }
+    }
+  }
+
+  if (hasPendingMutation) {
+    if (hasPendingRemoval && badgeClearTimer !== null) {
+      clearTimeout(badgeClearTimer);
+      badgeClearTimer = null;
+    }
+    if (badgeClearTimer === null) {
+      void syncPendingQueueActionBadge();
+    }
+  }
 });
 
 chrome.contextMenus.onClicked.addListener((info, tab) => {
-  const isLinkAction = info.menuItemId === MENU_ID_ADD_LINK;
-  const isPageAction = info.menuItemId === MENU_ID_ADD_PAGE;
-  if (!isLinkAction && !isPageAction) return;
+  const actionTarget = parseContextMenuClickTarget(info.menuItemId);
+  if (!actionTarget) return;
 
+  const isLinkAction = actionTarget.source === 'link';
   const rawUrl = (isLinkAction ? info.linkUrl : info.pageUrl || tab?.url) ?? '';
-  const url = rawUrl.trim();
+  const validUrl = validateAndNormalizeWebUrl(rawUrl);
 
-  if (!url || !isSupportedWebUrl(url)) {
-    notifyActionFeedback(
-      false,
-      '无法收藏当前页面',
-      '仅支持将 http:// 或 https:// 网页添加到 WebDesk 云桌面',
-    );
+  if (!validUrl || !/^https?:\/\//i.test(rawUrl.trim())) {
+    notifyActionFeedback(false);
     return;
   }
 
-  const hostname = extractHostname(url);
+  const hostname = extractWebHostname(validUrl);
   const selectedText = info.selectionText?.trim();
   const title = isLinkAction
     ? selectedText || hostname
     : selectedText || tab?.title?.trim() || hostname;
 
-  const icon =
-    !isLinkAction && tab?.favIconUrl && isSupportedWebUrl(tab.favIconUrl)
-      ? tab.favIconUrl
-      : getDefaultFavicon(url);
+  const icon = sanitizeBookmarkFaviconUrl(
+    !isLinkAction ? tab?.favIconUrl : undefined,
+    validUrl,
+  );
 
   const entry: PendingExtensionBookmark = {
     id: createBookmarkId(),
     title,
-    url,
-    icon,
-    bgColor: pickFallbackColor(title + url),
+    url: validUrl,
+    icon: icon || undefined,
+    bgColor: pickFallbackColor(title + validUrl),
     size: '1x1',
-    targetType: 'page',
+    targetType: actionTarget.targetType,
+    targetPageId: actionTarget.targetPageId,
     createdAt: Date.now(),
   };
 
   void appendPendingBookmark(entry)
     .then(() => {
-      notifyActionFeedback(true, '已添加到 WebDesk 云桌面', `${title} (${hostname})`);
+      notifyActionFeedback(true);
     })
     .catch(() => {
-      notifyActionFeedback(false, '收藏失败', '写入本地队列时出现异常，请稍后重试');
+      notifyActionFeedback(false);
     });
 });
 
 chrome.commands.onCommand.addListener((command) => {
   if (command === COMMAND_OPEN_WEBDESK) {
-    void chrome.tabs.create({ url: 'chrome://newtab' });
+    void openOrFocusWebDeskTab();
   }
 });

@@ -1,42 +1,52 @@
-import type { DesktopItem, DesktopPage, ItemSize, UserProfile } from '@/types';
 import {
-  createId,
-  getFallbackColor,
-  getFallbackIconText,
-  getFaviconUrl,
-  normalizeUrl,
-} from './layout';
+  API_BASE_PATH,
+  DEFAULT_OFFICIAL_SERVER_URL,
+  EXTENSION_STORAGE_KEYS,
+  QUOTA_LIMITS,
+  UPLOADS_BASE_PATH,
+  buildPendingBookmarkKey,
+  chromeStorageLocalGet,
+  chromeStorageLocalGetByPrefix,
+  chromeStorageLocalGetDetailed,
+  chromeStorageLocalRemoveAsync,
+  chromeStorageLocalSetAsync,
+  enqueuePendingBookmark,
+  isIpv6LiteralHost,
+  isLoopbackHostname,
+  isNonLoopbackHttpUrl,
+  isValidPendingExtensionBookmark,
+  safePendingBookmarkCreatedAt,
+  withPendingQueueLock,
+  type PendingExtensionBookmark,
+} from '@webdesk/shared';
+import type { DesktopPage, UserProfile } from '../types/index.ts';
 
 // ============================================================================
-// Constants & Shared Types
+// Constants & Shared Types (Backed by @webdesk/shared Single Source of Truth)
 // ============================================================================
 
-export const DEFAULT_EXT_SERVER_URL = 'https://webdesk.dyos.top';
+export type { PendingExtensionBookmark };
 
-const BUILTIN_ALLOWED_HOST_PATTERNS = new Set<string>([
-  'https://webdesk.dyos.top/*',
-  'http://127.0.0.1/*',
-  'http://localhost/*',
+export const DEFAULT_EXT_SERVER_URL = DEFAULT_OFFICIAL_SERVER_URL;
+
+/**
+ * Only the official cloud endpoint is declared in resident `manifest.json` `host_permissions`.
+ * Local development (`http://localhost/*`, `http://127.0.0.1/*`) and self-hosted origins are
+ * requested on demand via `optional_host_permissions`.
+ */
+export const DEFAULT_PERMITTED_HOSTS: ReadonlySet<string> = new Set<string>([
+  `${DEFAULT_OFFICIAL_SERVER_URL.toLowerCase()}/*`,
 ]);
 
-export const EXT_STORAGE_KEYS = {
-  SERVER_URL: 'webdesk_server_url',
-  AUTH_TOKEN: 'webdesk_auth_token',
-  META: 'webdesk_meta',
-  PENDING_ADDS: 'webdesk_pending_adds',
-} as const;
+export const IPV6_HOST_PERMISSION_ERROR_MESSAGE =
+  '受浏览器扩展权限规则限制，暂不支持 IPv6 字面量地址，本机地址请改用 http://localhost:3000 或 http://127.0.0.1:3000';
 
-export interface PendingExtensionBookmark {
-  id: string;
-  title: string;
-  url: string;
-  icon?: string;
-  bgColor?: string;
-  size?: ItemSize;
-  targetType: 'page' | 'folder' | 'dock';
-  targetPageId?: string;
-  targetFolderId?: string;
-  createdAt: number;
+export const EXT_STORAGE_KEYS = EXTENSION_STORAGE_KEYS;
+
+export const MAX_PENDING_EXTENSION_BOOKMARKS = QUOTA_LIMITS.MAX_PENDING_BOOKMARKS;
+
+export function getPendingBookmarkStorageKey(id: string): string {
+  return buildPendingBookmarkKey(id);
 }
 
 export interface ExtensionMetaFolder {
@@ -63,20 +73,12 @@ export interface ExtensionMetadata {
   updatedAt: number;
 }
 
-export interface ChromeExtensionInfo {
-  id: string;
-  name: string;
-  shortName?: string;
-  description: string;
-  version: string;
-  enabled: boolean;
-  mayDisable: boolean;
-  installType?: string;
-  type?: string;
-  homepageUrl?: string;
-  optionsUrl?: string;
-  iconUrl?: string;
-  isSelf: boolean;
+export interface HostPermissionTargetResolution {
+  ok: boolean;
+  builtinAllowed: boolean;
+  pattern?: string;
+  isIpv6Literal?: boolean;
+  error?: string;
 }
 
 // ============================================================================
@@ -88,43 +90,7 @@ interface ChromeStorageChange {
   newValue?: unknown;
 }
 
-interface ChromeStorageArea {
-  get: (
-    keys?: string | string[] | Record<string, unknown> | null,
-    callback?: (items: Record<string, unknown>) => void,
-  ) => Promise<Record<string, unknown>> | void;
-  set: (items: Record<string, unknown>, callback?: () => void) => Promise<void> | void;
-  remove: (keys: string | string[], callback?: () => void) => Promise<void> | void;
-}
-
-interface ChromeBookmarkTreeNode {
-  id: string;
-  title: string;
-  url?: string;
-  children?: ChromeBookmarkTreeNode[];
-}
-
-interface ChromeManagementIconInfo {
-  size: number;
-  url: string;
-}
-
-interface ChromeManagementExtensionInfo {
-  id: string;
-  name: string;
-  shortName?: string;
-  description?: string;
-  version?: string;
-  enabled: boolean;
-  mayDisable: boolean;
-  installType?: string;
-  type?: string;
-  homepageUrl?: string;
-  optionsUrl?: string;
-  icons?: ChromeManagementIconInfo[];
-}
-
-interface ChromePermissionsRequest {
+export interface ChromePermissionsRequest {
   permissions?: string[];
   origins?: string[];
 }
@@ -143,9 +109,13 @@ interface ChromeApiLike {
       permissions: ChromePermissionsRequest,
       callback?: (granted: boolean) => void,
     ) => Promise<boolean> | void;
+    remove?: (
+      permissions: ChromePermissionsRequest,
+      callback?: (removed: boolean) => void,
+    ) => Promise<boolean> | void;
   };
   storage?: {
-    local?: ChromeStorageArea;
+    local?: unknown;
     onChanged?: {
       addListener: (
         cb: (changes: Record<string, ChromeStorageChange>, areaName: string) => void,
@@ -155,26 +125,19 @@ interface ChromeApiLike {
       ) => void;
     };
   };
-  bookmarks?: {
-    getTree: (
-      callback?: (results: ChromeBookmarkTreeNode[]) => void,
-    ) => Promise<ChromeBookmarkTreeNode[]> | void;
+}
+
+interface WebDeskPreloadPayload extends Record<string, unknown> {
+  __preloadError?: boolean;
+  __clearSensitive?: () => void;
+  clearSensitive?: () => void;
+}
+
+interface WebDeskPreloadGlobal {
+  __WEBDESK_PRELOAD__?: Promise<WebDeskPreloadPayload> & {
+    clearSensitive?: () => void;
   };
-  management?: {
-    getAll: (
-      callback?: (result: ChromeManagementExtensionInfo[]) => void,
-    ) => Promise<ChromeManagementExtensionInfo[]> | void;
-    setEnabled: (
-      id: string,
-      enabled: boolean,
-      callback?: () => void,
-    ) => Promise<void> | void;
-    uninstall: (
-      id: string,
-      options?: { showConfirmDialog?: boolean },
-      callback?: () => void,
-    ) => Promise<void> | void;
-  };
+  __WEBDESK_CLEAR_PRELOAD__?: () => void;
 }
 
 function getChromeApi(): ChromeApiLike | null {
@@ -183,59 +146,24 @@ function getChromeApi(): ChromeApiLike | null {
   return candidate ?? null;
 }
 
-function chromeStorageGet(keys: string[]): Promise<Record<string, unknown>> {
-  const api = getChromeApi();
-  const local = api?.storage?.local;
-  if (!local) return Promise.resolve({});
-
-  return new Promise((resolve) => {
-    try {
-      const maybePromise = local.get(keys, (items) => {
-        resolve(items ?? {});
-      });
-      if (maybePromise && typeof (maybePromise as Promise<Record<string, unknown>>).then === 'function') {
-        (maybePromise as Promise<Record<string, unknown>>).then(
-          (items) => resolve(items ?? {}),
-          () => resolve({}),
-        );
-      }
-    } catch {
-      resolve({});
-    }
+function chromeStorageSet(items: Record<string, unknown>): void {
+  void chromeStorageLocalSetAsync(items).catch(() => {
+    // Background fire-and-forget storage mirror; critical writes use chromeStorageLocalSetAsync
   });
 }
 
-function chromeStorageSet(items: Record<string, unknown>): void {
-  const api = getChromeApi();
-  const local = api?.storage?.local;
-  if (!local) return;
-  try {
-    const res = local.set(items);
-    if (res && typeof (res as Promise<void>).catch === 'function') {
-      (res as Promise<void>).catch(() => {});
-    }
-  } catch {
-    // Ignore storage write errors
-  }
-}
-
 function chromeStorageRemove(keys: string | string[]): void {
-  const api = getChromeApi();
-  const local = api?.storage?.local;
-  if (!local) return;
-  try {
-    const res = local.remove(keys);
-    if (res && typeof (res as Promise<void>).catch === 'function') {
-      (res as Promise<void>).catch(() => {});
-    }
-  } catch {
-    // Ignore storage remove errors
-  }
+  void chromeStorageLocalRemoveAsync(keys).catch(() => {
+    // Background fire-and-forget storage cleanup; critical removes use chromeStorageLocalRemoveAsync
+  });
 }
 
 // ============================================================================
-// Runtime Detection & Server URL Management
+// Runtime Detection, Loopback Guard & Server URL Management
 // ============================================================================
+
+export const isLoopbackServerHost = isLoopbackHostname;
+export const isNonLoopbackHttpServerUrl = isNonLoopbackHttpUrl;
 
 export function isChromeExtension(): boolean {
   const api = getChromeApi();
@@ -251,7 +179,7 @@ export function normalizeServerBaseUrl(url: string): string {
 export function getServerBaseUrl(): string {
   if (typeof window !== 'undefined') {
     try {
-      const stored = window.localStorage.getItem(EXT_STORAGE_KEYS.SERVER_URL);
+      const stored = window.localStorage.getItem(EXTENSION_STORAGE_KEYS.SERVER_URL);
       if (stored !== null) {
         const normalized = normalizeServerBaseUrl(stored);
         if (normalized) return normalized;
@@ -262,7 +190,7 @@ export function getServerBaseUrl(): string {
     }
   }
 
-  return isChromeExtension() ? DEFAULT_EXT_SERVER_URL : '';
+  return isChromeExtension() ? DEFAULT_OFFICIAL_SERVER_URL : '';
 }
 
 function extractOriginForComparison(baseUrl: string): string {
@@ -283,12 +211,13 @@ function extractOriginForComparison(baseUrl: string): string {
 export function setServerBaseUrl(url: string): void {
   const previousUrl = getServerBaseUrl();
   const normalized = normalizeServerBaseUrl(url);
-  const valueToPersist = normalized || (isChromeExtension() ? DEFAULT_EXT_SERVER_URL : '');
+  const valueToPersist =
+    normalized || (isChromeExtension() ? DEFAULT_OFFICIAL_SERVER_URL : '');
 
   const prevOrigin = extractOriginForComparison(previousUrl);
   const nextOrigin = extractOriginForComparison(valueToPersist);
 
-  // Immediately wipe auth token across localStorage and chrome.storage.local
+  // Immediately wipe auth token across memory and chrome.storage.local
   // whenever server origin changes so old JWTs are never sent to a new server.
   if (prevOrigin !== nextOrigin) {
     setAuthToken(null);
@@ -297,9 +226,9 @@ export function setServerBaseUrl(url: string): void {
   if (typeof window !== 'undefined') {
     try {
       if (valueToPersist) {
-        window.localStorage.setItem(EXT_STORAGE_KEYS.SERVER_URL, valueToPersist);
+        window.localStorage.setItem(EXTENSION_STORAGE_KEYS.SERVER_URL, valueToPersist);
       } else {
-        window.localStorage.removeItem(EXT_STORAGE_KEYS.SERVER_URL);
+        window.localStorage.removeItem(EXTENSION_STORAGE_KEYS.SERVER_URL);
       }
     } catch {
       // Ignore storage errors
@@ -307,16 +236,193 @@ export function setServerBaseUrl(url: string): void {
   }
 
   if (isChromeExtension()) {
-    chromeStorageSet({ [EXT_STORAGE_KEYS.SERVER_URL]: valueToPersist });
+    chromeStorageSet({ [EXTENSION_STORAGE_KEYS.SERVER_URL]: valueToPersist });
   }
 }
 
+function createAbortTimeoutSignal(timeoutMs: number): AbortSignal {
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+    return AbortSignal.timeout(timeoutMs);
+  }
+  const controller = new AbortController();
+  setTimeout(() => controller.abort(), timeoutMs);
+  return controller.signal;
+}
+
+/**
+ * Best-effort remote session revocation (`POST /api/v1/auth/logout`) with a short timeout.
+ * Never throws so callers can always complete local credential & host permission cleanup.
+ */
+export async function revokeRemoteSessionBestEffort(
+  serverUrl: string,
+  token?: string | null,
+  options?: {
+    includeCookies?: boolean;
+    timeoutMs?: number;
+  },
+): Promise<boolean> {
+  if (typeof fetch !== 'function') return false;
+  const cleanServer = normalizeServerBaseUrl(serverUrl);
+  const cleanToken = token?.trim() || null;
+  const includeCookies = Boolean(options?.includeCookies);
+
+  if (!cleanToken && !includeCookies) {
+    return false;
+  }
+  // In extension mode, never send relative `/api/v1/auth/logout` against `chrome-extension://`
+  if (!cleanServer && isChromeExtension()) {
+    return false;
+  }
+
+  const endpoint = `${cleanServer}${API_BASE_PATH}/auth/logout`;
+  const headers: Record<string, string> = {};
+  if (cleanToken) {
+    headers.Authorization = `Bearer ${cleanToken}`;
+  }
+
+  try {
+    await fetch(endpoint, {
+      method: 'POST',
+      credentials: includeCookies ? 'include' : 'omit',
+      headers,
+      signal: createAbortTimeoutSignal(options?.timeoutMs ?? 2500),
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Clear the mirrored user profile inside `chrome.storage.local['webdesk_meta']` while
+ * preserving mirrored desktop pages/folders. Shared by `switchServerEndpointWithCleanup` and `OptionsApp`.
+ */
+export async function clearExtensionStoredMetadataUser(
+  fallbackMeta: ExtensionMetadata | null = null,
+): Promise<ExtensionMetadata | null> {
+  if (!isChromeExtension()) return null;
+  const stored = await chromeStorageLocalGet([EXTENSION_STORAGE_KEYS.META]);
+  const raw = stored[EXTENSION_STORAGE_KEYS.META] as ExtensionMetadata | undefined;
+  const baseMeta =
+    raw && typeof raw === 'object' ? raw : fallbackMeta;
+
+  const nextMeta: ExtensionMetadata =
+    baseMeta && typeof baseMeta === 'object'
+      ? {
+          ...baseMeta,
+          pages: Array.isArray(baseMeta.pages) ? baseMeta.pages : [],
+          user: null,
+        }
+      : {
+          pages: [],
+          user: null,
+          updatedAt: 0,
+        };
+
+  lastMirroredUser = null;
+  await chromeStorageLocalSetAsync({ [EXTENSION_STORAGE_KEYS.META]: nextMeta }).catch(() => {});
+  return baseMeta ? nextMeta : null;
+}
+
+/**
+ * Unified server switching & resetting protocol shared by `BackupAndSharePanel` and `OptionsApp`:
+ * 1. If server origin changed and an active session exists, sends best-effort `POST /api/v1/auth/logout`
+ *    to the OLD server with a short timeout (failures never block switching).
+ * 2. Persists the new server URL and wipes local auth tokens & mirrored user metadata.
+ * 3. Calls `removeExtensionHostPermission(previousUrl, persistedUrl)` to reclaim the old custom
+ *    domain's `optional_host_permissions`.
+ */
+export async function switchServerEndpointWithCleanup(
+  nextRawUrl: string,
+  options?: {
+    previousServerUrl?: string;
+    currentAuthToken?: string | null;
+    isWebCookieAuthenticated?: boolean;
+    logoutTimeoutMs?: number;
+  },
+): Promise<{
+  previousUrl: string;
+  persistedUrl: string;
+  originChanged: boolean;
+  hostPermissionRemoved: boolean;
+  clearedMeta: ExtensionMetadata | null;
+}> {
+  const inExtension = isChromeExtension();
+  let previousUrl =
+    options?.previousServerUrl !== undefined
+      ? normalizeServerBaseUrl(options.previousServerUrl)
+      : getServerBaseUrl();
+
+  if (inExtension && !previousUrl) {
+    const stored = await chromeStorageLocalGet([EXTENSION_STORAGE_KEYS.SERVER_URL]);
+    const rawStoredUrl = stored[EXTENSION_STORAGE_KEYS.SERVER_URL];
+    previousUrl =
+      typeof rawStoredUrl === 'string' && rawStoredUrl.trim()
+        ? normalizeServerBaseUrl(rawStoredUrl)
+        : DEFAULT_OFFICIAL_SERVER_URL;
+  }
+
+  const normalizedNext = normalizeServerBaseUrl(nextRawUrl);
+  const persistedUrl = normalizedNext || (inExtension ? DEFAULT_OFFICIAL_SERVER_URL : '');
+  const originChanged =
+    extractOriginForComparison(previousUrl) !== extractOriginForComparison(persistedUrl);
+
+  let hostPermissionRemoved = false;
+  let clearedMeta: ExtensionMetadata | null = null;
+
+  if (originChanged) {
+    let oldToken = options?.currentAuthToken?.trim() || getAuthToken();
+    if (!oldToken && inExtension) {
+      const storedAuth = await chromeStorageLocalGet([EXTENSION_STORAGE_KEYS.AUTH_TOKEN]);
+      const rawTok = storedAuth[EXTENSION_STORAGE_KEYS.AUTH_TOKEN];
+      if (typeof rawTok === 'string' && rawTok.trim()) {
+        oldToken = rawTok.trim();
+      }
+    }
+
+    try {
+      if (oldToken || (!inExtension && options?.isWebCookieAuthenticated)) {
+        await revokeRemoteSessionBestEffort(previousUrl, oldToken, {
+          includeCookies: !inExtension && Boolean(options?.isWebCookieAuthenticated),
+          timeoutMs: options?.logoutTimeoutMs ?? 2500,
+        });
+      }
+    } finally {
+      setServerBaseUrl(persistedUrl);
+      setAuthToken(null);
+      if (inExtension) {
+        await chromeStorageLocalSetAsync({
+          [EXTENSION_STORAGE_KEYS.SERVER_URL]: persistedUrl,
+        }).catch(() => {});
+        await chromeStorageLocalRemoveAsync(EXTENSION_STORAGE_KEYS.AUTH_TOKEN).catch(() => {});
+        clearedMeta = await clearExtensionStoredMetadataUser();
+        hostPermissionRemoved = await removeExtensionHostPermission(previousUrl, persistedUrl);
+      }
+    }
+  } else {
+    setServerBaseUrl(persistedUrl);
+    if (inExtension) {
+      await chromeStorageLocalSetAsync({
+        [EXTENSION_STORAGE_KEYS.SERVER_URL]: persistedUrl,
+      }).catch(() => {});
+    }
+  }
+
+  return {
+    previousUrl,
+    persistedUrl,
+    originChanged,
+    hostPermissionRemoved,
+    clearedMeta,
+  };
+}
+
 // ============================================================================
-// Optional Extension Permissions & Host Permissions (MV3 Compliance)
+// Optional Host Permissions & IPv6 Match Pattern Guard (MV3 Compliance)
 // ============================================================================
 
-function chromePermissionsCall(
-  method: 'contains' | 'request',
+export function chromePermissionsCall(
+  method: 'contains' | 'request' | 'remove',
   req: ChromePermissionsRequest,
 ): Promise<boolean> {
   const api = getChromeApi();
@@ -353,66 +459,181 @@ function chromePermissionsCall(
   });
 }
 
-export async function ensureExtensionPermission(
-  permission: 'bookmarks' | 'management',
-): Promise<boolean> {
-  if (!isChromeExtension()) return false;
-  const api = getChromeApi();
-  if (!api?.permissions?.contains || !api?.permissions?.request) {
-    return Boolean(api?.[permission]);
+/**
+ * Resolve a server URL into its Chromium MV3 `<scheme>://<hostname>/*` match pattern.
+ * - Only `https://webdesk.dyos.top/*` is treated as `builtinAllowed: true`.
+ * - `http://localhost:3000` -> `{ ok: true, builtinAllowed: false, pattern: "http://localhost/*" }`.
+ * - `http://127.0.0.1:3000` -> `{ ok: true, builtinAllowed: false, pattern: "http://127.0.0.1/*" }`.
+ * - IPv6 literal hosts (`http://[::1]:3000`) -> `{ ok: false, builtinAllowed: false, isIpv6Literal: true, error }`
+ *   because Chromium Match Patterns do not support bracketed IPv6 host literals.
+ */
+export function resolveHostPermissionTarget(serverUrl: string): HostPermissionTargetResolution {
+  const trimmed = serverUrl.trim();
+  if (!trimmed) {
+    return { ok: true, builtinAllowed: true };
   }
 
-  const alreadyGranted = await chromePermissionsCall('contains', {
-    permissions: [permission],
-  });
-  if (alreadyGranted) return true;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return {
+      ok: false,
+      builtinAllowed: false,
+      error: `请输入有效的服务器地址（例如 ${DEFAULT_OFFICIAL_SERVER_URL}）`,
+    };
+  }
 
-  return chromePermissionsCall('request', {
-    permissions: [permission],
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return {
+      ok: false,
+      builtinAllowed: false,
+      error: '服务器地址仅支持 http:// 或 https:// 协议',
+    };
+  }
+
+  if (isIpv6LiteralHost(parsed.hostname)) {
+    return {
+      ok: false,
+      builtinAllowed: false,
+      isIpv6Literal: true,
+      error: IPV6_HOST_PERMISSION_ERROR_MESSAGE,
+    };
+  }
+
+  // Chrome MV3 match patterns use `<scheme>://<hostname>/*` without port numbers
+  const pattern = `${parsed.protocol}//${parsed.hostname}/*`;
+
+  if (DEFAULT_PERMITTED_HOSTS.has(pattern.toLowerCase())) {
+    return { ok: true, builtinAllowed: true, pattern };
+  }
+
+  return { ok: true, builtinAllowed: false, pattern };
+}
+
+/**
+ * Return `true` only when `serverUrl` is covered by the extension's resident `host_permissions`
+ * (`https://webdesk.dyos.top/*`), requiring no dynamic `chrome.permissions.request`.
+ */
+export function isDefaultPermittedServer(serverUrl: string): boolean {
+  const resolved = resolveHostPermissionTarget(serverUrl);
+  return resolved.ok && resolved.builtinAllowed;
+}
+
+/**
+ * Pure read-only check for optional host permissions (`chrome.permissions.contains`).
+ * Safe to call inside `useEffect` without consuming or requiring a user gesture.
+ */
+export function hasExtensionHostPermission(serverUrl: string): Promise<boolean> {
+  if (!isChromeExtension()) return Promise.resolve(true);
+  const resolved = resolveHostPermissionTarget(serverUrl);
+  if (!resolved.ok) return Promise.resolve(false);
+  if (resolved.builtinAllowed || !resolved.pattern) return Promise.resolve(true);
+
+  const api = getChromeApi();
+  if (!api?.permissions?.contains) {
+    return Promise.resolve(true);
+  }
+  return chromePermissionsCall('contains', {
+    origins: [resolved.pattern],
   });
 }
 
-export async function ensureExtensionHostPermission(serverUrl: string): Promise<boolean> {
-  if (!isChromeExtension()) return true;
-  const trimmed = serverUrl.trim();
-  if (!trimmed) return true;
-
-  let pattern: string;
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      return false;
-    }
-    // Chrome MV3 match patterns use `<scheme>://<hostname>/*` without port numbers
-    pattern = `${parsed.protocol}//${parsed.hostname}/*`;
-  } catch {
-    return false;
+/**
+ * Request an optional host permission directly inside a click/submit handler,
+ * returning structured guidance (e.g. clear Chinese guidance when an IPv6 literal like `[::1]` is entered).
+ * IMPORTANT: Executes zero preceding `await` before `chrome.permissions.request(...)`
+ * so the browser's Transient User Activation is strictly preserved.
+ */
+export function requestServerHostPermission(
+  serverUrl: string,
+): Promise<{ granted: boolean; error?: string }> {
+  if (!isChromeExtension()) return Promise.resolve({ granted: true });
+  const resolved = resolveHostPermissionTarget(serverUrl);
+  if (!resolved.ok) {
+    return Promise.resolve({
+      granted: false,
+      error: resolved.error || '服务器地址格式无效，无法申请扩展域名访问权限',
+    });
   }
-
-  if (BUILTIN_ALLOWED_HOST_PATTERNS.has(pattern.toLowerCase())) {
-    return true;
+  if (resolved.builtinAllowed || !resolved.pattern) {
+    return Promise.resolve({ granted: true });
   }
 
   const api = getChromeApi();
-  if (!api?.permissions?.contains || !api?.permissions?.request) {
-    return true;
+  if (!api?.permissions?.request) {
+    return Promise.resolve({ granted: true });
   }
 
-  const alreadyGranted = await chromePermissionsCall('contains', {
-    origins: [pattern],
-  });
-  if (alreadyGranted) return true;
-
   return chromePermissionsCall('request', {
-    origins: [pattern],
-  });
+    origins: [resolved.pattern],
+  }).then((granted) =>
+    granted
+      ? { granted: true }
+      : {
+          granted: false,
+          error: '未授予该服务器域名的访问权限，请在权限弹窗中点击「允许」后再试',
+        },
+  );
+}
+
+/**
+ * Boolean convenience wrapper around `requestServerHostPermission` preserving zero preceding `await`.
+ */
+export function requestExtensionHostPermission(serverUrl: string): Promise<boolean> {
+  return requestServerHostPermission(serverUrl).then((res) => res.granted);
+}
+
+export const ensureExtensionHostPermission = requestExtensionHostPermission;
+
+/**
+ * Dynamically revoke an optional custom or local server `host_permission` when no longer needed.
+ * Never attempts to remove built-in manifest `host_permissions` (`https://webdesk.dyos.top/*`)
+ * or a host pattern still used by `activeServerUrl`.
+ */
+export async function removeExtensionHostPermission(
+  oldServerUrl: string,
+  activeServerUrl?: string,
+): Promise<boolean> {
+  if (!isChromeExtension()) return false;
+  const oldResolved = resolveHostPermissionTarget(oldServerUrl);
+  if (!oldResolved.ok || oldResolved.builtinAllowed || !oldResolved.pattern) {
+    return false;
+  }
+
+  if (activeServerUrl) {
+    const activeResolved = resolveHostPermissionTarget(activeServerUrl);
+    if (
+      activeResolved.ok &&
+      activeResolved.pattern &&
+      activeResolved.pattern.toLowerCase() === oldResolved.pattern.toLowerCase()
+    ) {
+      return false;
+    }
+  }
+
+  const api = getChromeApi();
+  if (!api?.permissions?.remove) {
+    return false;
+  }
+
+  try {
+    return await chromePermissionsCall('remove', {
+      origins: [oldResolved.pattern],
+    });
+  } catch {
+    return false;
+  }
 }
 
 export function resolveAssetUrl(url?: string | null): string {
   if (!url) return '';
   const trimmed = url.trim();
   if (!trimmed) return '';
-  if (trimmed.startsWith('/uploads/') || trimmed.startsWith('/api/')) {
+  if (
+    trimmed.startsWith(`${UPLOADS_BASE_PATH}/`) ||
+    trimmed.startsWith('/api/')
+  ) {
     const base = getServerBaseUrl();
     return base ? `${base}${trimmed}` : trimmed;
   }
@@ -420,93 +641,199 @@ export function resolveAssetUrl(url?: string | null): string {
 }
 
 // ============================================================================
-// Auth Token Bridge (localStorage <-> chrome.storage.local)
+// Auth Token Bridge (Extension: chrome.storage.local + Memory; Web: Memory-Only)
 // ============================================================================
 
-export function getAuthToken(): string | null {
-  if (typeof window === 'undefined') return null;
-  try {
-    const token = window.localStorage.getItem(EXT_STORAGE_KEYS.AUTH_TOKEN);
-    return token && token.trim() ? token.trim() : null;
-  } catch {
-    return null;
+let inMemoryAuthToken: string | null = null;
+let hydrationPromise: Promise<{
+  serverUrl: string;
+  token: string | null;
+}> | null = null;
+
+function purgePlaintextLocalStorageToken(): void {
+  if (typeof window === 'undefined' || !window.localStorage) {
+    return;
   }
+  try {
+    window.localStorage.removeItem(EXTENSION_STORAGE_KEYS.AUTH_TOKEN);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+// Immediately purge any historical plaintext JWT in localStorage on module evaluation
+purgePlaintextLocalStorageToken();
+
+export function getAuthToken(): string | null {
+  purgePlaintextLocalStorageToken();
+  return inMemoryAuthToken;
 }
 
 export function setAuthToken(token: string | null): void {
   const clean = token?.trim() || null;
+  inMemoryAuthToken = clean;
 
-  if (typeof window !== 'undefined') {
-    try {
-      if (clean) {
-        window.localStorage.setItem(EXT_STORAGE_KEYS.AUTH_TOKEN, clean);
-      } else {
-        window.localStorage.removeItem(EXT_STORAGE_KEYS.AUTH_TOKEN);
-      }
-    } catch {
-      // Ignore storage errors
-    }
+  // Never store plaintext JWT in window.localStorage in either Web or Extension mode;
+  // actively purge any legacy plaintext entry.
+  purgePlaintextLocalStorageToken();
+
+  if (!isChromeExtension()) {
+    // Web mode relies on HttpOnly session cookies across reloads
+    return;
   }
 
-  if (isChromeExtension()) {
-    if (clean) {
-      chromeStorageSet({ [EXT_STORAGE_KEYS.AUTH_TOKEN]: clean });
-    } else {
-      chromeStorageRemove(EXT_STORAGE_KEYS.AUTH_TOKEN);
-    }
+  if (clean) {
+    chromeStorageSet({ [EXTENSION_STORAGE_KEYS.AUTH_TOKEN]: clean });
+  } else {
+    lastMirroredUser = null;
+    chromeStorageRemove(EXTENSION_STORAGE_KEYS.AUTH_TOKEN);
   }
 }
 
+export const getStoredAuthToken = getAuthToken;
+export const setStoredAuthToken = setAuthToken;
+
 /**
- * Hydrate server URL and auth token from `chrome.storage.local` into `localStorage`
+ * Hydrate server URL and auth token from `globalThis.__WEBDESK_PRELOAD__` (or `chrome.storage.local`)
  * so changes made in the Extension Options or Popup take effect immediately on New Tab boot.
+ *
+ * - Caches the in-flight `hydrationPromise` so a 250ms boot timeout in `newtab/main.tsx` does not
+ *   cause `useAuthStore` to issue a duplicate `chrome.storage.local.get`.
+ * - Strictly distinguishes storage read failures (`__preloadError` / `runtime.lastError`) from a
+ *   genuine fresh install without a `SERVER_URL` key, NEVER overwriting a custom `SERVER_URL` on read failure.
  */
-export async function hydrateExtensionStorage(): Promise<{
+export function hydrateExtensionStorage(): Promise<{
   serverUrl: string;
   token: string | null;
 }> {
   if (!isChromeExtension()) {
-    return { serverUrl: getServerBaseUrl(), token: getAuthToken() };
+    purgePlaintextLocalStorageToken();
+    return Promise.resolve({ serverUrl: getServerBaseUrl(), token: getAuthToken() });
   }
 
-  const data = await chromeStorageGet([
-    EXT_STORAGE_KEYS.SERVER_URL,
-    EXT_STORAGE_KEYS.AUTH_TOKEN,
-  ]);
+  if (hydrationPromise !== null) {
+    return hydrationPromise;
+  }
 
-  const rawServerUrl = data[EXT_STORAGE_KEYS.SERVER_URL];
-  if (typeof rawServerUrl === 'string' && rawServerUrl.trim()) {
-    const normalized = normalizeServerBaseUrl(rawServerUrl);
-    if (normalized && typeof window !== 'undefined') {
-      try {
-        window.localStorage.setItem(EXT_STORAGE_KEYS.SERVER_URL, normalized);
-      } catch {
-        // ignore
+  hydrationPromise = (async () => {
+    const preloadGlobal = globalThis as unknown as WebDeskPreloadGlobal;
+    const preloadPromise = preloadGlobal.__WEBDESK_PRELOAD__;
+    let preloadedObj: WebDeskPreloadPayload | null = null;
+    let data: Record<string, unknown> = {};
+    let readFailed = false;
+
+    try {
+      if (preloadPromise && typeof preloadPromise.then === 'function') {
+        try {
+          const preloaded = await preloadPromise;
+          if (preloaded && typeof preloaded === 'object') {
+            preloadedObj = preloaded;
+            if (preloaded.__preloadError === true) {
+              const fallback = await chromeStorageLocalGetDetailed([
+                EXTENSION_STORAGE_KEYS.SERVER_URL,
+                EXTENSION_STORAGE_KEYS.AUTH_TOKEN,
+              ]);
+              if (
+                !fallback.hasError &&
+                (EXTENSION_STORAGE_KEYS.SERVER_URL in fallback.data ||
+                  EXTENSION_STORAGE_KEYS.AUTH_TOKEN in fallback.data)
+              ) {
+                data = fallback.data;
+                readFailed = false;
+              } else {
+                readFailed = true;
+              }
+            } else {
+              data = preloaded;
+              readFailed = false;
+            }
+          } else {
+            readFailed = true;
+          }
+        } catch {
+          const fallback = await chromeStorageLocalGetDetailed([
+            EXTENSION_STORAGE_KEYS.SERVER_URL,
+            EXTENSION_STORAGE_KEYS.AUTH_TOKEN,
+          ]);
+          data = fallback.data;
+          readFailed = fallback.hasError;
+        }
+      } else {
+        const direct = await chromeStorageLocalGetDetailed([
+          EXTENSION_STORAGE_KEYS.SERVER_URL,
+          EXTENSION_STORAGE_KEYS.AUTH_TOKEN,
+        ]);
+        data = direct.data;
+        readFailed = direct.hasError;
+      }
+
+      const rawServerUrl = data[EXTENSION_STORAGE_KEYS.SERVER_URL];
+      if (typeof rawServerUrl === 'string' && rawServerUrl.trim()) {
+        const normalized = normalizeServerBaseUrl(rawServerUrl);
+        if (normalized && typeof window !== 'undefined') {
+          try {
+            window.localStorage.setItem(EXTENSION_STORAGE_KEYS.SERVER_URL, normalized);
+          } catch {
+            // ignore
+          }
+        }
+      } else if (!readFailed && !(EXTENSION_STORAGE_KEYS.SERVER_URL in data)) {
+        // Genuine fresh install (no read error and SERVER_URL key truly absent):
+        // seed default server URL into chrome.storage.local for Popup/Background.
+        chromeStorageSet({ [EXTENSION_STORAGE_KEYS.SERVER_URL]: getServerBaseUrl() });
+      }
+
+      purgePlaintextLocalStorageToken();
+
+      if (!readFailed || EXTENSION_STORAGE_KEYS.AUTH_TOKEN in data) {
+        const rawToken = data[EXTENSION_STORAGE_KEYS.AUTH_TOKEN];
+        if (typeof rawToken === 'string' && rawToken.trim()) {
+          inMemoryAuthToken = rawToken.trim();
+        } else {
+          inMemoryAuthToken = null;
+        }
+      }
+
+      return { serverUrl: getServerBaseUrl(), token: inMemoryAuthToken };
+    } finally {
+      // Purge sensitive references from __WEBDESK_PRELOAD__ only AFTER hydration completes
+      if (preloadedObj) {
+        if (typeof preloadedObj.clearSensitive === 'function') {
+          try {
+            preloadedObj.clearSensitive();
+          } catch {
+            // ignore
+          }
+        }
+        if (typeof preloadedObj.__clearSensitive === 'function') {
+          try {
+            preloadedObj.__clearSensitive();
+          } catch {
+            // ignore
+          }
+        }
+        try {
+          delete preloadedObj[EXTENSION_STORAGE_KEYS.AUTH_TOKEN];
+        } catch {
+          // ignore if object is frozen
+        }
+      }
+      if (preloadGlobal.__WEBDESK_PRELOAD__ === preloadPromise) {
+        if (typeof preloadGlobal.__WEBDESK_CLEAR_PRELOAD__ === 'function') {
+          try {
+            preloadGlobal.__WEBDESK_CLEAR_PRELOAD__();
+          } catch {
+            // ignore
+          }
+        }
+        preloadGlobal.__WEBDESK_PRELOAD__ = undefined;
       }
     }
-  } else {
-    // Seed default server URL into chrome.storage.local for Popup/Background
-    chromeStorageSet({ [EXT_STORAGE_KEYS.SERVER_URL]: getServerBaseUrl() });
-  }
+  })().finally(() => {
+    hydrationPromise = null;
+  });
 
-  const rawToken = data[EXT_STORAGE_KEYS.AUTH_TOKEN];
-  if (typeof rawToken === 'string' && rawToken.trim()) {
-    if (typeof window !== 'undefined') {
-      try {
-        window.localStorage.setItem(EXT_STORAGE_KEYS.AUTH_TOKEN, rawToken.trim());
-      } catch {
-        // ignore
-      }
-    }
-  } else {
-    // If localStorage already has a token, mirror it back to chrome.storage.local
-    const existingLocal = getAuthToken();
-    if (existingLocal) {
-      chromeStorageSet({ [EXT_STORAGE_KEYS.AUTH_TOKEN]: existingLocal });
-    }
-  }
-
-  return { serverUrl: getServerBaseUrl(), token: getAuthToken() };
+  return hydrationPromise;
 }
 
 export function subscribeExtensionStorageChanges(handlers: {
@@ -522,32 +849,33 @@ export function subscribeExtensionStorageChanges(handlers: {
   const listener = (changes: Record<string, ChromeStorageChange>, areaName: string) => {
     if (areaName !== 'local') return;
 
-    if (EXT_STORAGE_KEYS.SERVER_URL in changes) {
-      const prevRaw = changes[EXT_STORAGE_KEYS.SERVER_URL]?.oldValue;
+    if (EXTENSION_STORAGE_KEYS.SERVER_URL in changes) {
+      const prevRaw = changes[EXTENSION_STORAGE_KEYS.SERVER_URL]?.oldValue;
       const prevUrl =
         typeof prevRaw === 'string' && prevRaw.trim()
           ? normalizeServerBaseUrl(prevRaw)
           : getServerBaseUrl();
-      const next = changes[EXT_STORAGE_KEYS.SERVER_URL]?.newValue;
+      const next = changes[EXTENSION_STORAGE_KEYS.SERVER_URL]?.newValue;
       const normalized =
         typeof next === 'string' && next.trim()
           ? normalizeServerBaseUrl(next)
-          : DEFAULT_EXT_SERVER_URL;
+          : DEFAULT_OFFICIAL_SERVER_URL;
 
       if (extractOriginForComparison(prevUrl) !== extractOriginForComparison(normalized)) {
+        inMemoryAuthToken = null;
         if (typeof window !== 'undefined') {
           try {
-            window.localStorage.removeItem(EXT_STORAGE_KEYS.AUTH_TOKEN);
+            window.localStorage.removeItem(EXTENSION_STORAGE_KEYS.AUTH_TOKEN);
           } catch {
             // ignore
           }
         }
-        chromeStorageRemove(EXT_STORAGE_KEYS.AUTH_TOKEN);
+        chromeStorageRemove(EXTENSION_STORAGE_KEYS.AUTH_TOKEN);
       }
 
       if (typeof window !== 'undefined') {
         try {
-          window.localStorage.setItem(EXT_STORAGE_KEYS.SERVER_URL, normalized);
+          window.localStorage.setItem(EXTENSION_STORAGE_KEYS.SERVER_URL, normalized);
         } catch {
           // ignore
         }
@@ -555,20 +883,14 @@ export function subscribeExtensionStorageChanges(handlers: {
       handlers.onServerUrlChange?.(normalized);
     }
 
-    if (EXT_STORAGE_KEYS.AUTH_TOKEN in changes) {
-      const next = changes[EXT_STORAGE_KEYS.AUTH_TOKEN]?.newValue;
+    if (EXTENSION_STORAGE_KEYS.AUTH_TOKEN in changes) {
+      const next = changes[EXTENSION_STORAGE_KEYS.AUTH_TOKEN]?.newValue;
       const clean = typeof next === 'string' && next.trim() ? next.trim() : null;
-      if (typeof window !== 'undefined') {
-        try {
-          if (clean) {
-            window.localStorage.setItem(EXT_STORAGE_KEYS.AUTH_TOKEN, clean);
-          } else {
-            window.localStorage.removeItem(EXT_STORAGE_KEYS.AUTH_TOKEN);
-          }
-        } catch {
-          // ignore
-        }
+      inMemoryAuthToken = clean;
+      if (!clean) {
+        lastMirroredUser = null;
       }
+      purgePlaintextLocalStorageToken();
       handlers.onAuthTokenChange?.(clean);
     }
   };
@@ -580,7 +902,7 @@ export function subscribeExtensionStorageChanges(handlers: {
 }
 
 // ============================================================================
-// Extension Metadata Mirror & Pending Bookmark Queue
+// Extension Metadata Mirror & Pending Bookmark Queue (Backed by @webdesk/shared)
 // ============================================================================
 
 let lastMirroredUser: ExtensionMetaUser | null = null;
@@ -622,26 +944,180 @@ export function syncExtensionMetadata(
     updatedAt: Date.now(),
   };
 
-  chromeStorageSet({ [EXT_STORAGE_KEYS.META]: payload });
+  chromeStorageSet({ [EXTENSION_STORAGE_KEYS.META]: payload });
 }
 
-function isValidPendingBookmark(entry: unknown): entry is PendingExtensionBookmark {
-  if (!entry || typeof entry !== 'object') return false;
-  const candidate = entry as Record<string, unknown>;
-  return (
-    typeof candidate.id === 'string' &&
-    typeof candidate.url === 'string' &&
-    candidate.url.trim().length > 0 &&
-    (candidate.targetType === 'page' ||
-      candidate.targetType === 'folder' ||
-      candidate.targetType === 'dock')
-  );
+export const enqueuePendingExtensionBookmark = enqueuePendingBookmark;
+
+function pruneProcessedIdsIfNeeded(processedIds: Set<string>): void {
+  const maxTracked = MAX_PENDING_EXTENSION_BOOKMARKS * 4;
+  while (processedIds.size > maxTracked) {
+    const oldest = processedIds.values().next().value;
+    if (oldest === undefined) break;
+    processedIds.delete(oldest);
+  }
+}
+
+async function drainPendingStorageUnderLock(
+  onAdd: (entry: PendingExtensionBookmark) => void,
+  processedIds: Set<string>,
+): Promise<void> {
+  await withPendingQueueLock(async () => {
+    const prefix = EXTENSION_STORAGE_KEYS.PENDING_ADD_PREFIX;
+    const allData = await chromeStorageLocalGetByPrefix(
+      [prefix],
+      [EXTENSION_STORAGE_KEYS.PENDING_ADDS],
+    );
+
+    const standaloneItems: Array<{ key: string; entry: PendingExtensionBookmark }> = [];
+    const keysToRemove: string[] = [];
+
+    for (const [key, rawVal] of Object.entries(allData)) {
+      if (!key.startsWith(prefix)) continue;
+      if (isValidPendingExtensionBookmark(rawVal)) {
+        standaloneItems.push({ key, entry: rawVal });
+      } else {
+        // Clean up malformed / corrupted pending keys so they never accumulate
+        keysToRemove.push(key);
+      }
+    }
+
+    const hasLegacyKey = EXTENSION_STORAGE_KEYS.PENDING_ADDS in allData;
+    const rawLegacy = allData[EXTENSION_STORAGE_KEYS.PENDING_ADDS];
+    const legacyEntries: PendingExtensionBookmark[] = Array.isArray(rawLegacy)
+      ? rawLegacy.filter(isValidPendingExtensionBookmark)
+      : [];
+
+    if (
+      standaloneItems.length === 0 &&
+      legacyEntries.length === 0 &&
+      !hasLegacyKey &&
+      keysToRemove.length === 0
+    ) {
+      return;
+    }
+
+    standaloneItems.sort(
+      (a, b) =>
+        safePendingBookmarkCreatedAt(a.entry) - safePendingBookmarkCreatedAt(b.entry) ||
+        a.entry.id.localeCompare(b.entry.id),
+    );
+    legacyEntries.sort(
+      (a, b) =>
+        safePendingBookmarkCreatedAt(a) - safePendingBookmarkCreatedAt(b) ||
+        a.id.localeCompare(b.id),
+    );
+
+    // Defensive cap on consumption batch: drop oldest overflow items if storage ever exceeded cap
+    if (standaloneItems.length > MAX_PENDING_EXTENSION_BOOKMARKS) {
+      const evicted = standaloneItems.splice(
+        0,
+        standaloneItems.length - MAX_PENDING_EXTENSION_BOOKMARKS,
+      );
+      for (const item of evicted) {
+        keysToRemove.push(item.key);
+      }
+    }
+    if (legacyEntries.length > MAX_PENDING_EXTENSION_BOOKMARKS) {
+      legacyEntries.splice(0, legacyEntries.length - MAX_PENDING_EXTENSION_BOOKMARKS);
+    }
+
+    const failedLegacy: PendingExtensionBookmark[] = [];
+    for (const entry of legacyEntries) {
+      if (processedIds.has(entry.id)) continue;
+      try {
+        onAdd(entry);
+        processedIds.add(entry.id);
+      } catch {
+        failedLegacy.push(entry);
+      }
+    }
+
+    if (hasLegacyKey) {
+      if (failedLegacy.length === 0) {
+        keysToRemove.push(EXTENSION_STORAGE_KEYS.PENDING_ADDS);
+      } else {
+        await chromeStorageLocalSetAsync({
+          [EXTENSION_STORAGE_KEYS.PENDING_ADDS]: failedLegacy,
+        });
+      }
+    }
+
+    for (const { key, entry } of standaloneItems) {
+      if (processedIds.has(entry.id)) {
+        keysToRemove.push(key);
+        continue;
+      }
+      try {
+        onAdd(entry);
+        processedIds.add(entry.id);
+        keysToRemove.push(key);
+      } catch {
+        // Keep key in chrome.storage.local if consumer callback threw
+      }
+    }
+
+    pruneProcessedIdsIfNeeded(processedIds);
+
+    if (keysToRemove.length > 0) {
+      await chromeStorageLocalRemoveAsync(keysToRemove);
+    }
+  });
+}
+
+function hasIncomingPendingStorageChanges(changes: Record<string, ChromeStorageChange>): boolean {
+  const prefix = EXTENSION_STORAGE_KEYS.PENDING_ADD_PREFIX;
+  for (const [key, change] of Object.entries(changes)) {
+    if (key.startsWith(prefix) && change?.newValue !== undefined) {
+      return true;
+    }
+    if (
+      key === EXTENSION_STORAGE_KEYS.PENDING_ADDS &&
+      Array.isArray(change?.newValue) &&
+      change.newValue.length > 0
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
- * Drain `chrome.storage.local['webdesk_pending_adds']` on startup AND subscribe to
- * `chrome.storage.onChanged` so items added via the Extension Popup or Context Menu
- * appear instantaneously on open WebDesk New Tab pages.
+ * Subscribe to live `webdesk_pending_add:*` (and legacy `webdesk_pending_adds`) changes
+ * in `chrome.storage.onChanged` and consume them atomically under a cross-tab mutex lock.
+ */
+export function subscribePendingExtensionAdds(
+  onAdd: (entry: PendingExtensionBookmark) => void,
+  sharedProcessedIds?: Set<string>,
+): () => void {
+  if (!isChromeExtension()) {
+    return () => {};
+  }
+
+  const api = getChromeApi();
+  const onChanged = api?.storage?.onChanged;
+  if (!onChanged) {
+    return () => {};
+  }
+
+  const processedIds = sharedProcessedIds ?? new Set<string>();
+
+  const listener = (changes: Record<string, ChromeStorageChange>, areaName: string) => {
+    if (areaName !== 'local') return;
+    if (!hasIncomingPendingStorageChanges(changes)) return;
+    void drainPendingStorageUnderLock(onAdd, processedIds).catch(() => {});
+  };
+
+  onChanged.addListener(listener);
+  return () => {
+    onChanged.removeListener(listener);
+  };
+}
+
+/**
+ * Drain `webdesk_pending_add:*` (and legacy `webdesk_pending_adds`) on startup AND subscribe
+ * to `chrome.storage.onChanged` under `navigator.locks` (`webdesk_pending_consumer`) so items
+ * added via the Extension Popup or Context Menu are consumed once across multiple open tabs.
  */
 export function consumePendingExtensionAdds(
   onAdd: (entry: PendingExtensionBookmark) => void,
@@ -651,292 +1127,10 @@ export function consumePendingExtensionAdds(
   }
 
   const processedIds = new Set<string>();
-  let cleanupChain: Promise<void> = Promise.resolve();
 
-  const removeConsumedFromStorage = (batchIds: Set<string>) => {
-    cleanupChain = cleanupChain.then(async () => {
-      const latestData = await chromeStorageGet([EXT_STORAGE_KEYS.PENDING_ADDS]);
-      const latestRaw = latestData[EXT_STORAGE_KEYS.PENDING_ADDS];
-      if (!Array.isArray(latestRaw) || latestRaw.length === 0) return;
-
-      const remaining = latestRaw.filter(
-        (item) =>
-          isValidPendingBookmark(item) &&
-          !batchIds.has(item.id) &&
-          !processedIds.has(item.id),
-      );
-
-      if (remaining.length !== latestRaw.length) {
-        chromeStorageSet({ [EXT_STORAGE_KEYS.PENDING_ADDS]: remaining });
-      }
-    });
-  };
-
-  const drainEntries = (rawList: unknown) => {
-    if (!Array.isArray(rawList) || rawList.length === 0) return;
-
-    const validEntries = rawList.filter(isValidPendingBookmark);
-    const batchIds = new Set<string>();
-
-    for (const entry of validEntries) {
-      batchIds.add(entry.id);
-      if (processedIds.has(entry.id)) continue;
-      processedIds.add(entry.id);
-      onAdd(entry);
-    }
-
-    // Remove only the IDs observed in this read batch so concurrent additions are preserved
-    removeConsumedFromStorage(batchIds);
-  };
-
-  // 1. Drain any pending items queued while New Tab was closed
-  void chromeStorageGet([EXT_STORAGE_KEYS.PENDING_ADDS]).then((data) => {
-    drainEntries(data[EXT_STORAGE_KEYS.PENDING_ADDS]);
-  });
+  // 1. Atomically drain any pending items queued while New Tab was closed
+  void drainPendingStorageUnderLock(onAdd, processedIds).catch(() => {});
 
   // 2. Listen for live additions while New Tab is open
-  const api = getChromeApi();
-  const onChanged = api?.storage?.onChanged;
-  if (!onChanged) {
-    return () => {};
-  }
-
-  const listener = (changes: Record<string, ChromeStorageChange>, areaName: string) => {
-    if (areaName !== 'local') return;
-    if (!(EXT_STORAGE_KEYS.PENDING_ADDS in changes)) return;
-    drainEntries(changes[EXT_STORAGE_KEYS.PENDING_ADDS]?.newValue);
-  };
-
-  onChanged.addListener(listener);
-  return () => {
-    onChanged.removeListener(listener);
-  };
-}
-
-// ============================================================================
-// Chrome Bookmarks API Wrapper
-// ============================================================================
-
-function toDesktopLinkFromBookmark(node: ChromeBookmarkTreeNode): DesktopItem | null {
-  const rawUrl = node.url?.trim() ?? '';
-  if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) return null;
-  const url = normalizeUrl(rawUrl);
-  const name = node.title?.trim() || url;
-  return {
-    id: createId('bm'),
-    type: 'link',
-    name,
-    size: '1x1',
-    url,
-    icon: getFaviconUrl(url),
-    iconText: getFallbackIconText(name, url),
-    bgColor: getFallbackColor(name + url),
-  };
-}
-
-function collectBookmarkLinksRecursive(
-  nodes: ChromeBookmarkTreeNode[],
-  out: DesktopItem[],
-): void {
-  for (const node of nodes) {
-    if (node.url) {
-      const link = toDesktopLinkFromBookmark(node);
-      if (link) out.push(link);
-    } else if (node.children?.length) {
-      collectBookmarkLinksRecursive(node.children, out);
-    }
-  }
-}
-
-export async function readChromeBookmarks(): Promise<DesktopItem[]> {
-  const api = getChromeApi();
-  const bookmarksApi = api?.bookmarks;
-  if (!isChromeExtension() || !bookmarksApi?.getTree) {
-    throw new Error('当前非 Chrome 扩展环境，无法直接读取浏览器书签，请改用 HTML 书签导入');
-  }
-
-  const tree = await new Promise<ChromeBookmarkTreeNode[]>((resolve, reject) => {
-    try {
-      const maybePromise = bookmarksApi.getTree((results) => {
-        const lastErr = api?.runtime?.lastError?.message;
-        if (lastErr) {
-          reject(new Error(lastErr));
-        } else {
-          resolve(results ?? []);
-        }
-      });
-      if (maybePromise && typeof (maybePromise as Promise<ChromeBookmarkTreeNode[]>).then === 'function') {
-        (maybePromise as Promise<ChromeBookmarkTreeNode[]>).then(resolve, reject);
-      }
-    } catch (err) {
-      reject(err instanceof Error ? err : new Error('读取 Chrome 书签失败'));
-    }
-  });
-
-  const result: DesktopItem[] = [];
-  const rootChildren = tree.flatMap((root) => root.children ?? []);
-
-  for (const topNode of rootChildren) {
-    const title = topNode.title?.trim() || '';
-    const isStandardBar =
-      /^(bookmarks?\s*bar|bookmarks?\s*toolbar|other\s*bookmarks|mobile\s*bookmarks|书签栏|其他书签|移动设备书签)$/i.test(
-        title,
-      );
-
-    if (topNode.url) {
-      const link = toDesktopLinkFromBookmark(topNode);
-      if (link) result.push(link);
-      continue;
-    }
-
-    const children = topNode.children ?? [];
-    if (children.length === 0) continue;
-
-    if (isStandardBar) {
-      for (const child of children) {
-        if (child.url) {
-          const link = toDesktopLinkFromBookmark(child);
-          if (link) result.push(link);
-        } else if (child.children?.length) {
-          const folderLinks: DesktopItem[] = [];
-          collectBookmarkLinksRecursive(child.children, folderLinks);
-          if (folderLinks.length > 0) {
-            result.push({
-              id: createId('folder'),
-              type: 'folder',
-              name: child.title?.trim() || '书签文件夹',
-              size: '1x1',
-              children: folderLinks,
-            });
-          }
-        }
-      }
-    } else {
-      const folderLinks: DesktopItem[] = [];
-      collectBookmarkLinksRecursive(children, folderLinks);
-      if (folderLinks.length > 0) {
-        result.push({
-          id: createId('folder'),
-          type: 'folder',
-          name: title || '书签文件夹',
-          size: '1x1',
-          children: folderLinks,
-        });
-      }
-    }
-  }
-
-  return result;
-}
-
-// ============================================================================
-// Chrome Management (Extensions Manager) API Wrappers
-// ============================================================================
-
-export async function listChromeExtensions(): Promise<ChromeExtensionInfo[]> {
-  const api = getChromeApi();
-  const management = api?.management;
-  if (!isChromeExtension() || !management?.getAll) {
-    return [];
-  }
-
-  const selfId = api?.runtime?.id ?? '';
-
-  const rawList = await new Promise<ChromeManagementExtensionInfo[]>((resolve, reject) => {
-    try {
-      const maybePromise = management.getAll((items) => {
-        const lastErr = api?.runtime?.lastError?.message;
-        if (lastErr) {
-          reject(new Error(lastErr));
-        } else {
-          resolve(items ?? []);
-        }
-      });
-      if (
-        maybePromise &&
-        typeof (maybePromise as Promise<ChromeManagementExtensionInfo[]>).then === 'function'
-      ) {
-        (maybePromise as Promise<ChromeManagementExtensionInfo[]>).then(resolve, reject);
-      }
-    } catch (err) {
-      reject(err instanceof Error ? err : new Error('获取扩展列表失败'));
-    }
-  });
-
-  return rawList
-    .filter((ext) => !ext.type || ext.type === 'extension')
-    .map((ext) => {
-      const sortedIcons = [...(ext.icons ?? [])].sort((a, b) => b.size - a.size);
-      return {
-        id: ext.id,
-        name: ext.name,
-        shortName: ext.shortName,
-        description: ext.description ?? '',
-        version: ext.version ?? '',
-        enabled: ext.enabled,
-        mayDisable: ext.mayDisable,
-        installType: ext.installType,
-        type: ext.type,
-        homepageUrl: ext.homepageUrl,
-        optionsUrl: ext.optionsUrl,
-        iconUrl: sortedIcons[0]?.url,
-        isSelf: ext.id === selfId,
-      };
-    })
-    .sort((a, b) => {
-      if (a.enabled !== b.enabled) return a.enabled ? -1 : 1;
-      return a.name.localeCompare(b.name, 'zh-CN');
-    });
-}
-
-export async function setChromeExtensionEnabled(id: string, enabled: boolean): Promise<void> {
-  const api = getChromeApi();
-  const management = api?.management;
-  if (!isChromeExtension() || !management?.setEnabled) {
-    throw new Error('仅在 Chrome 扩展环境中支持管理其他扩展');
-  }
-
-  await new Promise<void>((resolve, reject) => {
-    try {
-      const maybePromise = management.setEnabled(id, enabled, () => {
-        const lastErr = api?.runtime?.lastError?.message;
-        if (lastErr) {
-          reject(new Error(lastErr));
-        } else {
-          resolve();
-        }
-      });
-      if (maybePromise && typeof (maybePromise as Promise<void>).then === 'function') {
-        (maybePromise as Promise<void>).then(resolve, reject);
-      }
-    } catch (err) {
-      reject(err instanceof Error ? err : new Error('切换扩展状态失败'));
-    }
-  });
-}
-
-export async function uninstallChromeExtension(id: string): Promise<void> {
-  const api = getChromeApi();
-  const management = api?.management;
-  if (!isChromeExtension() || !management?.uninstall) {
-    throw new Error('仅在 Chrome 扩展环境中支持卸载扩展');
-  }
-
-  await new Promise<void>((resolve, reject) => {
-    try {
-      const maybePromise = management.uninstall(id, { showConfirmDialog: true }, () => {
-        const lastErr = api?.runtime?.lastError?.message;
-        if (lastErr) {
-          reject(new Error(lastErr));
-        } else {
-          resolve();
-        }
-      });
-      if (maybePromise && typeof (maybePromise as Promise<void>).then === 'function') {
-        (maybePromise as Promise<void>).then(resolve, reject);
-      }
-    } catch (err) {
-      reject(err instanceof Error ? err : new Error('卸载扩展失败'));
-    }
-  });
+  return subscribePendingExtensionAdds(onAdd, processedIds);
 }

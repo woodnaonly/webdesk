@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   ArrowLeftRight,
   Check,
@@ -9,31 +9,18 @@ import {
   Send,
   X,
 } from 'lucide-react';
-import { searchApi } from '@/api/endpoints';
-import { useDesktopStore } from '@/store/useDesktopStore';
-import type {
-  DesktopItem,
-  TranslateEngine,
-  TranslateProvider,
-  TranslateResponse,
-} from '@/types';
-import { sanitizeHttpUrl } from '@/utils/urlSafety';
+import {
+  TRANSLATE_ENGINE_LABELS,
+  type ExternalJumpTranslateEngine,
+  useQuickTranslate,
+} from '@/hooks/useQuickTranslate';
+import type { DesktopItem, TranslateProvider } from '@/types';
 import { ActionPopover } from './ActionPopover';
 
 export interface QuickTranslateWidgetProps {
   item: DesktopItem;
   width: number;
   height: number;
-}
-
-const LEGACY_TRANSLATE_ENGINE_KEY = 'webdesk_translate_engine';
-
-function isValidTranslateEngine(val: unknown): val is TranslateEngine {
-  return val === 'google' || val === 'mymemory' || val === 'baidu' || val === 'deepl';
-}
-
-function isValidTranslateProvider(val: unknown): val is TranslateProvider {
-  return val === 'auto' || isValidTranslateEngine(val);
 }
 
 const LANG_OPTIONS = [
@@ -54,199 +41,55 @@ const PROVIDERS: ReadonlyArray<{ id: TranslateProvider; label: string }> = [
   { id: 'mymemory', label: 'MyMemory' },
 ];
 
-const ENGINE_LABELS: Record<TranslateEngine, string> = {
-  google: 'Google 翻译',
-  deepl: 'DeepL',
-  baidu: '百度翻译',
-  mymemory: 'MyMemory',
-};
-
-function containsCjk(text: string): boolean {
-  return /[\u4e00-\u9fff]/.test(text);
-}
-
 const stopPointer = (e: React.PointerEvent) => {
   e.stopPropagation();
 };
 
 export const QuickTranslateWidget: React.FC<QuickTranslateWidgetProps> = ({ item }) => {
-  const storePreferredEngine = useDesktopStore(
-    (s) => s.settings.searchBar.preferredTranslateEngine,
-  );
-  const updateSettings = useDesktopStore((s) => s.updateSettings);
-
-  const configProvider: TranslateProvider | null = isValidTranslateProvider(item.config?.provider)
-    ? item.config.provider
-    : null;
   const configTargetLang =
     typeof item.config?.targetLang === 'string' && item.config.targetLang.trim()
       ? item.config.targetLang.trim()
       : 'auto';
 
-  const preferredEngine: TranslateEngine = isValidTranslateEngine(storePreferredEngine)
-    ? storePreferredEngine
-    : 'google';
-
-  const [sourceText, setSourceText] = useState('');
-  const [fromLang, setFromLang] = useState('auto');
-  const [toLang, setToLang] = useState<string>(configTargetLang);
-  const [provider, setProvider] = useState<TranslateProvider>(() => {
-    if (configProvider && configProvider !== 'auto') return configProvider;
-    if (isValidTranslateEngine(storePreferredEngine)) return storePreferredEngine;
-    return 'auto';
+  const {
+    sourceText,
+    setSourceText,
+    fromLang,
+    setFromLang,
+    toLang,
+    setToLang,
+    provider,
+    preferredEngine,
+    activeEngine,
+    externalJumpEngine,
+    result,
+    errorMsg,
+    loading,
+    selectProvider: handleSelectProvider,
+    runTranslate,
+    clearTranslate,
+    swapLanguages: handleSwap,
+    buildExternalUrlForEngine,
+    getSortedExternalLinks,
+  } = useQuickTranslate({
+    configProvider: item.config?.provider,
+    initialTargetLang: configTargetLang,
+    fallbackErrorMessage: '内联翻译请求失败，可一键打开下方外部精翻',
   });
-  const [result, setResult] = useState<TranslateResponse | null>(null);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [loading, setLoading] = useState(false);
+
   const [copied, setCopied] = useState(false);
   const [popoverOpen, setPopoverOpen] = useState(false);
 
   const cardRef = useRef<HTMLDivElement | null>(null);
 
-  // Migrate legacy localStorage['webdesk_translate_engine'] into synced SearchBarSettings once
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-    try {
-      const legacy = window.localStorage.getItem(LEGACY_TRANSLATE_ENGINE_KEY);
-      if (isValidTranslateEngine(legacy)) {
-        if (!storePreferredEngine) {
-          updateSettings({ searchBar: { preferredTranslateEngine: legacy } });
-        }
-        window.localStorage.removeItem(LEGACY_TRANSLATE_ENGINE_KEY);
-      }
-    } catch {
-      // Ignore storage errors
-    }
-  }, [storePreferredEngine, updateSettings]);
-
-  // Sync when store preferredTranslateEngine or instance config changes
-  useEffect(() => {
-    if (configProvider && configProvider !== 'auto') {
-      setProvider(configProvider);
-    } else if (isValidTranslateEngine(storePreferredEngine)) {
-      setProvider(storePreferredEngine);
-    }
-  }, [configProvider, storePreferredEngine]);
-
-  useEffect(() => {
-    setToLang(configTargetLang);
-  }, [configTargetLang]);
-
-  const handleSelectProvider = (next: TranslateProvider) => {
-    setProvider(next);
-    if (isValidTranslateEngine(next) && (!configProvider || configProvider === 'auto')) {
-      updateSettings({ searchBar: { preferredTranslateEngine: next } });
-    }
-  };
-
-  const resolveTargetLang = (text: string): string => {
-    if (toLang !== 'auto') return toLang;
-    if (fromLang === 'zh') return 'en';
-    if (fromLang === 'en') return 'zh';
-    return containsCjk(text) ? 'en' : 'zh';
-  };
-
-  const buildExternalUrlForEngine = (
-    engine: 'google' | 'baidu' | 'deepl',
-    rawText: string,
-  ): string => {
-    const trimmed = rawText.trim();
-    const encoded = encodeURIComponent(trimmed);
-    const target = resolveTargetLang(trimmed || 'hello');
-
-    if (engine === 'baidu') {
-      const candidate =
-        (trimmed && sanitizeHttpUrl(result?.externalLinks?.baidu)) ||
-        (trimmed
-          ? `https://fanyi.baidu.com/#auto/${target === 'ja' ? 'jp' : target}/${encoded}`
-          : 'https://fanyi.baidu.com/');
-      return sanitizeHttpUrl(candidate);
-    }
-    if (engine === 'deepl') {
-      const candidate =
-        (trimmed && sanitizeHttpUrl(result?.externalLinks?.deepl)) ||
-        (trimmed
-          ? `https://www.deepl.com/translator#auto/${target}/${encoded}`
-          : 'https://www.deepl.com/translator');
-      return sanitizeHttpUrl(candidate);
-    }
-    const candidate =
-      (trimmed && sanitizeHttpUrl(result?.externalLinks?.google)) ||
-      (trimmed
-        ? `https://translate.google.com/?sl=auto&tl=${target === 'zh' ? 'zh-CN' : target}&text=${encoded}`
-        : 'https://translate.google.com/');
-    return sanitizeHttpUrl(candidate);
-  };
-
-  const buildSafeExternalLinks = (rawText: string) => {
-    const engines: Array<{ id: 'google' | 'baidu' | 'deepl'; label: string }> = [
-      { id: 'google', label: 'Google' },
-      { id: 'baidu', label: '百度翻译' },
-      { id: 'deepl', label: 'DeepL' },
-    ];
-    const activePref = isValidTranslateEngine(provider) ? provider : preferredEngine;
-    return engines
-      .map((item) => ({
-        ...item,
-        safeUrl: buildExternalUrlForEngine(item.id, rawText),
-      }))
-      .filter((item) => Boolean(item.safeUrl))
-      .sort((a, b) => {
-        if (a.id === activePref) return -1;
-        if (b.id === activePref) return 1;
-        return 0;
-      });
-  };
-
-  const openExternalEngine = (engine: 'google' | 'baidu' | 'deepl') => {
+  const openExternalEngine = (engine: ExternalJumpTranslateEngine) => {
     const safeUrl = buildExternalUrlForEngine(engine, sourceText);
     if (!safeUrl || typeof window === 'undefined') return;
     window.open(safeUrl, '_blank', 'noopener,noreferrer');
   };
 
   const handleTranslate = async () => {
-    const trimmed = sourceText.trim();
-    if (!trimmed) return;
-    setLoading(true);
-    setErrorMsg(null);
-    const target = resolveTargetLang(trimmed);
-    // Backend inline proxy natively handles 'auto' | 'google' | 'mymemory' (and returns externalLinks for baidu/deepl)
-    const proxyProvider: TranslateProvider =
-      provider === 'baidu' || provider === 'deepl' ? 'auto' : provider;
-    try {
-      const res = await searchApi.translate({
-        text: trimmed,
-        from: fromLang,
-        to: target,
-        provider: proxyProvider,
-      });
-      setResult(res);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : '内联翻译请求失败，可一键打开下方外部精翻');
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const handleSwap = () => {
-    if (fromLang === 'auto' && toLang === 'auto') {
-      if (result?.detectedLang && result?.targetLang) {
-        setFromLang(result.targetLang);
-        setToLang(result.detectedLang);
-      } else {
-        setFromLang('en');
-        setToLang('zh');
-      }
-    } else {
-      const prevFrom = fromLang === 'auto' ? (result?.detectedLang ?? 'zh') : fromLang;
-      const prevTo = toLang === 'auto' ? (result?.targetLang ?? 'en') : toLang;
-      setFromLang(prevTo);
-      setToLang(prevFrom);
-    }
-    if (result?.translatedText) {
-      setSourceText(result.translatedText);
-      setResult(null);
-    }
+    await runTranslate();
   };
 
   const handleCopy = async () => {
@@ -261,15 +104,8 @@ export const QuickTranslateWidget: React.FC<QuickTranslateWidgetProps> = ({ item
     }
   };
 
-  const externalJumpEngine: 'baidu' | 'deepl' | null =
-    provider === 'baidu' || provider === 'deepl'
-      ? provider
-      : preferredEngine === 'baidu' || preferredEngine === 'deepl'
-        ? preferredEngine
-        : null;
-
   const renderPopover = () => {
-    const externalLinks = buildSafeExternalLinks(sourceText);
+    const externalLinks = getSortedExternalLinks(sourceText);
     return (
       <ActionPopover
         open={popoverOpen}
@@ -283,7 +119,7 @@ export const QuickTranslateWidget: React.FC<QuickTranslateWidgetProps> = ({ item
             <Languages className="w-4 h-4 text-cyan-400" />
             <span>快捷翻译</span>
             <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-cyan-500/20 text-cyan-200 border border-cyan-400/25 font-normal">
-              首选：{ENGINE_LABELS[preferredEngine]}
+              首选：{TRANSLATE_ENGINE_LABELS[preferredEngine]}
             </span>
           </div>
           <button
@@ -373,7 +209,7 @@ export const QuickTranslateWidget: React.FC<QuickTranslateWidgetProps> = ({ item
                   target="_blank"
                   rel="noopener noreferrer"
                   className={`inline-flex items-center gap-0.5 px-2 py-0.5 rounded-md border transition ${
-                    ext.id === (isValidTranslateEngine(provider) ? provider : preferredEngine)
+                    ext.id === activeEngine
                       ? 'bg-cyan-500/20 border-cyan-400/35 text-cyan-200 font-medium hover:bg-cyan-500/30'
                       : 'bg-white/5 border-white/10 hover:text-cyan-300 hover:border-cyan-400/25'
                   }`}
@@ -389,7 +225,7 @@ export const QuickTranslateWidget: React.FC<QuickTranslateWidgetProps> = ({ item
                   type="button"
                   onClick={() => openExternalEngine(externalJumpEngine)}
                   className="px-2.5 py-1.5 rounded-lg bg-white/12 hover:bg-white/22 text-xs text-cyan-200 flex items-center gap-1 transition cursor-pointer"
-                  title={`在新标签页打开 ${ENGINE_LABELS[externalJumpEngine]}`}
+                  title={`在新标签页打开 ${TRANSLATE_ENGINE_LABELS[externalJumpEngine]}`}
                 >
                   <span>{externalJumpEngine === 'baidu' ? '百度精翻' : 'DeepL 精翻'}</span>
                   <ExternalLink className="w-3 h-3" />
@@ -457,7 +293,7 @@ export const QuickTranslateWidget: React.FC<QuickTranslateWidgetProps> = ({ item
             }
           }}
           className="w-full h-full flex flex-col items-center justify-center gap-0.5 bg-gradient-to-br from-cyan-500/80 to-blue-700/85 text-white hover:brightness-110 transition cursor-pointer p-1"
-          title={`快捷翻译 · 首选 ${ENGINE_LABELS[preferredEngine]}`}
+          title={`快捷翻译 · 首选 ${TRANSLATE_ENGINE_LABELS[preferredEngine]}`}
         >
           <Languages className="w-6 h-6 drop-shadow-sm" />
           <span className="text-[10px] font-medium">中↔英</span>
@@ -491,7 +327,7 @@ export const QuickTranslateWidget: React.FC<QuickTranslateWidgetProps> = ({ item
                   type="button"
                   onClick={() => openExternalEngine(externalJumpEngine)}
                   className="text-[9px] text-cyan-300 hover:text-cyan-200 flex items-center gap-0.5 cursor-pointer"
-                  title={`跳转 ${ENGINE_LABELS[externalJumpEngine]}`}
+                  title={`跳转 ${TRANSLATE_ENGINE_LABELS[externalJumpEngine]}`}
                 >
                   <span>{externalJumpEngine === 'baidu' ? '百度' : 'DeepL'}</span>
                   <ExternalLink className="w-2.5 h-2.5" />
@@ -616,7 +452,7 @@ export const QuickTranslateWidget: React.FC<QuickTranslateWidgetProps> = ({ item
 
   // 4x2: Wide side-by-side translator
   if (item.size === '4x2') {
-    const extLinks = buildSafeExternalLinks(sourceText);
+    const extLinks = getSortedExternalLinks(sourceText);
     return (
       <div
         ref={cardRef}
@@ -709,8 +545,7 @@ export const QuickTranslateWidget: React.FC<QuickTranslateWidgetProps> = ({ item
                     type="button"
                     onClick={() => {
                       setSourceText('');
-                      setResult(null);
-                      setErrorMsg(null);
+                      clearTranslate();
                     }}
                     className="text-[10px] text-white/50 hover:text-white px-1 cursor-pointer"
                   >
@@ -833,11 +668,11 @@ export const QuickTranslateWidget: React.FC<QuickTranslateWidgetProps> = ({ item
                   type="button"
                   onClick={() => openExternalEngine(eng)}
                   className={`hover:text-cyan-300 cursor-pointer ${
-                    (isValidTranslateEngine(provider) ? provider : preferredEngine) === eng
+                    activeEngine === eng
                       ? 'text-cyan-300 font-medium'
                       : ''
                   }`}
-                  title={`用 ${ENGINE_LABELS[eng]} 打开`}
+                  title={`用 ${TRANSLATE_ENGINE_LABELS[eng]} 打开`}
                 >
                   {eng === 'baidu' ? '百度↗' : eng === 'deepl' ? 'DeepL↗' : 'Google↗'}
                 </button>

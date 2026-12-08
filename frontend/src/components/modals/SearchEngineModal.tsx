@@ -11,6 +11,7 @@ import {
 import { directoryApi } from '@/api/endpoints';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import { getFaviconUrl, normalizeUrl } from '@/utils/layout';
+import { sanitizeHttpUrl } from '@/utils/urlSafety';
 import { FaviconBadge, MacCloseButton, ModalShell } from './ModalShell';
 
 const MAX_ENABLED_ENGINES = 8;
@@ -55,9 +56,9 @@ export const SearchEngineModal: React.FC<SearchEngineModalProps> = ({ open, onCl
 
   const handleFetchIcon = async () => {
     const cleanUrl = url.replace(/\{query\}/gi, 'test');
-    const normalized = normalizeUrl(cleanUrl);
+    const normalized = sanitizeHttpUrl(normalizeUrl(cleanUrl), false);
     if (!normalized) {
-      setNotice({ type: 'err', text: '请先填写搜索 URL 后再获取图标' });
+      setNotice({ type: 'err', text: '请先填写合法的 HTTP / HTTPS 搜索 URL 后再获取图标' });
       return;
     }
     setFetching(true);
@@ -98,11 +99,28 @@ export const SearchEngineModal: React.FC<SearchEngineModalProps> = ({ open, onCl
       });
       return;
     }
+    const probeUrl = sanitizeHttpUrl(normalized.replace(/\{query\}/g, 'webdesk'), false);
+    if (!probeUrl) {
+      setNotice({
+        type: 'err',
+        text: '搜索 URL 无效或不受支持，仅允许合法的 HTTP / HTTPS 地址',
+      });
+      return;
+    }
+    const trimmedIcon = icon.trim();
+    const safeIcon = trimmedIcon ? sanitizeHttpUrl(trimmedIcon, true) : getFaviconUrl(probeUrl);
+    if (trimmedIcon && !safeIcon) {
+      setNotice({
+        type: 'err',
+        text: '图标 URL 无效或不受支持，请使用安全的 HTTP / HTTPS 或图片地址',
+      });
+      return;
+    }
 
     const created = addCustomSearchEngine({
       name: trimmedName,
       url: normalized,
-      icon: icon.trim() || getFaviconUrl(normalized.replace('{query}', '')),
+      icon: safeIcon || undefined,
     });
 
     if (enabledCount >= MAX_ENABLED_ENGINES) {

@@ -23,6 +23,7 @@ use crate::{
         ApiResponse, AppState, AuthResponse, LoginRequest, LogoutResponse, RegisterRequest,
         UpdatePasswordRequest, UpdateProfileRequest, UpdatedResponse, UserProfile, UserRow,
     },
+    utils::{extract_client_ip, normalize_rate_limit_ip},
 };
 
 pub fn router() -> Router<Arc<AppState>> {
@@ -45,9 +46,51 @@ fn email_regex() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"^[^\s@]+@[^\s@]+\.[^\s@]+$").expect("valid email regex"))
 }
 
-fn extract_client_ip(conn: Option<Extension<ConnectInfo<SocketAddr>>>) -> String {
-    conn.map(|Extension(ConnectInfo(addr))| addr.ip().to_string())
-        .unwrap_or_else(|| "local".to_string())
+fn dummy_argon2_hash() -> String {
+    static DUMMY_HASH: OnceLock<String> = OnceLock::new();
+    DUMMY_HASH
+        .get_or_init(|| {
+            crypto::hash_password("webdesk-dummy-timing-guard-2026")
+                .expect("valid dummy Argon2id PHC hash")
+        })
+        .clone()
+}
+
+fn validate_avatar_url(raw: &str) -> AppResult<Option<String>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > 512 {
+        return Err(AppError::BadRequest(
+            "头像链接长度不能超过 512 字符".to_string(),
+        ));
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err(AppError::BadRequest("头像链接包含非法字符".to_string()));
+    }
+    if trimmed.starts_with("/uploads/") {
+        if trimmed.contains("..") || trimmed.contains('\\') {
+            return Err(AppError::BadRequest("无效的站内头像路径".to_string()));
+        }
+        return Ok(Some(trimmed.to_string()));
+    }
+    let is_http_scheme = (trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("http://"))
+        || (trimmed.len() > 8 && trimmed[..8].eq_ignore_ascii_case("https://"));
+    if is_http_scheme {
+        let parsed = url::Url::parse(trimmed)
+            .map_err(|_| AppError::BadRequest("头像链接格式不正确".to_string()))?;
+        if matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some() {
+            return Ok(Some(trimmed.to_string()));
+        }
+    }
+    Err(AppError::BadRequest(
+        "头像链接仅支持 http://、https:// 或 /uploads/ 路径".to_string(),
+    ))
+}
+
+fn socket_addr(conn: Option<Extension<ConnectInfo<SocketAddr>>>) -> Option<SocketAddr> {
+    conn.map(|Extension(ConnectInfo(addr))| addr)
 }
 
 fn validate_username(username: &str) -> AppResult<String> {
@@ -76,7 +119,16 @@ fn validate_optional_email(email: Option<String>) -> AppResult<Option<String>> {
     }
 }
 
+const MAX_LOGIN_ACCOUNT_CHARS: usize = 128;
+const MAX_LOGIN_ACCOUNT_BYTES: usize = 256;
+const MAX_PASSWORD_BYTES: usize = 256;
+
 fn validate_password(password: &str) -> AppResult<()> {
+    if password.len() > MAX_PASSWORD_BYTES {
+        return Err(AppError::BadRequest(
+            "密码长度需在 6~128 位之间".to_string(),
+        ));
+    }
     let char_count = password.chars().count();
     if !(6..=128).contains(&char_count) {
         return Err(AppError::BadRequest(
@@ -89,12 +141,14 @@ fn validate_password(password: &str) -> AppResult<()> {
 async fn register(
     State(state): State<Arc<AppState>>,
     conn: Option<Extension<ConnectInfo<SocketAddr>>>,
+    req_headers: HeaderMap,
     AppJson(req): AppJson<RegisterRequest>,
 ) -> AppResult<(HeaderMap, Json<ApiResponse<AuthResponse>>)> {
-    let client_ip = extract_client_ip(conn);
+    let client_ip = extract_client_ip(&req_headers, socket_addr(conn), &state.config);
+    let rate_ip = normalize_rate_limit_ip(&client_ip);
     {
         let mut limiter = state.auth_rate_limiter.lock().await;
-        if !limiter.check_and_record_register(format!("reg:{client_ip}")) {
+        if !limiter.check_and_record_register(format!("reg:{rate_ip}")) {
             tracing::warn!(
                 event = "auth.register.rate_limited",
                 client_ip = %client_ip,
@@ -199,24 +253,39 @@ async fn register(
         "User registered successfully"
     );
 
-    Ok((headers, ApiResponse::ok(AuthResponse { token, user: profile })))
+    Ok((
+        headers,
+        ApiResponse::ok(AuthResponse {
+            token,
+            user: profile,
+        }),
+    ))
 }
 
 async fn login(
     State(state): State<Arc<AppState>>,
     conn: Option<Extension<ConnectInfo<SocketAddr>>>,
+    req_headers: HeaderMap,
     AppJson(req): AppJson<LoginRequest>,
 ) -> AppResult<(HeaderMap, Json<ApiResponse<AuthResponse>>)> {
     let account = req.account.trim();
     if account.is_empty() || req.password.is_empty() {
         return Err(AppError::BadRequest("请输入账号和密码".to_string()));
     }
+    if account.len() > MAX_LOGIN_ACCOUNT_BYTES
+        || account.chars().count() > MAX_LOGIN_ACCOUNT_CHARS
+        || req.password.len() > MAX_PASSWORD_BYTES
+    {
+        return Err(AppError::BadRequest(
+            "账号或密码长度超出允许范围".to_string(),
+        ));
+    }
 
-    let client_ip = extract_client_ip(conn);
-    let rate_key = format!("login:{client_ip}:{}", account.to_ascii_lowercase());
+    let client_ip = extract_client_ip(&req_headers, socket_addr(conn), &state.config);
+    let rate_ip = normalize_rate_limit_ip(&client_ip);
     {
         let mut limiter = state.auth_rate_limiter.lock().await;
-        if !limiter.check_login_allowed(&rate_key) {
+        if !limiter.check_login_ip_and_account(&rate_ip, account) {
             tracing::warn!(
                 event = "auth.login.rate_limited",
                 account = %account,
@@ -244,11 +313,13 @@ async fn login(
     let user = match user {
         Some(u) => u,
         None => {
+            // Equalize Argon2id timing side-channel when account does not exist
+            let _ = crypto::verify_password_async(req.password, dummy_argon2_hash()).await;
             state
                 .auth_rate_limiter
                 .lock()
                 .await
-                .record_login_failure(rate_key);
+                .record_login_ip_and_account_failure(&rate_ip, account);
             tracing::warn!(
                 event = "auth.login.failed",
                 account = %account,
@@ -260,14 +331,13 @@ async fn login(
         }
     };
 
-    let valid =
-        crypto::verify_password_async(req.password, user.password_hash.clone()).await?;
+    let valid = crypto::verify_password_async(req.password, user.password_hash.clone()).await?;
     if !valid {
         state
             .auth_rate_limiter
             .lock()
             .await
-            .record_login_failure(rate_key);
+            .record_login_ip_and_account_failure(&rate_ip, account);
         tracing::warn!(
             event = "auth.login.failed",
             user_id = %user.id,
@@ -283,7 +353,7 @@ async fn login(
         .auth_rate_limiter
         .lock()
         .await
-        .clear_login_failures(&rate_key);
+        .clear_login_account_failures(&rate_ip, account);
 
     let token = crypto::sign_jwt_with_version(
         &user.id,
@@ -316,16 +386,18 @@ async fn login(
 async fn logout(
     State(state): State<Arc<AppState>>,
     OptionalAuthUser(maybe_user): OptionalAuthUser,
-) -> (HeaderMap, Json<ApiResponse<LogoutResponse>>) {
+) -> AppResult<(HeaderMap, Json<ApiResponse<LogoutResponse>>)> {
     if let Some(auth_user) = maybe_user {
         let now = Utc::now().to_rfc3339();
-        let _ = sqlx::query(
+        sqlx::query(
             "UPDATE users SET token_version = token_version + 1, updated_at = ?1 WHERE id = ?2",
         )
         .bind(&now)
         .bind(&auth_user.user_id)
         .execute(&state.db)
-        .await;
+        .await?;
+
+        state.invalidate_auth_cache(&auth_user.user_id).await;
 
         tracing::info!(
             event = "auth.logout",
@@ -342,7 +414,10 @@ async fn logout(
 
     let mut headers = HeaderMap::new();
     headers.insert(SET_COOKIE, build_logout_cookie_header(&state.config));
-    (headers, ApiResponse::ok(LogoutResponse { logged_out: true }))
+    Ok((
+        headers,
+        ApiResponse::ok(LogoutResponse { logged_out: true }),
+    ))
 }
 
 async fn get_me(
@@ -370,6 +445,30 @@ async fn update_profile(
     auth: AuthUser,
     AppJson(req): AppJson<UpdateProfileRequest>,
 ) -> AppResult<Json<ApiResponse<UserProfile>>> {
+    let validated_nickname = match req.nickname {
+        Some(nick) => {
+            let trimmed = nick.trim();
+            if trimmed.is_empty() || trimmed.chars().count() > 64 {
+                return Err(AppError::BadRequest("昵称长度需在 1~64 位之间".to_string()));
+            }
+            Some(trimmed.to_string())
+        }
+        None => None,
+    };
+
+    let validated_email = match req.email {
+        Some(email_patch) => Some(validate_optional_email(email_patch)?),
+        None => None,
+    };
+
+    let validated_avatar = match req.avatar {
+        Some(None) => Some(None),
+        Some(Some(raw)) => Some(validate_avatar_url(&raw)?),
+        None => None,
+    };
+
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+
     let mut user: UserRow = sqlx::query_as(
         r#"
         SELECT id, username, email, password_hash, nickname, avatar, token_version, created_at, updated_at
@@ -379,55 +478,37 @@ async fn update_profile(
         "#,
     )
     .bind(&auth.user_id)
-    .fetch_optional(&state.db)
+    .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(|| AppError::Unauthorized("用户不存在或登录已过期".to_string()))?;
 
-    if let Some(nick) = req.nickname {
-        let trimmed = nick.trim();
-        if trimmed.is_empty() || trimmed.chars().count() > 64 {
-            return Err(AppError::BadRequest("昵称长度需在 1~64 位之间".to_string()));
-        }
-        user.nickname = trimmed.to_string();
+    if let Some(nick) = validated_nickname {
+        user.nickname = nick;
     }
 
-    if let Some(email_patch) = req.email {
-        let validated = validate_optional_email(email_patch)?;
-        if let Some(ref em) = validated {
-            let duplicate: Option<String> = sqlx::query_scalar(
-                "SELECT id FROM users WHERE email = ?1 AND id != ?2 LIMIT 1",
-            )
-            .bind(em)
-            .bind(&user.id)
-            .fetch_optional(&state.db)
-            .await?;
+    if let Some(email_opt) = validated_email {
+        if let Some(ref em) = email_opt {
+            let duplicate: Option<String> =
+                sqlx::query_scalar("SELECT id FROM users WHERE email = ?1 AND id != ?2 LIMIT 1")
+                    .bind(em)
+                    .bind(&user.id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
             if duplicate.is_some() {
-                return Err(AppError::Conflict("邮箱已被其他账号使用".to_string()));
+                return Err(AppError::Conflict("该邮箱已被其他账号使用".to_string()));
             }
         }
-        user.email = validated;
+        user.email = email_opt;
     }
 
-    if let Some(avatar_patch) = req.avatar {
-        user.avatar = match avatar_patch {
-            None => None,
-            Some(raw) => {
-                let trimmed = raw.trim();
-                if trimmed.is_empty() {
-                    None
-                } else if trimmed.len() > 512 {
-                    return Err(AppError::BadRequest("头像链接长度不能超过 512 字符".to_string()));
-                } else {
-                    Some(trimmed.to_string())
-                }
-            }
-        };
+    if let Some(avatar_opt) = validated_avatar {
+        user.avatar = avatar_opt;
     }
 
     let now = Utc::now().to_rfc3339();
     user.updated_at = now.clone();
 
-    sqlx::query(
+    let update_res = sqlx::query(
         r#"
         UPDATE users
         SET nickname = ?1, email = ?2, avatar = ?3, updated_at = ?4
@@ -439,17 +520,53 @@ async fn update_profile(
     .bind(&user.avatar)
     .bind(&now)
     .bind(&user.id)
-    .execute(&state.db)
-    .await?;
+    .execute(&mut *tx)
+    .await;
+
+    if let Err(err) = update_res {
+        if let sqlx::Error::Database(ref db_err) = err {
+            if db_err.message().contains("UNIQUE") {
+                return Err(AppError::Conflict("该邮箱已被其他账号使用".to_string()));
+            }
+        }
+        return Err(AppError::Database(err));
+    }
+
+    tx.commit().await?;
+
+    state.invalidate_auth_cache(&user.id).await;
 
     Ok(ApiResponse::ok(user.into()))
 }
 
 async fn update_password(
     State(state): State<Arc<AppState>>,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
+    req_headers: HeaderMap,
     auth: AuthUser,
     AppJson(req): AppJson<UpdatePasswordRequest>,
-) -> AppResult<Json<ApiResponse<UpdatedResponse>>> {
+) -> AppResult<(HeaderMap, Json<ApiResponse<UpdatedResponse>>)> {
+    let client_ip = extract_client_ip(&req_headers, socket_addr(conn), &state.config);
+    let rate_ip = normalize_rate_limit_ip(&client_ip);
+    {
+        let mut limiter = state.auth_rate_limiter.lock().await;
+        if !limiter.check_password_change_allowed(&auth.user_id, &rate_ip) {
+            tracing::warn!(
+                event = "auth.password_change.rate_limited",
+                user_id = %auth.user_id,
+                username = %auth.username,
+                client_ip = %client_ip,
+                "Password change rate limit exceeded (429)"
+            );
+            return Err(AppError::TooManyRequests(
+                "密码修改尝试次数过多，请稍后再试".to_string(),
+            ));
+        }
+    }
+
+    if req.current_password.is_empty() || req.current_password.len() > MAX_PASSWORD_BYTES {
+        return Err(AppError::BadRequest("当前密码不正确".to_string()));
+    }
     validate_password(&req.new_password)?;
 
     let user: UserRow = sqlx::query_as(
@@ -465,13 +582,18 @@ async fn update_password(
     .await?
     .ok_or_else(|| AppError::Unauthorized("用户不存在或登录已过期".to_string()))?;
 
-    let valid =
-        crypto::verify_password_async(req.current_password, user.password_hash).await?;
+    let valid = crypto::verify_password_async(req.current_password, user.password_hash).await?;
     if !valid {
+        state
+            .auth_rate_limiter
+            .lock()
+            .await
+            .record_password_change_failure(&user.id, &rate_ip);
         tracing::warn!(
             event = "auth.password_change.failed",
             user_id = %user.id,
             username = %user.username,
+            client_ip = %client_ip,
             reason = "invalid_current_password",
             "User password change failed"
         );
@@ -490,6 +612,13 @@ async fn update_password(
     .execute(&state.db)
     .await?;
 
+    state
+        .auth_rate_limiter
+        .lock()
+        .await
+        .clear_password_change_failures(&user.id);
+    state.invalidate_auth_cache(&user.id).await;
+
     tracing::info!(
         event = "auth.password_change.success",
         user_id = %user.id,
@@ -498,5 +627,44 @@ async fn update_password(
         "User changed password and revoked previous sessions"
     );
 
-    Ok(ApiResponse::ok(UpdatedResponse { updated: true }))
+    let mut headers = HeaderMap::new();
+    headers.insert(SET_COOKIE, build_logout_cookie_header(&state.config));
+
+    Ok((headers, ApiResponse::ok(UpdatedResponse { updated: true })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_validate_avatar_url_allows_safe_schemes_and_rejects_xss() {
+        assert_eq!(validate_avatar_url("   ").unwrap(), None);
+        assert_eq!(
+            validate_avatar_url("/uploads/avatar.png").unwrap(),
+            Some("/uploads/avatar.png".to_string())
+        );
+        assert_eq!(
+            validate_avatar_url("https://cdn.example.com/u/1.webp").unwrap(),
+            Some("https://cdn.example.com/u/1.webp".to_string())
+        );
+        assert_eq!(
+            validate_avatar_url("http://localhost:3000/a.png").unwrap(),
+            Some("http://localhost:3000/a.png".to_string())
+        );
+
+        for dangerous in [
+            "javascript:alert(1)",
+            "JAVASCRIPT:alert(document.cookie)",
+            "data:text/html,<script>alert(1)</script>",
+            "vbscript:msgbox(1)",
+            "/uploads/../secret.db",
+            "ftp://files.example.com/a.png",
+        ] {
+            assert!(
+                validate_avatar_url(dangerous).is_err(),
+                "expected avatar URL {dangerous} to be rejected"
+            );
+        }
+    }
 }

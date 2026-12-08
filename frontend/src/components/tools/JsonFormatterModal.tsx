@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   Braces,
@@ -16,7 +16,9 @@ import {
   Sparkles,
   Trash2,
   X,
+  Zap,
 } from 'lucide-react';
+import { useFocusTrap } from '@/components/modals/useFocusTrap';
 import { downloadTextFile } from '@/utils/bookmarks';
 
 export interface JsonFormatterModalProps {
@@ -48,6 +50,14 @@ const SAMPLE_JSON = JSON.stringify(
 
 type OutputView = 'code' | 'tree';
 
+/** Above 100 KB formatted string length, degrade syntax highlighting to instant plain-text `<pre>`. */
+const LARGE_JSON_HIGHLIGHT_CHAR_LIMIT = 100 * 1024;
+/** Above 1,500 JSON AST nodes, cap "Expand All" depth to prevent main-thread DOM freeze. */
+const LARGE_JSON_TREE_NODE_THRESHOLD = 1500;
+const LARGE_TREE_MAX_AUTO_EXPAND_DEPTH = 2;
+/** Cap initial rendered direct children per object/array branch in tree view, with click-to-expand-more. */
+const TREE_BRANCH_PAGE_SIZE = 100;
+
 interface ParseResult {
   valid: boolean;
   value?: unknown;
@@ -58,18 +68,27 @@ interface ParseResult {
   sizeBytes: number;
 }
 
-function countNodes(val: unknown): number {
-  if (val === null || typeof val !== 'object') return 1;
-  if (Array.isArray(val)) {
-    return 1 + val.reduce<number>((sum, item) => sum + countNodes(item), 0);
+/** Iterative node counter safe against deep nesting stack overflow. */
+function countNodes(root: unknown): number {
+  let count = 0;
+  const stack: unknown[] = [root];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    count += 1;
+    if (current !== null && typeof current === 'object') {
+      if (Array.isArray(current)) {
+        for (let i = 0; i < current.length; i += 1) {
+          stack.push(current[i]);
+        }
+      } else {
+        const values = Object.values(current as Record<string, unknown>);
+        for (let i = 0; i < values.length; i += 1) {
+          stack.push(values[i]);
+        }
+      }
+    }
   }
-  return (
-    1 +
-    Object.values(val as Record<string, unknown>).reduce<number>(
-      (sum, item) => sum + countNodes(item),
-      0,
-    )
-  );
+  return count;
 }
 
 function parseJsonWithDetails(raw: string): ParseResult {
@@ -107,6 +126,7 @@ interface JsonTreeNodeProps {
   value: unknown;
   depth: number;
   expandAllSignal: number;
+  maxAutoExpandDepth: number;
   defaultExpanded: boolean;
   onCopyValue: (val: string) => void;
 }
@@ -116,15 +136,24 @@ const JsonTreeNode: React.FC<JsonTreeNodeProps> = ({
   value,
   depth,
   expandAllSignal,
+  maxAutoExpandDepth,
   defaultExpanded,
   onCopyValue,
 }) => {
-  const [expanded, setExpanded] = useState(defaultExpanded || depth < 2);
+  const initialOpenDepth = Number.isFinite(maxAutoExpandDepth)
+    ? Math.min(1, maxAutoExpandDepth)
+    : 2;
+  const [expanded, setExpanded] = useState(defaultExpanded || depth < initialOpenDepth);
+  const [childLimit, setChildLimit] = useState(TREE_BRANCH_PAGE_SIZE);
 
   useEffect(() => {
-    if (expandAllSignal > 0) setExpanded(true);
-    if (expandAllSignal < 0) setExpanded(depth === 0);
-  }, [expandAllSignal, depth]);
+    if (expandAllSignal > 0) {
+      setExpanded(depth < maxAutoExpandDepth);
+    } else if (expandAllSignal < 0) {
+      setExpanded(depth === 0);
+      setChildLimit(TREE_BRANCH_PAGE_SIZE);
+    }
+  }, [expandAllSignal, depth, maxAutoExpandDepth]);
 
   const isArray = Array.isArray(value);
   const isObject = value !== null && typeof value === 'object' && !isArray;
@@ -135,6 +164,9 @@ const JsonTreeNode: React.FC<JsonTreeNodeProps> = ({
       : Object.entries(value as Record<string, unknown>);
     const openBracket = isArray ? '[' : '{';
     const closeBracket = isArray ? ']' : '}';
+    const visibleEntries =
+      entries.length > childLimit ? entries.slice(0, childLimit) : entries;
+    const remainingEntriesCount = Math.max(0, entries.length - visibleEntries.length);
 
     return (
       <div className="font-mono text-xs leading-6">
@@ -174,17 +206,27 @@ const JsonTreeNode: React.FC<JsonTreeNodeProps> = ({
 
         {expanded && (
           <div className="pl-4 border-l border-black/10 dark:border-white/10 ml-2">
-            {entries.map(([k, v]) => (
+            {visibleEntries.map(([k, v]) => (
               <JsonTreeNode
                 key={k}
                 name={k}
                 value={v}
                 depth={depth + 1}
                 expandAllSignal={expandAllSignal}
+                maxAutoExpandDepth={maxAutoExpandDepth}
                 defaultExpanded={defaultExpanded}
                 onCopyValue={onCopyValue}
               />
             ))}
+            {remainingEntriesCount > 0 && (
+              <button
+                type="button"
+                onClick={() => setChildLimit((prev) => prev + TREE_BRANCH_PAGE_SIZE)}
+                className="my-1 ml-1 inline-flex items-center gap-1 rounded-md bg-[#1890ff]/12 px-2.5 py-0.5 text-[11px] font-sans font-medium text-[#1890ff] hover:bg-[#1890ff]/20 transition cursor-pointer"
+              >
+                展开更多子节点（剩余 {remainingEntriesCount} {isArray ? '项' : '键'}）
+              </button>
+            )}
             <div className="text-[var(--mac-text-secondary)] pl-1">{closeBracket}</div>
           </div>
         )}
@@ -222,9 +264,12 @@ const JsonTreeNode: React.FC<JsonTreeNodeProps> = ({
   );
 };
 
-/** Lightweight token highlighter for formatted JSON string */
+/** Lightweight token highlighter for formatted JSON string with >100KB fast-render circuit breaker */
 const HighlightedJsonCode: React.FC<{ code: string }> = ({ code }) => {
+  const isFastPlainMode = code.length > LARGE_JSON_HIGHLIGHT_CHAR_LIMIT;
+
   const parts = useMemo(() => {
+    if (isFastPlainMode) return null;
     const regex =
       /("(?:\\u[a-fA-F0-9]{4}|\\[^u]|[^\\"])*"(?:\s*:)?|\b(?:true|false|null)\b|-?\d+(?:\.\d*)?(?:[eE][+-]?\d+)?)/g;
     const tokens: Array<{ text: string; cls?: string }> = [];
@@ -254,7 +299,23 @@ const HighlightedJsonCode: React.FC<{ code: string }> = ({ code }) => {
       tokens.push({ text: code.slice(lastIndex) });
     }
     return tokens;
-  }, [code]);
+  }, [code, isFastPlainMode]);
+
+  if (isFastPlainMode || !parts) {
+    return (
+      <div className="space-y-2">
+        <div className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/25 bg-amber-500/12 px-2.5 py-1 text-[11px] font-medium text-amber-700 dark:text-amber-300">
+          <Zap className="h-3.5 w-3.5 shrink-0" />
+          <span>
+            大文本已启用极速渲染模式（{(code.length / 1024).toFixed(1)} KB，已跳过全量语法高亮以保障流畅度）
+          </span>
+        </div>
+        <pre className="font-mono text-xs leading-relaxed whitespace-pre-wrap break-words text-[var(--mac-text-primary)] select-text">
+          {code}
+        </pre>
+      </div>
+    );
+  }
 
   return (
     <pre className="font-mono text-xs leading-relaxed whitespace-pre-wrap break-words text-[var(--mac-text-primary)] select-text">
@@ -272,6 +333,9 @@ const HighlightedJsonCode: React.FC<{ code: string }> = ({ code }) => {
 };
 
 export const JsonFormatterModal: React.FC<JsonFormatterModalProps> = ({ onClose }) => {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useFocusTrap(dialogRef, true);
+
   const [input, setInput] = useState(SAMPLE_JSON);
   const [indent, setIndent] = useState<2 | 4>(2);
   const [view, setView] = useState<OutputView>('code');
@@ -282,13 +346,21 @@ export const JsonFormatterModal: React.FC<JsonFormatterModalProps> = ({ onClose 
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape' && !e.defaultPrevented) {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [onClose]);
 
   const parsed = useMemo(() => parseJsonWithDetails(input), [input]);
+  const isLargeTree = (parsed.nodeCount ?? 0) > LARGE_JSON_TREE_NODE_THRESHOLD;
+  const maxAutoExpandDepth = isLargeTree
+    ? LARGE_TREE_MAX_AUTO_EXPAND_DEPTH
+    : Number.POSITIVE_INFINITY;
 
   const formattedOutput = useMemo(() => {
     if (customOutput !== null) return customOutput;
@@ -365,7 +437,12 @@ export const JsonFormatterModal: React.FC<JsonFormatterModalProps> = ({ onClose 
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 backdrop-blur-[3px] p-4"
+      ref={dialogRef}
+      tabIndex={-1}
+      role="dialog"
+      aria-modal="true"
+      aria-label="JSON 格式化与校验工具"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 backdrop-blur-[3px] p-4 outline-none"
       onClick={onClose}
     >
       <div
@@ -584,10 +661,17 @@ export const JsonFormatterModal: React.FC<JsonFormatterModalProps> = ({ onClose 
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => setExpandAllSignal((s) => (s > 0 ? s + 1 : 1))}
+                    onClick={() => {
+                      setExpandAllSignal((s) => (s > 0 ? s + 1 : 1));
+                      if (isLargeTree) {
+                        flashTip(
+                          `节点较多 (${parsed.nodeCount} 个)，已自动展开前 ${LARGE_TREE_MAX_AUTO_EXPAND_DEPTH} 层，可点击分支继续展开`,
+                        );
+                      }
+                    }}
                     className="hover:text-[#1890ff] cursor-pointer"
                   >
-                    全部展开
+                    {isLargeTree ? `展开前 ${LARGE_TREE_MAX_AUTO_EXPAND_DEPTH} 层` : '全部展开'}
                   </button>
                   <button
                     type="button"
@@ -620,13 +704,24 @@ export const JsonFormatterModal: React.FC<JsonFormatterModalProps> = ({ onClose 
               ) : view === 'code' ? (
                 <HighlightedJsonCode code={formattedOutput} />
               ) : (
-                <JsonTreeNode
-                  value={parsed.value}
-                  depth={0}
-                  expandAllSignal={expandAllSignal}
-                  defaultExpanded={false}
-                  onCopyValue={(val) => void handleCopy(val)}
-                />
+                <div className="space-y-2">
+                  {isLargeTree && (
+                    <div className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/25 bg-sky-500/12 px-2.5 py-1 text-[11px] font-medium text-sky-700 dark:text-sky-300">
+                      <Zap className="h-3.5 w-3.5 shrink-0" />
+                      <span>
+                        大节点树保护已启用（共 {parsed.nodeCount} 个节点）：自动展开深度限制为 {LARGE_TREE_MAX_AUTO_EXPAND_DEPTH} 层，点击任意分支可按需展开
+                      </span>
+                    </div>
+                  )}
+                  <JsonTreeNode
+                    value={parsed.value}
+                    depth={0}
+                    expandAllSignal={expandAllSignal}
+                    maxAutoExpandDepth={maxAutoExpandDepth}
+                    defaultExpanded={false}
+                    onCopyValue={(val) => void handleCopy(val)}
+                  />
+                </div>
               )}
             </div>
           </div>

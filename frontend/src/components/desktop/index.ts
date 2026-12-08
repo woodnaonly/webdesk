@@ -5,8 +5,24 @@ export { SearchBar } from './SearchBar';
 export { DesktopTile } from './DesktopTile';
 export type { DesktopTileProps } from './DesktopTile';
 export { DesktopGrid } from './DesktopGrid';
-export { DesktopDndCoordinator, useDesktopDnd } from './DesktopDndCoordinator';
-export type { ActiveDragMeta, DesktopDndContextValue, DragZone } from './DesktopDndCoordinator';
+export {
+  DesktopDndCoordinator,
+  useActiveDrag,
+  useDesktopDnd,
+  useDesktopGridDnd,
+  useDesktopOverlayDnd,
+  useRegisterFolderPanel,
+} from './DesktopDndCoordinator';
+export type {
+  ActiveDragMeta,
+  DesktopDndContextValue,
+  DesktopDndGridFeedbackValue,
+  DesktopDndOverlayTargetsValue,
+  DragZone,
+} from './DesktopDndCoordinator';
+export { isEditableElement, openFolderUrlsInBackground } from './desktopHelpers';
+export { REGISTRY_LUCIDE_ICONS, resolveRegistryLucideIcon } from './lucideIcons';
+export type { LucideGlyph } from './lucideIcons';
 export { FolderModal } from './FolderModal';
 export { PageDots } from './PageDots';
 export { DockBar } from './DockBar';

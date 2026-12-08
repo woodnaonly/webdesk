@@ -22,14 +22,16 @@
       "48": "icons/icon-48.png"
     }
   },
-  "options_page": "options.html",
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": true
+  },
   "background": {
     "service_worker": "background.js",
     "type": "module"
   },
   "permissions": [
     "storage",
-    "unlimitedStorage",
     "contextMenus",
     "activeTab"
   ],
@@ -38,9 +40,7 @@
     "management"
   ],
   "host_permissions": [
-    "https://webdesk.dyos.top/*",
-    "http://127.0.0.1/*",
-    "http://localhost/*"
+    "https://webdesk.dyos.top/*"
   ],
   "optional_host_permissions": [
     "https://*/*",
@@ -55,6 +55,6 @@
     }
   },
   "content_security_policy": {
-    "extension_pages": "script-src 'self'; object-src 'self'"
+    "extension_pages": "script-src 'self'; object-src 'none'; base-uri 'self'"
   }
 }

@@ -1,9 +1,35 @@
-import React, { useEffect, useState } from 'react';
-import { X, Check } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { X, Check, Loader2 } from 'lucide-react';
 import { useIdbAssetUrl } from '@/hooks/useIdbAssetUrl';
 import { resolveAssetUrl } from '@/utils/extensionBridge';
 import { getFallbackColor, getFallbackIconText } from '@/utils/layout';
 import { sanitizeHttpUrl } from '@/utils/urlSafety';
+import { useFocusTrap } from './useFocusTrap';
+
+export const ModalSuspenseFallback: React.FC = () => {
+  const [visible, setVisible] = useState(false);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setVisible(true), 110);
+    return () => window.clearTimeout(timer);
+  }, []);
+
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      aria-label="正在加载弹窗内容"
+      className={`fixed inset-0 z-50 flex items-center justify-center bg-black/25 backdrop-blur-[2px] transition-opacity duration-200 ${
+        visible ? 'opacity-100' : 'opacity-0 pointer-events-none'
+      }`}
+    >
+      <div className="flex items-center gap-2.5 rounded-2xl border border-white/30 dark:border-white/15 bg-white/80 dark:bg-zinc-900/80 px-4 py-2.5 text-xs font-medium text-[var(--mac-text-primary)] shadow-xl backdrop-blur-xl">
+        <Loader2 className="h-4 w-4 animate-spin text-[#1890ff]" />
+        <span>正在加载...</span>
+      </div>
+    </div>
+  );
+};
 
 export interface ModalShellProps {
   open: boolean;
@@ -28,10 +54,14 @@ export const ModalShell: React.FC<ModalShellProps> = ({
   zIndexClass = 'z-50',
   ariaLabel,
 }) => {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useFocusTrap(dialogRef, open);
+
   useEffect(() => {
     if (!open || !closeOnEscape) return;
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' && !e.defaultPrevented) {
+        e.preventDefault();
         e.stopPropagation();
         onClose();
       }
@@ -44,10 +74,12 @@ export const ModalShell: React.FC<ModalShellProps> = ({
 
   return (
     <div
+      ref={dialogRef}
+      tabIndex={-1}
       role="dialog"
       aria-modal="true"
       aria-label={ariaLabel}
-      className={`fixed inset-0 ${zIndexClass} flex items-center justify-center p-3 sm:p-4 bg-black/35 backdrop-blur-[3px] ${backdropClassName}`}
+      className={`fixed inset-0 ${zIndexClass} flex items-center justify-center p-3 sm:p-4 bg-black/35 backdrop-blur-[3px] outline-none ${backdropClassName}`}
       onMouseDown={(e) => {
         if (closeOnBackdrop && e.target === e.currentTarget) {
           onClose();

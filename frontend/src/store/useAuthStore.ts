@@ -1,6 +1,10 @@
 import { create } from 'zustand';
-import { ApiError, registerSessionExpiredHandler } from '@/api/client';
-import { authApi, configApi } from '@/api/endpoints';
+import {
+  ApiError,
+  registerSessionAuthStatusGetter,
+  registerSessionExpiredHandler,
+} from '../api/client.ts';
+import { authApi, configApi } from '../api/endpoints.ts';
 import { toast } from '@/components/desktop/ToastContainer';
 import type {
   DesktopConfig,
@@ -8,24 +12,32 @@ import type {
   RegisterRequest,
   UpdateProfileRequest,
   UserProfile,
-} from '@/types';
-import { buildMergedDesktopConfig } from '@/utils/configMerge';
+} from '../types/index.ts';
+import { buildMergedDesktopConfig } from '../utils/configMerge.ts';
 import {
   getAuthToken,
   hydrateExtensionStorage,
+  isChromeExtension,
   setAuthToken,
   subscribeExtensionStorageChanges,
   syncExtensionMetadata,
-} from '@/utils/extensionBridge';
+} from '../utils/extensionBridge.ts';
+import {
+  isBrowserOffline,
+  registerInitialHydrationHandler,
+  setPendingInitialHydrationState,
+  type InitialHydrationResult,
+} from './desktop/cloudSyncEngine.ts';
 import {
   clearCloudDirtyFlag,
   clearGuestDirtyFlag,
   isCloudConfigDirty,
   isGuestConfigDirty,
+  registerAuthStatusGetter,
   registerConfigConflictHandler,
   useDesktopStore,
-} from './useDesktopStore';
-import { useAiStore } from './useAiStore';
+} from './useDesktopStore.ts';
+import { useAiStore } from './useAiStore.ts';
 
 export type ConfigMergeStrategy = 'useRemote' | 'useLocal' | 'mergeIcons';
 
@@ -35,6 +47,11 @@ export interface PendingConfigMerge {
   remoteUpdatedAt: string;
 }
 
+interface PendingHydrationContext {
+  userId: string;
+  hadGuestDirtyOnLogin: boolean;
+}
+
 export interface AuthStoreState {
   user: UserProfile | null;
   isAuthenticated: boolean;
@@ -42,6 +59,7 @@ export interface AuthStoreState {
   isInitialized: boolean;
   error: string | null;
   pendingMerge: PendingConfigMerge | null;
+  pendingInitialHydration: boolean;
 
   initAuth: () => Promise<void>;
   refreshAuth: () => Promise<void>;
@@ -53,46 +71,150 @@ export interface AuthStoreState {
   clearError: () => void;
 }
 
-// buildMergedDesktopConfig extracted to @/utils/configMerge
+let pendingHydrationContext: PendingHydrationContext | null = null;
 
-async function syncDesktopAfterAuth(
+function clearInitialHydrationTracking(): void {
+  pendingHydrationContext = null;
+  setPendingInitialHydrationState(false);
+}
+
+async function performRemoteInitialHydration(
+  userId: string,
+  hadGuestDirtyOnLogin: boolean,
   setPendingMerge: (pending: PendingConfigMerge | null) => void,
-): Promise<void> {
-  const desktop = useDesktopStore.getState();
-  // Keep cloudSyncEnabled OFF until we verify there is no conflict (or merge is resolved)
-  desktop.setCloudSyncEnabled(false);
-  void useAiStore.getState().loadCloudSettings();
-
+  setPendingHydrationFlag: (pending: boolean) => void,
+  triggerImmediateSaveOnPush: boolean,
+): Promise<InitialHydrationResult> {
   try {
     const remote = await configApi.get();
-    const hasUnsyncedLocal = isGuestConfigDirty() || isCloudConfigDirty();
+
+    // Guard against stale async completion if user logged out or switched accounts mid-flight
+    const currentAuth = useAuthStore.getState();
+    if (!currentAuth.isAuthenticated || String(currentAuth.user?.id ?? '') !== String(userId)) {
+      clearInitialHydrationTracking();
+      setPendingHydrationFlag(false);
+      return 'aborted';
+    }
+
+    const desktop = useDesktopStore.getState();
+    const hasUnsyncedLocal =
+      hadGuestDirtyOnLogin ||
+      isGuestConfigDirty() ||
+      isCloudConfigDirty(userId) ||
+      desktop.isDirty;
+
+    clearInitialHydrationTracking();
+    setPendingHydrationFlag(false);
 
     if (remote.isDefault && hasUnsyncedLocal) {
       // Brand new account with modified local desktop -> adopt base version, enable sync, push to cloud
       desktop.setConfigVersion(remote.version);
       desktop.setCloudSyncEnabled(true);
-      await desktop.syncNow();
-    } else if (!remote.isDefault && hasUnsyncedLocal) {
+      if (triggerImmediateSaveOnPush) {
+        await desktop.syncNow();
+        return 'synced';
+      }
+      return 'needsPush';
+    }
+
+    if (!remote.isDefault && hasUnsyncedLocal) {
       // Both cloud and local have customizations -> pause cloud sync and let user decide
       setPendingMerge({
         remoteConfig: remote.config,
         remoteVersion: remote.version,
         remoteUpdatedAt: remote.updatedAt,
       });
-    } else if (!remote.isDefault) {
+      useDesktopStore.setState({ syncStatus: 'idle', syncError: null });
+      return 'pendingMerge';
+    }
+
+    if (!remote.isDefault) {
       // Clean login -> enable sync and hydrate desktop from cloud
       desktop.setCloudSyncEnabled(true);
       desktop.applyRemoteConfig(remote.config, remote.version, remote.updatedAt);
-    } else {
-      // Both default -> mark synced and enable cloud sync
-      clearGuestDirtyFlag();
-      clearCloudDirtyFlag();
-      desktop.setCloudSyncEnabled(true);
-      desktop.applyRemoteConfig(remote.config, remote.version, remote.updatedAt);
+      return 'synced';
     }
-  } catch {
-    // Backend may be offline or config fetch failed; keep local state usable without overwriting cloud
+
+    // Both default -> mark synced and enable cloud sync
+    clearGuestDirtyFlag();
+    clearCloudDirtyFlag(userId);
+    desktop.setCloudSyncEnabled(true);
+    desktop.applyRemoteConfig(remote.config, remote.version, remote.updatedAt);
+    return 'synced';
+  } catch (err) {
+    const currentAuth = useAuthStore.getState();
+    if (
+      (err instanceof ApiError && err.status === 401) ||
+      !currentAuth.isAuthenticated ||
+      String(currentAuth.user?.id ?? '') !== String(userId)
+    ) {
+      clearInitialHydrationTracking();
+      setPendingHydrationFlag(false);
+      return 'aborted';
+    }
+
+    // Transient network / server failure: record pendingInitialHydration so manual `syncNow()`
+    // or automatic `online` reconnect re-runs `configApi.get()` first instead of leaving cloudSyncEnabled stuck at false
+    const isOffline =
+      isBrowserOffline() || (err instanceof ApiError && err.status === 0);
+    const errMsg =
+      err instanceof Error
+        ? err.message
+        : '首次获取云端桌面配置失败，网络恢复后将自动重连';
+
+    pendingHydrationContext = { userId, hadGuestDirtyOnLogin };
+    setPendingHydrationFlag(true);
+    setPendingInitialHydrationState(true, {
+      status: isOffline ? 'offline' : 'error',
+      error: errMsg,
+      scheduleRetry: !isOffline,
+    });
+    return 'failed';
   }
+}
+
+async function syncDesktopAfterAuth(
+  user: UserProfile,
+  setPendingMerge: (pending: PendingConfigMerge | null) => void,
+  setPendingHydrationFlag: (pending: boolean) => void,
+): Promise<void> {
+  const desktop = useDesktopStore.getState();
+  // Flush any pending 250ms debounced local edits under the previous scope BEFORE binding user.id
+  desktop.flushLocalPersistence();
+  clearInitialHydrationTracking();
+  setPendingHydrationFlag(false);
+
+  const prevBoundUserId = desktop.boundUserId;
+  const isTransitionFromGuest = prevBoundUserId === null;
+  const isAccountSwitch =
+    prevBoundUserId !== null && String(prevBoundUserId) !== String(user.id);
+
+  // Keep cloudSyncEnabled OFF until we verify there is no conflict (or merge is resolved)
+  desktop.setCloudSyncEnabled(false);
+
+  const guestHadEdits = isTransitionFromGuest && isGuestConfigDirty();
+
+  if (isAccountSwitch) {
+    // Switching directly between two logged-in accounts: discard User A's in-memory desktop and load User B's local cache
+    desktop.setBoundUserId(user.id, { hydrateUserCache: true });
+  } else if (isTransitionFromGuest) {
+    // Guest -> User login: only keep guest's in-memory desktop if guest actually made unsaved edits
+    desktop.setBoundUserId(user.id, { hydrateUserCache: !guestHadEdits });
+  } else {
+    desktop.setBoundUserId(user.id);
+  }
+
+  // Bind isolated AI storage namespace to user.id BEFORE fetching user's cloud AI settings
+  useAiStore.getState().bindAccount(user.id);
+  void useAiStore.getState().loadCloudSettings();
+
+  await performRemoteInitialHydration(
+    user.id,
+    guestHadEdits,
+    setPendingMerge,
+    setPendingHydrationFlag,
+    true,
+  );
 }
 
 let extensionStorageSubscribed = false;
@@ -106,6 +228,7 @@ export const useAuthStore = create<AuthStoreState>((set, get) => ({
   isInitialized: false,
   error: null,
   pendingMerge: null,
+  pendingInitialHydration: false,
 
   clearError: () => set({ error: null }),
 
@@ -113,25 +236,46 @@ export const useAuthStore = create<AuthStoreState>((set, get) => ({
     set({ isLoading: true });
     await hydrateExtensionStorage();
 
+    const inExtension = isChromeExtension();
     const tokenBeforeCheck = getAuthToken();
-    if (!tokenBeforeCheck) {
-      syncExtensionMetadata(useDesktopStore.getState().pages, null);
-      useDesktopStore.getState().setCloudSyncEnabled(false);
+
+    // Only short-circuit in Chrome Extension mode where Bearer token is required;
+    // in regular Web mode, `getAuthToken()` is null after page reload because auth relies on HttpOnly session cookies (`credentials: 'include'`).
+    if (inExtension && !tokenBeforeCheck) {
+      clearInitialHydrationTracking();
+      if (
+        useDesktopStore.getState().boundUserId !== null ||
+        useAiStore.getState().boundUserId !== null
+      ) {
+        useDesktopStore.getState().resetAfterLogout();
+        useAiStore.getState().resetOnLogout();
+      } else {
+        useAiStore.getState().bindAccount(null);
+        syncExtensionMetadata(useDesktopStore.getState().pages, null);
+        useDesktopStore.getState().setCloudSyncEnabled(false);
+      }
       set({
         user: null,
         isAuthenticated: false,
         isLoading: false,
         isInitialized: true,
         pendingMerge: null,
+        pendingInitialHydration: false,
       });
       return;
     }
+
+    const hadPriorSession =
+      Boolean(tokenBeforeCheck) ||
+      get().isAuthenticated ||
+      useDesktopStore.getState().boundUserId !== null ||
+      useAiStore.getState().boundUserId !== null;
 
     isSilentAuthCheckInProgress = true;
     try {
       const user = await authApi.me();
       isSilentAuthCheckInProgress = false;
-      syncExtensionMetadata(useDesktopStore.getState().pages, user);
+      useAiStore.getState().bindAccount(user.id);
       set({
         user,
         isAuthenticated: true,
@@ -139,25 +283,41 @@ export const useAuthStore = create<AuthStoreState>((set, get) => ({
         isInitialized: true,
         error: null,
       });
-      await syncDesktopAfterAuth((pending) => set({ pendingMerge: pending }));
+      await syncDesktopAfterAuth(
+        user,
+        (pending) => set({ pendingMerge: pending }),
+        (pendingHydration) => set({ pendingInitialHydration: pendingHydration }),
+      );
+      syncExtensionMetadata(useDesktopStore.getState().pages, user);
     } catch (err) {
       isSilentAuthCheckInProgress = false;
+      clearInitialHydrationTracking();
       if (err instanceof ApiError && err.status === 401) {
         setAuthToken(null);
-        const now = Date.now();
-        if (now - lastSessionExpiredToastAt > 3000) {
-          lastSessionExpiredToastAt = now;
-          toast.info('登录状态已过期，请重新登录');
+        if (hadPriorSession) {
+          useDesktopStore.getState().resetAfterLogout();
+          useAiStore.getState().resetOnLogout();
+          const now = Date.now();
+          if (now - lastSessionExpiredToastAt > 3000) {
+            lastSessionExpiredToastAt = now;
+            toast.info('登录状态已过期，请重新登录');
+          }
+        } else {
+          useAiStore.getState().bindAccount(null);
+          syncExtensionMetadata(useDesktopStore.getState().pages, null);
+          useDesktopStore.getState().setCloudSyncEnabled(false);
         }
+      } else {
+        syncExtensionMetadata(useDesktopStore.getState().pages, null);
+        useDesktopStore.getState().setCloudSyncEnabled(false);
       }
-      syncExtensionMetadata(useDesktopStore.getState().pages, null);
-      useDesktopStore.getState().setCloudSyncEnabled(false);
       set({
         user: null,
         isAuthenticated: false,
         isLoading: false,
         isInitialized: true,
         pendingMerge: null,
+        pendingInitialHydration: false,
       });
     }
   },
@@ -169,9 +329,16 @@ export const useAuthStore = create<AuthStoreState>((set, get) => ({
       subscribeExtensionStorageChanges({
         onAuthTokenChange: (token) => {
           if (!token && get().isAuthenticated) {
-            useDesktopStore.getState().setCloudSyncEnabled(false);
+            clearInitialHydrationTracking();
+            useDesktopStore.getState().resetAfterLogout();
+            useAiStore.getState().resetOnLogout();
             syncExtensionMetadata(useDesktopStore.getState().pages, null);
-            set({ user: null, isAuthenticated: false, pendingMerge: null });
+            set({
+              user: null,
+              isAuthenticated: false,
+              pendingMerge: null,
+              pendingInitialHydration: false,
+            });
           } else if (token && !get().isAuthenticated) {
             void get().refreshAuth();
           }
@@ -189,7 +356,7 @@ export const useAuthStore = create<AuthStoreState>((set, get) => ({
     try {
       const res = await authApi.login(req);
       setAuthToken(res.token);
-      syncExtensionMetadata(useDesktopStore.getState().pages, res.user);
+      useAiStore.getState().bindAccount(res.user.id);
       set({
         user: res.user,
         isAuthenticated: true,
@@ -197,7 +364,12 @@ export const useAuthStore = create<AuthStoreState>((set, get) => ({
         isInitialized: true,
         error: null,
       });
-      await syncDesktopAfterAuth((pending) => set({ pendingMerge: pending }));
+      await syncDesktopAfterAuth(
+        res.user,
+        (pending) => set({ pendingMerge: pending }),
+        (pendingHydration) => set({ pendingInitialHydration: pendingHydration }),
+      );
+      syncExtensionMetadata(useDesktopStore.getState().pages, res.user);
       return res.user;
     } catch (err) {
       const msg = err instanceof Error ? err.message : '登录失败';
@@ -211,7 +383,7 @@ export const useAuthStore = create<AuthStoreState>((set, get) => ({
     try {
       const res = await authApi.register(req);
       setAuthToken(res.token);
-      syncExtensionMetadata(useDesktopStore.getState().pages, res.user);
+      useAiStore.getState().bindAccount(res.user.id);
       set({
         user: res.user,
         isAuthenticated: true,
@@ -219,7 +391,12 @@ export const useAuthStore = create<AuthStoreState>((set, get) => ({
         isInitialized: true,
         error: null,
       });
-      await syncDesktopAfterAuth((pending) => set({ pendingMerge: pending }));
+      await syncDesktopAfterAuth(
+        res.user,
+        (pending) => set({ pendingMerge: pending }),
+        (pendingHydration) => set({ pendingInitialHydration: pendingHydration }),
+      );
+      syncExtensionMetadata(useDesktopStore.getState().pages, res.user);
       return res.user;
     } catch (err) {
       const msg = err instanceof Error ? err.message : '注册失败';
@@ -234,14 +411,18 @@ export const useAuthStore = create<AuthStoreState>((set, get) => ({
     } catch {
       // Clear client state even if server request fails
     }
+    clearInitialHydrationTracking();
+    const outgoingUserId = get().user?.id ?? useDesktopStore.getState().boundUserId;
     setAuthToken(null);
-    clearCloudDirtyFlag();
+    clearCloudDirtyFlag(outgoingUserId);
+    useDesktopStore.getState().resetAfterLogout();
+    useAiStore.getState().resetOnLogout();
     syncExtensionMetadata(useDesktopStore.getState().pages, null);
-    useDesktopStore.getState().setCloudSyncEnabled(false);
     set({
       user: null,
       isAuthenticated: false,
       pendingMerge: null,
+      pendingInitialHydration: false,
       error: null,
     });
   },
@@ -265,7 +446,8 @@ export const useAuthStore = create<AuthStoreState>((set, get) => ({
     if (!pending) return;
 
     const desktop = useDesktopStore.getState();
-    set({ pendingMerge: null });
+    clearInitialHydrationTracking();
+    set({ pendingMerge: null, pendingInitialHydration: false });
 
     if (strategy === 'useRemote') {
       desktop.setCloudSyncEnabled(true);
@@ -293,11 +475,39 @@ export const useAuthStore = create<AuthStoreState>((set, get) => ({
   },
 }));
 
-// Wire global 401 session expiration & 409 optimistic lock conflict handlers
+// Wire global 401 session expiration, session auth status query, initial hydration recovery & 409 conflict handlers
+registerSessionAuthStatusGetter(() => useAuthStore.getState().isAuthenticated);
+registerAuthStatusGetter(() => useAuthStore.getState().isAuthenticated);
+
+registerInitialHydrationHandler(async () => {
+  const authState = useAuthStore.getState();
+  if (!authState.isAuthenticated || !authState.user) {
+    clearInitialHydrationTracking();
+    useAuthStore.setState({ pendingInitialHydration: false });
+    return 'aborted';
+  }
+
+  const ctx = pendingHydrationContext ?? {
+    userId: authState.user.id,
+    hadGuestDirtyOnLogin: false,
+  };
+
+  void useAiStore.getState().loadCloudSettings();
+
+  return performRemoteInitialHydration(
+    ctx.userId,
+    ctx.hadGuestDirtyOnLogin,
+    (pending) => useAuthStore.setState({ pendingMerge: pending }),
+    (pendingHydration) => useAuthStore.setState({ pendingInitialHydration: pendingHydration }),
+    false,
+  );
+});
+
 registerSessionExpiredHandler((message) => {
   if (isSilentAuthCheckInProgress) return;
   const wasAuthenticated = useAuthStore.getState().isAuthenticated;
 
+  clearInitialHydrationTracking();
   useDesktopStore.getState().setCloudSyncEnabled(false);
   syncExtensionMetadata(useDesktopStore.getState().pages, null);
   useAuthStore.setState({
@@ -305,6 +515,7 @@ registerSessionExpiredHandler((message) => {
     isAuthenticated: false,
     isLoading: false,
     pendingMerge: null,
+    pendingInitialHydration: false,
     error: message || '登录状态已失效，请重新登录',
   });
 

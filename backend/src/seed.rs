@@ -122,7 +122,10 @@ pub async fn seed_if_needed_with_presets(
         }
 
         tx.commit().await?;
-        tracing::info!(links = presets.directory_links.len(), "Seeded directory_links");
+        tracing::info!(
+            links = presets.directory_links.len(),
+            "Seeded directory_links"
+        );
     }
 
     if wall_count == 0 {

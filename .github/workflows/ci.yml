@@ -4,17 +4,17 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   backend:
-    name: Backend (Clippy & Cargo Test)
+    name: Backend Gate (Rustfmt, Clippy & Cargo Test)
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: backend
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -22,62 +22,125 @@ jobs:
       - name: Install stable Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: rustfmt, clippy
 
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: "backend -> target"
 
+      - name: Run rustfmt check
+        working-directory: backend
+        run: cargo fmt --all -- --check
+
       - name: Run Clippy lint gate (zero warnings)
-        run: cargo clippy --all-targets -- -D warnings
+        working-directory: backend
+        run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Run backend unit and integration tests
-        run: cargo test
+        working-directory: backend
+        run: cargo test --locked
 
   frontend-and-extension:
-    name: Frontend & Chrome Extension (Test, Build & CWS Audit)
+    name: Frontend & MV3 Extension Gate
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup pnpm 10
+      - name: Setup pnpm
         uses: pnpm/action-setup@v4
-        with:
-          version: 10
 
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: pnpm
-          cache-dependency-path: "**/pnpm-lock.yaml"
+          cache: 'pnpm'
 
       - name: Install workspace dependencies
-        run: pnpm install --no-frozen-lockfile
+        run: pnpm install --frozen-lockfile
 
-      - name: Run frontend unit tests
-        run: pnpm --dir frontend test
+      - name: Run web static lint & dependency parity check
+        run: pnpm lint:web
 
-      - name: Build frontend SPA
-        run: pnpm --dir frontend build
+      - name: Run TypeScript typecheck (shared, app, tests & extension)
+        run: pnpm typecheck
 
-      - name: Build Chrome MV3 extension
-        run: pnpm --dir extension build
+      - name: Run frontend & extension unit tests
+        run: pnpm test:frontend && pnpm test:extension
 
-      - name: Verify extension manifest excludes "tabs" permission
+      - name: Build frontend & MV3 extension
+        run: pnpm build
+
+      - name: Audit Chrome Web Store Manifest V3 policy
+        run: pnpm audit:extension
+
+      - name: Package Chrome MV3 extension ZIP
+        run: pnpm pack:extension
+
+      - name: Upload Chrome MV3 extension ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: webdesk-chrome-extension
+          path: extension/release/webdesk-extension-v*.zip
+          if-no-files-found: error
+
+  docker-check:
+    name: Docker Compose & Multi-Stage Runtime Smoke Gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Validate Docker Compose configuration
+        env:
+          JWT_SECRET: ci-validation-jwt-secret-at-least-32-bytes-long-01
+          AI_ENCRYPTION_KEY: ci-validation-ai-encryption-key-distinct-32-bytes
+        run: docker compose config -q
+
+      - name: Build multi-stage Dockerfile runtime target
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: runtime
+          load: true
+          tags: webdesk:ci-verify
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Run runtime container smoke test (/api/v1/health & SPA root /)
         run: |
-          node -e '
-            const fs = require("node:fs");
-            const manifest = JSON.parse(fs.readFileSync("extension/dist/manifest.json", "utf8"));
-            const allPerms = [
-              ...(manifest.permissions || []),
-              ...(manifest.optional_permissions || []),
-            ];
-            if (allPerms.includes("tabs")) {
-              console.error("ERROR: extension/dist/manifest.json must NOT contain \"tabs\" permission!");
-              process.exit(1);
-            }
-            console.log("CWS manifest audit passed. permissions =", manifest.permissions, "optional_permissions =", manifest.optional_permissions);
-          '
+          set -euo pipefail
+          SMOKE_DATA_DIR="${RUNNER_TEMP}/webdesk-ci-data"
+          mkdir -p "${SMOKE_DATA_DIR}"
+          docker run -d \
+            --name webdesk-ci-smoke \
+            --read-only \
+            --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+            --cap-drop ALL \
+            --cap-add CHOWN \
+            --cap-add SETUID \
+            --cap-add SETGID \
+            --security-opt no-new-privileges:true \
+            -v "${SMOKE_DATA_DIR}:/app/data" \
+            -p 127.0.0.1:3000:3000 \
+            -e JWT_SECRET="ci-smoke-test-jwt-secret-at-least-32-bytes-long-01" \
+            -e AI_ENCRYPTION_KEY="ci-smoke-test-ai-encryption-key-distinct-32-bytes" \
+            -e COOKIE_SECURE="false" \
+            webdesk:ci-verify
+          trap 'docker logs webdesk-ci-smoke || true; docker rm -f webdesk-ci-smoke >/dev/null 2>&1 || true' EXIT
+          for attempt in $(seq 1 30); do
+            if curl -fsS -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/api/v1/health | grep -qx '200'; then
+              curl -fsS http://127.0.0.1:3000/api/v1/health
+              echo ""
+              curl -fsS "http://127.0.0.1:3000/" >/dev/null
+              echo "Container runtime health & frontend SPA root (/) smoke test passed on attempt ${attempt}."
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "ERROR: Timed out waiting for HTTP 200 from /api/v1/health" >&2
+          exit 1

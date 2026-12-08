@@ -15,14 +15,16 @@ use crate::{
     error::{AppError, AppJson, AppQuery, AppResult},
     middleware::auth::AuthUser,
     models::{
-        ApiResponse, AppState, DeleteIdResponse, WallpaperFavorite, WallpaperFavoriteRow,
-        WallpaperItem, WallpaperRow,
+        validate_safe_wallpaper_value, ApiResponse, AppState, DeleteIdResponse, WallpaperFavorite,
+        WallpaperFavoriteRow, WallpaperItem, WallpaperRow, MAX_MEMORY_CACHE_TTL_SECS,
     },
 };
 
 const BING_CACHE_KEY: &str = "wallpapers:bing:zh-CN";
 const BING_CACHE_TTL_SECS: i64 = 6 * 3600;
 const BING_TIMEOUT_SECS: u64 = 5;
+const MAX_FAVORITE_TITLE_CHARS: usize = 200;
+const MAX_WALLPAPER_FAVORITES_PER_USER: i64 = 1000;
 
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
@@ -153,26 +155,44 @@ async fn get_wallpapers(
     Ok(ApiResponse::ok(WallpaperListResponse { category, items }))
 }
 
-async fn fetch_bing_wallpapers_with_fallback(state: &AppState) -> AppResult<Vec<WallpaperItem>> {
+async fn get_cached_bing_wallpapers(state: &AppState) -> Option<Vec<WallpaperItem>> {
     if let Some(val) = state.mem_cache_get(BING_CACHE_KEY).await {
         if let Ok(items) = serde_json::from_value::<Vec<WallpaperItem>>(val) {
             if !items.is_empty() {
-                return Ok(items);
+                return Some(items);
             }
         }
     }
 
-    if let Some(raw) = db::cache_get(&state.db, BING_CACHE_KEY).await {
+    if let Some((raw, remaining_ttl)) = db::cache_get_with_ttl(&state.db, BING_CACHE_KEY).await {
         if let Ok(items) = serde_json::from_str::<Vec<WallpaperItem>>(&raw) {
             if !items.is_empty() {
                 if let Ok(val) = serde_json::to_value(&items) {
+                    let mem_ttl =
+                        (remaining_ttl.min(MAX_MEMORY_CACHE_TTL_SECS as u64) as i64).max(1);
                     state
-                        .mem_cache_set(BING_CACHE_KEY.to_string(), val, BING_CACHE_TTL_SECS)
+                        .mem_cache_set(BING_CACHE_KEY.to_string(), val, mem_ttl)
                         .await;
                 }
-                return Ok(items);
+                return Some(items);
             }
         }
+    }
+
+    None
+}
+
+async fn fetch_bing_wallpapers_with_fallback(state: &AppState) -> AppResult<Vec<WallpaperItem>> {
+    if let Some(cached) = get_cached_bing_wallpapers(state).await {
+        return Ok(cached);
+    }
+
+    // Singleflight coalescing: prevent concurrent thundering-herd requests when Bing cache expires
+    let flight_lock = state.acquire_singleflight(BING_CACHE_KEY);
+    let _flight_guard = flight_lock.lock().await;
+
+    if let Some(cached) = get_cached_bing_wallpapers(state).await {
+        return Ok(cached);
     }
 
     if let Some(items) = fetch_bing_upstream(&state.http_client).await {
@@ -337,6 +357,18 @@ async fn add_favorite(
         ));
     }
 
+    validate_safe_wallpaper_value(&url, Some(wp_type.as_str()), "壁纸 url")
+        .map_err(AppError::BadRequest)?;
+
+    let sanitized_thumbnail = match req.thumbnail.as_deref().map(str::trim) {
+        Some(thumb) if !thumb.is_empty() => {
+            validate_safe_wallpaper_value(thumb, None, "壁纸缩略图")
+                .map_err(AppError::BadRequest)?;
+            Some(thumb.to_string())
+        }
+        _ => None,
+    };
+
     let title = req
         .title
         .as_deref()
@@ -344,11 +376,39 @@ async fn add_favorite(
         .filter(|s| !s.is_empty())
         .unwrap_or("收藏壁纸")
         .to_string();
+    if title.chars().count() > MAX_FAVORITE_TITLE_CHARS {
+        return Err(AppError::BadRequest(format!(
+            "壁纸标题长度不能超过 {MAX_FAVORITE_TITLE_CHARS} 个字符"
+        )));
+    }
 
     let id = Uuid::new_v4().to_string();
     let created_at = Utc::now().to_rfc3339();
 
-    sqlx::query(
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+
+    let existing_url: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM wallpaper_favorites WHERE user_id = ?1 AND url = ?2 LIMIT 1",
+    )
+    .bind(&auth.user_id)
+    .bind(&url)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    if existing_url.is_none() {
+        let fav_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM wallpaper_favorites WHERE user_id = ?1")
+                .bind(&auth.user_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if fav_count >= MAX_WALLPAPER_FAVORITES_PER_USER {
+            return Err(AppError::BadRequest(format!(
+                "壁纸收藏数量已达上限（最多 {MAX_WALLPAPER_FAVORITES_PER_USER} 张），请清理后再试"
+            )));
+        }
+    }
+
+    let row: WallpaperFavoriteRow = sqlx::query_as(
         r#"
         INSERT INTO wallpaper_favorites (id, user_id, wallpaper_id, type, url, thumbnail, title, created_at)
         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
@@ -357,6 +417,7 @@ async fn add_favorite(
             type = excluded.type,
             thumbnail = COALESCE(excluded.thumbnail, wallpaper_favorites.thumbnail),
             title = excluded.title
+        RETURNING id, user_id, wallpaper_id, type, url, thumbnail, title, created_at
         "#,
     )
     .bind(&id)
@@ -364,24 +425,13 @@ async fn add_favorite(
     .bind(&req.wallpaper_id)
     .bind(&wp_type)
     .bind(&url)
-    .bind(&req.thumbnail)
+    .bind(&sanitized_thumbnail)
     .bind(&title)
     .bind(&created_at)
-    .execute(&state.db)
+    .fetch_one(&mut *tx)
     .await?;
 
-    let row: WallpaperFavoriteRow = sqlx::query_as(
-        r#"
-        SELECT id, user_id, wallpaper_id, type, url, thumbnail, title, created_at
-        FROM wallpaper_favorites
-        WHERE user_id = ?1 AND url = ?2
-        LIMIT 1
-        "#,
-    )
-    .bind(&auth.user_id)
-    .bind(&url)
-    .fetch_one(&state.db)
-    .await?;
+    tx.commit().await?;
 
     Ok(ApiResponse::ok(WallpaperFavorite::from(row)))
 }

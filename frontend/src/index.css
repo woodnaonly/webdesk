@@ -17,6 +17,8 @@
   --glass-modal-bg: rgba(255, 255, 255, 0.62);
   --glass-folder-bg: rgba(255, 255, 255, 0.3);
   --glass-dock-bg: rgba(255, 255, 255, 0.4);
+  --dock-bg-rgb: 255, 255, 255;
+  --dock-border-alpha: 0.22;
   --glass-search-suggest-bg: rgba(255, 255, 255, 0.68);
   --glass-dark-popover: rgba(12, 12, 12, 0.72);
   --glass-widget-bg: rgba(255, 255, 255, 0.22);
@@ -71,6 +73,8 @@ html.dark,
   --glass-modal-bg: rgba(28, 28, 30, 0.76);
   --glass-folder-bg: rgba(24, 24, 27, 0.45);
   --glass-dock-bg: rgba(24, 24, 27, 0.55);
+  --dock-bg-rgb: 24, 24, 27;
+  --dock-border-alpha: 0.14;
   --glass-search-suggest-bg: rgba(28, 28, 32, 0.78);
   --glass-widget-bg: rgba(20, 24, 38, 0.48);
   --glass-widget-border: rgba(255, 255, 255, 0.14);
@@ -216,7 +220,7 @@ html:not(.potato)[data-search-focus="1"] .wallpaper-blur {
 .glass-dock {
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
-  border: 1px solid rgba(255, 255, 255, 0.18);
+  border: 1px solid rgba(255, 255, 255, var(--dock-border-alpha, 0.18));
   box-shadow: 0 0 14px 0 rgba(0, 0, 0, 0.25);
 }
 
@@ -288,6 +292,11 @@ html.potato[data-theme="dark"] .glass-context-menu {
   background-color: rgba(28, 28, 34, 0.97);
 }
 
+html.potato .tile-edit-ring {
+  animation: none !important;
+  box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.85);
+}
+
 /* Text Readability on Wallpapers */
 .tile-label-shadow {
   text-shadow: 0 1px 3px rgba(0, 0, 0, 0.52);
@@ -302,6 +311,7 @@ html.potato[data-theme="dark"] .glass-context-menu {
 
 /* macOS Window Traffic Lights */
 .mac-traffic-close {
+  position: relative;
   width: 16px;
   height: 16px;
   border-radius: 9999px;
@@ -312,6 +322,14 @@ html.potato[data-theme="dark"] .glass-context-menu {
   justify-content: center;
   transition: color 120ms ease, filter 120ms ease;
   cursor: pointer;
+}
+
+.mac-traffic-close::after {
+  content: "";
+  position: absolute;
+  inset: -10px;
+  border-radius: 9999px;
+  background: transparent;
 }
 
 .mac-traffic-close:hover {
@@ -464,6 +482,20 @@ html.potato[data-theme="dark"] .glass-context-menu {
 
 .tile-edit-ring {
   animation: wd-edit-breathe 2.2s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tile-edit-ring,
+  .tile-highlight-pulse,
+  .animate-modal-in,
+  .animate-back-in-up,
+  .glass-context-menu {
+    animation: none !important;
+  }
+
+  .tile-edit-ring {
+    box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.85);
+  }
 }
 
 /* Search suggestion signature hover indent */

@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import type { DesktopItem, DockItem, SettingsTabId } from '@/types';
+import type { DesktopItem, DockItem, SettingsTabId } from '../types/index.ts';
 
 export type ModalId =
   | 'settings'
@@ -56,8 +56,6 @@ export interface ModalStoreState {
   editingItem: EditingItemTarget | null;
   contextMenu: ContextMenuState | null;
 
-  /** Transient desktop organization / batch edit mode (never persisted to DesktopConfig) */
-  isEditMode: boolean;
   /** In-page iframe quick preview modal state */
   iframePreview: IframePreviewTarget | null;
   /** Emergency custom CSS / config rescue modal (`Ctrl/Cmd + Shift + ?`) */
@@ -84,9 +82,6 @@ export interface ModalStoreState {
   openContextMenu: (x: number, y: number, target: ContextMenuTarget) => void;
   closeContextMenu: () => void;
 
-  setEditMode: (enabled: boolean) => void;
-  toggleEditMode: () => void;
-
   openIframePreview: (urlOrTarget: string | IframePreviewTarget, title?: string) => void;
   closeIframePreview: () => void;
 
@@ -105,7 +100,6 @@ export const useModalStore = create<ModalStoreState>((set) => ({
   editingItem: null,
   contextMenu: null,
 
-  isEditMode: false,
   iframePreview: null,
   rescueModalOpen: false,
   highlightedItemId: null,
@@ -156,18 +150,6 @@ export const useModalStore = create<ModalStoreState>((set) => ({
     }),
 
   closeContextMenu: () => set({ contextMenu: null }),
-
-  setEditMode: (isEditMode) =>
-    set({
-      isEditMode,
-      contextMenu: null,
-    }),
-
-  toggleEditMode: () =>
-    set((state) => ({
-      isEditMode: !state.isEditMode,
-      contextMenu: null,
-    })),
 
   openIframePreview: (urlOrTarget, title) => {
     const target: IframePreviewTarget =

@@ -33,6 +33,22 @@ use crate::{
 
 const JSON_API_BODY_LIMIT_BYTES: usize = 1024 * 1024; // 1 MB default for regular JSON APIs
 
+/// Lightweight built-in CLI `--healthcheck` HTTP probe (`GET http://127.0.0.1:{port}/api/v1/health` with 3s timeout).
+pub async fn run_healthcheck_probe(port: u16) -> bool {
+    let Ok(client) = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(3))
+        .build()
+    else {
+        return false;
+    };
+    let url = format!("http://127.0.0.1:{port}/api/v1/health");
+    match client.get(&url).send().await {
+        Ok(resp) => resp.status().as_u16() == 200,
+        Err(_) => false,
+    }
+}
+
 /// Initialize the SQLite database, run migrations, load & cache `PresetsFile`,
 /// seed preset data idempotently, spawn background cache cleanup, and return `Arc<AppState>`.
 pub async fn init_app_state(config: AppConfig) -> Result<Arc<AppState>, AppError> {
@@ -48,8 +64,12 @@ pub async fn init_app_state(config: AppConfig) -> Result<Arc<AppState>, AppError
     Ok(state)
 }
 
-fn is_valid_extension_id_token(ext_id: &str) -> bool {
-    !ext_id.is_empty() && !ext_id.contains('/') && !ext_id.contains(' ')
+pub fn is_valid_extension_id_token(ext_id: &str) -> bool {
+    !ext_id.is_empty()
+        && ext_id.len() <= 64
+        && ext_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 pub fn is_allowed_origin(
@@ -60,7 +80,7 @@ pub fn is_allowed_origin(
 ) -> bool {
     if configured_origins
         .iter()
-        .any(|allowed| allowed == "*" || allowed.eq_ignore_ascii_case(origin))
+        .any(|allowed| allowed != "*" && allowed.eq_ignore_ascii_case(origin))
     {
         return true;
     }
@@ -133,6 +153,18 @@ fn build_cors_layer(config: &AppConfig) -> CorsLayer {
         .allow_credentials(true)
 }
 
+async fn global_security_headers(req: Request, next: Next) -> Response {
+    let mut res = next.run(req).await;
+    let headers = res.headers_mut();
+    headers
+        .entry(header::X_CONTENT_TYPE_OPTIONS)
+        .or_insert_with(|| HeaderValue::from_static("nosniff"));
+    headers
+        .entry(header::REFERRER_POLICY)
+        .or_insert_with(|| HeaderValue::from_static("strict-origin-when-cross-origin"));
+    res
+}
+
 async fn upload_static_security_headers(req: Request, next: Next) -> Response {
     let mut res = next.run(req).await;
     let headers = res.headers_mut();
@@ -192,6 +224,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             }),
         )
         .layer(axum_middleware::from_fn(request_id_middleware))
+        .layer(axum_middleware::from_fn(global_security_headers))
         .with_state(state)
 }
 
@@ -202,10 +235,8 @@ mod tests {
     use serde_json::{json, Value};
 
     async fn spawn_test_server_with_mode(dev_mode: bool) -> (String, std::path::PathBuf) {
-        let upload_dir = std::env::temp_dir().join(format!(
-            "webdesk-test-uploads-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let upload_dir =
+            std::env::temp_dir().join(format!("webdesk-test-uploads-{}", uuid::Uuid::new_v4()));
         let cfg = AppConfig {
             dev_mode,
             database_url: "sqlite::memory:".to_string(),
@@ -322,6 +353,41 @@ mod tests {
             .headers()
             .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
             .is_none());
+        assert_eq!(
+            untrusted
+                .headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            untrusted
+                .headers()
+                .get(header::REFERRER_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some("strict-origin-when-cross-origin")
+        );
+
+        // Malformed extension IDs with dots/queries/oversized length MUST be rejected even in dev_mode
+        for bad_ext in [
+            "chrome-extension://evil.example.com",
+            "chrome-extension://abc?x=1",
+            "moz-extension://abc@evil",
+            &format!("chrome-extension://{}", "a".repeat(65)),
+        ] {
+            let res = client
+                .get(format!("{dev_base}/api/v1/health"))
+                .header(header::ORIGIN, bad_ext)
+                .send()
+                .await
+                .unwrap();
+            assert!(
+                res.headers()
+                    .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                    .is_none(),
+                "expected malformed extension origin {bad_ext} to be rejected"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dev_dir);
     }

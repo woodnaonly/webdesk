@@ -1,9 +1,10 @@
-use std::{sync::Arc, time::Duration};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::{
-    extract::State,
+    extract::{ConnectInfo, State},
+    http::HeaderMap,
     routing::{get, post},
-    Json, Router,
+    Extension, Json, Router,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -12,14 +13,16 @@ use sha2::{Digest, Sha256};
 use crate::{
     db,
     error::{AppError, AppJson, AppQuery, AppResult},
-    models::{ApiResponse, AppState, SearchEngine},
-    utils::{contains_cjk, encode_uri_component},
+    models::{ApiResponse, AppState, SearchEngine, MAX_MEMORY_CACHE_TTL_SECS},
+    utils::{contains_cjk, encode_uri_component, extract_client_ip, normalize_rate_limit_ip},
 };
 
 const SUGGEST_TIMEOUT_SECS: u64 = 3;
 const SUGGEST_CACHE_TTL_SECS: i64 = 5 * 60;
+const SUGGEST_RATE_LIMIT_PER_MIN: usize = 120;
 const TRANSLATE_TIMEOUT_SECS: u64 = 5;
 const TRANSLATE_CACHE_TTL_SECS: i64 = 3600;
+const TRANSLATE_RATE_LIMIT_PER_MIN: usize = 60;
 
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
@@ -60,8 +63,34 @@ struct SearchSuggestResponse {
 
 async fn search_suggest(
     State(state): State<Arc<AppState>>,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
+    req_headers: HeaderMap,
     AppQuery(params): AppQuery<SuggestQuery>,
 ) -> AppResult<Json<ApiResponse<SearchSuggestResponse>>> {
+    let client_ip = extract_client_ip(
+        &req_headers,
+        conn.map(|Extension(ConnectInfo(a))| a),
+        &state.config,
+    );
+    let rate_ip = normalize_rate_limit_ip(&client_ip);
+    if !state
+        .check_rate_limit(
+            format!("search_suggest:{rate_ip}"),
+            Duration::from_secs(60),
+            SUGGEST_RATE_LIMIT_PER_MIN,
+        )
+        .await
+    {
+        tracing::warn!(
+            event = "search.suggest.rate_limited",
+            client_ip = %client_ip,
+            "Search suggest rate limit exceeded (429)"
+        );
+        return Err(AppError::TooManyRequests(
+            "搜索建议请求过于频繁，请稍后再试".to_string(),
+        ));
+    }
+
     let query = params.q.trim().to_string();
     let engine = match params
         .engine
@@ -99,7 +128,9 @@ async fn search_suggest(
 
     if !resp.suggestions.is_empty() {
         if let Ok(val) = serde_json::to_value(&resp) {
-            state.mem_cache_set(cache_key, val, SUGGEST_CACHE_TTL_SECS).await;
+            state
+                .mem_cache_set(cache_key, val, SUGGEST_CACHE_TTL_SECS)
+                .await;
         }
     }
 
@@ -110,9 +141,9 @@ async fn fetch_suggestions(client: &reqwest::Client, engine: &str, query: &str) 
     let encoded = encode_uri_component(query);
     let url = match engine {
         "bing" => format!("https://api.bing.com/osjson.aspx?query={encoded}"),
-        "google" => format!(
-            "https://suggestqueries.google.com/complete/search?client=firefox&q={encoded}"
-        ),
+        "google" => {
+            format!("https://suggestqueries.google.com/complete/search?client=firefox&q={encoded}")
+        }
         _ => format!("https://suggestion.baidu.com/su?wd={encoded}&action=opensearch"),
     };
 
@@ -207,8 +238,34 @@ struct TranslateResponse {
 
 async fn translate_text(
     State(state): State<Arc<AppState>>,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
+    req_headers: HeaderMap,
     AppJson(req): AppJson<TranslateRequest>,
 ) -> AppResult<Json<ApiResponse<TranslateResponse>>> {
+    let client_ip = extract_client_ip(
+        &req_headers,
+        conn.map(|Extension(ConnectInfo(a))| a),
+        &state.config,
+    );
+    let rate_ip = normalize_rate_limit_ip(&client_ip);
+    if !state
+        .check_rate_limit(
+            format!("search_translate:{rate_ip}"),
+            Duration::from_secs(60),
+            TRANSLATE_RATE_LIMIT_PER_MIN,
+        )
+        .await
+    {
+        tracing::warn!(
+            event = "search.translate.rate_limited",
+            client_ip = %client_ip,
+            "Translate proxy rate limit exceeded (429)"
+        );
+        return Err(AppError::TooManyRequests(
+            "翻译请求过于频繁，请稍后再试".to_string(),
+        ));
+    }
+
     let text = req.text.trim().to_string();
     if text.is_empty() {
         return Err(AppError::BadRequest("待翻译文本不能为空".to_string()));
@@ -258,10 +315,11 @@ async fn translate_text(
             return Ok(ApiResponse::ok(resp));
         }
     }
-    if let Some(raw) = db::cache_get(&state.db, &cache_key).await {
+    if let Some((raw, remaining_ttl)) = db::cache_get_with_ttl(&state.db, &cache_key).await {
         if let Ok(resp) = serde_json::from_str::<TranslateResponse>(&raw) {
             if let Ok(val) = serde_json::to_value(&resp) {
-                state.mem_cache_set(cache_key, val, TRANSLATE_CACHE_TTL_SECS).await;
+                let mem_ttl = (remaining_ttl.min(MAX_MEMORY_CACHE_TTL_SECS as u64) as i64).max(1);
+                state.mem_cache_set(cache_key, val, mem_ttl).await;
             }
             return Ok(ApiResponse::ok(resp));
         }
@@ -308,7 +366,9 @@ async fn translate_text(
                 let _ = db::cache_set(&state.db, &cache_key, &raw, TRANSLATE_CACHE_TTL_SECS).await;
             }
             if let Ok(val) = serde_json::to_value(&r) {
-                state.mem_cache_set(cache_key, val, TRANSLATE_CACHE_TTL_SECS).await;
+                state
+                    .mem_cache_set(cache_key, val, TRANSLATE_CACHE_TTL_SECS)
+                    .await;
             }
             r
         }
@@ -354,7 +414,11 @@ async fn translate_via_google(
     let segments = body.as_array()?.first()?.as_array()?;
     let mut translated = String::new();
     for seg in segments {
-        if let Some(part) = seg.as_array().and_then(|a| a.first()).and_then(|v| v.as_str()) {
+        if let Some(part) = seg
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(|v| v.as_str())
+        {
             translated.push_str(part);
         }
     }
@@ -402,7 +466,10 @@ async fn translate_via_mymemory(
     }
 
     let body: Value = resp.json().await.ok()?;
-    let status = body.get("responseStatus").and_then(|v| v.as_i64()).unwrap_or(200);
+    let status = body
+        .get("responseStatus")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(200);
     if status != 200 {
         return None;
     }

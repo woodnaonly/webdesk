@@ -1,0 +1,210 @@
+import type { StateCreator } from 'zustand';
+import type {
+  DesktopConfig,
+  DesktopItem,
+  DesktopPage,
+  DockItem,
+  ItemSize,
+  NoteItem,
+  NoteThemeId,
+  PomodoroState,
+  SearchEngine,
+  TodoItem,
+  UserSettings,
+  WallpaperSettings,
+  WeatherCoords,
+  WidgetData,
+} from '../../../types/index.ts';
+import type { BoundUserId } from '../../../utils/accountStorage.ts';
+import type { PendingExtensionBookmark } from '../../../utils/extensionBridge.ts';
+import { useModalStore } from '../../useModalStore.ts';
+import type { SyncStatus } from '../cloudSyncEngine.ts';
+import type { BootContext, PreviewSourceMeta } from '../configSanitizer.ts';
+import type { DeletedDesktopSnapshot } from '../itemTreeHelpers.ts';
+
+export type PartialUserSettings = {
+  [K in keyof UserSettings]?: Partial<UserSettings[K]>;
+};
+
+export interface StashedAuthenticatedRemote {
+  config: DesktopConfig;
+  version?: number;
+  updatedAt?: string;
+}
+
+export interface DesktopRuntimeRefs {
+  stashedAuthenticatedRemote: StashedAuthenticatedRemote | null;
+  stashedCloudSyncIntent: boolean;
+  lastDeletedSnapshot: DeletedDesktopSnapshot | null;
+  notifyInfo: (
+    message: string,
+    options?: { duration?: number; action?: { label: string; onClick: () => void } },
+  ) => void;
+  notifySuccess: (message: string) => void;
+}
+
+export interface DesktopStoreState {
+  pages: DesktopPage[];
+  currentPage: number;
+  dock: DockItem[];
+  searchEngines: SearchEngine[];
+  activeEngineId: string;
+  searchHistory: string[];
+  settings: UserSettings;
+  favoriteWallpapers: string[];
+  widgetData: WidgetData;
+  extra?: Record<string, unknown>;
+
+  boundUserId: BoundUserId | null;
+  cloudSyncEnabled: boolean;
+  configVersion: number;
+  lastSyncedAt: string | null;
+  syncStatus: SyncStatus;
+  syncError: string | null;
+  isDirty: boolean;
+
+  // Transient UI / Sandbox Preview State (never serialized into DesktopConfig)
+  isEditMode: boolean;
+  isPreviewMode: boolean;
+  previewSource: PreviewSourceMeta | null;
+  previewLoading: boolean;
+  previewError: string | null;
+  previewCustomCssApproved: boolean;
+
+  // Helpers & Sync
+  getDesktopConfig: () => DesktopConfig;
+  setBoundUserId: (userId: BoundUserId | null, options?: { hydrateUserCache?: boolean }) => void;
+  resetAfterLogout: () => void;
+  flushLocalPersistence: () => void;
+  setCloudSyncEnabled: (enabled: boolean) => void;
+  setConfigVersion: (version: number) => void;
+  syncNow: () => Promise<void>;
+  applyRemoteConfig: (config: DesktopConfig, version?: number, updatedAt?: string) => void;
+  applyCrossTabConfig: (
+    config: DesktopConfig,
+    meta?: { configVersion?: number; lastSyncedAt?: string | null },
+  ) => void;
+  hydrateFromCloud: (config: DesktopConfig, version?: number, updatedAt?: string) => void;
+  importConfig: (config: DesktopConfig) => void;
+  applyPendingExtensionBookmark: (entry: PendingExtensionBookmark) => void;
+
+  // Transient Edit Mode & Preview Sandbox Controls
+  setEditMode: (enabled: boolean) => void;
+  toggleEditMode: () => void;
+  approvePreviewCustomCss: () => void;
+  applyPreviewToMyDesktop: () => void;
+  exitPreviewMode: () => void;
+  enterPreviewWithConfig: (config: DesktopConfig, source: PreviewSourceMeta) => void;
+
+  // Page Navigation & Page Management
+  setCurrentPage: (index: number) => void;
+  addPage: (name?: string) => number;
+  renamePage: (pageIndex: number, name: string) => void;
+  removeEmptyPages: () => void;
+  togglePinPage: (pageId: string) => void;
+  reorderPages: (fromIndex: number, toIndex: number) => void;
+  clonePage: (pageIndex: number) => number;
+  deletePage: (pageIndex: number, strategy?: 'merge' | 'delete') => void;
+
+  // Desktop Item, Folder & Cross-Zone CRUD
+  addItemToDesktop: (
+    item: Omit<DesktopItem, 'id'> & { id?: string },
+    pageIndex?: number,
+  ) => DesktopItem;
+  addItemsToDesktop: (items: DesktopItem[], targetPageIndex?: number) => void;
+  updateItem: (itemId: string, patch: Partial<DesktopItem>, pageIndex?: number) => void;
+  removeItem: (itemId: string, pageIndex?: number) => void;
+  undoLastDelete: () => boolean;
+  resizeItem: (itemId: string, size: ItemSize, pageIndex?: number) => void;
+  reorderItems: (pageIndex: number, fromIndex: number, toIndex: number) => void;
+  moveItemToPage: {
+    (itemId: string, targetPageIndex: number): void;
+    (itemId: string, fromPageIndex: number, toPageIndex: number): void;
+  };
+  mergeItemsIntoFolder: (
+    pageIndex: number,
+    sourceId: string,
+    targetId: string,
+    folderName?: string,
+  ) => void;
+  mergeItemsToFolder: {
+    (sourceId: string, targetId: string, folderName?: string): void;
+    (pageIndex: number, sourceId: string, targetId: string, folderName?: string): void;
+  };
+  addItemToFolder: (
+    folderId: string,
+    item: Omit<DesktopItem, 'id'> & { id?: string },
+    pageIndex?: number,
+  ) => void;
+  removeItemFromFolder: (
+    folderId: string,
+    childId: string,
+    moveToDesktop?: boolean,
+    pageIndex?: number,
+  ) => void;
+  reorderFolderChildren: (folderId: string, activeId: string, overId: string) => void;
+  moveItemOutOfFolder: (folderId: string, childId: string, targetPageIndex?: number) => void;
+  moveItemBetweenGridAndDock: (
+    itemId: string,
+    direction: 'toDock' | 'toGrid',
+    targetIndex?: number,
+  ) => void;
+  dissolveFolder: (folderId: string, pageIndex?: number) => void;
+  createEmptyFolder: (name?: string, pageIndex?: number) => DesktopItem;
+  renameFolder: (folderId: string, name: string, pageIndex?: number) => void;
+
+  // Dock CRUD
+  addDockItem: (item: Omit<DockItem, 'id'> & { id?: string }) => void;
+  removeDockItem: (id: string) => void;
+  reorderDockItems: (fromIndex: number, toIndex: number) => void;
+
+  // Search
+  setActiveEngine: (engineId: string) => void;
+  toggleSearchEngine: (engineId: string, enabled?: boolean) => void;
+  addCustomSearchEngine: (engine: { name: string; url: string; icon?: string }) => SearchEngine;
+  removeCustomSearchEngine: (engineId: string) => void;
+  addSearchHistory: (query: string) => void;
+  clearSearchHistory: () => void;
+  removeSearchHistoryItem: (query: string) => void;
+
+  // Settings
+  updateSettings: (patch: PartialUserSettings) => void;
+  setWallpaper: (wallpaper: Partial<WallpaperSettings>) => void;
+  toggleFavoriteWallpaper: (urlOrId: string) => void;
+  toggleLayoutMode: () => void;
+  resetSettings: () => Promise<void>;
+  resetIcons: () => Promise<void>;
+
+  // Widgets
+  addTodo: (text: string, priority?: TodoItem['priority']) => void;
+  toggleTodo: (id: string) => void;
+  deleteTodo: (id: string) => void;
+  updateTodo: (id: string, patch: Partial<TodoItem>) => void;
+  addNote: (
+    title?: string,
+    content?: string,
+    colorOrTheme?: string,
+    theme?: NoteThemeId,
+  ) => NoteItem;
+  updateNote: (
+    id: string,
+    patch: Partial<Pick<NoteItem, 'title' | 'content' | 'color' | 'theme'>>,
+  ) => void;
+  deleteNote: (id: string) => void;
+  setWeatherCity: (city: string, coords?: WeatherCoords) => void;
+  updatePomodoroConfig: (patch: Partial<PomodoroState>) => void;
+  incrementPomodoroCount: () => void;
+  recordPomodoroCompletion: () => void;
+}
+
+export type DesktopSliceCreator<TSlice> = StateCreator<DesktopStoreState, [], [], TSlice>;
+
+export type { BootContext };
+
+export function closeOpenFolderIfAutoDestroyed(destroyedFolderIds: Set<string>): void {
+  if (destroyedFolderIds.size === 0) return;
+  const openFolderId = useModalStore.getState().openFolderId;
+  if (openFolderId && destroyedFolderIds.has(openFolderId)) {
+    useModalStore.getState().closeFolder();
+  }
+}

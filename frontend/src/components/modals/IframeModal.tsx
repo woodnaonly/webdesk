@@ -14,8 +14,14 @@ import {
 import { directoryApi } from '@/api/endpoints';
 import type { IframePreviewTarget } from '@/store/useModalStore';
 import { extractDomain, getFaviconUrl, normalizeUrl } from '@/utils/layout';
-import { sanitizeHttpUrl } from '@/utils/urlSafety';
+import {
+  isSameOriginPreviewUrl,
+  resolveIframeSandboxAttr,
+  sanitizeHttpUrl,
+} from '@/utils/urlSafety';
 import { FaviconBadge, MacCloseButton, ModalShell } from './ModalShell';
+
+export { isSameOriginPreviewUrl, resolveIframeSandboxAttr };
 
 export interface IframeModalProps {
   target: IframePreviewTarget | null;
@@ -39,6 +45,8 @@ export const IframeModal: React.FC<IframeModalProps> = ({ target, onClose }) => 
     if (!target?.url) return '';
     return sanitizeHttpUrl(normalizeUrl(target.url), false);
   }, [target?.url]);
+
+  const iframeSandbox = useMemo(() => resolveIframeSandboxAttr(safeUrl), [safeUrl]);
 
   const domain = useMemo(() => (safeUrl ? extractDomain(safeUrl) : ''), [safeUrl]);
   const displayTitle = target?.title?.trim() || domain || '网页速览';
@@ -340,8 +348,9 @@ export const IframeModal: React.FC<IframeModalProps> = ({ target, onClose }) => 
               key={`${safeUrl}::${reloadKey}`}
               src={safeUrl}
               title={displayTitle}
-              sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
-              referrerPolicy="no-referrer-when-downgrade"
+              sandbox={iframeSandbox}
+              allow="fullscreen"
+              referrerPolicy="no-referrer"
               onLoad={() => setIframeLoading(false)}
               onError={() => setIframeLoading(false)}
               className="w-full flex-1 border-0 bg-white"

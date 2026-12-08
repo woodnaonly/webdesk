@@ -3,7 +3,7 @@ import { WidgetErrorBoundary } from '@/components/ErrorBoundary';
 import { getWidgetRegistryEntry } from '@/registry/widgetRegistry';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import type { DesktopItem, WidgetType } from '@/types';
-import { isSafeColorOrGradient } from '@/utils/bookmarks';
+import { isSafeColorOrGradient } from '@/utils/tileStyleSafety';
 
 export interface WidgetTileProps {
   item: DesktopItem;

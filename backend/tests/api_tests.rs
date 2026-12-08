@@ -7,13 +7,7 @@ use axum::{
     Json, Router,
 };
 use serde_json::{json, Value};
-use webdesk_backend::{
-    build_router,
-    config::AppConfig,
-    crypto,
-    models::AppState,
-    seed,
-};
+use webdesk_backend::{build_router, config::AppConfig, crypto, models::AppState, seed};
 
 struct TestServer {
     base_url: String,
@@ -28,10 +22,8 @@ impl Drop for TestServer {
 }
 
 async fn spawn_test_server() -> TestServer {
-    let upload_dir = std::env::temp_dir().join(format!(
-        "webdesk-api-tests-{}",
-        uuid::Uuid::new_v4()
-    ));
+    let upload_dir =
+        std::env::temp_dir().join(format!("webdesk-api-tests-{}", uuid::Uuid::new_v4()));
 
     let cfg = AppConfig {
         database_url: "sqlite::memory:".to_string(),
@@ -89,7 +81,12 @@ fn build_multipart_body(
     body
 }
 
-async fn register_user(client: &reqwest::Client, base: &str, username: &str, email: &str) -> (String, String, String) {
+async fn register_user(
+    client: &reqwest::Client,
+    base: &str,
+    username: &str,
+    email: &str,
+) -> (String, String, String) {
     let res = client
         .post(format!("{base}/api/v1/auth/register"))
         .json(&json!({
@@ -243,8 +240,7 @@ async fn test_health_and_full_auth_lifecycle() {
 async fn test_config_sync_conflict_reset_and_backups() {
     let srv = spawn_test_server().await;
     let client = reqwest::Client::new();
-    let (token, _, _) =
-        register_user(&client, &srv.base_url, "cfg_user", "cfg@example.com").await;
+    let (token, _, _) = register_user(&client, &srv.base_url, "cfg_user", "cfg@example.com").await;
 
     // Default config v0
     let cfg0: Value = client
@@ -321,7 +317,10 @@ async fn test_config_sync_conflict_reset_and_backups() {
         .json()
         .await
         .unwrap();
-    assert_ne!(reset_s["data"]["config"]["settings"]["clock"]["fontSize"], 80);
+    assert_ne!(
+        reset_s["data"]["config"]["settings"]["clock"]["fontSize"],
+        80
+    );
     assert_eq!(reset_s["data"]["config"]["pages"][0]["id"], "work-page");
 
     let reset_i: Value = client
@@ -337,7 +336,10 @@ async fn test_config_sync_conflict_reset_and_backups() {
 
     // Restore backup
     let restored: Value = client
-        .post(format!("{}/api/v1/backups/{backup_id}/restore", srv.base_url))
+        .post(format!(
+            "{}/api/v1/backups/{backup_id}/restore",
+            srv.base_url
+        ))
         .bearer_auth(&token)
         .send()
         .await
@@ -346,7 +348,10 @@ async fn test_config_sync_conflict_reset_and_backups() {
         .await
         .unwrap();
     assert_eq!(restored["data"]["config"]["pages"][0]["id"], "work-page");
-    assert_eq!(restored["data"]["config"]["settings"]["clock"]["fontSize"], 80);
+    assert_eq!(
+        restored["data"]["config"]["settings"]["clock"]["fontSize"],
+        80
+    );
 
     // Delete backup
     let del: Value = client
@@ -391,7 +396,10 @@ async fn test_directory_seeding_search_presets_and_ssrf_protection() {
 
     // 2. Links pagination, category filter, role filter, keyword search
     let all_links: Value = client
-        .get(format!("{}/api/v1/directory/links?page=1&limit=20", srv.base_url))
+        .get(format!(
+            "{}/api/v1/directory/links?page=1&limit=20",
+            srv.base_url
+        ))
         .send()
         .await
         .unwrap()
@@ -403,7 +411,10 @@ async fn test_directory_seeding_search_presets_and_ssrf_protection() {
     assert_eq!(all_links["data"]["items"].as_array().unwrap().len(), 20);
 
     let ai_links: Value = client
-        .get(format!("{}/api/v1/directory/links?category=ai&limit=50", srv.base_url))
+        .get(format!(
+            "{}/api/v1/directory/links?category=ai&limit=50",
+            srv.base_url
+        ))
         .send()
         .await
         .unwrap()
@@ -436,9 +447,11 @@ async fn test_directory_seeding_search_presets_and_ssrf_protection() {
         .unwrap();
     let gh_items = search_links["data"]["items"].as_array().unwrap();
     assert!(!gh_items.is_empty());
-    assert!(gh_items
-        .iter()
-        .any(|i| i["url"].as_str().unwrap_or("").to_lowercase().contains("github")));
+    assert!(gh_items.iter().any(|i| i["url"]
+        .as_str()
+        .unwrap_or("")
+        .to_lowercase()
+        .contains("github")));
 
     // 3. Presets endpoint
     let presets: Value = client
@@ -450,9 +463,18 @@ async fn test_directory_seeding_search_presets_and_ssrf_protection() {
         .await
         .unwrap();
     assert_eq!(presets["code"], 0);
-    assert!(!presets["data"]["defaultDesktopPages"].as_array().unwrap().is_empty());
-    assert!(!presets["data"]["defaultDock"].as_array().unwrap().is_empty());
-    assert_eq!(presets["data"]["searchEngines"].as_array().unwrap().len(), 19);
+    assert!(!presets["data"]["defaultDesktopPages"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert!(!presets["data"]["defaultDock"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        presets["data"]["searchEngines"].as_array().unwrap().len(),
+        19
+    );
     assert!(presets["data"]["defaultSettings"].is_object());
     assert!(presets["data"]["defaultWidgetData"].is_object());
 
@@ -472,11 +494,7 @@ async fn test_directory_seeding_search_presets_and_ssrf_protection() {
             .send()
             .await
             .unwrap();
-        assert_eq!(
-            res.status(),
-            400,
-            "expected 400 SSRF block for {blocked}"
-        );
+        assert_eq!(res.status(), 400, "expected 400 SSRF block for {blocked}");
     }
 
     // 5. Search engines list
@@ -493,7 +511,10 @@ async fn test_directory_seeding_search_presets_and_ssrf_protection() {
 
     // Empty suggest query returns [] cleanly
     let empty_suggest: Value = client
-        .get(format!("{}/api/v1/search/suggest?q=&engine=baidu", srv.base_url))
+        .get(format!(
+            "{}/api/v1/search/suggest?q=&engine=baidu",
+            srv.base_url
+        ))
         .send()
         .await
         .unwrap()
@@ -501,7 +522,13 @@ async fn test_directory_seeding_search_presets_and_ssrf_protection() {
         .await
         .unwrap();
     assert_eq!(empty_suggest["code"], 0);
-    assert_eq!(empty_suggest["data"]["suggestions"].as_array().unwrap().len(), 0);
+    assert_eq!(
+        empty_suggest["data"]["suggestions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
 
     // Empty translate text returns 400
     let bad_trans = client
@@ -532,7 +559,10 @@ async fn test_wallpapers_and_favorites_crud() {
 
     // 2. Solid wallpapers (20) & All wallpapers (36)
     let solid: Value = client
-        .get(format!("{}/api/v1/wallpapers/list?category=solid", srv.base_url))
+        .get(format!(
+            "{}/api/v1/wallpapers/list?category=solid",
+            srv.base_url
+        ))
         .send()
         .await
         .unwrap()
@@ -542,7 +572,10 @@ async fn test_wallpapers_and_favorites_crud() {
     assert_eq!(solid["data"]["items"].as_array().unwrap().len(), 20);
 
     let all_wp: Value = client
-        .get(format!("{}/api/v1/wallpapers/list?category=all", srv.base_url))
+        .get(format!(
+            "{}/api/v1/wallpapers/list?category=all",
+            srv.base_url
+        ))
         .send()
         .await
         .unwrap()
@@ -552,7 +585,10 @@ async fn test_wallpapers_and_favorites_crud() {
     assert_eq!(all_wp["data"]["items"].as_array().unwrap().len(), 36);
 
     let scenic_wp: Value = client
-        .get(format!("{}/api/v1/wallpapers/list?category=scenic", srv.base_url))
+        .get(format!(
+            "{}/api/v1/wallpapers/list?category=scenic",
+            srv.base_url
+        ))
         .send()
         .await
         .unwrap()
@@ -570,8 +606,7 @@ async fn test_wallpapers_and_favorites_crud() {
         .unwrap();
     assert_eq!(unauth.status(), 401);
 
-    let (token, _, _) =
-        register_user(&client, &srv.base_url, "wp_user", "wp@example.com").await;
+    let (token, _, _) = register_user(&client, &srv.base_url, "wp_user", "wp@example.com").await;
 
     let added: Value = client
         .post(format!("{}/api/v1/wallpapers/favorites", srv.base_url))
@@ -620,7 +655,10 @@ async fn test_wallpapers_and_favorites_crud() {
     assert_eq!(fav_list["data"]["items"][0]["title"], "极光深蓝-更新");
 
     let del_fav: Value = client
-        .delete(format!("{}/api/v1/wallpapers/favorites/{fav_id}", srv.base_url))
+        .delete(format!(
+            "{}/api/v1/wallpapers/favorites/{fav_id}",
+            srv.base_url
+        ))
         .bearer_auth(&token)
         .send()
         .await
@@ -849,7 +887,10 @@ async fn test_ai_settings_encryption_db_verification_and_chat_proxy() {
                 .into_response();
         }
 
-        let stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+        let stream = body
+            .get("stream")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let model = body
             .get("model")
             .and_then(|v| v.as_str())
@@ -953,10 +994,29 @@ async fn test_ai_settings_encryption_db_verification_and_chat_proxy() {
     let masked = db_row.2.expect("masked key present");
     assert_ne!(enc, secret_key);
     assert!(!enc.contains(secret_key));
+    assert!(
+        enc.starts_with("v2:"),
+        "cloud AI secret must be stored with v2 AAD-bound prefix"
+    );
     assert_eq!(masked, "sk-****9876");
-    let decrypted = crypto::decrypt_secret(&enc, &nonce, &srv.state.config.encryption_key)
-        .expect("decrypt stored key");
+    let decrypted = crypto::decrypt_secret_with_aad(
+        &enc,
+        &nonce,
+        &srv.state.config.encryption_key,
+        user_id.as_bytes(),
+    )
+    .expect("decrypt stored v2 AAD key");
     assert_eq!(decrypted, secret_key);
+    assert!(
+        crypto::decrypt_secret_with_aad(
+            &enc,
+            &nonce,
+            &srv.state.config.encryption_key,
+            b"tampered-other-user-id",
+        )
+        .is_err(),
+        "cross-user AAD mismatch must fail AES-256-GCM authentication"
+    );
 
     // 6. Test POST /api/v1/ai/chat with useCloudKey: true (SSE streaming)
     let sse_res = client
@@ -1180,10 +1240,8 @@ async fn test_ai_use_cloud_key_blocks_baseurl_override_and_local_ssrf_by_default
     // 6. Default AppConfig (`ai_allow_local_base_url = false`) blocks local loopback probing
     let mut locked_cfg = AppConfig::default();
     assert!(!locked_cfg.ai_allow_local_base_url);
-    let locked_upload_dir = std::env::temp_dir().join(format!(
-        "webdesk-locked-ai-{}",
-        uuid::Uuid::new_v4()
-    ));
+    let locked_upload_dir =
+        std::env::temp_dir().join(format!("webdesk-locked-ai-{}", uuid::Uuid::new_v4()));
     locked_cfg.database_url = "sqlite::memory:".to_string();
     locked_cfg.upload_dir = locked_upload_dir.to_string_lossy().to_string();
     locked_cfg.frontend_dist_dir = "__nonexistent_dist__".to_string();
@@ -1275,7 +1333,10 @@ async fn test_backup_preserves_optimistic_lock_version_and_grouped_pruning() {
         .await
         .unwrap();
     assert_eq!(current_cfg["data"]["version"], 1);
-    assert_eq!(current_cfg["data"]["config"]["settings"]["clock"]["fontSize"], 64);
+    assert_eq!(
+        current_cfg["data"]["config"]["settings"]["clock"]["fontSize"],
+        64
+    );
 
     // Subsequent optimistic-locked save with `expectedVersion: 1` succeeds cleanly -> version 2
     cfg["settings"]["clock"]["fontSize"] = json!(70);
@@ -1336,7 +1397,7 @@ async fn test_password_change_and_logout_jwt_revocation_and_rate_limit() {
     let (token1, _, _) =
         register_user(&client, &srv.base_url, "revoke_user", "revoke@example.com").await;
 
-    // 1. Change password -> revokes token1
+    // 1. Change password -> revokes token1 AND clears webdesk_token cookie (Max-Age=0)
     let pw_res = client
         .put(format!("{}/api/v1/user/password", srv.base_url))
         .bearer_auth(&token1)
@@ -1348,6 +1409,14 @@ async fn test_password_change_and_logout_jwt_revocation_and_rate_limit() {
         .await
         .unwrap();
     assert_eq!(pw_res.status(), 200);
+    let pw_clear_cookie = pw_res
+        .headers()
+        .get(header::SET_COOKIE)
+        .expect("password change must emit Set-Cookie clearing stale token")
+        .to_str()
+        .unwrap();
+    assert!(pw_clear_cookie.contains("webdesk_token=;"));
+    assert!(pw_clear_cookie.contains("Max-Age=0"));
 
     let me_with_old = client
         .get(format!("{}/api/v1/user/me", srv.base_url))
@@ -1422,8 +1491,13 @@ async fn test_password_change_and_logout_jwt_revocation_and_rate_limit() {
 async fn test_uniform_json_error_extractors_float_tolerance_and_body_limits() {
     let srv = spawn_test_server().await;
     let client = reqwest::Client::new();
-    let (token, _, _) =
-        register_user(&client, &srv.base_url, "json_err_user", "jsonerr@example.com").await;
+    let (token, _, _) = register_user(
+        &client,
+        &srv.base_url,
+        "json_err_user",
+        "jsonerr@example.com",
+    )
+    .await;
 
     // 1. Malformed JSON syntax returns structured JSON 400 (not text/plain)
     let syntax_err = client
@@ -1440,7 +1514,10 @@ async fn test_uniform_json_error_extractors_float_tolerance_and_body_limits() {
 
     // 2. Invalid query param type returns structured JSON 400
     let query_err = client
-        .get(format!("{}/api/v1/directory/links?page=not_an_int", srv.base_url))
+        .get(format!(
+            "{}/api/v1/directory/links?page=not_an_int",
+            srv.base_url
+        ))
         .send()
         .await
         .unwrap();
@@ -1493,9 +1570,15 @@ async fn test_uniform_json_error_extractors_float_tolerance_and_body_limits() {
         .json()
         .await
         .unwrap();
-    assert_eq!(reloaded["data"]["config"]["settings"]["clock"]["fontSize"], 59);
+    assert_eq!(
+        reloaded["data"]["config"]["settings"]["clock"]["fontSize"],
+        59
+    );
     assert_eq!(reloaded["data"]["config"]["settings"]["icon"]["size"], 63);
-    assert_eq!(reloaded["data"]["config"]["settings"]["wallpaper"]["blur"], 12);
+    assert_eq!(
+        reloaded["data"]["config"]["settings"]["wallpaper"]["blur"],
+        12
+    );
 }
 
 #[tokio::test]
@@ -1708,8 +1791,13 @@ async fn test_directory_links_like_escape_wildcards_and_note_color_sync() {
     }
 
     // 3. Verify NoteItem optional `color` round-trips cleanly across PUT / GET /api/v1/config
-    let (token, _, _) =
-        register_user(&client, &srv.base_url, "note_color_user", "notecolor@example.com").await;
+    let (token, _, _) = register_user(
+        &client,
+        &srv.base_url,
+        "note_color_user",
+        "notecolor@example.com",
+    )
+    .await;
     let cfg0: Value = client
         .get(format!("{}/api/v1/config", srv.base_url))
         .bearer_auth(&token)
@@ -1806,15 +1894,18 @@ async fn test_p0_p2_extended_config_models_and_legacy_db_compatibility() {
     // 2. Save full P0~P2 extended config and verify 100% lossless roundtrip + backup/restore
     let mut cfg = get_legacy["data"]["config"].clone();
     cfg["pages"][0]["pinned"] = json!(true);
-    cfg["pages"][0]["items"].as_array_mut().unwrap().push(json!({
-        "id": "w-hot-1",
-        "type": "widget",
-        "name": "热榜",
-        "size": "2x2",
-        "widgetType": "hotlist",
-        "config": { "sources": ["github", "v2ex"] },
-        "shell": { "opacity": 0.88, "frameless": false, "bgTint": "#0f172a" }
-    }));
+    cfg["pages"][0]["items"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "id": "w-hot-1",
+            "type": "widget",
+            "name": "热榜",
+            "size": "2x2",
+            "widgetType": "hotlist",
+            "config": { "sources": ["github", "v2ex"] },
+            "shell": { "opacity": 0.88, "frameless": false, "bgTint": "#0f172a" }
+        }));
     cfg["settings"]["layout"]["theme"] = json!("sunset");
     cfg["settings"]["layout"]["showAdvancedSettings"] = json!(true);
     cfg["settings"]["layout"]["potatoMode"] = json!("on");
@@ -1860,12 +1951,21 @@ async fn test_p0_p2_extended_config_models_and_legacy_db_compatibility() {
     assert_eq!(rc["pages"][0]["items"][1]["shell"]["bgTint"], "#0f172a");
     assert_eq!(rc["settings"]["layout"]["theme"], "sunset");
     assert_eq!(rc["settings"]["layout"]["potatoMode"], "on");
-    assert_eq!(rc["settings"]["layout"]["customCss"], "body { --custom: 1; }");
-    assert_eq!(rc["settings"]["searchBar"]["preferredTranslateEngine"], "google");
+    assert_eq!(
+        rc["settings"]["layout"]["customCss"],
+        "body { --custom: 1; }"
+    );
+    assert_eq!(
+        rc["settings"]["searchBar"]["preferredTranslateEngine"],
+        "google"
+    );
     assert_eq!(rc["settings"]["searchBar"]["localSearchFirst"], true);
     assert_eq!(rc["settings"]["clock"]["greetingName"], "旅人");
     assert_eq!(rc["widgetData"]["notes"][0]["theme"], "rose");
-    assert_eq!(rc["widgetData"]["pomodoro"]["dailyHistory"]["2026-12-08"], 6);
+    assert_eq!(
+        rc["widgetData"]["pomodoro"]["dailyHistory"]["2026-12-08"],
+        6
+    );
     assert_eq!(rc["extra"]["pluginVersion"], "1.2.0");
 
     // 3. Reject customCss > 65536 chars with 400
@@ -1938,9 +2038,27 @@ async fn test_share_create_fetch_privacy_expiry_and_rate_limit() {
         .unwrap();
     assert_eq!(fetched1["code"], 0);
     assert_eq!(fetched1["data"]["code"], code1);
-    assert_eq!(fetched1["data"]["config"]["searchHistory"].as_array().unwrap().len(), 0);
-    assert_eq!(fetched1["data"]["config"]["widgetData"]["notes"].as_array().unwrap().len(), 0);
-    assert_eq!(fetched1["data"]["config"]["widgetData"]["todos"].as_array().unwrap().len(), 0);
+    assert_eq!(
+        fetched1["data"]["config"]["searchHistory"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
+        fetched1["data"]["config"]["widgetData"]["notes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
+        fetched1["data"]["config"]["widgetData"]["todos"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
     assert_eq!(fetched1["data"]["config"]["extra"]["sharedTheme"], "aurora");
 
     // 2. Share with `includeNotesTodos: true` preserves notes & todos, STILL strips searchHistory
@@ -1962,9 +2080,27 @@ async fn test_share_create_fetch_privacy_expiry_and_rate_limit() {
         .json()
         .await
         .unwrap();
-    assert_eq!(fetched2["data"]["config"]["searchHistory"].as_array().unwrap().len(), 0);
-    assert_eq!(fetched2["data"]["config"]["widgetData"]["notes"].as_array().unwrap().len(), 1);
-    assert_eq!(fetched2["data"]["config"]["widgetData"]["todos"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        fetched2["data"]["config"]["searchHistory"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
+        fetched2["data"]["config"]["widgetData"]["notes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        fetched2["data"]["config"]["widgetData"]["todos"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
 
     // 3. Oversized share (> 256KB) returns 413
     let mut huge_cfg = base_cfg.clone();
@@ -1978,11 +2114,13 @@ async fn test_share_create_fetch_privacy_expiry_and_rate_limit() {
     assert_eq!(too_big.status(), 413);
 
     // 4. Expired share returns 404
-    sqlx::query("UPDATE cache_entries SET expires_at = '2000-01-01T00:00:00Z' WHERE cache_key = ?1")
-        .bind(format!("share:v1:{code1}"))
-        .execute(&srv.state.db)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE cache_entries SET expires_at = '2000-01-01T00:00:00Z' WHERE cache_key = ?1",
+    )
+    .bind(format!("share:v1:{code1}"))
+    .execute(&srv.state.db)
+    .await
+    .unwrap();
     let expired_res = client
         .get(format!("{}/api/v1/share/{code1}", srv.base_url))
         .send()
@@ -2059,7 +2197,8 @@ async fn test_check_embed_quote_and_hotlist_dual_track_with_stale_cache() {
     });
 
     // Spawn WebDesk server configured with `daily_hot_api_url` pointing to mock local DailyHotApi
-    let upload_dir = std::env::temp_dir().join(format!("webdesk-hot-test-{}", uuid::Uuid::new_v4()));
+    let upload_dir =
+        std::env::temp_dir().join(format!("webdesk-hot-test-{}", uuid::Uuid::new_v4()));
     let cfg = AppConfig {
         database_url: "sqlite::memory:".to_string(),
         upload_dir: upload_dir.to_string_lossy().to_string(),
@@ -2073,7 +2212,9 @@ async fn test_check_embed_quote_and_hotlist_dual_track_with_stale_cache() {
     let base_url = format!("http://{addr}");
     let state_clone = state.clone();
     tokio::spawn(async move {
-        axum::serve(listener, build_router(state_clone)).await.unwrap();
+        axum::serve(listener, build_router(state_clone))
+            .await
+            .unwrap();
     });
 
     let client = reqwest::Client::new();
@@ -2097,7 +2238,9 @@ async fn test_check_embed_quote_and_hotlist_dual_track_with_stale_cache() {
 
     // Invalid hot source -> 400
     let bad_hot = client
-        .get(format!("{base_url}/api/v1/widgets/hot?source=unknown_platform"))
+        .get(format!(
+            "{base_url}/api/v1/widgets/hot?source=unknown_platform"
+        ))
         .send()
         .await
         .unwrap();
@@ -2159,15 +2302,607 @@ async fn test_check_embed_quote_and_hotlist_dual_track_with_stale_cache() {
             .unwrap();
         assert_eq!(embed_res["code"], 0);
         assert_eq!(embed_res["data"]["embeddable"], false);
-        assert!(embed_res["data"]["reason"].as_str().unwrap().contains("内网"));
+        assert!(embed_res["data"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("内网"));
     }
 
     let invalid_embed = client
-        .get(format!("{base_url}/api/v1/directory/check-embed?url=javascript:alert(1)"))
+        .get(format!(
+            "{base_url}/api/v1/directory/check-embed?url=javascript:alert(1)"
+        ))
         .send()
         .await
         .unwrap();
     assert_eq!(invalid_embed.status(), 400);
 
     let _ = std::fs::remove_dir_all(&upload_dir);
+}
+
+#[tokio::test]
+async fn test_upload_quota_delete_cookie_csrf_pre_reset_backup_and_proxy_guards() {
+    use axum::routing::get as axum_get;
+    use std::net::SocketAddr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Mock upstream DailyHotApi counter to verify anonymous `?refresh=true` does not bypass cache
+    let hot_hits = Arc::new(AtomicUsize::new(0));
+    let hot_hits_clone = hot_hits.clone();
+    let mock_hot_app = Router::new().route(
+        "/github",
+        axum_get(move || {
+            let counter = hot_hits_clone.clone();
+            async move {
+                let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                Json(json!({
+                    "code": 200,
+                    "data": [{
+                        "id": format!("gh-{n}"),
+                        "title": format!("Repo #{n}"),
+                        "url": "https://github.com/tokio-rs/axum",
+                        "hot": 1000
+                    }]
+                }))
+            }
+        }),
+    );
+    let mock_hot_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_hot_addr = mock_hot_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(mock_hot_listener, mock_hot_app).await.unwrap();
+    });
+
+    let upload_dir =
+        std::env::temp_dir().join(format!("webdesk-sec-p0-test-{}", uuid::Uuid::new_v4()));
+    let cfg = AppConfig {
+        database_url: "sqlite::memory:".to_string(),
+        upload_dir: upload_dir.to_string_lossy().to_string(),
+        frontend_dist_dir: "__nonexistent_dist__".to_string(),
+        daily_hot_api_url: Some(format!("http://{mock_hot_addr}")),
+        trust_proxy_headers: true,
+        max_upload_quota_mb: 1, // 1 MB per-user quota for fast test
+        directory_proxy_rate_limit_per_min: 3,
+        ai_chat_rate_limit_per_min: 2,
+        ..AppConfig::default()
+    };
+
+    let state = webdesk_backend::init_app_state(cfg).await.unwrap();
+    let app = build_router(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+
+    // Serve WITH ConnectInfo<SocketAddr> so trusted local proxy (127.0.0.1) X-Forwarded-For extraction is tested end-to-end
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let (token_a, cookie_a, _) =
+        register_user(&client, &base, "quota_alice", "qalice@example.com").await;
+    let (token_b, _, _) = register_user(&client, &base, "quota_bob", "qbob@example.com").await;
+
+    // 1. Cookie CSRF Origin check: untrusted Origin with Cookie write -> 403; trusted Origin -> 200; Bearer -> 200
+    let csrf_blocked = client
+        .put(format!("{base}/api/v1/user/profile"))
+        .header(header::COOKIE, &cookie_a)
+        .header(header::ORIGIN, "https://evil-csrf.example.com")
+        .json(&json!({ "nickname": "Hacked" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(csrf_blocked.status(), 403);
+
+    let csrf_allowed_origin = client
+        .put(format!("{base}/api/v1/user/profile"))
+        .header(header::COOKIE, &cookie_a)
+        .header(header::ORIGIN, "http://localhost:5173")
+        .json(&json!({ "nickname": "SafeCookieNick" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(csrf_allowed_origin.status(), 200);
+
+    let bearer_cross_origin_ok = client
+        .put(format!("{base}/api/v1/user/profile"))
+        .bearer_auth(&token_a)
+        .header(
+            header::ORIGIN,
+            "https://any-extension-or-client.example.com",
+        )
+        .json(&json!({ "nickname": "SafeBearerNick" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bearer_cross_origin_ok.status(), 200);
+
+    // 2. Upload 600 KB PNG -> succeeds; second 600 KB PNG -> 413 quota exceeded (> 1 MB); DELETE frees quota & disk file!
+    let boundary = "webdesk-quota-boundary";
+    let mut valid_600kb_png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    valid_600kb_png.resize(600 * 1024, 0x00);
+
+    let body1 = build_multipart_body(
+        boundary,
+        Some("wallpaper"),
+        "part1.png",
+        "image/png",
+        &valid_600kb_png,
+    );
+    let up1: Value = client
+        .post(format!("{base}/api/v1/upload"))
+        .bearer_auth(&token_a)
+        .header(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(body1)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(up1["code"], 0);
+    let up1_id = up1["data"]["id"].as_str().unwrap().to_string();
+    let up1_filename = up1["data"]["filename"].as_str().unwrap().to_string();
+    assert!(upload_dir.join(&up1_filename).is_file());
+
+    // Second 600KB upload exceeds 1MB user quota -> 413
+    let body2 = build_multipart_body(
+        boundary,
+        Some("wallpaper"),
+        "part2.png",
+        "image/png",
+        &valid_600kb_png,
+    );
+    let up2_over = client
+        .post(format!("{base}/api/v1/upload"))
+        .bearer_auth(&token_a)
+        .header(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(body2.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(up2_over.status(), 413);
+
+    // User B cannot delete User A's upload -> 404
+    let other_del = client
+        .delete(format!("{base}/api/v1/upload/{up1_id}"))
+        .bearer_auth(&token_b)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(other_del.status(), 404);
+    assert!(upload_dir.join(&up1_filename).is_file());
+
+    // User A deletes their upload -> removes DB record & disk file, freeing quota
+    let own_del: Value = client
+        .delete(format!("{base}/api/v1/upload/{up1_id}"))
+        .bearer_auth(&token_a)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(own_del["data"]["deleted"], true);
+    assert!(!upload_dir.join(&up1_filename).exists());
+
+    // Re-uploading 600KB now succeeds cleanly
+    let up2_ok = client
+        .post(format!("{base}/api/v1/upload"))
+        .bearer_auth(&token_a)
+        .header(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(body2)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(up2_ok.status(), 200);
+
+    // 3. `reset_settings` and `reset_icons` create automatic `pre-reset` safety backups
+    let cfg0: Value = client
+        .get(format!("{base}/api/v1/config"))
+        .bearer_auth(&token_a)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mut custom_cfg = cfg0["data"]["config"].clone();
+    custom_cfg["settings"]["clock"]["fontSize"] = json!(88);
+    let _ = client
+        .put(format!("{base}/api/v1/config"))
+        .bearer_auth(&token_a)
+        .json(&json!({ "config": custom_cfg, "expectedVersion": 0 }))
+        .send()
+        .await
+        .unwrap();
+
+    let _ = client
+        .post(format!("{base}/api/v1/config/reset-settings"))
+        .bearer_auth(&token_a)
+        .send()
+        .await
+        .unwrap();
+    let _ = client
+        .post(format!("{base}/api/v1/config/reset-icons"))
+        .bearer_auth(&token_a)
+        .send()
+        .await
+        .unwrap();
+
+    let backups: Value = client
+        .get(format!("{base}/api/v1/backups"))
+        .bearer_auth(&token_a)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let pre_reset_count = backups["data"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|b| b["source"] == "pre-reset")
+        .count();
+    assert_eq!(pre_reset_count, 2, "expected 2 pre-reset snapshots");
+
+    // 4. Anonymous `?refresh=true` on widgets/hot does NOT bypass cache, whereas authenticated `?refresh=true` does
+    let first_hot: Value = client
+        .get(format!("{base}/api/v1/widgets/hot?source=github"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(first_hot["data"]["items"][0]["title"], "Repo #1");
+    assert_eq!(hot_hits.load(Ordering::SeqCst), 1);
+
+    let anon_refresh: Value = client
+        .get(format!(
+            "{base}/api/v1/widgets/hot?source=github&refresh=true"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(anon_refresh["data"]["items"][0]["title"], "Repo #1");
+    assert_eq!(
+        hot_hits.load(Ordering::SeqCst),
+        1,
+        "anonymous refresh=true must hit cache and not hammer upstream"
+    );
+
+    let authed_refresh: Value = client
+        .get(format!(
+            "{base}/api/v1/widgets/hot?source=github&refresh=true"
+        ))
+        .bearer_auth(&token_a)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(authed_refresh["data"]["items"][0]["title"], "Repo #2");
+    assert_eq!(hot_hits.load(Ordering::SeqCst), 2);
+
+    // 5. NAT64 & Discard IPv6 SSRF protection + per-client-IP proxy rate limiting via X-Forwarded-For
+    for ipv6_ssrf in [
+        "http://[64:ff9b::169.254.169.254]/",
+        "http://[64:ff9b:1::10.0.0.1]/",
+        "http://[100::1]/",
+    ] {
+        let res = client
+            .get(format!("{base}/api/v1/directory/fetch-icon"))
+            .header("x-forwarded-for", "198.51.100.11")
+            .query(&[("url", ipv6_ssrf)])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status(),
+            400,
+            "expected NAT64/Discard IPv6 SSRF block for {ipv6_ssrf}"
+        );
+    }
+
+    // 4th request from 198.51.100.11 hits directory_proxy_rate_limit_per_min (3) -> 429
+    let throttled_ip1 = client
+        .get(format!(
+            "{base}/api/v1/directory/fetch-icon?url=http://127.0.0.1/"
+        ))
+        .header("x-forwarded-for", "198.51.100.11")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(throttled_ip1.status(), 429);
+
+    // Different real client IP (198.51.100.22) behind the same local proxy has its own rate limit bucket!
+    let other_ip_ok = client
+        .get(format!(
+            "{base}/api/v1/directory/fetch-icon?url=http://127.0.0.1/"
+        ))
+        .header("x-forwarded-for", "198.51.100.22")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(other_ip_ok.status(), 400); // Reaches SSRF check (not 429)
+
+    // AI chat rate limit (2/min) triggers 429 on 3rd request
+    for _ in 0..2 {
+        let r = client
+            .post(format!("{base}/api/v1/ai/chat"))
+            .header("x-forwarded-for", "198.51.100.33")
+            .json(&json!({ "messages": [] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 400);
+    }
+    let ai_throttled = client
+        .post(format!("{base}/api/v1/ai/chat"))
+        .header("x-forwarded-for", "198.51.100.33")
+        .json(&json!({ "messages": [] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ai_throttled.status(), 429);
+
+    let _ = std::fs::remove_dir_all(&upload_dir);
+}
+
+#[tokio::test]
+async fn test_uploads_list_api_quota_accounting_svg_limits_and_cli_healthcheck() {
+    let srv = spawn_test_server().await;
+    let client = reqwest::Client::new();
+
+    // 1. Built-in `--healthcheck` probe succeeds against live server port and fails on closed port
+    let live_port: u16 = srv
+        .base_url
+        .rsplit(':')
+        .next()
+        .unwrap()
+        .parse()
+        .expect("server port");
+    assert!(webdesk_backend::run_healthcheck_probe(live_port).await);
+
+    let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_port = closed_listener.local_addr().unwrap().port();
+    drop(closed_listener);
+    assert!(!webdesk_backend::run_healthcheck_probe(closed_port).await);
+
+    // Also verify compiled binary `--healthcheck` exit code 0 / 1
+    let bin_path = env!("CARGO_BIN_EXE_webdesk-backend");
+    let ok_status = tokio::process::Command::new(bin_path)
+        .arg("--healthcheck")
+        .env("PORT", live_port.to_string())
+        .status()
+        .await
+        .expect("spawn --healthcheck ok");
+    assert!(ok_status.success());
+
+    let fail_status = tokio::process::Command::new(bin_path)
+        .arg("--healthcheck")
+        .env("PORT", closed_port.to_string())
+        .status()
+        .await
+        .expect("spawn --healthcheck fail");
+    assert!(!fail_status.success());
+
+    // 2. GET /api/v1/uploads requires authentication
+    let unauth_list = client
+        .get(format!("{}/api/v1/uploads", srv.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_list.status(), 401);
+
+    let (token_a, _, _) = register_user(
+        &client,
+        &srv.base_url,
+        "list_up_alice",
+        "lualice@example.com",
+    )
+    .await;
+    let (token_b, _, _) =
+        register_user(&client, &srv.base_url, "list_up_bob", "lubob@example.com").await;
+
+    let expected_quota_bytes = (srv.state.config.max_upload_quota_mb as i64) * 1024 * 1024;
+
+    // Empty initial upload list
+    let empty_list: Value = client
+        .get(format!("{}/api/v1/uploads", srv.base_url))
+        .bearer_auth(&token_a)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(empty_list["code"], 0);
+    assert_eq!(empty_list["data"]["items"].as_array().unwrap().len(), 0);
+    assert_eq!(empty_list["data"]["usedBytes"], 0);
+    assert_eq!(empty_list["data"]["quotaBytes"], expected_quota_bytes);
+
+    let boundary = "webdesk-uploads-list-boundary";
+
+    // 3. SVG non-icon purpose rejected (422) & SVG > 256KB rejected (413)
+    let small_svg =
+        b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 16 16\"><rect width=\"16\" height=\"16\" fill=\"#10b981\"/></svg>";
+    let svg_wrong_purpose = build_multipart_body(
+        boundary,
+        Some("wallpaper"),
+        "bad_purpose.svg",
+        "image/svg+xml",
+        small_svg,
+    );
+    let svg_wp_res = client
+        .post(format!("{}/api/v1/upload", srv.base_url))
+        .bearer_auth(&token_a)
+        .header(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(svg_wrong_purpose)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(svg_wp_res.status(), 422);
+
+    let mut huge_svg = Vec::from(&b"<svg xmlns=\"http://www.w3.org/2000/svg\"><!--"[..]);
+    huge_svg.resize(256 * 1024 + 64, b'a');
+    huge_svg.extend_from_slice(b"--></svg>");
+    let svg_too_large = build_multipart_body(
+        boundary,
+        Some("icon"),
+        "oversized.svg",
+        "image/svg+xml",
+        &huge_svg,
+    );
+    let svg_big_res = client
+        .post(format!("{}/api/v1/upload", srv.base_url))
+        .bearer_auth(&token_a)
+        .header(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(svg_too_large)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(svg_big_res.status(), 413);
+
+    // 4. Upload PNG wallpaper + SVG icon for Alice, and PNG avatar for Bob
+    let mut png_bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    png_bytes.resize(2048, 0x7F);
+    let up_png_body = build_multipart_body(
+        boundary,
+        Some("wallpaper"),
+        "aurora.png",
+        "image/png",
+        &png_bytes,
+    );
+    let up_png: Value = client
+        .post(format!("{}/api/v1/upload", srv.base_url))
+        .bearer_auth(&token_a)
+        .header(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(up_png_body)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(up_png["code"], 0);
+    let png_id = up_png["data"]["id"].as_str().unwrap().to_string();
+
+    let up_svg_body = build_multipart_body(
+        boundary,
+        Some("icon"),
+        "badge.svg",
+        "image/svg+xml",
+        small_svg,
+    );
+    let up_svg: Value = client
+        .post(format!("{}/api/v1/upload", srv.base_url))
+        .bearer_auth(&token_a)
+        .header(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(up_svg_body)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(up_svg["code"], 0);
+    let svg_id = up_svg["data"]["id"].as_str().unwrap().to_string();
+
+    // Bob's upload must not appear in Alice's list
+    let bob_body =
+        build_multipart_body(boundary, Some("avatar"), "bob.png", "image/png", &png_bytes);
+    let _ = client
+        .post(format!("{}/api/v1/upload", srv.base_url))
+        .bearer_auth(&token_b)
+        .header(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(bob_body)
+        .send()
+        .await
+        .unwrap();
+
+    let expected_used = (png_bytes.len() + small_svg.len()) as i64;
+    let alice_list: Value = client
+        .get(format!("{}/api/v1/uploads", srv.base_url))
+        .bearer_auth(&token_a)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(alice_list["code"], 0);
+    assert_eq!(alice_list["data"]["usedBytes"], expected_used);
+    assert_eq!(alice_list["data"]["quotaBytes"], expected_quota_bytes);
+    let items = alice_list["data"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    // Ordered by created_at DESC (latest SVG first, earlier PNG second)
+    assert_eq!(items[0]["id"], svg_id);
+    assert_eq!(items[0]["mimeType"], "image/svg+xml");
+    assert_eq!(items[0]["sizeBytes"], small_svg.len() as i64);
+    assert_eq!(items[0]["purpose"], "icon");
+    assert!(items[0]["url"].as_str().unwrap().starts_with("/uploads/"));
+    assert!(items[0]["filename"].as_str().unwrap().ends_with(".svg"));
+    assert!(items[0]["createdAt"].is_string());
+
+    assert_eq!(items[1]["id"], png_id);
+    assert_eq!(items[1]["mimeType"], "image/png");
+    assert_eq!(items[1]["sizeBytes"], png_bytes.len() as i64);
+    assert_eq!(items[1]["purpose"], "wallpaper");
+
+    // Delete PNG -> usedBytes drops strictly to small_svg.len()
+    let del_res = client
+        .delete(format!("{}/api/v1/uploads/{png_id}", srv.base_url))
+        .bearer_auth(&token_a)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_res.status(), 200);
+
+    let after_del: Value = client
+        .get(format!("{}/api/v1/uploads", srv.base_url))
+        .bearer_auth(&token_a)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(after_del["data"]["items"].as_array().unwrap().len(), 1);
+    assert_eq!(after_del["data"]["usedBytes"], small_svg.len() as i64);
 }

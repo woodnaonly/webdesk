@@ -5,26 +5,62 @@ services:
       dockerfile: Dockerfile
     image: webdesk:latest
     container_name: webdesk
+    init: true
     restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - "/tmp:rw,noexec,nosuid,size=64m"
+    mem_limit: "${MEM_LIMIT:-512m}"
+    pids_limit: 256
+    security_opt:
+      - "no-new-privileges:true"
+    cap_drop:
+      - "ALL"
+    cap_add:
+      - "CHOWN"
+      - "SETUID"
+      - "SETGID"
     ports:
+      # 【安全提示】同机使用 Nginx / Caddy 反向代理部署时，建议将下方端口映射改为：
+      # - "127.0.0.1:${PORT:-3000}:3000"
+      # 仅绑定宿主机回环地址，防止外部流量绕过反代直连容器 3000 端口（伪造或规避反代限流/WAF）。
       - "${PORT:-3000}:3000"
     volumes:
+      # 【存储卷重要警告】SQLite 启用了 WAL 模式（依赖 -shm 共享内存映射同步读写锁状态）：
+      # ./data 必须位于宿主机本地磁盘（如 ext4 / xfs / APFS / NTFS），严禁挂载在 NFS / SMB / CIFS 等网络文件系统上，
+      # 否则会导致 SQLITE_BUSY 锁异常或数据库损坏！
       - ./data:/app/data
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
     environment:
       HOST: "0.0.0.0"
       PORT: "3000"
-      WEBDESK_ENV: "production"
+      WEBDESK_ENV: "${WEBDESK_ENV:-production}"
       DEV_MODE: "false"
       DATABASE_URL: "sqlite:/app/data/webdesk.db?mode=rwc"
       UPLOAD_DIR: "/app/data/uploads"
       FRONTEND_DIST_DIR: "/app/frontend-dist"
+      PRESETS_PATH: "/app/presets.json"
       # 生产公网部署必填安全密钥（未配置时 docker compose 将拒绝启动并给出提示）
       JWT_SECRET: "${JWT_SECRET:?请配置长度不少于 32 字节的高强度 JWT_SECRET（例如运行 openssl rand -hex 32）}"
-      AI_ENCRYPTION_KEY: "${AI_ENCRYPTION_KEY:?请配置高强度 AI_ENCRYPTION_KEY（例如运行 openssl rand -hex 32）}"
-      # 可选生产配置
+      AI_ENCRYPTION_KEY: "${AI_ENCRYPTION_KEY:?请配置长度不少于 32 字节的高强度 AI_ENCRYPTION_KEY（例如运行 openssl rand -hex 32）}"
+      # 可选生产与安全配置
       JWT_EXPIRES_DAYS: "${JWT_EXPIRES_DAYS:-7}"
+      # 【调试提示】本机 http://localhost:3000 或内网纯 HTTP（无 HTTPS）首次测试 Compose 时，
+      # 必须在 .env 中设置 COOKIE_SECURE=false，否则浏览器不会携带带 Secure 属性的登录 Cookie！
       COOKIE_SECURE: "${COOKIE_SECURE:-true}"
       CORS_ORIGINS: "${CORS_ORIGINS:-http://localhost:3000}"
       ALLOWED_EXTENSION_IDS: "${ALLOWED_EXTENSION_IDS:-gcjapfhfjkajhphodmbapdfgafoodajg}"
+      # 仅当 TRUST_PROXY_HEADERS=true 且直连 TCP 来源命中 TRUSTED_PROXIES（支持裸 IP 与 CIDR）时才解析 X-Forwarded-For / X-Real-IP
+      TRUST_PROXY_HEADERS: "${TRUST_PROXY_HEADERS:-false}"
+      TRUSTED_PROXIES: "${TRUSTED_PROXIES:-127.0.0.1/32,::1/128}"
+      MAX_UPLOAD_QUOTA_MB: "${MAX_UPLOAD_QUOTA_MB:-100}"
+      AI_CHAT_RATE_LIMIT_PER_MIN: "${AI_CHAT_RATE_LIMIT_PER_MIN:-30}"
+      AI_MAX_CONCURRENT_STREAMS: "${AI_MAX_CONCURRENT_STREAMS:-32}"
+      DIRECTORY_PROXY_RATE_LIMIT_PER_MIN: "${DIRECTORY_PROXY_RATE_LIMIT_PER_MIN:-60}"
+      DAILY_HOT_API_URL: "${DAILY_HOT_API_URL:-}"
       AI_ALLOW_LOCAL_BASE_URL: "${AI_ALLOW_LOCAL_BASE_URL:-false}"
       RUST_LOG: "${RUST_LOG:-info}"

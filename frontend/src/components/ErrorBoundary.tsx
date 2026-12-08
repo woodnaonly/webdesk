@@ -1,19 +1,46 @@
 import React from 'react';
-import { AlertTriangle, Download, RefreshCw, RotateCcw } from 'lucide-react';
+import { AlertTriangle, Download, RefreshCw, RotateCcw, X } from 'lucide-react';
+
+import {
+  BOUND_USER_ID_STORAGE_KEY,
+  CLOUD_DIRTY_USER_PREFIX,
+  GUEST_CONFIG_STORAGE_KEY,
+  USER_CONFIG_STORAGE_PREFIX,
+  getConfigStorageKeyForUser,
+  readPersistedBoundUserId,
+} from '@/utils/accountStorage';
 
 const EMERGENCY_CLEAR_KEYS = [
-  'webdesk_guest_config_v1',
+  GUEST_CONFIG_STORAGE_KEY,
+  BOUND_USER_ID_STORAGE_KEY,
   'webdesk_guest_dirty',
   'webdesk_cloud_dirty',
+  'webdesk_ai_config_v1',
   'webdesk_ai_sessions_v1',
   'webdesk_note_colors_v1',
   'webdesk_last_bing_rotate_date',
+  'webdesk_potato_detect_v1',
+  'webdesk_custom_css',
 ] as const;
+
+function shouldPurgeEmergencyKey(key: string): boolean {
+  return (
+    key.startsWith(USER_CONFIG_STORAGE_PREFIX) ||
+    key.startsWith(CLOUD_DIRTY_USER_PREFIX) ||
+    key.startsWith('webdesk_ai_config_v1:') ||
+    key.startsWith('webdesk_ai_sessions_v1:') ||
+    key.startsWith('webdesk_pending_add:') ||
+    key.startsWith('webdesk_custom_css')
+  );
+}
 
 function downloadEmergencyBackup(): boolean {
   if (typeof window === 'undefined' || typeof document === 'undefined') return false;
   try {
-    const rawConfig = window.localStorage.getItem('webdesk_guest_config_v1');
+    const activeConfigKey = getConfigStorageKeyForUser(readPersistedBoundUserId());
+    const rawConfig =
+      window.localStorage.getItem(activeConfigKey) ??
+      window.localStorage.getItem(GUEST_CONFIG_STORAGE_KEY);
     let payloadText: string;
 
     if (rawConfig) {
@@ -64,9 +91,22 @@ function downloadEmergencyBackup(): boolean {
 
 function clearLocalCacheAndReload(): void {
   if (typeof window === 'undefined') return;
+  const scopedKeysToRemove: string[] = [];
   try {
+    if (typeof document !== 'undefined') {
+      document.getElementById('webdesk-custom-css')?.remove();
+    }
     for (const key of EMERGENCY_CLEAR_KEYS) {
       window.localStorage.removeItem(key);
+    }
+    for (let i = 0; i < window.localStorage.length; i += 1) {
+      const k = window.localStorage.key(i);
+      if (k && shouldPurgeEmergencyKey(k)) {
+        scopedKeysToRemove.push(k);
+      }
+    }
+    for (const k of scopedKeysToRemove) {
+      window.localStorage.removeItem(k);
     }
   } catch {
     // ignore storage errors
@@ -76,15 +116,88 @@ function clearLocalCacheAndReload(): void {
     const chromeCandidate = (
       globalThis as unknown as {
         chrome?: {
-          runtime?: { id?: string };
-          storage?: { local?: { remove?: (keys: string[], cb?: () => void) => void } };
+          storage?: {
+            local?: {
+              get?: (
+                keys: null,
+                cb?: (items: Record<string, unknown>) => void,
+              ) => Promise<Record<string, unknown>> | void;
+              remove?: (keys: string[], cb?: () => void) => Promise<void> | void;
+            };
+          };
         };
       }
     ).chrome;
-    if (chromeCandidate?.runtime?.id && chromeCandidate.storage?.local?.remove) {
-      chromeCandidate.storage.local.remove(['webdesk_meta', 'webdesk_pending_adds'], () => {
+
+    const removeFn = chromeCandidate?.storage?.local?.remove;
+    if (typeof removeFn === 'function') {
+      let reloaded = false;
+      const finishReload = () => {
+        if (reloaded) return;
+        reloaded = true;
         window.location.reload();
-      });
+      };
+
+      const safetyTimer = window.setTimeout(finishReload, 300);
+      const baseRemoveKeys = Array.from(
+        new Set<string>([
+          ...EMERGENCY_CLEAR_KEYS,
+          ...scopedKeysToRemove,
+          'webdesk_meta',
+          'webdesk_pending_adds',
+        ]),
+      );
+
+      const invokeRemove = (keys: string[]) => {
+        try {
+          const maybePromise = chromeCandidate?.storage?.local?.remove?.(keys, () => {
+            window.clearTimeout(safetyTimer);
+            finishReload();
+          });
+          if (maybePromise && typeof (maybePromise as Promise<void>).then === 'function') {
+            (maybePromise as Promise<void>).then(
+              () => {
+                window.clearTimeout(safetyTimer);
+                finishReload();
+              },
+              () => {
+                window.clearTimeout(safetyTimer);
+                finishReload();
+              },
+            );
+          }
+        } catch {
+          window.clearTimeout(safetyTimer);
+          finishReload();
+        }
+      };
+
+      const getFn = chromeCandidate?.storage?.local?.get;
+      if (typeof getFn === 'function') {
+        try {
+          const handleItems = (items?: Record<string, unknown>) => {
+            const extraKeys =
+              items && typeof items === 'object'
+                ? Object.keys(items).filter((k) => shouldPurgeEmergencyKey(k))
+                : [];
+            invokeRemove(Array.from(new Set([...baseRemoveKeys, ...extraKeys])));
+          };
+          const maybeGet = chromeCandidate?.storage?.local?.get?.(null, handleItems);
+          if (
+            maybeGet &&
+            typeof (maybeGet as Promise<Record<string, unknown>>).then === 'function'
+          ) {
+            (maybeGet as Promise<Record<string, unknown>>).then(handleItems, () =>
+              invokeRemove(baseRemoveKeys),
+            );
+          }
+          return;
+        } catch {
+          // fall back to direct remove
+        }
+      }
+
+      invokeRemove(baseRemoveKeys);
       return;
     }
   } catch {
@@ -337,6 +450,233 @@ export class WidgetErrorBoundary extends React.Component<
           <RefreshCw className="w-2.5 h-2.5" />
           重试
         </button>
+      </div>
+    );
+  }
+}
+
+// ============================================================================
+// 3. Retryable React.lazy Wrapper & Modal / Tool Isolation Boundary
+// ============================================================================
+
+/**
+ * Wraps dynamic `import()` for `React.lazy` so that if a chunk fetch fails
+ * (e.g. transient offline state), clicking "重试加载" inside `ModalErrorBoundary`
+ * creates a fresh uninitialized lazy target instead of re-throwing a cached rejection.
+ */
+export function lazyWithRetry<T extends React.FC<never>>(
+  importer: () => Promise<{ default: T }>,
+): T {
+  const createTarget = () =>
+    React.lazy(
+      () =>
+        importer().catch((err: unknown) => {
+          LazyTarget = createTarget();
+          throw err;
+        }) as unknown as Promise<{
+          default: React.ComponentType<Record<string, unknown>>;
+        }>,
+    );
+
+  let LazyTarget = createTarget();
+
+  const RetryableLazyModal = ((props: Record<string, unknown>) =>
+    React.createElement(LazyTarget, props)) as unknown as T;
+
+  return RetryableLazyModal;
+}
+
+function isChunkLoadFailure(error: Error | null): boolean {
+  if (!error) return false;
+  const text = `${error.name} ${error.message}`.toLowerCase();
+  return (
+    text.includes('failed to fetch dynamically imported module') ||
+    text.includes('importing a module script failed') ||
+    text.includes('error loading dynamically imported module') ||
+    text.includes('loading chunk') ||
+    text.includes('chunkloaderror')
+  );
+}
+
+export interface ModalErrorBoundaryProps {
+  modalKey?: string | null;
+  modalName?: string;
+  onClose: () => void;
+  children: React.ReactNode;
+}
+
+interface ModalErrorBoundaryState {
+  hasError: boolean;
+  error: Error | null;
+  retryCount: number;
+}
+
+export class ModalErrorBoundary extends React.Component<
+  ModalErrorBoundaryProps,
+  ModalErrorBoundaryState
+> {
+  constructor(props: ModalErrorBoundaryProps) {
+    super(props);
+    this.state = {
+      hasError: false,
+      error: null,
+      retryCount: 0,
+    };
+  }
+
+  static getDerivedStateFromError(error: Error): Partial<ModalErrorBoundaryState> {
+    return { hasError: true, error };
+  }
+
+  componentDidCatch(error: Error, errorInfo: React.ErrorInfo): void {
+    console.error(
+      `[WebDesk ModalErrorBoundary:${this.props.modalName ?? this.props.modalKey ?? 'modal'}]`,
+      error,
+      errorInfo,
+    );
+    this.syncEscapeListener(true);
+  }
+
+  componentDidUpdate(prevProps: ModalErrorBoundaryProps, prevState: ModalErrorBoundaryState): void {
+    if (this.state.hasError && prevProps.modalKey !== this.props.modalKey) {
+      this.setState({ hasError: false, error: null });
+      return;
+    }
+    if (prevState.hasError !== this.state.hasError) {
+      this.syncEscapeListener(this.state.hasError);
+    }
+  }
+
+  componentWillUnmount(): void {
+    this.syncEscapeListener(false);
+  }
+
+  private escapeAttached = false;
+
+  private handleEscapeKey = (e: KeyboardEvent): void => {
+    if (e.key === 'Escape' && this.state.hasError) {
+      e.stopPropagation();
+      this.handleClose();
+    }
+  };
+
+  private syncEscapeListener(shouldAttach: boolean): void {
+    if (typeof window === 'undefined') return;
+    if (shouldAttach && !this.escapeAttached) {
+      window.addEventListener('keydown', this.handleEscapeKey);
+      this.escapeAttached = true;
+    } else if (!shouldAttach && this.escapeAttached) {
+      window.removeEventListener('keydown', this.handleEscapeKey);
+      this.escapeAttached = false;
+    }
+  }
+
+  private handleRetry = (): void => {
+    this.setState((prev) => ({
+      hasError: false,
+      error: null,
+      retryCount: prev.retryCount + 1,
+    }));
+  };
+
+  private handleReloadPage = (): void => {
+    if (typeof window !== 'undefined') {
+      window.location.reload();
+    }
+  };
+
+  private handleClose = (): void => {
+    this.setState({ hasError: false, error: null });
+    this.props.onClose();
+  };
+
+  render(): React.ReactNode {
+    if (!this.state.hasError) {
+      return (
+        <React.Fragment key={this.state.retryCount}>
+          {this.props.children}
+        </React.Fragment>
+      );
+    }
+
+    const chunkFailed = isChunkLoadFailure(this.state.error);
+    const errMsg = this.state.error?.message || '弹窗模块加载或渲染出现异常';
+    const title = chunkFailed
+      ? `${this.props.modalName ?? '弹窗模块'}加载失败`
+      : `${this.props.modalName ?? '弹窗'}遇到渲染异常`;
+    const description = chunkFailed
+      ? '可能是网络暂时断开，或云桌面已发布新版本导致旧资源失效。您可以重试加载、刷新页面获取最新版本，或先关闭返回桌面（您的桌面数据完好无损）。'
+      : '当前弹窗内部渲染发生局部错误，已被安全隔离，不会影响您的云桌面主界面与本地数据。';
+
+    return (
+      <div
+        role="alertdialog"
+        aria-modal="true"
+        aria-label={title}
+        className="fixed inset-0 z-[70] flex items-center justify-center bg-black/35 backdrop-blur-[3px] p-4 select-none"
+        onMouseDown={(e) => {
+          if (e.target === e.currentTarget) {
+            this.handleClose();
+          }
+        }}
+      >
+        <div
+          className="w-[460px] max-w-[94vw] rounded-2xl border border-white/30 dark:border-white/14 bg-white/86 dark:bg-zinc-900/88 p-5 text-[var(--mac-text-primary)] glass-modal-shadow animate-modal-in backdrop-blur-2xl space-y-4"
+          onMouseDown={(e) => e.stopPropagation()}
+        >
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex items-start gap-3 min-w-0">
+              <div className="w-10 h-10 rounded-xl bg-amber-500/15 border border-amber-500/30 text-amber-600 dark:text-amber-400 flex items-center justify-center shrink-0">
+                <AlertTriangle className="w-5 h-5" />
+              </div>
+              <div className="min-w-0 space-y-1">
+                <h2 className="text-sm font-bold tracking-tight">{title}</h2>
+                <p className="text-xs text-[var(--mac-text-secondary)] leading-relaxed">
+                  {description}
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={this.handleClose}
+              title="关闭返回桌面 (Esc)"
+              aria-label="关闭返回桌面"
+              className="mac-traffic-close shrink-0 mt-0.5"
+            >
+              <X className="w-2.5 h-2.5 stroke-[3]" />
+            </button>
+          </div>
+
+          <div className="rounded-xl bg-black/6 dark:bg-black/35 border border-black/10 dark:border-white/10 px-3 py-2 font-mono text-[11px] text-rose-600 dark:text-rose-300 break-words max-h-24 overflow-y-auto mac-scrollbar select-text">
+            {errMsg}
+          </div>
+
+          <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+            <button
+              type="button"
+              onClick={this.handleClose}
+              className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-mac hover:brightness-95 dark:hover:brightness-110 px-3.5 py-2 text-xs font-medium text-[var(--mac-text-primary)] transition cursor-pointer"
+            >
+              关闭返回桌面
+            </button>
+            <button
+              type="button"
+              onClick={this.handleRetry}
+              className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-mac hover:brightness-95 dark:hover:brightness-110 px-3.5 py-2 text-xs font-medium text-[var(--mac-text-primary)] transition cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5 text-[#1890ff]" />
+              重试加载
+            </button>
+            <button
+              type="button"
+              onClick={this.handleReloadPage}
+              className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#1890ff] hover:bg-[#1677ff] px-3.5 py-2 text-xs font-semibold text-white shadow-sm transition cursor-pointer"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              刷新页面获取最新版本
+            </button>
+          </div>
+        </div>
       </div>
     );
   }

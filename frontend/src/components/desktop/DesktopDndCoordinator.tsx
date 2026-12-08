@@ -10,26 +10,37 @@ import React, {
 import {
   DndContext,
   DragOverlay,
-  PointerSensor,
+  KeyboardSensor,
+  MouseSensor,
+  TouchSensor,
   closestCenter,
   pointerWithin,
   useSensor,
   useSensors,
-  type ClientRect,
   type CollisionDetection,
   type DragEndEvent,
   type DragMoveEvent,
   type DragOverEvent,
   type DragStartEvent,
 } from '@dnd-kit/core';
+import { sortableKeyboardCoordinates } from '@dnd-kit/sortable';
 import { Check, CornerUpLeft, Plus, Sparkles } from 'lucide-react';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
 import type { DesktopItem, DockItem } from '@/types';
 import { openUrl } from '@/utils/layout';
+import { isEditableElement } from './desktopHelpers';
 import { DesktopTile } from './DesktopTile';
 import { TileIconVisual, triggerSystemAction } from './TileVisual';
 import { toast } from './ToastContainer';
+import {
+  WidgetDragPreview,
+  canItemsMerge,
+  getActivatorCoords,
+  isDockCompatibleItem,
+  isInSixtyPercentCenterCore,
+  isPointOutsideRect,
+} from './WidgetDragPreview';
 
 export type DragZone = 'grid' | 'dock' | 'folder-item';
 
@@ -55,6 +66,34 @@ export interface DesktopDndContextValue {
   registerFolderPanelElement: (el: HTMLElement | null) => void;
 }
 
+export interface DesktopDndGridFeedbackValue {
+  mergeTargetId: string | null;
+  centerHoverTargetId: string | null;
+  altBadgesVisible: boolean;
+}
+
+export interface DesktopDndOverlayTargetsValue {
+  hoveredPageDotIndex: number | null;
+  isDockDropActive: boolean;
+  isDraggingOutOfFolder: boolean;
+}
+
+const DesktopDndActiveContext = createContext<ActiveDragMeta | null>(null);
+
+const DesktopDndGridFeedbackContext = createContext<DesktopDndGridFeedbackValue>({
+  mergeTargetId: null,
+  centerHoverTargetId: null,
+  altBadgesVisible: false,
+});
+
+const DesktopDndOverlayTargetsContext = createContext<DesktopDndOverlayTargetsValue>({
+  hoveredPageDotIndex: null,
+  isDockDropActive: false,
+  isDraggingOutOfFolder: false,
+});
+
+const DesktopDndActionsContext = createContext<(el: HTMLElement | null) => void>(() => {});
+
 const DesktopDndReactContext = createContext<DesktopDndContextValue>({
   activeDrag: null,
   mergeTargetId: null,
@@ -70,95 +109,32 @@ export function useDesktopDnd(): DesktopDndContextValue {
   return useContext(DesktopDndReactContext);
 }
 
-function isEditableElement(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) return false;
-  const tag = target.tagName;
-  return (
-    tag === 'INPUT' ||
-    tag === 'TEXTAREA' ||
-    tag === 'SELECT' ||
-    target.isContentEditable
-  );
+export function useActiveDrag(): ActiveDragMeta | null {
+  return useContext(DesktopDndActiveContext);
 }
 
-function getActivatorCoords(ev: Event | null | undefined): { x: number; y: number } | null {
-  if (!ev) return null;
-  if ('clientX' in ev && typeof (ev as MouseEvent).clientX === 'number') {
-    const m = ev as MouseEvent;
-    return { x: m.clientX, y: m.clientY };
-  }
-  if ('touches' in ev && (ev as TouchEvent).touches?.length > 0) {
-    const t = (ev as TouchEvent).touches[0];
-    return { x: t.clientX, y: t.clientY };
-  }
-  return null;
+export function useDesktopGridDnd(): DesktopDndGridFeedbackValue {
+  return useContext(DesktopDndGridFeedbackContext);
 }
 
-/**
- * 20% / 60% / 20% zone geometry:
- * - Outer 20% left/right/top/bottom edges (`relX > 0.60 || relY > 0.60`): immediate tile reorder
- * - Inner 60% core (`relX <= 0.60 && relY <= 0.60`): hold sort steady & dwell-merge into folder
- */
-function isInSixtyPercentCenterCore(
-  point: { x: number; y: number } | null,
-  activeRect: ClientRect | null,
-  overRect: ClientRect,
-): boolean {
-  const cx = point
-    ? point.x
-    : activeRect
-      ? activeRect.left + activeRect.width / 2
-      : overRect.left + overRect.width / 2;
-  const cy = point
-    ? point.y
-    : activeRect
-      ? activeRect.top + activeRect.height / 2
-      : overRect.top + overRect.height / 2;
-
-  const halfW = Math.max(1, overRect.width / 2);
-  const halfH = Math.max(1, overRect.height / 2);
-  const relX = Math.abs(cx - (overRect.left + halfW)) / halfW;
-  const relY = Math.abs(cy - (overRect.top + halfH)) / halfH;
-
-  return relX <= 0.6 && relY <= 0.6;
+export function useDesktopOverlayDnd(): DesktopDndOverlayTargetsValue {
+  return useContext(DesktopDndOverlayTargetsContext);
 }
 
-function canItemsMerge(source: DesktopItem | undefined, target: DesktopItem | undefined): boolean {
-  if (!source || !target) return false;
-  if (source.id === target.id) return false;
-  // Widgets cannot be merged into folders; all other pairs (including folder -> folder) are mergeable
-  if (source.type === 'widget' || target.type === 'widget') return false;
-  return true;
-}
-
-function isDockCompatibleItem(item: DesktopItem | undefined): boolean {
-  if (!item) return false;
-  return (
-    item.size === '1x1' &&
-    (item.type === 'link' || item.type === 'system' || item.type === 'tool')
-  );
-}
-
-function isPointOutsideRect(
-  point: { x: number; y: number } | null,
-  rect: DOMRect | null,
-  margin = 22,
-): boolean {
-  if (!point || !rect) return false;
-  return (
-    point.x < rect.left - margin ||
-    point.x > rect.right + margin ||
-    point.y < rect.top - margin ||
-    point.y > rect.bottom + margin
-  );
+export function useRegisterFolderPanel(): (el: HTMLElement | null) => void {
+  return useContext(DesktopDndActionsContext);
 }
 
 const PAGE_DOT_HOVER_DELIVER_MS = 380;
 const ALT_BADGE_HOLD_MS = 120;
 
 export const DesktopDndCoordinator: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const pages = useDesktopStore((s) => s.pages);
-  const currentPage = useDesktopStore((s) => s.currentPage);
+  const safePageIndex = useDesktopStore((s) =>
+    Math.max(0, Math.min(s.currentPage, Math.max(0, s.pages.length - 1))),
+  );
+  const currentItems = useDesktopStore(
+    (s) => s.pages[Math.max(0, Math.min(s.currentPage, Math.max(0, s.pages.length - 1)))]?.items,
+  );
   const isEditMode = useDesktopStore((s) => s.isEditMode);
   const layoutMode = useDesktopStore((s) => s.settings.layout.mode);
   const iconRadius = useDesktopStore((s) => s.settings.icon.borderRadius);
@@ -194,12 +170,9 @@ export const DesktopDndCoordinator: React.FC<{ children: React.ReactNode }> = ({
   const deliveredToPageRef = useRef<number | null>(null);
   const altHoldTimerRef = useRef<number | null>(null);
 
-  const safePageIndex = Math.max(0, Math.min(currentPage, Math.max(0, pages.length - 1)));
-  const currentItems = pages[safePageIndex]?.items ?? [];
-
   const currentItemsById = useMemo(() => {
     const map = new Map<string, DesktopItem>();
-    for (const it of currentItems) {
+    for (const it of currentItems ?? []) {
       map.set(it.id, it);
     }
     return map;
@@ -210,10 +183,19 @@ export const DesktopDndCoordinator: React.FC<{ children: React.ReactNode }> = ({
   }, []);
 
   const sensors = useSensors(
-    useSensor(PointerSensor, {
+    useSensor(MouseSensor, {
       activationConstraint: {
         distance: 6,
       },
+    }),
+    useSensor(TouchSensor, {
+      activationConstraint: {
+        delay: 250,
+        tolerance: 8,
+      },
+    }),
+    useSensor(KeyboardSensor, {
+      coordinateGetter: sortableKeyboardCoordinates,
     }),
   );
 
@@ -822,27 +804,32 @@ export const DesktopDndCoordinator: React.FC<{ children: React.ReactNode }> = ({
     ],
   );
 
+  const gridFeedbackValue = useMemo<DesktopDndGridFeedbackValue>(
+    () => ({
+      mergeTargetId,
+      centerHoverTargetId,
+      altBadgesVisible,
+    }),
+    [altBadgesVisible, centerHoverTargetId, mergeTargetId],
+  );
+
+  const overlayTargetsValue = useMemo<DesktopDndOverlayTargetsValue>(
+    () => ({
+      hoveredPageDotIndex,
+      isDockDropActive,
+      isDraggingOutOfFolder,
+    }),
+    [hoveredPageDotIndex, isDockDropActive, isDraggingOutOfFolder],
+  );
+
   const contextValue = useMemo<DesktopDndContextValue>(
     () => ({
       activeDrag,
-      mergeTargetId,
-      centerHoverTargetId,
-      hoveredPageDotIndex,
-      isDockDropActive,
-      isDraggingOutOfFolder,
-      altBadgesVisible,
+      ...gridFeedbackValue,
+      ...overlayTargetsValue,
       registerFolderPanelElement,
     }),
-    [
-      activeDrag,
-      altBadgesVisible,
-      centerHoverTargetId,
-      hoveredPageDotIndex,
-      isDockDropActive,
-      isDraggingOutOfFolder,
-      mergeTargetId,
-      registerFolderPanelElement,
-    ],
+    [activeDrag, gridFeedbackValue, overlayTargetsValue, registerFolderPanelElement],
   );
 
   const dockIconRadius = Math.max(8, Math.round((iconRadius / 64) * dockIconSize));
@@ -851,6 +838,13 @@ export const DesktopDndCoordinator: React.FC<{ children: React.ReactNode }> = ({
     if (!activeDrag) return null;
 
     if (activeDrag.zone === 'grid' && activeDrag.item) {
+      if (activeDrag.item.type === 'widget') {
+        return (
+          <div className="pointer-events-none scale-105 opacity-95 drop-shadow-2xl">
+            <WidgetDragPreview item={activeDrag.item} />
+          </div>
+        );
+      }
       return (
         <div className="pointer-events-none scale-105 opacity-95 drop-shadow-2xl">
           <DesktopTile item={activeDrag.item} pageIndex={safePageIndex} isOverlay />
@@ -913,56 +907,67 @@ export const DesktopDndCoordinator: React.FC<{ children: React.ReactNode }> = ({
   };
 
   return (
-    <DesktopDndReactContext.Provider value={contextValue}>
-      <DndContext
-        sensors={sensors}
-        collisionDetection={collisionDetection}
-        onDragStart={handleDragStart}
-        onDragMove={evaluateDragFeedback}
-        onDragOver={evaluateDragFeedback}
-        onDragEnd={handleDragEnd}
-        onDragCancel={resetAllDragTransient}
-      >
-        {children}
+    <DesktopDndActionsContext.Provider value={registerFolderPanelElement}>
+      <DesktopDndActiveContext.Provider value={activeDrag}>
+        <DesktopDndGridFeedbackContext.Provider value={gridFeedbackValue}>
+          <DesktopDndOverlayTargetsContext.Provider value={overlayTargetsValue}>
+            <DesktopDndReactContext.Provider value={contextValue}>
+              <DndContext
+                sensors={sensors}
+                collisionDetection={collisionDetection}
+                onDragStart={handleDragStart}
+                onDragMove={evaluateDragFeedback}
+                onDragOver={evaluateDragFeedback}
+                onDragEnd={handleDragEnd}
+                onDragCancel={resetAllDragTransient}
+              >
+                {children}
 
-        {/* Lightweight Floating Edit Mode Capsule Bar */}
-        {isEditMode && layoutMode !== 'minimal' && (
-          <div
-            onClick={(e) => e.stopPropagation()}
-            style={{ bottom: 'calc(var(--dots-bottom) + 36px)' }}
-            className="animate-modal-in fixed left-1/2 z-40 flex -translate-x-1/2 items-center gap-2 rounded-full border border-white/30 bg-zinc-900/82 px-3.5 py-1.5 text-xs text-white shadow-[0_12px_32px_rgba(0,0,0,0.35)] backdrop-blur-xl select-none"
-          >
-            <Sparkles className="h-3.5 w-3.5 shrink-0 text-sky-300" />
-            <span className="hidden text-white/90 sm:inline">
-              整理模式 · 拖拽排序 / 右下角缩放 / 右上角删除
-            </span>
-            <span className="text-white/90 sm:hidden">整理桌面中</span>
-            <button
-              type="button"
-              onClick={() => openModal('addIcon')}
-              className="flex items-center gap-1 rounded-full bg-white/14 px-2.5 py-1 text-[11px] font-medium text-white transition-colors hover:bg-white/24"
-            >
-              <Plus className="h-3 w-3" />
-              <span>添加</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setEditMode(false)}
-              className="flex items-center gap-1 rounded-full bg-[#1890ff] px-3 py-1 text-[11px] font-semibold text-white shadow transition-colors hover:bg-[#1677ff]"
-            >
-              <Check className="h-3 w-3" />
-              <span>完成整理 (Esc)</span>
-            </button>
-          </div>
-        )}
+                {/* Unified Bottom Floating Edit Mode Capsule Bar */}
+                {isEditMode && layoutMode !== 'minimal' && (
+                  <div
+                    role="toolbar"
+                    aria-label="桌面整理模式操作栏"
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={(e) => e.stopPropagation()}
+                    style={{ bottom: 'calc(var(--dots-bottom) + 36px)' }}
+                    className="animate-modal-in fixed left-1/2 z-40 flex -translate-x-1/2 items-center gap-2 rounded-full border border-white/30 bg-zinc-900/84 px-3.5 py-1.5 text-xs text-white shadow-[0_12px_32px_rgba(0,0,0,0.35)] backdrop-blur-xl select-none"
+                  >
+                    <Sparkles className="h-3.5 w-3.5 shrink-0 text-sky-300" />
+                    <span className="hidden text-white/90 sm:inline">
+                      整理模式 · 拖拽排序 / 右下角缩放 / 右上角删除
+                    </span>
+                    <span className="text-white/90 sm:hidden">整理桌面中</span>
+                    <button
+                      type="button"
+                      onClick={() => openModal('addIcon')}
+                      className="flex cursor-pointer items-center gap-1 rounded-full bg-white/14 px-2.5 py-1 text-[11px] font-medium text-white transition-colors hover:bg-white/24"
+                    >
+                      <Plus className="h-3 w-3" />
+                      <span>添加</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setEditMode(false)}
+                      className="flex cursor-pointer items-center gap-1 rounded-full bg-[#1890ff] px-3 py-1 text-[11px] font-semibold text-white shadow transition-colors hover:bg-[#1677ff]"
+                    >
+                      <Check className="h-3 w-3" />
+                      <span>完成整理 (Esc)</span>
+                    </button>
+                  </div>
+                )}
 
-        <DragOverlay
-          zIndex={120}
-          dropAnimation={{ duration: 160, easing: 'cubic-bezier(0.2, 0, 0, 1)' }}
-        >
-          {renderDragOverlayContent()}
-        </DragOverlay>
-      </DndContext>
-    </DesktopDndReactContext.Provider>
+                <DragOverlay
+                  zIndex={120}
+                  dropAnimation={{ duration: 160, easing: 'cubic-bezier(0.2, 0, 0, 1)' }}
+                >
+                  {renderDragOverlayContent()}
+                </DragOverlay>
+              </DndContext>
+            </DesktopDndReactContext.Provider>
+          </DesktopDndOverlayTargetsContext.Provider>
+        </DesktopDndGridFeedbackContext.Provider>
+      </DesktopDndActiveContext.Provider>
+    </DesktopDndActionsContext.Provider>
   );
 };

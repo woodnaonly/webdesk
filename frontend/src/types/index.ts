@@ -3,20 +3,96 @@
  * Matches docs/api-contract.md 1:1.
  */
 
+import {
+  API_BASE_PATH,
+  API_ERROR_CODES,
+  API_SUCCESS_CODE,
+  AUTH_COOKIE_NAME,
+  DEFAULT_EXTENSION_ID,
+  DEFAULT_OFFICIAL_SERVER_URL,
+  EXTENSION_STORAGE_KEYS,
+  HOTLIST_SOURCES,
+  ITEM_SIZES,
+  ITEM_TYPES,
+  QUOTA_LIMITS,
+  RATE_LIMIT_DEFAULTS,
+  REQUEST_ID_HEADER,
+  SHARE_TTLS,
+  SYSTEM_ACTIONS,
+  UPLOADS_BASE_PATH,
+  WEB_STORAGE_KEYS,
+  WIDGET_TYPES,
+  WidgetTypeEnum,
+  buildAccountScopedStorageKey,
+  buildPendingBookmarkKey,
+  isApiErrorEnvelope,
+  isApiSuccessEnvelope,
+  isItemSize,
+  isItemType,
+  isShareTtl,
+  isSystemAction,
+  isWidgetType,
+} from '@webdesk/shared';
+import type {
+  ApiEnvelope,
+  ApiErrorCode,
+  ApiErrorResponse,
+  ApiResponse,
+  HotlistSource,
+  ItemSize,
+  ItemType,
+  ShareTtl,
+  SystemAction,
+  WidgetType,
+} from '@webdesk/shared';
+
 // ============================================================================
-// 1. Standard API Response Envelope
+// 1. Standard API Response Envelope (Re-exported from @webdesk/shared)
 // ============================================================================
 
-export interface ApiResponse<T> {
-  code: number;
-  data: T;
-  message: string;
-}
+export {
+  API_BASE_PATH,
+  API_ERROR_CODES,
+  API_SUCCESS_CODE,
+  AUTH_COOKIE_NAME,
+  DEFAULT_EXTENSION_ID,
+  DEFAULT_OFFICIAL_SERVER_URL,
+  EXTENSION_STORAGE_KEYS,
+  HOTLIST_SOURCES,
+  ITEM_SIZES,
+  ITEM_TYPES,
+  QUOTA_LIMITS,
+  RATE_LIMIT_DEFAULTS,
+  REQUEST_ID_HEADER,
+  SHARE_TTLS,
+  SYSTEM_ACTIONS,
+  UPLOADS_BASE_PATH,
+  WEB_STORAGE_KEYS,
+  WIDGET_TYPES,
+  WidgetTypeEnum,
+  buildAccountScopedStorageKey,
+  buildPendingBookmarkKey,
+  isApiErrorEnvelope,
+  isApiSuccessEnvelope,
+  isItemSize,
+  isItemType,
+  isShareTtl,
+  isSystemAction,
+  isWidgetType,
+};
 
-export interface ApiErrorResponse {
-  code: number;
-  message: string;
-}
+export type {
+  ApiEnvelope,
+  ApiErrorCode,
+  ApiErrorResponse,
+  ApiResponse,
+  HotlistSource,
+  ItemSize,
+  ItemType,
+  ShareTtl,
+  SystemAction,
+  WidgetType,
+};
 
 export interface HealthData {
   status: string;
@@ -70,34 +146,6 @@ export interface UpdatePasswordRequest {
 // 3. Desktop Layout, Tiles, Folders, Dock & Search Engines
 // ============================================================================
 
-export type ItemType = 'link' | 'folder' | 'widget' | 'system' | 'tool';
-
-export type ItemSize = '1x1' | '2x1' | '1x2' | '2x2' | '4x2';
-
-export type WidgetType =
-  | 'weather'
-  | 'todo'
-  | 'notes'
-  | 'pomodoro'
-  | 'translate'
-  | 'ai'
-  | 'clock'
-  | 'countdown'
-  | 'hotlist'
-  | 'quotes';
-
-export type SystemAction =
-  | 'settings'
-  | 'wallpaper'
-  | 'add-icon'
-  | 'bookmarks'
-  | 'extensions'
-  | 'guide'
-  | 'json-tool'
-  | 'qrcode-tool'
-  | 'ai-chat'
-  | 'translate-tool';
-
 export interface TileShellStyle {
   opacity?: number;
   borderRadius?: number;
@@ -105,6 +153,88 @@ export interface TileShellStyle {
   bgTint?: string;
   frameless?: boolean;
 }
+
+export interface WeatherWidgetConfig {
+  city?: string;
+  lat?: number;
+  lon?: number;
+  unit?: 'C' | 'F';
+  showForecast?: boolean;
+}
+
+export interface TodoWidgetConfig {
+  title?: string;
+  hideCompleted?: boolean;
+  filterPriority?: 'all' | 'high' | 'medium' | 'low';
+}
+
+export interface NotesWidgetConfig {
+  defaultTheme?: NoteThemeId;
+  pinnedNoteId?: string;
+}
+
+export interface PomodoroWidgetConfig {
+  showDailyCount?: boolean;
+  muted?: boolean;
+  showInTitle?: boolean;
+  showTitle?: boolean;
+}
+
+export interface TranslateWidgetConfig {
+  provider?: TranslateProvider;
+  targetLang?: string;
+}
+
+export interface AiWidgetConfig {
+  title?: string;
+  placeholder?: string;
+}
+
+export interface ClockWidgetConfig {
+  label?: string;
+  timezone?: string;
+  format24h?: boolean;
+  showSeconds?: boolean;
+  dialStyle?: 'digital' | 'analog';
+}
+
+export interface CountdownWidgetConfig {
+  title?: string;
+  targetDate?: string;
+  repeatYearly?: boolean;
+  isLunar?: boolean;
+  mode?: 'countdown' | 'anniversary';
+  accentColor?: string;
+}
+
+export interface HotlistWidgetConfig {
+  source?: HotSourceId;
+  enabledSources?: HotSourceId[];
+  sources?: HotSourceId[];
+  limit?: number;
+  openInIframe?: boolean;
+}
+
+export interface QuotesWidgetConfig {
+  category?: string;
+  showAuthor?: boolean;
+  autoRefreshMinutes?: number;
+}
+
+export interface WidgetConfigMap {
+  weather: WeatherWidgetConfig;
+  todo: TodoWidgetConfig;
+  notes: NotesWidgetConfig;
+  pomodoro: PomodoroWidgetConfig;
+  translate: TranslateWidgetConfig;
+  ai: AiWidgetConfig;
+  clock: ClockWidgetConfig;
+  countdown: CountdownWidgetConfig;
+  hotlist: HotlistWidgetConfig;
+  quotes: QuotesWidgetConfig;
+}
+
+export type AnyWidgetConfig = WidgetConfigMap[WidgetType];
 
 export interface DesktopItem {
   id: string;
@@ -126,6 +256,70 @@ export interface DesktopItem {
   config?: Record<string, unknown>;
   /** Instance-level tile shell style overrides */
   shell?: TileShellStyle;
+}
+
+export type TypedWidgetDesktopItem<W extends WidgetType = WidgetType> = Omit<
+  DesktopItem,
+  'type' | 'widgetType' | 'config'
+> & {
+  type: 'widget';
+  widgetType: W;
+  config?: WidgetConfigMap[W] & Record<string, unknown>;
+};
+
+export type FolderDesktopItem = Omit<DesktopItem, 'type' | 'children'> & {
+  type: 'folder';
+  children: DesktopItem[];
+};
+
+export type LinkDesktopItem = Omit<DesktopItem, 'type' | 'url'> & {
+  type: 'link';
+  url: string;
+};
+
+export type ActionDesktopItem = Omit<DesktopItem, 'type'> & {
+  type: 'system' | 'tool';
+  action?: SystemAction;
+};
+
+export function isDesktopWidgetItem<W extends WidgetType = WidgetType>(
+  item: DesktopItem | null | undefined,
+  expectedWidgetType?: W,
+): item is TypedWidgetDesktopItem<W> {
+  if (!item || item.type !== 'widget' || !isWidgetType(item.widgetType)) {
+    return false;
+  }
+  return expectedWidgetType === undefined || item.widgetType === expectedWidgetType;
+}
+
+export function isDesktopFolderItem(
+  item: DesktopItem | null | undefined,
+): item is FolderDesktopItem {
+  return Boolean(item && item.type === 'folder' && Array.isArray(item.children));
+}
+
+export function isDesktopLinkItem(item: DesktopItem | null | undefined): item is LinkDesktopItem {
+  return Boolean(item && item.type === 'link' && typeof item.url === 'string' && item.url.length > 0);
+}
+
+export function isDesktopActionItem(
+  item: DesktopItem | null | undefined,
+): item is ActionDesktopItem {
+  return Boolean(item && (item.type === 'system' || item.type === 'tool'));
+}
+
+export function getTypedWidgetConfig<W extends WidgetType>(
+  item: DesktopItem | null | undefined,
+  widgetType: W,
+): Partial<WidgetConfigMap[W]> {
+  if (!isDesktopWidgetItem(item, widgetType)) {
+    return {};
+  }
+  const rawConfig = item.config;
+  if (!rawConfig || typeof rawConfig !== 'object' || Array.isArray(rawConfig)) {
+    return {};
+  }
+  return rawConfig as Partial<WidgetConfigMap[W]>;
 }
 
 export interface DesktopPage {
@@ -548,6 +742,23 @@ export interface UploadResponse {
   purpose: UploadPurpose;
 }
 
+export interface UploadedAssetItem {
+  id: string;
+  url: string;
+  filename: string;
+  originalName?: string;
+  mimeType: string;
+  sizeBytes: number;
+  purpose: UploadPurpose;
+  createdAt: string;
+}
+
+export interface UploadListResponse {
+  items: UploadedAssetItem[];
+  usedBytes: number;
+  quotaBytes: number;
+}
+
 // ============================================================================
 // 10. Weather Widget
 // ============================================================================
@@ -647,6 +858,11 @@ export interface LocalAiConfig {
   model: string;
   syncEnabled: boolean;
   systemPrompt?: string;
+  /**
+   * When false, `apiKey` is retained only in current tab memory / `sessionStorage`
+   * and scrubbed from persistent `localStorage`.
+   */
+  persistKeyLocally?: boolean;
 }
 
 // ============================================================================
@@ -670,15 +886,7 @@ export interface PresetsFile {
 // 13. Hot List, Daily Quote & Short-Code Desktop Share
 // ============================================================================
 
-export type HotSourceId =
-  | 'github'
-  | 'hackernews'
-  | 'v2ex'
-  | 'bilibili'
-  | 'juejin'
-  | 'sspai'
-  | 'weibo'
-  | 'zhihu';
+export type HotSourceId = HotlistSource;
 
 export interface HotListItem {
   id: string;
@@ -701,8 +909,6 @@ export interface QuoteResponse {
   author?: string | null;
 }
 
-export type ShareTtl = '15m' | '24h' | '7d';
-
 export interface CreateShareRequest {
   config: DesktopConfig;
   ttl?: ShareTtl;
@@ -711,24 +917,32 @@ export interface CreateShareRequest {
 
 export interface CreateShareResponse {
   code: string;
-  expiresAt: number | string;
+  expiresAt: string;
   ttl: string;
 }
+
+export type ShareDesktopResponse = CreateShareResponse;
 
 export interface GetShareResponse {
   code: string;
   config: DesktopConfig;
-  expiresAt: number | string;
+  expiresAt: string;
 }
 
 // ============================================================================
 // 14. Chrome MV3 Early Preload Global Declaration
 // ============================================================================
 
+export interface PotatoDetectCachePayload {
+  isSoftware: boolean;
+  renderer?: string;
+  checkedAt?: number;
+}
+
 export interface WebDeskPreloadPayload {
   webdesk_server_url?: string;
   webdesk_auth_token?: string;
-  webdesk_pending_adds?: unknown[];
+  webdesk_potato_detect_v1?: string | PotatoDetectCachePayload;
 }
 
 declare global {

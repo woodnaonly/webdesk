@@ -1,11 +1,25 @@
-use std::net::SocketAddr;
+use std::{net::SocketAddr, path::Path};
 
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 use webdesk_backend::{build_router, config::AppConfig, init_app_state};
 
 #[tokio::main]
 async fn main() {
-    let _ = dotenvy::dotenv();
+    if std::env::args().any(|arg| arg == "--healthcheck") {
+        let port = std::env::var("PORT")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u16>().ok())
+            .filter(|&p| p > 0)
+            .unwrap_or(3000);
+        let ok = webdesk_backend::run_healthcheck_probe(port).await;
+        std::process::exit(if ok { 0 } else { 1 });
+    }
+
+    if !Path::new(".env").exists() && Path::new("backend/.env").is_file() {
+        let _ = dotenvy::from_path("backend/.env");
+    } else {
+        let _ = dotenvy::dotenv();
+    }
 
     tracing_subscriber::registry()
         .with(

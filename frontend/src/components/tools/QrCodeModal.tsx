@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import QRCode from 'qrcode';
 import {
   ArrowLeftRight,
@@ -13,6 +13,7 @@ import {
   Wifi,
   X,
 } from 'lucide-react';
+import { useFocusTrap } from '@/components/modals/useFocusTrap';
 import { downloadTextFile } from '@/utils/bookmarks';
 
 export interface QrCodeModalProps {
@@ -44,6 +45,9 @@ const QUICK_TEMPLATES = [
 ];
 
 export const QrCodeModal: React.FC<QrCodeModalProps> = ({ onClose }) => {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useFocusTrap(dialogRef, true);
+
   const [text, setText] = useState('https://www.webdesk.cc/');
   const [fgColor, setFgColor] = useState('#111827');
   const [bgColor, setBgColor] = useState('#ffffff');
@@ -57,7 +61,11 @@ export const QrCodeModal: React.FC<QrCodeModalProps> = ({ onClose }) => {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape' && !e.defaultPrevented) {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
@@ -165,7 +173,12 @@ export const QrCodeModal: React.FC<QrCodeModalProps> = ({ onClose }) => {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 backdrop-blur-[3px] p-4"
+      ref={dialogRef}
+      tabIndex={-1}
+      role="dialog"
+      aria-modal="true"
+      aria-label="二维码实时生成器"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 backdrop-blur-[3px] p-4 outline-none"
       onClick={onClose}
     >
       <div

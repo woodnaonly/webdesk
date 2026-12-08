@@ -1,4 +1,5 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import { lazyWithRetry } from '@/components/ErrorBoundary';
 import { toast } from '@/components/desktop/ToastContainer';
 import { usePageVisibility } from '@/hooks/usePageVisibility';
 import { useDesktopStore } from '@/store/useDesktopStore';
@@ -10,7 +11,6 @@ import {
   formatMonthDay,
   formatWeekday,
 } from '@/utils/lunar';
-import { CalendarTodoPopover } from './CalendarTodoPopover';
 import {
   createFallbackWeather,
   fetchSharedWeather,
@@ -19,7 +19,9 @@ import {
   persistSunTimesFromWeather,
 } from './weatherCache';
 
-const CLICK_DISTINGUISH_MS = 220;
+const CalendarTodoPopover = lazyWithRetry(() =>
+  import('./CalendarTodoPopover').then((m) => ({ default: m.CalendarTodoPopover })),
+);
 
 function computeHumanisticGreeting(
   hour: number,
@@ -89,7 +91,6 @@ export const ClockWidget: React.FC = () => {
   );
 
   const rootRef = useRef<HTMLDivElement | null>(null);
-  const singleClickTimerRef = useRef<number | null>(null);
 
   // Stable 20% probability roll per hour for the 03:00-05:00 "好梦" Easter egg
   const currentHour = now.getHours();
@@ -97,14 +98,6 @@ export const ClockWidget: React.FC = () => {
     if (currentHour < 3 || currentHour >= 5) return false;
     return Math.random() < 0.2;
   }, [currentHour]);
-
-  useEffect(() => {
-    return () => {
-      if (singleClickTimerRef.current !== null) {
-        window.clearTimeout(singleClickTimerRef.current);
-      }
-    };
-  }, []);
 
   useEffect(() => {
     if (!clock.visible || !isPageVisible) return;
@@ -177,26 +170,36 @@ export const ClockWidget: React.FC = () => {
   const naturalWeatherText =
     showNaturalWeather && weather ? buildNaturalWeatherBrief(weather, now) : '';
 
-  const handleClick = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (e.detail > 1) return;
-    if (singleClickTimerRef.current !== null) {
-      window.clearTimeout(singleClickTimerRef.current);
-    }
-    singleClickTimerRef.current = window.setTimeout(() => {
-      singleClickTimerRef.current = null;
-      setCalendarOpen((prev) => !prev);
-    }, CLICK_DISTINGUISH_MS);
-  };
-
-  const handleDoubleClick = () => {
-    if (singleClickTimerRef.current !== null) {
-      window.clearTimeout(singleClickTimerRef.current);
-      singleClickTimerRef.current = null;
-    }
+  const switchMinimalMode = () => {
     setCalendarOpen(false);
     const nextMinimal = layoutMode === 'widget';
     toggleLayoutMode();
     toast.info(nextMinimal ? '已进入极简模式' : '已返回组件模式');
+  };
+
+  const handleClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (e.altKey) {
+      e.preventDefault();
+      switchMinimalMode();
+      return;
+    }
+    if (e.detail > 1) return;
+    setCalendarOpen((prev) => !prev);
+  };
+
+  const handleDoubleClick = () => {
+    switchMinimalMode();
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      if (e.altKey) {
+        switchMinimalMode();
+        return;
+      }
+      setCalendarOpen((prev) => !prev);
+    }
   };
 
   const handleContextMenu = (e: React.MouseEvent<HTMLDivElement>) => {
@@ -211,11 +214,17 @@ export const ClockWidget: React.FC = () => {
     <>
       <div
         ref={rootRef}
+        role="button"
+        tabIndex={0}
+        aria-expanded={calendarOpen}
+        aria-haspopup="dialog"
+        aria-label="桌面时钟，按回车或空格展开万年历与今日待办"
         onClick={handleClick}
         onDoubleClick={handleDoubleClick}
+        onKeyDown={handleKeyDown}
         onContextMenu={handleContextMenu}
-        title="单击展开万年历与今日待办 · 双击切换极简模式 · 右键时钟设置"
-        className="group flex cursor-pointer flex-col items-center justify-center select-none"
+        title="单击展开万年历与今日待办 · Alt+单击或双击切换极简模式 · 右键时钟设置"
+        className="group flex cursor-pointer flex-col items-center justify-center rounded-2xl px-3 py-1 outline-none select-none focus-visible:ring-2 focus-visible:ring-[#1890ff]"
         style={{ color: clock.color || '#ffffff' }}
       >
         <div className="flex items-baseline justify-center gap-1.5">
@@ -264,11 +273,15 @@ export const ClockWidget: React.FC = () => {
         )}
       </div>
 
-      <CalendarTodoPopover
-        open={calendarOpen}
-        onClose={() => setCalendarOpen(false)}
-        anchorEl={rootRef.current}
-      />
+      {calendarOpen && (
+        <Suspense fallback={null}>
+          <CalendarTodoPopover
+            open={calendarOpen}
+            onClose={() => setCalendarOpen(false)}
+            anchorEl={rootRef.current}
+          />
+        </Suspense>
+      )}
     </>
   );
 };

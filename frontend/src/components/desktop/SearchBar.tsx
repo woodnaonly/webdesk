@@ -1,145 +1,27 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  Search,
-  X,
-  ChevronDown,
-  Plus,
-  History,
-  Trash2,
-  Languages,
-  Copy,
-  Check,
-  ExternalLink,
-  Loader2,
-  ArrowRightLeft,
-  Globe,
-  Folder,
-  Settings as SettingsIcon,
-  StickyNote,
-  CheckSquare,
-  Crosshair,
-  Wrench,
-} from 'lucide-react';
+import { ChevronDown, Languages, Search, X } from 'lucide-react';
 import { searchApi } from '@/api/endpoints';
 import { useOmniSearch, type OmniSearchHit } from '@/hooks/useOmniSearch';
+import {
+  buildExternalTranslateUrl,
+  resolveTranslateTargetLang,
+  useQuickTranslate,
+} from '@/hooks/useQuickTranslate';
 import { executeRegisteredTool } from '@/registry/toolRegistry';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
-import type { SearchEngine, TranslateEngine, TranslateResponse } from '@/types';
-import { resolveAssetUrl } from '@/utils/extensionBridge';
-import { getFallbackColor, getFallbackIconText, openUrl } from '@/utils/layout';
+import type { TranslateEngine } from '@/types';
+import { openUrl } from '@/utils/layout';
 import { sanitizeHttpUrl } from '@/utils/urlSafety';
-import { TileIconVisual, triggerSystemAction } from './TileVisual';
+import { triggerSystemAction } from './TileVisual';
 import { toast } from './ToastContainer';
-
-const LEGACY_TRANSLATE_ENGINE_STORAGE_KEY = 'webdesk_translate_engine';
-
-function readLegacyTranslateEngine(): TranslateEngine {
-  if (typeof window === 'undefined') return 'google';
-  try {
-    const saved = window.localStorage.getItem(LEGACY_TRANSLATE_ENGINE_STORAGE_KEY);
-    if (saved === 'google' || saved === 'mymemory' || saved === 'baidu' || saved === 'deepl') {
-      return saved;
-    }
-  } catch {
-    // ignore storage errors
-  }
-  return 'google';
-}
-
-function buildExternalTranslateUrl(
-  engine: TranslateEngine,
-  text: string,
-  to: 'en' | 'zh' | 'ja',
-  links?: TranslateResponse['externalLinks'],
-): string {
-  const encoded = encodeURIComponent(text.trim());
-  if (engine === 'baidu') {
-    return (
-      sanitizeHttpUrl(links?.baidu) ||
-      `https://fanyi.baidu.com/#auto/${to === 'ja' ? 'jp' : to}/${encoded}`
-    );
-  }
-  if (engine === 'deepl') {
-    return (
-      sanitizeHttpUrl(links?.deepl) ||
-      `https://www.deepl.com/translator#auto/${to}/${encoded}`
-    );
-  }
-  return (
-    sanitizeHttpUrl(links?.google) ||
-    `https://translate.google.com/?sl=auto&tl=${to === 'zh' ? 'zh-CN' : to}&text=${encoded}`
-  );
-}
-
-const EngineIcon: React.FC<{ engine: SearchEngine; size?: number }> = ({ engine, size = 18 }) => {
-  const [failed, setFailed] = useState(false);
-  const [loaded, setLoaded] = useState(false);
-
-  const iconSrc = sanitizeHttpUrl(resolveAssetUrl(engine.icon), true);
-
-  useEffect(() => {
-    setFailed(false);
-    setLoaded(false);
-  }, [iconSrc]);
-
-  const showImg = Boolean(iconSrc) && !failed && loaded;
-
-  return (
-    <span
-      className="relative flex shrink-0 items-center justify-center overflow-hidden rounded-[4px] text-[10px] font-bold text-white"
-      style={{
-        width: size,
-        height: size,
-        backgroundColor: showImg ? 'transparent' : getFallbackColor(engine.id || engine.name),
-      }}
-    >
-      {!showImg && <span>{getFallbackIconText(engine.name).slice(0, 1)}</span>}
-      {iconSrc && !failed && (
-        <img
-          src={iconSrc}
-          alt={engine.name}
-          width={size}
-          height={size}
-          onLoad={(e) => {
-            if (e.currentTarget.naturalWidth > 0) {
-              setLoaded(true);
-            } else {
-              setFailed(true);
-            }
-          }}
-          onError={() => setFailed(true)}
-          className={`shrink-0 rounded-[4px] object-contain ${
-            showImg ? 'opacity-100' : 'pointer-events-none absolute opacity-0'
-          }`}
-          style={{ width: size, height: size }}
-        />
-      )}
-    </span>
-  );
-};
-
-function buildSearchUrl(engine: SearchEngine, query: string): string {
-  const encoded = encodeURIComponent(query.trim());
-  if (engine.url.includes('{query}')) {
-    return engine.url.replace(/\{query\}/g, encoded);
-  }
-  return `${engine.url}${encoded}`;
-}
-
-type NavigableRow =
-  | { kind: 'direct-url'; key: string; url: string }
-  | { kind: 'web-search'; key: string; query: string }
-  | { kind: 'local'; key: string; hit: OmniSearchHit }
-  | { kind: 'suggestion'; key: string; text: string }
-  | { kind: 'history'; key: string; text: string };
-
-const TRANSLATE_ENGINE_CHIPS: ReadonlyArray<{ id: TranslateEngine; label: string }> = [
-  { id: 'google', label: 'Google' },
-  { id: 'mymemory', label: 'MyMemory' },
-  { id: 'baidu', label: '百度' },
-  { id: 'deepl', label: 'DeepL' },
-];
+import { EngineIcon, EngineSwitcherDropdown } from './search/EngineSwitcherDropdown';
+import {
+  OmniSuggestionsDropdown,
+  SearchHistoryDropdown,
+} from './search/OmniSuggestionsDropdown';
+import { QuickTranslatePanel } from './search/QuickTranslatePanel';
+import { type NavigableRow, buildSearchUrl } from './search/searchHelpers';
 
 export const SearchBar: React.FC = () => {
   const searchBar = useDesktopStore((s) => s.settings.searchBar);
@@ -155,7 +37,6 @@ export const SearchBar: React.FC = () => {
   const addSearchHistory = useDesktopStore((s) => s.addSearchHistory);
   const removeSearchHistoryItem = useDesktopStore((s) => s.removeSearchHistoryItem);
   const clearSearchHistory = useDesktopStore((s) => s.clearSearchHistory);
-  const updateSettings = useDesktopStore((s) => s.updateSettings);
   const toggleTodo = useDesktopStore((s) => s.toggleTodo);
 
   const activeModal = useModalStore((s) => s.activeModal);
@@ -169,7 +50,9 @@ export const SearchBar: React.FC = () => {
   const containerRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const suggestReqSeq = useRef(0);
+  const suggestAbortRef = useRef<AbortController | null>(null);
   const engineHintTimerRef = useRef<number | null>(null);
+  const keyboardNavRef = useRef(false);
 
   const [query, setQuery] = useState('');
   const [isFocused, setIsFocused] = useState(false);
@@ -179,16 +62,24 @@ export const SearchBar: React.FC = () => {
   const [activeIndex, setActiveIndex] = useState(-1);
   const [engineSwitchHint, setEngineSwitchHint] = useState<string | null>(null);
 
-  // Inline quick translate state
+  // Inline quick translate state (unified with QuickTranslateWidget via useQuickTranslate)
   const [translateOpen, setTranslateOpen] = useState(false);
   const [translateTarget, setTranslateTarget] = useState<'auto' | 'en' | 'zh' | 'ja'>('auto');
-  const [translateLoading, setTranslateLoading] = useState(false);
-  const [translateResult, setTranslateResult] = useState<TranslateResponse | null>(null);
-  const [translateError, setTranslateError] = useState<string | null>(null);
   const [copiedTranslate, setCopiedTranslate] = useState(false);
 
-  const preferredTranslateEngine: TranslateEngine =
-    searchBar.preferredTranslateEngine ?? readLegacyTranslateEngine();
+  const {
+    preferredEngine: preferredTranslateEngine,
+    loading: translateLoading,
+    result: translateResult,
+    errorMsg: translateError,
+    selectPreferredEngine,
+    runTranslate: executeQuickTranslate,
+    cancelTranslate,
+    clearTranslate,
+  } = useQuickTranslate({
+    fallbackErrorMessage: '内置翻译暂不可用，可点击下方引擎一键外跳查看',
+    populateFallbackResultOnError: true,
+  });
 
   const { directUrl, localHits } = useOmniSearch(query, 6);
 
@@ -200,6 +91,10 @@ export const SearchBar: React.FC = () => {
 
   useEffect(() => {
     return () => {
+      if (suggestAbortRef.current !== null) {
+        suggestAbortRef.current.abort();
+        suggestAbortRef.current = null;
+      }
       if (engineHintTimerRef.current !== null) {
         window.clearTimeout(engineHintTimerRef.current);
       }
@@ -215,8 +110,9 @@ export const SearchBar: React.FC = () => {
       setIsFocused(false);
       setEngineMenuOpen(false);
       setTranslateOpen(false);
+      cancelTranslate();
     }
-  }, [activeModal, openFolderId]);
+  }, [activeModal, cancelTranslate, openFolderId]);
 
   const enabledEngines = useMemo(() => {
     const list = searchEngines.filter((e) => e.enabled);
@@ -280,7 +176,6 @@ export const SearchBar: React.FC = () => {
   }, []);
 
   // Reset default active highlight ONLY when query, directUrl, or localSearchFirst changes
-  // (never reset on async suggestions arrival, so fast ArrowDown selection is never clobbered!)
   useEffect(() => {
     const trimmed = query.trim();
     if (!trimmed) {
@@ -298,8 +193,13 @@ export const SearchBar: React.FC = () => {
     setActiveIndex(-1);
   }, [query, directUrl, searchBar.localSearchFirst, localHits.length]);
 
-  // Debounced online autocomplete suggestions
+  // Debounced online autocomplete suggestions (with AbortController cancellation for stale requests)
   useEffect(() => {
+    if (suggestAbortRef.current !== null) {
+      suggestAbortRef.current.abort();
+      suggestAbortRef.current = null;
+    }
+
     const trimmed = query.trim();
     if (!trimmed || !searchBar.showSuggestions || translateOpen) {
       setSuggestions([]);
@@ -307,20 +207,35 @@ export const SearchBar: React.FC = () => {
     }
 
     const reqId = ++suggestReqSeq.current;
+    const controller = new AbortController();
+    suggestAbortRef.current = controller;
+
     const timer = window.setTimeout(() => {
       searchApi
-        .suggest(trimmed, activeEngine?.id || 'baidu')
+        .suggest(trimmed, activeEngine?.id || 'baidu', { signal: controller.signal })
         .then((res) => {
-          if (suggestReqSeq.current !== reqId) return;
+          if (controller.signal.aborted || suggestReqSeq.current !== reqId) return;
           setSuggestions((res.suggestions || []).slice(0, 6));
         })
-        .catch(() => {
-          if (suggestReqSeq.current !== reqId) return;
+        .catch((err) => {
+          if (
+            controller.signal.aborted ||
+            (err as { name?: string })?.name === 'AbortError' ||
+            suggestReqSeq.current !== reqId
+          ) {
+            return;
+          }
           setSuggestions([]);
         });
     }, 180);
 
-    return () => window.clearTimeout(timer);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+      if (suggestAbortRef.current === controller) {
+        suggestAbortRef.current = null;
+      }
+    };
   }, [query, activeEngine?.id, searchBar.showSuggestions, translateOpen]);
 
   const finishAndCloseSearch = useCallback(() => {
@@ -461,51 +376,14 @@ export const SearchBar: React.FC = () => {
       targetLang: 'auto' | 'en' | 'zh' | 'ja' = translateTarget,
       engineOverride?: TranslateEngine,
     ) => {
-      const trimmed = textToTranslate.trim();
-      if (!trimmed) {
-        setTranslateResult(null);
-        setTranslateError(null);
-        return;
-      }
-
-      const engineToUse = engineOverride ?? preferredTranslateEngine;
-      const hasCjk = /[\u4e00-\u9fff]/.test(trimmed);
-      const to = targetLang === 'auto' ? (hasCjk ? 'en' : 'zh') : targetLang;
-
-      setTranslateLoading(true);
-      setTranslateError(null);
-      try {
-        const res = await searchApi.translate({
-          text: trimmed,
-          from: 'auto',
-          to,
-          provider: engineToUse,
-        });
-        setTranslateResult(res);
-      } catch (err) {
-        setTranslateError(
-          err instanceof Error ? err.message : '内置翻译暂不可用，可点击下方引擎一键外跳查看',
-        );
-        const encoded = encodeURIComponent(trimmed);
-        setTranslateResult({
-          text: trimmed,
-          translatedText: '',
-          detectedLang: 'auto',
-          targetLang: to,
-          provider: engineToUse,
-          fallbackUsed: true,
-          externalLinks: {
-            baidu: `https://fanyi.baidu.com/#auto/${to === 'ja' ? 'jp' : to}/${encoded}`,
-            google: `https://translate.google.com/?sl=auto&tl=${to === 'zh' ? 'zh-CN' : to}&text=${encoded}`,
-            deepl: `https://www.deepl.com/translator#auto/${to}/${encoded}`,
-            youdao: 'https://fanyi.youdao.com/',
-          },
-        });
-      } finally {
-        setTranslateLoading(false);
-      }
+      await executeQuickTranslate({
+        text: textToTranslate,
+        fromLang: 'auto',
+        toLang: targetLang,
+        providerOverride: engineOverride ?? preferredTranslateEngine,
+      });
     },
-    [preferredTranslateEngine, translateTarget],
+    [executeQuickTranslate, preferredTranslateEngine, translateTarget],
   );
 
   const handleToggleTranslate = () => {
@@ -514,18 +392,14 @@ export const SearchBar: React.FC = () => {
     setEngineMenuOpen(false);
     if (nextOpen && query.trim()) {
       void runTranslate(query);
+    } else if (!nextOpen) {
+      cancelTranslate();
     }
     inputRef.current?.focus();
   };
 
   const handleSelectTranslateEngine = (engineId: TranslateEngine) => {
-    updateSettings({ searchBar: { preferredTranslateEngine: engineId } });
-    try {
-      window.localStorage.setItem(LEGACY_TRANSLATE_ENGINE_STORAGE_KEY, engineId);
-      window.dispatchEvent(new CustomEvent('webdesk:translate-engine-change'));
-    } catch {
-      // ignore
-    }
+    selectPreferredEngine(engineId);
     if (query.trim()) {
       void runTranslate(query, translateTarget, engineId);
     }
@@ -591,7 +465,6 @@ export const SearchBar: React.FC = () => {
       });
     }
 
-    // When localSearchFirst is ON and localHits are highlighted by default, give user an explicit web-search row to arrow-down into
     if (!directUrl && searchBar.localSearchFirst === true && localHits.length > 0) {
       rows.push({
         kind: 'web-search',
@@ -632,6 +505,17 @@ export const SearchBar: React.FC = () => {
     return map;
   }, [navigableRows]);
 
+  // Keep active candidate visible inside scrollable dropdown during ArrowUp / ArrowDown navigation
+  useEffect(() => {
+    if (!keyboardNavRef.current) return;
+    keyboardNavRef.current = false;
+    if (activeIndex < 0 || !containerRef.current) return;
+    const activeEl = containerRef.current.querySelector<HTMLElement>(
+      `[data-nav-index="${activeIndex}"]`,
+    );
+    activeEl?.scrollIntoView?.({ block: 'nearest' });
+  }, [activeIndex]);
+
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key === 'Tab') {
       e.preventDefault();
@@ -649,12 +533,14 @@ export const SearchBar: React.FC = () => {
 
     if (e.key === 'ArrowDown' && navigableRows.length > 0) {
       e.preventDefault();
+      keyboardNavRef.current = true;
       setActiveIndex((prev) => (prev + 1) % navigableRows.length);
       return;
     }
 
     if (e.key === 'ArrowUp' && navigableRows.length > 0) {
       e.preventDefault();
+      keyboardNavRef.current = true;
       setActiveIndex((prev) => (prev <= 0 ? navigableRows.length - 1 : prev - 1));
       return;
     }
@@ -664,8 +550,10 @@ export const SearchBar: React.FC = () => {
 
       if (translateOpen) {
         if (e.shiftKey && trimmedQuery) {
-          const hasCjk = /[\u4e00-\u9fff]/.test(trimmedQuery);
-          const to = translateTarget === 'auto' ? (hasCjk ? 'en' : 'zh') : translateTarget;
+          const to = resolveTranslateTargetLang(trimmedQuery, translateTarget) as
+            | 'en'
+            | 'zh'
+            | 'ja';
           const extUrl = buildExternalTranslateUrl(
             preferredTranslateEngine,
             trimmedQuery,
@@ -684,7 +572,7 @@ export const SearchBar: React.FC = () => {
           ? navigableRows[activeIndex]
           : null;
 
-      // Ctrl/Cmd + Enter: jump to desktop page / open folder & flash-highlight target tile!
+      // Ctrl/Cmd + Enter: jump to desktop page / open folder & flash-highlight target tile
       if (e.ctrlKey || e.metaKey) {
         const targetHit =
           activeRow?.kind === 'local' ? activeRow.hit : localHits[0] ?? null;
@@ -783,77 +671,10 @@ export const SearchBar: React.FC = () => {
     Boolean(trimmedQuery) &&
     navigableRows.length > 0;
 
-  const renderLocalHitIcon = (hit: OmniSearchHit) => {
-    if (hit.kind === 'bookmark' || hit.kind === 'dock') {
-      return (
-        <TileIconVisual
-          id={hit.id}
-          type={hit.itemType ?? 'link'}
-          name={hit.title}
-          url={hit.url}
-          icon={hit.icon}
-          iconText={hit.iconText}
-          bgColor={hit.bgColor}
-          action={hit.action}
-          size={28}
-          borderRadius={8}
-          mini
-        />
-      );
-    }
-    if (hit.kind === 'folder') {
-      return (
-        <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[8px] bg-sky-500/20 text-sky-600 dark:bg-sky-400/20 dark:text-sky-300">
-          <Folder className="h-4 w-4" />
-        </span>
-      );
-    }
-    if (hit.kind === 'setting') {
-      return (
-        <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[8px] bg-slate-500/18 text-slate-700 dark:bg-white/12 dark:text-zinc-200">
-          <SettingsIcon className="h-4 w-4" />
-        </span>
-      );
-    }
-    if (hit.kind === 'note') {
-      return (
-        <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[8px] bg-amber-500/20 text-amber-600 dark:bg-amber-400/20 dark:text-amber-300">
-          <StickyNote className="h-4 w-4" />
-        </span>
-      );
-    }
-    if (hit.kind === 'todo') {
-      return (
-        <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[8px] bg-emerald-500/20 text-emerald-600 dark:bg-emerald-400/20 dark:text-emerald-300">
-          <CheckSquare className="h-4 w-4" />
-        </span>
-      );
-    }
-    if (hit.action) {
-      return (
-        <TileIconVisual
-          id={hit.id}
-          type={hit.itemType ?? 'tool'}
-          name={hit.title}
-          iconText={hit.iconText}
-          bgColor={hit.bgColor}
-          action={hit.action}
-          size={28}
-          borderRadius={8}
-          mini
-        />
-      );
-    }
-    return (
-      <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[8px] bg-indigo-500/20 text-indigo-600 dark:bg-indigo-400/20 dark:text-indigo-300">
-        <Wrench className="h-4 w-4" />
-      </span>
-    );
-  };
-
-  const hasCjkQuery = /[\u4e00-\u9fff]/.test(trimmedQuery);
-  const resolvedTranslateTo: 'en' | 'zh' | 'ja' =
-    translateTarget === 'auto' ? (hasCjkQuery ? 'en' : 'zh') : translateTarget;
+  const resolvedTranslateTo = resolveTranslateTargetLang(trimmedQuery, translateTarget) as
+    | 'en'
+    | 'zh'
+    | 'ja';
 
   return (
     <div
@@ -923,7 +744,7 @@ export const SearchBar: React.FC = () => {
           spellCheck={false}
         />
 
-        {/* Lightweight Inline Engine Switch Capsule (replaces noisy global Toast) */}
+        {/* Lightweight Inline Engine Switch Capsule */}
         {engineSwitchHint && (
           <span className="animate-modal-in pointer-events-none mr-1.5 shrink-0 rounded-full bg-[#1890ff]/16 px-2.5 py-0.5 text-[11px] font-medium text-[#1890ff] dark:bg-[#1890ff]/28 dark:text-sky-200">
             {engineSwitchHint}
@@ -937,7 +758,7 @@ export const SearchBar: React.FC = () => {
             onClick={() => {
               setQuery('');
               setSuggestions([]);
-              setTranslateResult(null);
+              clearTranslate();
               inputRef.current?.focus();
             }}
             className={`mr-1 flex h-7 w-7 shrink-0 items-center justify-center rounded-full transition-colors ${
@@ -996,529 +817,83 @@ export const SearchBar: React.FC = () => {
 
       {/* Engine Switcher Dropdown */}
       {engineMenuOpen && (
-        <div className="glass-suggest animate-modal-in absolute top-[calc(100%+10px)] left-0 w-full rounded-[20px] p-3">
-          <div className="mb-2 flex items-center justify-between px-2">
-            <span className="text-xs font-medium text-slate-600 dark:text-zinc-300">
-              切换搜索引擎（Tab / Shift+Tab 双向轮换）
-            </span>
-            <button
-              type="button"
-              onClick={() => {
-                setEngineMenuOpen(false);
-                openModal('searchEngines');
-              }}
-              className="flex items-center gap-1 rounded-full bg-[#1890ff]/12 px-2.5 py-1 text-xs font-medium text-[#1890ff] transition-colors hover:bg-[#1890ff] hover:text-white"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              <span>添加 / 管理</span>
-            </button>
-          </div>
-          <div className="grid grid-cols-3 gap-1.5 sm:grid-cols-4">
-            {enabledEngines.map((engine) => {
-              const isSelected = engine.id === activeEngine?.id;
-              return (
-                <button
-                  key={engine.id}
-                  type="button"
-                  onClick={() => {
-                    setActiveEngine(engine.id);
-                    setEngineMenuOpen(false);
-                    inputRef.current?.focus();
-                  }}
-                  className={`flex items-center gap-2 rounded-xl px-2.5 py-2 text-left text-[13px] font-medium transition-all ${
-                    isSelected
-                      ? 'bg-[#1890ff] text-white shadow-sm'
-                      : 'text-slate-800 hover:bg-white/55 dark:text-zinc-100 dark:hover:bg-white/12'
-                  }`}
-                >
-                  <EngineIcon engine={engine} size={18} />
-                  <span className="truncate">{engine.name}</span>
-                </button>
-              );
-            })}
-            <button
-              type="button"
-              onClick={() => {
-                setEngineMenuOpen(false);
-                openModal('searchEngines');
-              }}
-              className="flex items-center justify-center gap-1.5 rounded-xl border border-dashed border-slate-400/50 px-2.5 py-2 text-[13px] font-medium text-slate-600 transition-colors hover:border-[#1890ff] hover:text-[#1890ff] dark:border-white/20 dark:text-zinc-300"
-            >
-              <Plus className="h-4 w-4" />
-              <span>添加</span>
-            </button>
-          </div>
-        </div>
+        <EngineSwitcherDropdown
+          enabledEngines={enabledEngines}
+          activeEngineId={activeEngine?.id}
+          onSelectEngine={(engineId) => {
+            setActiveEngine(engineId);
+            setEngineMenuOpen(false);
+            inputRef.current?.focus();
+          }}
+          onOpenManageModal={() => {
+            setEngineMenuOpen(false);
+            openModal('searchEngines');
+          }}
+        />
       )}
 
-      {/* Omni-Search Hybrid Dropdown (Direct URL + Local Bookmarks/Tools/Settings/Notes/Todos + Online Suggestions) */}
+      {/* Omni-Search Hybrid Dropdown */}
       {showingOmniDropdown && (
-        <div className="glass-suggest animate-modal-in mac-scrollbar absolute top-[calc(100%+10px)] left-0 max-h-[66vh] w-full overflow-y-auto rounded-[20px] py-2">
-          {/* Direct URL Row (when matched) */}
-          {directUrl && (() => {
-            const directKey = `direct-${directUrl}`;
-            const directIdx = rowIndexByKey.get(directKey) ?? 0;
-            const webKey = `web-${trimmedQuery}`;
-            const webIdx = rowIndexByKey.get(webKey) ?? 1;
-            return (
-              <div className="px-2 pb-1">
-                <button
-                  type="button"
-                  data-active={activeIndex === directIdx ? 'true' : 'false'}
-                  onMouseEnter={() => setActiveIndex(directIdx)}
-                  onClick={() => executeDirectUrl(directUrl)}
-                  className={`flex w-full items-center justify-between gap-2.5 rounded-xl px-3 py-2.5 text-left text-[14px] transition-colors ${
-                    activeIndex === directIdx
-                      ? 'bg-[#1890ff] text-white shadow-sm'
-                      : 'text-slate-800 hover:bg-white/45 dark:text-zinc-100 dark:hover:bg-white/12'
-                  }`}
-                >
-                  <span className="flex min-w-0 items-center gap-2.5 font-medium">
-                    <Globe className="h-4 w-4 shrink-0" />
-                    <span className="truncate">🌐 直接访问 {directUrl}</span>
-                  </span>
-                  <span
-                    className={`shrink-0 rounded-md px-1.5 py-0.5 text-[11px] ${
-                      activeIndex === directIdx
-                        ? 'bg-white/20 text-white'
-                        : 'bg-black/6 text-slate-500 dark:bg-white/10 dark:text-zinc-300'
-                    }`}
-                  >
-                    Enter ↵
-                  </span>
-                </button>
-
-                <button
-                  type="button"
-                  data-active={activeIndex === webIdx ? 'true' : 'false'}
-                  onMouseEnter={() => setActiveIndex(webIdx)}
-                  onClick={() => executeSearch(trimmedQuery)}
-                  className={`mt-1 flex w-full items-center justify-between gap-2.5 rounded-xl px-3 py-2 text-left text-[13px] transition-colors ${
-                    activeIndex === webIdx
-                      ? 'bg-[#1890ff] text-white shadow-sm'
-                      : 'text-slate-700 hover:bg-white/45 dark:text-zinc-200 dark:hover:bg-white/12'
-                  }`}
-                >
-                  <span className="flex min-w-0 items-center gap-2.5">
-                    <Search className="h-3.5 w-3.5 shrink-0 opacity-75" />
-                    <span className="truncate">
-                      使用 {activeEngine?.name ?? '搜索引擎'} 搜索 “{trimmedQuery}”
-                    </span>
-                  </span>
-                  <span className="shrink-0 text-[11px] opacity-70">↓ 切换</span>
-                </button>
-              </div>
-            );
-          })()}
-
-          {/* Upper Zone: Local Bookmarks / Folders / Dock / Tools / Settings / Notes / Todos */}
-          {localHits.length > 0 && (
-            <div className="px-2">
-              <div className="flex items-center justify-between px-2.5 pt-1 pb-1.5 text-[11px] font-medium text-slate-500 dark:text-zinc-400">
-                <span>本地桌面与快捷功能</span>
-                <span className="hidden sm:inline">
-                  Alt+↵ 秒开首项 · Ctrl+↵ 定位闪烁
-                </span>
-              </div>
-              <div className="space-y-0.5">
-                {localHits.map((hit, hitOrder) => {
-                  const rowKey = `local-${hit.uid}`;
-                  const rowIdx = rowIndexByKey.get(rowKey) ?? -1;
-                  const isActive = activeIndex === rowIdx;
-                  const canLocate = hit.pageIndex !== undefined || hit.kind === 'dock';
-
-                  return (
-                    <div
-                      key={hit.uid}
-                      onMouseEnter={() => setActiveIndex(rowIdx)}
-                      className={`group flex w-full items-center justify-between gap-2.5 rounded-xl px-2.5 py-2 transition-colors ${
-                        isActive
-                          ? 'bg-[#1890ff]/16 text-slate-900 ring-1 ring-[#1890ff]/45 dark:bg-[#1890ff]/28 dark:text-white'
-                          : 'text-slate-800 hover:bg-white/45 dark:text-zinc-100 dark:hover:bg-white/10'
-                      }`}
-                    >
-                      <button
-                        type="button"
-                        onClick={() => executeLocalHit(hit)}
-                        className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
-                      >
-                        {renderLocalHitIcon(hit)}
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-2">
-                            <span className="truncate text-[13.5px] font-medium">{hit.title}</span>
-                            <span className="shrink-0 rounded-full bg-black/6 px-2 py-0.5 text-[10.5px] font-medium text-slate-600 dark:bg-white/12 dark:text-zinc-300">
-                              {hit.breadcrumb}
-                            </span>
-                          </div>
-                          {hit.subtitle && (
-                            <div className="truncate text-[11.5px] text-slate-500 dark:text-zinc-400">
-                              {hit.subtitle}
-                            </div>
-                          )}
-                        </div>
-                      </button>
-
-                      <div className="flex shrink-0 items-center gap-1">
-                        {hitOrder === 0 && !isActive && (
-                          <span className="hidden rounded bg-black/6 px-1.5 py-0.5 text-[10px] text-slate-500 sm:inline dark:bg-white/10 dark:text-zinc-300">
-                            Alt+↵
-                          </span>
-                        )}
-                        {canLocate && (
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              locateLocalHit(hit);
-                            }}
-                            title="在桌面定位并闪烁高亮 (Ctrl+Enter)"
-                            className="flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-slate-600 opacity-75 transition-all hover:bg-black/8 hover:text-[#1890ff] hover:opacity-100 dark:text-zinc-300 dark:hover:bg-white/15 dark:hover:text-sky-300"
-                          >
-                            <Crosshair className="h-3.5 w-3.5" />
-                            <span className="hidden sm:inline">定位</span>
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          )}
-
-          {/* Divider when both local hits and lower web section exist */}
-          {localHits.length > 0 &&
-            (suggestions.length > 0 ||
-              (!directUrl && searchBar.localSearchFirst === true)) && (
-              <div className="mx-3 my-1.5 h-px bg-black/8 dark:bg-white/10" />
-            )}
-
-          {/* Explicit Web Search Row when localSearchFirst === true */}
-          {!directUrl &&
-            searchBar.localSearchFirst === true &&
-            localHits.length > 0 && (() => {
-              const fbKey = `web-fallback-${trimmedQuery}`;
-              const fbIdx = rowIndexByKey.get(fbKey) ?? -1;
-              return (
-                <button
-                  type="button"
-                  data-active={activeIndex === fbIdx ? 'true' : 'false'}
-                  onMouseEnter={() => setActiveIndex(fbIdx)}
-                  onClick={() => executeSearch(trimmedQuery)}
-                  className="search-suggest-item flex w-full items-center justify-between gap-2.5 py-2 pr-4 text-left text-[13.5px] text-slate-800 dark:text-zinc-100"
-                >
-                  <span className="flex min-w-0 items-center gap-2.5">
-                    <Search className="h-3.5 w-3.5 shrink-0 text-[#1890ff]" />
-                    <span className="truncate">
-                      使用 {activeEngine?.name ?? '网页'} 搜索 “{trimmedQuery}”
-                    </span>
-                  </span>
-                  <span className="shrink-0 text-[11px] text-slate-400">网页搜索</span>
-                </button>
-              );
-            })()}
-
-          {/* Lower Zone: Online Autocomplete Suggestions */}
-          {searchBar.showSuggestions && suggestions.length > 0 && (
-            <div>
-              {localHits.length > 0 && (
-                <div className="px-4 pt-0.5 pb-1 text-[11px] font-medium text-slate-500 dark:text-zinc-400">
-                  {activeEngine?.name ?? '在线'} 搜索联想
-                </div>
-              )}
-              {suggestions.map((text, idx) => {
-                const sugKey = `sug-${idx}-${text}`;
-                const sugIdx = rowIndexByKey.get(sugKey) ?? -1;
-                return (
-                  <button
-                    key={sugKey}
-                    type="button"
-                    data-active={activeIndex === sugIdx ? 'true' : 'false'}
-                    onMouseEnter={() => setActiveIndex(sugIdx)}
-                    onClick={() => {
-                      setQuery(text);
-                      executeSearch(text);
-                    }}
-                    className="search-suggest-item flex w-full items-center gap-2.5 py-2 pr-4 text-left text-[14px] text-slate-800 dark:text-zinc-100"
-                  >
-                    <Search className="h-3.5 w-3.5 shrink-0 opacity-50" />
-                    <span className="truncate">{text}</span>
-                  </button>
-                );
-              })}
-            </div>
-          )}
-        </div>
+        <OmniSuggestionsDropdown
+          trimmedQuery={trimmedQuery}
+          directUrl={directUrl}
+          localHits={localHits}
+          suggestions={suggestions}
+          showSuggestions={searchBar.showSuggestions}
+          localSearchFirst={searchBar.localSearchFirst === true}
+          activeEngineName={activeEngine?.name}
+          activeIndex={activeIndex}
+          rowIndexByKey={rowIndexByKey}
+          onSetActiveIndex={setActiveIndex}
+          onExecuteDirectUrl={executeDirectUrl}
+          onExecuteSearch={executeSearch}
+          onSelectSuggestion={(text) => {
+            setQuery(text);
+            executeSearch(text);
+          }}
+          onExecuteLocalHit={executeLocalHit}
+          onLocateLocalHit={(hit) => {
+            locateLocalHit(hit);
+          }}
+        />
       )}
 
-      {/* Search History Dropdown (when input is empty) */}
+      {/* Search History Dropdown */}
       {showingHistory && (
-        <div className="glass-suggest animate-modal-in absolute top-[calc(100%+10px)] left-0 w-full rounded-[20px] p-3.5">
-          <div className="mb-2.5 flex items-center justify-between px-1">
-            <span className="flex items-center gap-1.5 text-xs font-medium text-slate-600 dark:text-zinc-300">
-              <History className="h-3.5 w-3.5" />
-              <span>搜索历史</span>
-            </span>
-            <button
-              type="button"
-              onClick={() => {
-                clearSearchHistory();
-                toast.info('已清空搜索历史');
-              }}
-              className="flex items-center gap-1 rounded-md px-2 py-0.5 text-xs text-slate-500 transition-colors hover:bg-black/8 hover:text-rose-500 dark:text-zinc-400 dark:hover:bg-white/10"
-            >
-              <Trash2 className="h-3 w-3" />
-              <span>清空</span>
-            </button>
-          </div>
-          <div className="flex flex-wrap gap-2">
-            {searchHistory.slice(0, 12).map((item, idx) => (
-              <div
-                key={item}
-                className={`group flex max-w-full items-center gap-1 rounded-full border px-3 py-1 text-[13px] transition-all ${
-                  activeIndex === idx
-                    ? 'border-[#1890ff] bg-[#1890ff] text-white'
-                    : 'border-white/30 bg-white/45 text-slate-800 hover:bg-white/75 dark:border-white/10 dark:bg-white/10 dark:text-zinc-100 dark:hover:bg-white/18'
-                }`}
-              >
-                <button
-                  type="button"
-                  onClick={() => {
-                    setQuery(item);
-                    executeSearch(item);
-                  }}
-                  className="max-w-[180px] truncate"
-                >
-                  {item}
-                </button>
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    removeSearchHistoryItem(item);
-                  }}
-                  className="rounded-full p-0.5 opacity-60 transition-opacity hover:opacity-100"
-                  aria-label={`删除 ${item}`}
-                >
-                  <X className="h-3 w-3" />
-                </button>
-              </div>
-            ))}
-          </div>
-        </div>
+        <SearchHistoryDropdown
+          history={searchHistory}
+          activeIndex={activeIndex}
+          onSelectHistoryItem={(item) => {
+            setQuery(item);
+            executeSearch(item);
+          }}
+          onRemoveHistoryItem={removeSearchHistoryItem}
+          onClearHistory={() => {
+            clearSearchHistory();
+            toast.info('已清空搜索历史');
+          }}
+        />
       )}
 
       {/* Inline Quick Translate Panel */}
       {translateOpen && (
-        <div className="glass-suggest animate-modal-in absolute top-[calc(100%+10px)] left-0 w-full rounded-[20px] p-4 text-slate-800 dark:text-zinc-100">
-          <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5 text-xs font-semibold">
-              <Languages className="h-4 w-4 text-[#1890ff]" />
-              <span>快捷翻译</span>
-            </div>
-
-            {/* Preferred Translate Engine Selector (synced with settings.searchBar.preferredTranslateEngine) */}
-            <div className="flex flex-wrap items-center gap-1">
-              {TRANSLATE_ENGINE_CHIPS.map((eng) => (
-                <button
-                  key={eng.id}
-                  type="button"
-                  onClick={() => handleSelectTranslateEngine(eng.id)}
-                  className={`rounded-full px-2 py-0.5 text-[11px] font-medium transition-colors ${
-                    preferredTranslateEngine === eng.id
-                      ? 'bg-[#1890ff]/18 text-[#1890ff] ring-1 ring-[#1890ff]/45 dark:bg-[#1890ff]/30 dark:text-sky-200'
-                      : 'bg-white/35 text-slate-600 hover:bg-white/65 dark:bg-white/8 dark:text-zinc-400 dark:hover:bg-white/16'
-                  }`}
-                >
-                  {eng.label}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-1">
-              {(
-                [
-                  { id: 'auto', label: '自动互译' },
-                  { id: 'en', label: '译为英文' },
-                  { id: 'zh', label: '译为中文' },
-                  { id: 'ja', label: '译为日文' },
-                ] as const
-              ).map((opt) => (
-                <button
-                  key={opt.id}
-                  type="button"
-                  onClick={() => {
-                    setTranslateTarget(opt.id);
-                    if (trimmedQuery) void runTranslate(query, opt.id);
-                  }}
-                  className={`rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors ${
-                    translateTarget === opt.id
-                      ? 'bg-[#1890ff] text-white'
-                      : 'bg-white/45 text-slate-700 hover:bg-white/75 dark:bg-white/10 dark:text-zinc-300 dark:hover:bg-white/20'
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              ))}
-            </div>
-
-            <div className="flex items-center gap-1.5">
-              {(preferredTranslateEngine === 'baidu' || preferredTranslateEngine === 'deepl') &&
-                trimmedQuery && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const extUrl = buildExternalTranslateUrl(
-                        preferredTranslateEngine,
-                        trimmedQuery,
-                        resolvedTranslateTo,
-                        translateResult?.externalLinks,
-                      );
-                      openUrl(extUrl, true);
-                    }}
-                    className="flex items-center gap-1 rounded-full border border-[#1890ff]/40 bg-[#1890ff]/12 px-2.5 py-1 text-[11px] font-medium text-[#1890ff] transition-colors hover:bg-[#1890ff] hover:text-white dark:text-sky-300"
-                  >
-                    <span>
-                      打开{preferredTranslateEngine === 'baidu' ? '百度翻译' : 'DeepL'}
-                    </span>
-                    <ExternalLink className="h-3 w-3" />
-                  </button>
-                )}
-              <button
-                type="button"
-                onClick={() => void runTranslate(query)}
-                disabled={!trimmedQuery || translateLoading}
-                className="flex items-center gap-1 rounded-full bg-[#1890ff] px-3 py-1 text-[11px] font-medium text-white transition-colors hover:bg-[#1677ff] disabled:opacity-50"
-              >
-                {translateLoading ? (
-                  <Loader2 className="h-3 w-3 animate-spin" />
-                ) : (
-                  <ArrowRightLeft className="h-3 w-3" />
-                )}
-                <span>内联翻译</span>
-              </button>
-            </div>
-          </div>
-
-          <div className="min-h-[64px] rounded-xl border border-white/30 bg-white/50 p-3 text-[14px] leading-relaxed dark:border-white/10 dark:bg-black/25">
-            {translateLoading ? (
-              <div className="flex items-center gap-2 text-slate-500 dark:text-zinc-400">
-                <Loader2 className="h-4 w-4 animate-spin text-[#1890ff]" />
-                <span>正在翻译中...</span>
-              </div>
-            ) : translateResult?.translatedText ? (
-              <div className="flex items-start justify-between gap-3">
-                <p className="break-words whitespace-pre-wrap">{translateResult.translatedText}</p>
-                <button
-                  type="button"
-                  onClick={() => void handleCopyTranslation()}
-                  className="flex shrink-0 items-center gap-1 rounded-lg bg-black/6 px-2 py-1 text-xs text-slate-600 transition-colors hover:bg-black/12 dark:bg-white/10 dark:text-zinc-200 dark:hover:bg-white/20"
-                >
-                  {copiedTranslate ? (
-                    <Check className="h-3.5 w-3.5 text-emerald-500" />
-                  ) : (
-                    <Copy className="h-3.5 w-3.5" />
-                  )}
-                  <span>{copiedTranslate ? '已复制' : '复制'}</span>
-                </button>
-              </div>
-            ) : translateError ? (
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <p className="text-xs text-amber-700 dark:text-amber-300">{translateError}</p>
-                {trimmedQuery && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const extUrl = buildExternalTranslateUrl(
-                        preferredTranslateEngine,
-                        trimmedQuery,
-                        resolvedTranslateTo,
-                        translateResult?.externalLinks,
-                      );
-                      openUrl(extUrl, true);
-                    }}
-                    className="flex items-center gap-1 rounded-full bg-[#1890ff] px-2.5 py-1 text-xs font-medium text-white hover:bg-[#1677ff]"
-                  >
-                    <span>在首选引擎查看</span>
-                    <ExternalLink className="h-3 w-3" />
-                  </button>
-                )}
-              </div>
-            ) : (
-              <p className="text-xs text-slate-500 dark:text-zinc-400">
-                在上方搜索框输入任意词语或句子，按 Enter 立即内联翻译，Shift+Enter 在外部翻译页打开。
-              </p>
-            )}
-          </div>
-
-          {trimmedQuery && (
-            <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
-              <span className="text-slate-500 dark:text-zinc-400">在外部翻译器中查看：</span>
-              <div className="flex flex-wrap items-center gap-1.5">
-                {(
-                  [
-                    {
-                      id: 'google' as const,
-                      label: 'Google 翻译',
-                      url: buildExternalTranslateUrl(
-                        'google',
-                        trimmedQuery,
-                        resolvedTranslateTo,
-                        translateResult?.externalLinks,
-                      ),
-                    },
-                    {
-                      id: 'baidu' as const,
-                      label: '百度翻译',
-                      url: buildExternalTranslateUrl(
-                        'baidu',
-                        trimmedQuery,
-                        resolvedTranslateTo,
-                        translateResult?.externalLinks,
-                      ),
-                    },
-                    {
-                      id: 'deepl' as const,
-                      label: 'DeepL',
-                      url: buildExternalTranslateUrl(
-                        'deepl',
-                        trimmedQuery,
-                        resolvedTranslateTo,
-                        translateResult?.externalLinks,
-                      ),
-                    },
-                  ].sort((a, b) => {
-                    if (a.id === preferredTranslateEngine) return -1;
-                    if (b.id === preferredTranslateEngine) return 1;
-                    return 0;
-                  })
-                ).map((ext) => {
-                  const safeUrl = sanitizeHttpUrl(ext.url);
-                  if (!safeUrl) return null;
-                  const isPreferred = ext.id === preferredTranslateEngine;
-                  return (
-                    <a
-                      key={ext.id}
-                      href={safeUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 transition-colors ${
-                        isPreferred
-                          ? 'bg-[#1890ff] font-medium text-white hover:bg-[#1677ff]'
-                          : 'bg-white/55 text-slate-700 hover:bg-white/85 dark:bg-white/10 dark:text-zinc-200 dark:hover:bg-white/20'
-                      }`}
-                    >
-                      <span>{ext.label}</span>
-                      <ExternalLink className="h-3 w-3" />
-                    </a>
-                  );
-                })}
-              </div>
-            </div>
-          )}
-        </div>
+        <QuickTranslatePanel
+          trimmedQuery={trimmedQuery}
+          preferredTranslateEngine={preferredTranslateEngine}
+          translateTarget={translateTarget}
+          resolvedTranslateTo={resolvedTranslateTo}
+          translateLoading={translateLoading}
+          translateResult={translateResult}
+          translateError={translateError}
+          copiedTranslate={copiedTranslate}
+          onSelectTranslateEngine={handleSelectTranslateEngine}
+          onChangeTargetLang={(target) => {
+            setTranslateTarget(target);
+            if (trimmedQuery) void runTranslate(query, target);
+          }}
+          onRunTranslate={() => void runTranslate(query)}
+          onCopyTranslation={() => void handleCopyTranslation()}
+        />
       )}
     </div>
   );

@@ -5,6 +5,7 @@ import {
   ExternalLink,
   Folder,
   Globe,
+  Image as ImageIcon,
   LayoutGrid,
   Loader2,
   PanelBottom,
@@ -14,24 +15,38 @@ import {
   Sparkles,
   User,
 } from 'lucide-react';
-import type { ItemSize } from '@/types';
-import { ICON_FALLBACK_COLORS, pickFallbackColor } from '@/data/constants';
 import {
-  DEFAULT_EXT_SERVER_URL,
-  EXT_STORAGE_KEYS,
+  DEFAULT_OFFICIAL_SERVER_URL,
+  EXTENSION_STORAGE_KEYS,
+  ICON_FALLBACK_COLORS,
+  QUOTA_LIMITS,
+  enqueuePendingBookmark,
+  pickFallbackColor,
+  type ItemSize,
+  type PendingExtensionBookmark,
+} from '@webdesk/shared';
+import {
   normalizeServerBaseUrl,
   type ExtensionMetaPage,
   type ExtensionMetadata,
-  type PendingExtensionBookmark,
 } from '@/utils/extensionBridge';
-import {
-  createId,
-  extractDomain,
-  getFallbackIconText,
-  getFaviconUrl,
-  normalizeUrl,
-} from '@/utils/layout';
+import { createId, getFallbackIconText } from '@/utils/layout';
+import { sanitizeHttpUrl } from '@/utils/urlSafety';
 import { testServerConnection, type ServerConnectionTestResult } from '@/api/client';
+import {
+  getCachedPopupServerHealth,
+  hasActiveWebDeskNewTab,
+  openOrFocusWebDeskTab,
+  setCachedPopupServerHealth,
+  syncPendingQueueActionBadge,
+} from '../shared/extensionUx.ts';
+import {
+  MAX_FAVICON_URL_LENGTH,
+  deriveFaviconFromUrl,
+  extractWebHostname,
+  sanitizeBookmarkFaviconUrl,
+  validateAndNormalizeWebUrl,
+} from '../shared/urlUtils.ts';
 
 type TargetType = 'page' | 'folder' | 'dock';
 type SelectableSize = Extract<ItemSize, '1x1' | '2x1' | '2x2'>;
@@ -53,10 +68,25 @@ function getChromeSafe(): typeof chrome | null {
   return null;
 }
 
+/**
+ * Sanitize a tab `favIconUrl` or manually entered icon URL using both `sanitizeHttpUrl(raw, true)`
+ * (rejecting `data:image/svg+xml` and unsafe protocols) and `MAX_FAVICON_URL_LENGTH` (`<= 4096`),
+ * automatically falling back to the site's derived `/favicon.ico` when invalid or oversized.
+ */
+function sanitizePopupFavicon(rawIcon: string | undefined | null, pageUrl: string): string {
+  const safeViaFrontendGuard = sanitizeHttpUrl(rawIcon, true);
+  if (safeViaFrontendGuard && safeViaFrontendGuard.length <= MAX_FAVICON_URL_LENGTH) {
+    return sanitizeBookmarkFaviconUrl(safeViaFrontendGuard, pageUrl, MAX_FAVICON_URL_LENGTH);
+  }
+  return deriveFaviconFromUrl(pageUrl);
+}
+
 export default function PopupApp() {
   const [title, setTitle] = useState('');
   const [url, setUrl] = useState('');
   const [favicon, setFavicon] = useState('');
+  const [isFaviconManuallyEdited, setIsFaviconManuallyEdited] = useState(false);
+  const [showCustomIconInput, setShowCustomIconInput] = useState(false);
   const [faviconError, setFaviconError] = useState(false);
   const [bgColor, setBgColor] = useState<string>(ICON_FALLBACK_COLORS[0]);
   const [size, setSize] = useState<SelectableSize>('1x1');
@@ -65,7 +95,7 @@ export default function PopupApp() {
   const [selectedPageId, setSelectedPageId] = useState<string>('');
   const [selectedFolderId, setSelectedFolderId] = useState<string>('');
 
-  const [serverUrl, setServerUrl] = useState<string>(DEFAULT_EXT_SERVER_URL);
+  const [serverUrl, setServerUrl] = useState<string>(DEFAULT_OFFICIAL_SERVER_URL);
   const [authToken, setAuthToken] = useState<string | null>(null);
   const [meta, setMeta] = useState<ExtensionMetadata | null>(null);
   const [health, setHealth] = useState<ServerConnectionTestResult | null>(null);
@@ -98,39 +128,52 @@ export default function PopupApp() {
     [currentPage],
   );
 
-  const pingBackend = useCallback(async (targetUrl: string) => {
-    setCheckingHealth(true);
-    const result = await testServerConnection(targetUrl);
-    setHealth(result);
-    setCheckingHealth(false);
-  }, []);
+  const pingBackend = useCallback(
+    async (targetUrl: string, options?: { forceRefresh?: boolean }) => {
+      if (!options?.forceRefresh) {
+        const cached = await getCachedPopupServerHealth<ServerConnectionTestResult>(targetUrl);
+        if (cached) {
+          setHealth(cached);
+          setCheckingHealth(false);
+          return;
+        }
+      }
+
+      setCheckingHealth(true);
+      const result = await testServerConnection(targetUrl);
+      await setCachedPopupServerHealth(targetUrl, result);
+      setHealth(result);
+      setCheckingHealth(false);
+    },
+    [],
+  );
 
   useEffect(() => {
     let active = true;
     const api = getChromeSafe();
 
     const loadInitialState = async () => {
-      let resolvedServerUrl = DEFAULT_EXT_SERVER_URL;
+      let resolvedServerUrl: string = DEFAULT_OFFICIAL_SERVER_URL;
 
       if (api?.storage?.local) {
         try {
           const data = await api.storage.local.get([
-            EXT_STORAGE_KEYS.META,
-            EXT_STORAGE_KEYS.SERVER_URL,
-            EXT_STORAGE_KEYS.AUTH_TOKEN,
+            EXTENSION_STORAGE_KEYS.META,
+            EXTENSION_STORAGE_KEYS.SERVER_URL,
+            EXTENSION_STORAGE_KEYS.AUTH_TOKEN,
           ]);
           if (!active) return;
 
-          const rawServer = data[EXT_STORAGE_KEYS.SERVER_URL];
+          const rawServer = data[EXTENSION_STORAGE_KEYS.SERVER_URL];
           if (typeof rawServer === 'string' && rawServer.trim()) {
-            resolvedServerUrl = normalizeServerBaseUrl(rawServer);
+            resolvedServerUrl = normalizeServerBaseUrl(rawServer) || DEFAULT_OFFICIAL_SERVER_URL;
           }
           setServerUrl(resolvedServerUrl);
 
-          const rawToken = data[EXT_STORAGE_KEYS.AUTH_TOKEN];
+          const rawToken = data[EXTENSION_STORAGE_KEYS.AUTH_TOKEN];
           setAuthToken(typeof rawToken === 'string' && rawToken.trim() ? rawToken.trim() : null);
 
-          const rawMeta = data[EXT_STORAGE_KEYS.META] as ExtensionMetadata | undefined;
+          const rawMeta = data[EXTENSION_STORAGE_KEYS.META] as ExtensionMetadata | undefined;
           if (rawMeta && Array.isArray(rawMeta.pages)) {
             setMeta(rawMeta);
             if (rawMeta.pages.length > 0) {
@@ -155,14 +198,17 @@ export default function PopupApp() {
           if (!active) return;
           const tab = tabs[0];
           const tabUrl = tab?.url?.trim() ?? '';
-          const isWeb = /^https?:\/\//i.test(tabUrl);
-          if (isWeb) {
-            const tabTitle = tab?.title?.trim() || extractDomain(tabUrl);
+          const validTabUrl = /^https?:\/\//i.test(tabUrl)
+            ? validateAndNormalizeWebUrl(tabUrl)
+            : null;
+          if (validTabUrl) {
+            const tabTitle = tab?.title?.trim() || extractWebHostname(validTabUrl);
             setTitle(tabTitle);
-            setUrl(tabUrl);
-            setFavicon(tab?.favIconUrl?.trim() || getFaviconUrl(tabUrl));
+            setUrl(validTabUrl);
+            setFavicon(sanitizePopupFavicon(tab?.favIconUrl, validTabUrl));
+            setIsFaviconManuallyEdited(false);
             setFaviconError(false);
-            setBgColor(pickFallbackColor(tabTitle + tabUrl));
+            setBgColor(pickFallbackColor(tabTitle + validTabUrl));
             setNonWebTabNotice(false);
           } else {
             setNonWebTabNotice(true);
@@ -196,16 +242,20 @@ export default function PopupApp() {
     }
   }, [currentPage, selectedFolderId]);
 
-  const previewTitle = title.trim() || (url.trim() ? extractDomain(url) : '网页标题');
+  const previewTitle = title.trim() || (url.trim() ? extractWebHostname(url) : '网页标题');
   const previewMonogram = getFallbackIconText(previewTitle, url);
-  const resolvedFavicon = favicon.trim() || (url.trim() ? getFaviconUrl(url) : '');
+  const resolvedFavicon = useMemo(
+    () =>
+      isFaviconManuallyEdited
+        ? sanitizePopupFavicon(favicon, url)
+        : sanitizePopupFavicon(favicon, url) || deriveFaviconFromUrl(url),
+    [favicon, isFaviconManuallyEdited, url],
+  );
 
   const handleOpenWebDesk = () => {
-    const api = getChromeSafe();
-    if (api?.tabs?.create) {
-      void api.tabs.create({ url: 'chrome://newtab' });
+    void openOrFocusWebDeskTab().finally(() => {
       window.close();
-    }
+    });
   };
 
   const handleOpenOptions = () => {
@@ -219,9 +269,9 @@ export default function PopupApp() {
     e.preventDefault();
     setErrorMsg(null);
 
-    const normalized = normalizeUrl(url);
-    if (!normalized || !/^https?:\/\/.+\..+/i.test(normalized) && !/^https?:\/\/(localhost|127\.0\.0\.1)/i.test(normalized)) {
-      setErrorMsg('请输入有效的网页地址（例如 https://github.com）');
+    const normalized = validateAndNormalizeWebUrl(url);
+    if (!normalized) {
+      setErrorMsg('请输入有效的网页地址（如 https://github.com 或 http://localhost:3000）');
       return;
     }
 
@@ -230,12 +280,17 @@ export default function PopupApp() {
       return;
     }
 
-    const finalTitle = title.trim() || extractDomain(normalized);
+    const finalTitle = title.trim() || extractWebHostname(normalized);
+    const safeIcon = sanitizePopupFavicon(
+      isFaviconManuallyEdited ? favicon : favicon || deriveFaviconFromUrl(normalized),
+      normalized,
+    );
+
     const entry: PendingExtensionBookmark = {
       id: createId('ext'),
       title: finalTitle,
       url: normalized,
-      icon: resolvedFavicon || undefined,
+      icon: safeIcon || undefined,
       bgColor,
       size: targetType === 'page' ? size : '1x1',
       targetType,
@@ -250,26 +305,9 @@ export default function PopupApp() {
       let liveSynced = false;
 
       if (api?.storage?.local) {
-        const stored = await api.storage.local.get([EXT_STORAGE_KEYS.PENDING_ADDS]);
-        const existing = Array.isArray(stored[EXT_STORAGE_KEYS.PENDING_ADDS])
-          ? (stored[EXT_STORAGE_KEYS.PENDING_ADDS] as PendingExtensionBookmark[])
-          : [];
-        await api.storage.local.set({
-          [EXT_STORAGE_KEYS.PENDING_ADDS]: [...existing, entry],
-        });
-
-        if (typeof api.runtime?.getContexts === 'function') {
-          try {
-            const newtabUrl = api.runtime.getURL('newtab.html');
-            const contexts = await api.runtime.getContexts({
-              contextTypes: ['TAB' as chrome.runtime.ContextType],
-              documentUrls: [newtabUrl],
-            });
-            liveSynced = Array.isArray(contexts) && contexts.length > 0;
-          } catch {
-            liveSynced = false;
-          }
-        }
+        await enqueuePendingBookmark(entry, QUOTA_LIMITS.MAX_PENDING_BOOKMARKS);
+        liveSynced = await hasActiveWebDeskNewTab();
+        void syncPendingQueueActionBadge();
       }
 
       const targetLabel =
@@ -287,14 +325,17 @@ export default function PopupApp() {
         liveSynced,
         hasCloudAuth: Boolean(authToken),
       });
-    } catch {
-      setErrorMsg('保存失败，请检查扩展存储权限后重试');
+    } catch (err) {
+      const detail = err instanceof Error && err.message ? `（${err.message}）` : '';
+      setErrorMsg(`保存失败，扩展存储写入异常，请检查存储空间或权限后重试${detail}`);
     } finally {
       setSubmitting(false);
     }
   };
 
-  const userDisplay = meta?.user?.nickname || meta?.user?.username || (authToken ? '已登录用户' : null);
+  const userDisplay = authToken
+    ? meta?.user?.nickname || meta?.user?.username || '已登录用户'
+    : null;
 
   return (
     <div className="w-[360px] p-3 text-slate-100 select-none">
@@ -314,7 +355,7 @@ export default function PopupApp() {
               </div>
               <button
                 type="button"
-                onClick={() => void pingBackend(serverUrl)}
+                onClick={() => void pingBackend(serverUrl, { forceRefresh: true })}
                 title={`Rust 后端: ${serverUrl}${health?.version ? ` (v${health.version})` : ''}\n点击重新检测`}
                 className="mt-0.5 flex items-center gap-1.5 text-[11px] text-slate-300/85 hover:text-white transition-colors cursor-pointer"
               >
@@ -429,7 +470,7 @@ export default function PopupApp() {
               </div>
             )}
 
-            {/* Title & URL Inputs */}
+            {/* Title, URL & Optional Custom Icon Inputs */}
             <div className="space-y-2">
               <div>
                 <label className="block text-[11px] text-slate-300/90 mb-1">网站名称</label>
@@ -443,7 +484,17 @@ export default function PopupApp() {
                 />
               </div>
               <div>
-                <label className="block text-[11px] text-slate-300/90 mb-1">网页地址</label>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="block text-[11px] text-slate-300/90">网页地址</label>
+                  <button
+                    type="button"
+                    onClick={() => setShowCustomIconInput((prev) => !prev)}
+                    className="inline-flex items-center gap-1 text-[10px] text-sky-300/90 hover:text-sky-200 transition-colors cursor-pointer"
+                  >
+                    <ImageIcon className="w-2.5 h-2.5" />
+                    <span>{showCustomIconInput ? '收起图标地址' : '自定义图标'}</span>
+                  </button>
+                </div>
                 <input
                   type="text"
                   value={url}
@@ -451,14 +502,55 @@ export default function PopupApp() {
                     const nextUrl = e.target.value;
                     setUrl(nextUrl);
                     setFaviconError(false);
-                    if (!favicon) {
-                      setFavicon(getFaviconUrl(nextUrl));
+                    if (!isFaviconManuallyEdited) {
+                      setFavicon(deriveFaviconFromUrl(nextUrl));
                     }
                   }}
                   placeholder="https://example.com"
                   className="ext-input w-full h-8.5 px-2.5 rounded-lg text-xs font-mono"
                 />
               </div>
+
+              {showCustomIconInput && (
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="block text-[11px] text-slate-300/90">
+                      图标地址（可选，留空自动按网址派生）
+                    </label>
+                    {isFaviconManuallyEdited && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsFaviconManuallyEdited(false);
+                          setFavicon(deriveFaviconFromUrl(url));
+                          setFaviconError(false);
+                        }}
+                        className="text-[10px] text-slate-400 hover:text-white transition-colors cursor-pointer"
+                      >
+                        恢复自动
+                      </button>
+                    )}
+                  </div>
+                  <input
+                    type="text"
+                    value={isFaviconManuallyEdited ? favicon : ''}
+                    onChange={(e) => {
+                      const nextIcon = e.target.value;
+                      setFaviconError(false);
+                      if (nextIcon.trim()) {
+                        setIsFaviconManuallyEdited(true);
+                        setFavicon(nextIcon);
+                      } else {
+                        setIsFaviconManuallyEdited(false);
+                        setFavicon(deriveFaviconFromUrl(url));
+                      }
+                    }}
+                    placeholder={deriveFaviconFromUrl(url) || 'https://example.com/favicon.ico'}
+                    maxLength={MAX_FAVICON_URL_LENGTH}
+                    className="ext-input w-full h-8 px-2.5 rounded-lg text-[11px] font-mono"
+                  />
+                </div>
+              )}
             </div>
 
             {/* Target Type Segmented Control */}

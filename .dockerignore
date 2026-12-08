@@ -7,13 +7,28 @@
 **/node_modules
 .pnpm-store
 
-# Build outputs
+# Browser extension (preserve extension/package.json for pnpm workspace lockfile topology)
+extension/*
+!extension/package.json
+
+# Test suites & coverage
+**/tests
+coverage
+
+# Documentation & store/static pages not used at runtime (keep docs/presets.json!)
+README.md
+docs/*.md
+docs/privacy-policy.html
+
+# Build outputs & archives
 **/target
 **/*.rs.bk
 **/dist
 **/dist-ssr
-extension/*.zip
-extension/store-assets/*.zip
+*.tsbuildinfo
+**/*.tsbuildinfo
+*.zip
+**/*.zip
 
 # Runtime data & local SQLite databases
 backend/data
@@ -26,8 +41,7 @@ data
 
 # Local environment & logs
 .env
-.env.local
-.env.*.local
+.env.*
 *.local
 *.log
 npm-debug.log*

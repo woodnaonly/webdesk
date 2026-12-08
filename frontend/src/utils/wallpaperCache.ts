@@ -331,14 +331,48 @@ async function rasterizeDualWallpaperFrames(source: HTMLImageElement | ImageBitm
   };
 }
 
+export interface TinyPosterCachePayload {
+  url: string;
+  poster: string;
+}
+
 /**
  * Read 0ms synchronous tiny wallpaper poster DataURI (`48px` JPEG) from `localStorage`.
+ * When `expectedUrl` is provided, strictly validates that the cached poster belongs to
+ * `expectedUrl` so switching accounts or resetting wallpaper never flashes the previous wallpaper.
+ * Gracefully tolerates legacy plain `data:image/...` strings and malformed JSON without throwing.
  */
-export function getTinyWallpaperPoster(): string | null {
+export function getTinyWallpaperPoster(expectedUrl?: string | null): string | null {
   if (typeof window === 'undefined') return null;
   try {
     const val = window.localStorage.getItem(TINY_POSTER_STORAGE_KEY);
-    return val && val.startsWith('data:image/') ? val : null;
+    if (!val) return null;
+
+    if (val.startsWith('{')) {
+      const parsed = JSON.parse(val) as Partial<TinyPosterCachePayload>;
+      if (
+        !parsed ||
+        typeof parsed !== 'object' ||
+        typeof parsed.poster !== 'string' ||
+        !parsed.poster.startsWith('data:image/')
+      ) {
+        return null;
+      }
+      if (expectedUrl !== undefined) {
+        const target = (expectedUrl ?? '').trim();
+        if (!target || typeof parsed.url !== 'string' || parsed.url.trim() !== target) {
+          return null;
+        }
+      }
+      return parsed.poster;
+    }
+
+    if (val.startsWith('data:image/')) {
+      // Legacy plain DataURI format has no source URL metadata:
+      // allow legacy unparameterized reads, but suppress mismatched/scoped boot flashes when expectedUrl is checked.
+      return expectedUrl === undefined ? val : null;
+    }
+    return null;
   } catch {
     return null;
   }
@@ -346,12 +380,21 @@ export function getTinyWallpaperPoster(): string | null {
 
 /**
  * Update or clear the 0ms synchronous tiny wallpaper poster in `localStorage`.
+ * Stores `{ url, poster }` JSON when `sourceUrl` is supplied for account & wallpaper URL isolation.
  */
-export function setTinyWallpaperPoster(dataUri: string | null): void {
+export function setTinyWallpaperPoster(
+  dataUri: string | null,
+  sourceUrl?: string | null,
+): void {
   if (typeof window === 'undefined') return;
   try {
     if (dataUri && dataUri.startsWith('data:image/')) {
-      window.localStorage.setItem(TINY_POSTER_STORAGE_KEY, dataUri);
+      const normalizedSource = typeof sourceUrl === 'string' ? sourceUrl.trim() : '';
+      const payload: TinyPosterCachePayload = {
+        url: normalizedSource,
+        poster: dataUri,
+      };
+      window.localStorage.setItem(TINY_POSTER_STORAGE_KEY, JSON.stringify(payload));
     } else {
       window.localStorage.removeItem(TINY_POSTER_STORAGE_KEY);
     }
@@ -389,7 +432,7 @@ export async function saveLocalWallpaperToIdb(file: File | Blob): Promise<string
     if (!saved) {
       throw new Error('IndexedDB 存储本地壁纸失败');
     }
-    setTinyWallpaperPoster(frames.tinyPoster);
+    setTinyWallpaperPoster(frames.tinyPoster, handle);
     void pruneOldWallpapers();
     return handle;
   } finally {
@@ -495,7 +538,7 @@ export async function cacheRemoteWallpaperFrame(
     const existing = await idbGet<StoredWallpaperRecord>(WALLPAPER_STORE_NAME, recordId);
     if (existing) {
       if (existing.tinyPoster) {
-        setTinyWallpaperPoster(existing.tinyPoster);
+        setTinyWallpaperPoster(existing.tinyPoster, trimmed);
       }
       return {
         idbUrl: `idb://${recordId}`,
@@ -517,7 +560,7 @@ export async function cacheRemoteWallpaperFrame(
       updatedAt: Date.now(),
     };
     await idbPut(WALLPAPER_STORE_NAME, record);
-    setTinyWallpaperPoster(frames.tinyPoster);
+    setTinyWallpaperPoster(frames.tinyPoster, trimmed);
     void pruneOldWallpapers();
 
     return {
@@ -555,6 +598,9 @@ export async function getIdbAssetBlob(
   if (recordId.startsWith('wp-')) {
     const wp = await idbGet<StoredWallpaperRecord>(WALLPAPER_STORE_NAME, recordId);
     if (!wp) return null;
+    if (wp.tinyPoster && !recordId.startsWith('wp-remote_')) {
+      setTinyWallpaperPoster(wp.tinyPoster, idbUrl.trim());
+    }
     return preferSmall && wp.smallBlob ? wp.smallBlob : wp.fullBlob;
   }
 

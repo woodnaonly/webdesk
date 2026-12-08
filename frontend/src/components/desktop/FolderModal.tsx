@@ -1,13 +1,21 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { SortableContext, rectSortingStrategy, useSortable } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
-import { Plus, X, ArrowUpRight, ExternalLink } from 'lucide-react';
+import { Plus, X, ArrowUpRight, ExternalLink, Search } from 'lucide-react';
+import { useFocusTrap } from '@/components/modals/useFocusTrap';
+import { useProgressiveList } from '@/hooks/useProgressiveList';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
 import type { DesktopItem } from '@/types';
 import { normalizeUrl, openUrl } from '@/utils/layout';
 import { sanitizeHttpUrl } from '@/utils/urlSafety';
-import { useDesktopDnd } from './DesktopDndCoordinator';
+import {
+  useActiveDrag,
+  useDesktopGridDnd,
+  useDesktopOverlayDnd,
+  useRegisterFolderPanel,
+} from './DesktopDndCoordinator';
+import { openFolderUrlsInBackground } from './desktopHelpers';
 import { TileIconVisual, triggerSystemAction } from './TileVisual';
 import { toast } from './ToastContainer';
 
@@ -60,7 +68,14 @@ const SortableFolderChild: React.FC<SortableFolderChildProps> = React.memo(
         style={style}
         {...attributes}
         {...listeners}
-        className={`relative flex flex-col items-center outline-none select-none ${
+        onKeyDown={(e) => {
+          listeners?.onKeyDown?.(e);
+          if (!e.defaultPrevented && e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+            e.preventDefault();
+            onClick(child);
+          }
+        }}
+        className={`relative flex flex-col items-center rounded-2xl outline-none select-none focus-visible:ring-2 focus-visible:ring-[#1890ff] ${
           isDragging ? 'opacity-30' : 'opacity-100'
         }`}
       >
@@ -124,12 +139,10 @@ export const FolderModal: React.FC = () => {
   const renameFolder = useDesktopStore((s) => s.renameFolder);
   const addItemToFolder = useDesktopStore((s) => s.addItemToFolder);
 
-  const {
-    altBadgesVisible,
-    isDraggingOutOfFolder,
-    activeDrag,
-    registerFolderPanelElement,
-  } = useDesktopDnd();
+  const activeDrag = useActiveDrag();
+  const { altBadgesVisible } = useDesktopGridDnd();
+  const { isDraggingOutOfFolder } = useDesktopOverlayDnd();
+  const registerFolderPanelElement = useRegisterFolderPanel();
 
   const found = useMemo(() => {
     if (!openFolderId) return null;
@@ -145,14 +158,19 @@ export const FolderModal: React.FC = () => {
   }, [openFolderId, pages]);
 
   const [title, setTitle] = useState('');
+  const [searchKeyword, setSearchKeyword] = useState('');
   const [adding, setAdding] = useState(false);
   const [newName, setNewName] = useState('');
   const [newUrl, setNewUrl] = useState('');
+  const dialogRef = useRef<HTMLDivElement>(null);
+
+  useFocusTrap(dialogRef, Boolean(openFolderId && found));
 
   useEffect(() => {
     if (found?.folder) {
       setTitle(found.folder.name);
     }
+    setSearchKeyword('');
     setAdding(false);
     setNewName('');
     setNewUrl('');
@@ -165,9 +183,33 @@ export const FolderModal: React.FC = () => {
   }, [registerFolderPanelElement]);
 
   const children = found?.folder.children ?? [];
+  const trimmedSearch = searchKeyword.trim().toLowerCase();
+
+  const filteredChildren = useMemo(() => {
+    if (!trimmedSearch) return children;
+    return children.filter((child) => {
+      const hay = `${child.name} ${child.description ?? ''} ${child.url ?? ''}`.toLowerCase();
+      return hay.includes(trimmedSearch);
+    });
+  }, [children, trimmedSearch]);
+
+  const {
+    visibleItems: visibleChildren,
+    totalCount: totalFilteredCount,
+    visibleCount,
+    hasMore,
+    loadMore,
+    sentinelRef,
+  } = useProgressiveList(filteredChildren, {
+    threshold: 60,
+    initialCount: 60,
+    batchSize: 60,
+    resetKey: `${found?.folder.id ?? ''}:${trimmedSearch}`,
+  });
+
   const childSortableIds = useMemo(
-    () => children.map((c) => `folder-item:${c.id}`),
-    [children],
+    () => visibleChildren.map((c) => `folder-item:${c.id}`),
+    [visibleChildren],
   );
 
   if (!openFolderId || !found) return null;
@@ -210,42 +252,7 @@ export const FolderModal: React.FC = () => {
   };
 
   const handleOpenAllInFolder = () => {
-    const urls = children
-      .filter((c) => c.type === 'link' && Boolean(c.url))
-      .map((c) => sanitizeHttpUrl(normalizeUrl(c.url!)))
-      .filter((u): u is string => Boolean(u));
-
-    if (urls.length === 0) {
-      toast.info('文件夹内暂无可打开的网址');
-      return;
-    }
-    if (
-      urls.length > 10 &&
-      !window.confirm(`确定要在后台一次性打开「${folder.name}」中的全部 ${urls.length} 个网页吗？`)
-    ) {
-      return;
-    }
-
-    const chromeTabsCreate = (
-      globalThis as {
-        chrome?: {
-          tabs?: {
-            create?: (createProperties: { url: string; active?: boolean }) => void;
-          };
-        };
-      }
-    ).chrome?.tabs?.create;
-
-    if (typeof chromeTabsCreate === 'function') {
-      for (const url of urls) {
-        chromeTabsCreate({ url, active: false });
-      }
-    } else {
-      for (const url of urls) {
-        window.open(url, '_blank', 'noopener,noreferrer');
-      }
-    }
-    toast.success(`已在后台打开 ${urls.length} 个网页`);
+    openFolderUrlsInBackground(folder.name, children);
   };
 
   const handleQuickAdd = (e: React.FormEvent) => {
@@ -278,12 +285,17 @@ export const FolderModal: React.FC = () => {
 
   return (
     <div
+      ref={dialogRef}
+      tabIndex={-1}
+      role="dialog"
+      aria-modal="true"
+      aria-label={`文件夹：${folder.name}`}
       onClick={() => {
         if (!isDraggingFolderChild) {
           closeFolder();
         }
       }}
-      className={`fixed inset-0 z-50 flex flex-col items-center justify-center px-4 transition-colors duration-200 ${
+      className={`fixed inset-0 z-50 flex flex-col items-center justify-center px-4 outline-none transition-colors duration-200 ${
         isDraggingOutOfFolder
           ? 'bg-sky-950/35 backdrop-blur-[3px]'
           : 'bg-black/35 backdrop-blur-[6px]'
@@ -303,6 +315,8 @@ export const FolderModal: React.FC = () => {
             if (e.key === 'Enter') {
               e.currentTarget.blur();
             } else if (e.key === 'Escape') {
+              e.preventDefault();
+              e.stopPropagation();
               setTitle(folder.name);
               e.currentTarget.blur();
             }
@@ -315,6 +329,7 @@ export const FolderModal: React.FC = () => {
       {/* Frosted Folder Container */}
       <div
         ref={registerFolderPanelElement}
+        data-progressive-scroll-root="1"
         onClick={(e) => e.stopPropagation()}
         className={`glass-folder-modal animate-modal-in mac-scrollbar relative max-h-[72vh] min-h-[280px] w-[92vw] max-w-[820px] overflow-y-auto rounded-[20px] p-6 transition-all duration-150 sm:p-8 ${
           isDraggingOutOfFolder
@@ -322,71 +337,125 @@ export const FolderModal: React.FC = () => {
             : ''
         }`}
       >
-        {/* Top-Right Action Controls (Open All Links & Close) */}
-        <div className="absolute top-3.5 right-3.5 flex items-center gap-1.5">
-          {linkCount > 1 && (
+        {/* Top-Right Action Controls (Search for large folders, Open All Links & Close) */}
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          {children.length > 24 ? (
+            <div className="relative min-w-[180px] max-w-[260px] flex-1">
+              <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-white/60" />
+              <input
+                type="text"
+                value={searchKeyword}
+                onChange={(e) => setSearchKeyword(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape' && searchKeyword) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setSearchKeyword('');
+                  }
+                }}
+                placeholder={`检索文件夹内全部 ${children.length} 项...`}
+                className="h-7 w-full rounded-full border border-white/20 bg-black/20 pr-7 pl-8 text-xs text-white placeholder:text-white/55 outline-none focus:border-white/55 focus:bg-black/30"
+              />
+              {searchKeyword && (
+                <button
+                  type="button"
+                  onClick={() => setSearchKeyword('')}
+                  aria-label="清空文件夹搜索"
+                  className="absolute top-1/2 right-2 -translate-y-1/2 text-white/65 hover:text-white cursor-pointer"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              )}
+            </div>
+          ) : (
+            <div />
+          )}
+
+          <div className="ml-auto flex items-center gap-1.5">
+            {linkCount > 1 && (
+              <button
+                type="button"
+                onClick={handleOpenAllInFolder}
+                title="在后台打开此文件夹内的全部网址（桌面中键点击文件夹同样有效）"
+                className="flex h-7 cursor-pointer items-center gap-1 rounded-full bg-black/18 px-2.5 text-[11px] font-medium text-white/85 transition-colors hover:bg-black/32 hover:text-white"
+              >
+                <ExternalLink className="h-3 w-3" />
+                <span>全部打开 ({linkCount})</span>
+              </button>
+            )}
             <button
               type="button"
-              onClick={handleOpenAllInFolder}
-              title="在后台打开此文件夹内的全部网址（桌面中键点击文件夹同样有效）"
-              className="flex h-7 items-center gap-1 rounded-full bg-black/18 px-2.5 text-[11px] font-medium text-white/85 transition-colors hover:bg-black/32 hover:text-white"
+              onClick={closeFolder}
+              aria-label="关闭文件夹"
+              className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full bg-black/15 text-white/85 transition-colors hover:bg-black/30 hover:text-white"
             >
-              <ExternalLink className="h-3 w-3" />
-              <span>全部打开 ({linkCount})</span>
+              <X className="h-4 w-4" />
             </button>
-          )}
-          <button
-            type="button"
-            onClick={closeFolder}
-            aria-label="关闭文件夹"
-            className="flex h-7 w-7 items-center justify-center rounded-full bg-black/15 text-white/85 transition-colors hover:bg-black/30 hover:text-white"
-          >
-            <X className="h-4 w-4" />
-          </button>
+          </div>
         </div>
 
         {/* Child Items Sortable Grid */}
         <SortableContext items={childSortableIds} strategy={rectSortingStrategy}>
-          <div
-            className="mt-2 grid justify-items-center gap-x-6 gap-y-6"
-            style={{
-              gridTemplateColumns: `repeat(auto-fill, minmax(${tileSize + 24}px, 1fr))`,
-            }}
-          >
-            {children.map((child, idx) => (
-              <SortableFolderChild
-                key={child.id}
-                child={child}
-                folderId={folder.id}
-                pageIndex={pageIndex}
-                tileSize={tileSize}
-                borderRadius={iconSettings.borderRadius}
-                shortcutBadge={altBadgesVisible && idx < 9 ? idx + 1 : undefined}
-                onClick={handleChildClick}
-                onContextMenu={handleChildContextMenu}
-              />
-            ))}
+          {trimmedSearch && visibleChildren.length === 0 ? (
+            <div className="py-12 text-center text-xs text-white/75">
+              未在此文件夹中找到匹配「{searchKeyword.trim()}」的图标
+            </div>
+          ) : (
+            <div
+              className="mt-1 grid justify-items-center gap-x-6 gap-y-6"
+              style={{
+                gridTemplateColumns: `repeat(auto-fill, minmax(${tileSize + 24}px, 1fr))`,
+              }}
+            >
+              {visibleChildren.map((child, idx) => (
+                <SortableFolderChild
+                  key={child.id}
+                  child={child}
+                  folderId={folder.id}
+                  pageIndex={pageIndex}
+                  tileSize={tileSize}
+                  borderRadius={iconSettings.borderRadius}
+                  shortcutBadge={altBadgesVisible && idx < 9 ? idx + 1 : undefined}
+                  onClick={handleChildClick}
+                  onContextMenu={handleChildContextMenu}
+                />
+              ))}
 
-            {/* Quick "+ 添加" tile inside folder */}
+              {/* Quick "+ 添加" tile inside folder */}
+              {!trimmedSearch && (
+                <button
+                  type="button"
+                  onClick={() => setAdding((v) => !v)}
+                  className="group flex cursor-pointer flex-col items-center outline-none select-none"
+                >
+                  <div
+                    className="flex items-center justify-center border border-dashed border-white/45 bg-white/15 text-white/90 transition-all duration-150 group-hover:scale-[1.06] group-hover:border-white/80 group-hover:bg-white/25"
+                    style={{
+                      width: tileSize,
+                      height: tileSize,
+                      borderRadius: Math.min(iconSettings.borderRadius, Math.round(tileSize / 2)),
+                    }}
+                  >
+                    <Plus className="h-6 w-6" />
+                  </div>
+                  <span className="tile-label-shadow mt-1.5 text-[12px] text-white/90">添加</span>
+                </button>
+              )}
+            </div>
+          )}
+        </SortableContext>
+
+        {hasMore && (
+          <div ref={sentinelRef} className="mt-5 flex justify-center">
             <button
               type="button"
-              onClick={() => setAdding((v) => !v)}
-              className="group flex flex-col items-center outline-none select-none"
+              onClick={loadMore}
+              className="cursor-pointer rounded-full border border-white/25 bg-black/22 px-3.5 py-1 text-[11px] text-white/85 transition hover:bg-black/35 hover:text-white"
             >
-              <div
-                className="flex items-center justify-center border border-dashed border-white/45 bg-white/15 text-white/90 transition-all duration-150 group-hover:scale-[1.06] group-hover:border-white/80 group-hover:bg-white/25"
-                style={{
-                  width: tileSize,
-                  height: tileSize,
-                  borderRadius: Math.min(iconSettings.borderRadius, Math.round(tileSize / 2)),
-                }}
-              >
-                <Plus className="h-6 w-6" />
-              </div>
-              <span className="tile-label-shadow mt-1.5 text-[12px] text-white/90">添加</span>
+              已展示 {visibleCount} / {totalFilteredCount} 项 · 向下滚动或点击加载更多
             </button>
           </div>
-        </SortableContext>
+        )}
 
         {/* Inline Quick-Add Form */}
         {adding && (
