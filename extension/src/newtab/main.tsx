@@ -2,6 +2,10 @@ import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import '../styles/newtab.css';
 import { hydrateExtensionStorage } from '@/utils/extensionBridge';
+import {
+  healStaleActionFeedbackBadge,
+  syncPendingQueueActionBadge,
+} from '../shared/extensionUx.ts';
 
 const HYDRATION_BOOT_TIMEOUT_MS = 250;
 
@@ -23,7 +27,13 @@ async function bootstrapNewTab() {
     }
   }
 
-  const { default: App } = await import('../../../frontend/src/App');
+  void healStaleActionFeedbackBadge().then((healed) => {
+    if (!healed) {
+      void syncPendingQueueActionBadge();
+    }
+  });
+
+  const { default: App } = await import('@/App');
 
   createRoot(document.getElementById('root')!).render(
     <StrictMode>

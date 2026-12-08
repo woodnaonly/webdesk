@@ -13,7 +13,13 @@
     "noUnusedParameters": true,
     "noFallthroughCasesInSwitch": true,
     "skipLibCheck": true,
-    "types": []
+    "typeRoots": [
+      "./node_modules/@types",
+      "../../node_modules/@types",
+      "../../frontend/node_modules/@types",
+      "../../extension/node_modules/@types"
+    ],
+    "types": ["node"]
   },
-  "include": ["src/**/*.ts"]
+  "include": ["src/**/*.ts", "tests/**/*.ts"]
 }

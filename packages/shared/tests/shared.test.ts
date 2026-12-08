@@ -9,6 +9,9 @@ import {
   QUOTA_LIMITS,
   buildPendingBookmarkKey,
   chromeStorageLocalGetByPrefixDetailed,
+  chromeStorageSessionGet,
+  chromeStorageSessionRemoveAsync,
+  chromeStorageSessionSetAsync,
   decodeJwtExp,
   decodeJwtPayload,
   deriveFaviconFromUrl,
@@ -17,11 +20,13 @@ import {
   isApiErrorEnvelope,
   isApiSuccessEnvelope,
   isBackupSource,
+  isChromeStorageSessionAvailable,
   isIpv6LiteralHost,
   isJwtExpired,
   isLoopbackHostname,
   isNonLoopbackHttpUrl,
   isValidPendingExtensionBookmark,
+  normalizeExtensionAuthStorageMode,
   normalizeServerBaseUrl,
   pickFallbackColor,
   sanitizeBookmarkFaviconUrl,
@@ -264,6 +269,14 @@ describe('@webdesk/shared P1: urlSecurity IPv6 canonicalization, loopback detect
       'https://webdesk.dyos.top',
     );
     assert.equal(
+      normalizeServerBaseUrl('https://example.com/api/v1/'),
+      'https://example.com',
+    );
+    assert.equal(
+      normalizeServerBaseUrl('https://example.com/sub/api/?foo=1'),
+      'https://example.com/sub',
+    );
+    assert.equal(
       normalizeServerBaseUrl('https://example.com/webdesk/api/v1/?x=1#y'),
       'https://example.com/webdesk',
     );
@@ -339,5 +352,48 @@ describe('@webdesk/shared P2: contracts, JWT preflight & palettes', () => {
     assert.equal(pickFallbackColor(''), ICON_FALLBACK_COLORS[0]);
     assert.equal(pickFallbackColor('', DIRECTORY_FALLBACK_COLORS), DIRECTORY_FALLBACK_COLORS[0]);
     assert.ok(DIRECTORY_FALLBACK_COLORS.includes(pickFallbackColor('github.com', DIRECTORY_FALLBACK_COLORS)));
+  });
+
+  it('normalizes extension auth storage modes and supports dual-mode chrome.storage.session helpers', async () => {
+    assert.equal(EXTENSION_STORAGE_KEYS.AUTH_STORAGE_MODE, 'webdesk_auth_storage_mode');
+    assert.equal(normalizeExtensionAuthStorageMode('session'), 'session');
+    assert.equal(normalizeExtensionAuthStorageMode('local'), 'local');
+    assert.equal(normalizeExtensionAuthStorageMode(undefined), 'local');
+    assert.equal(normalizeExtensionAuthStorageMode('invalid'), 'local');
+    assert.equal(isChromeStorageSessionAvailable(), false);
+
+    const sessionMap = new Map<string, unknown>();
+    (globalThis as unknown as { chrome: unknown }).chrome = {
+      runtime: { id: 'test-ext' },
+      storage: {
+        session: {
+          get: (keys: string[] | null, cb: (items: Record<string, unknown>) => void) => {
+            const out: Record<string, unknown> = {};
+            const list = keys === null ? Array.from(sessionMap.keys()) : keys;
+            for (const k of list) {
+              if (sessionMap.has(k)) out[k] = sessionMap.get(k);
+            }
+            cb(out);
+          },
+          set: (items: Record<string, unknown>, cb: () => void) => {
+            for (const [k, v] of Object.entries(items)) sessionMap.set(k, v);
+            cb();
+          },
+          remove: (keys: string | string[], cb: () => void) => {
+            const list = Array.isArray(keys) ? keys : [keys];
+            for (const k of list) sessionMap.delete(k);
+            cb();
+          },
+        },
+      },
+    };
+
+    assert.equal(isChromeStorageSessionAvailable(), true);
+    await chromeStorageSessionSetAsync({ [EXTENSION_STORAGE_KEYS.AUTH_TOKEN]: 'session-jwt-1' });
+    const read1 = await chromeStorageSessionGet([EXTENSION_STORAGE_KEYS.AUTH_TOKEN]);
+    assert.equal(read1[EXTENSION_STORAGE_KEYS.AUTH_TOKEN], 'session-jwt-1');
+    await chromeStorageSessionRemoveAsync(EXTENSION_STORAGE_KEYS.AUTH_TOKEN);
+    const read2 = await chromeStorageSessionGet([EXTENSION_STORAGE_KEYS.AUTH_TOKEN]);
+    assert.equal(read2[EXTENSION_STORAGE_KEYS.AUTH_TOKEN], undefined);
   });
 });

@@ -11,6 +11,7 @@ import {
   countPendingBookmarksInStorage,
   decodeJwtExp,
   decodeJwtPayload,
+  isJwtExpired,
 } from '@webdesk/shared';
 
 export { decodeJwtPayload };
@@ -954,7 +955,7 @@ export async function healStaleActionFeedbackBadge(): Promise<boolean> {
 // 6. Zero-Dependency Local JWT Expiration Pre-Check
 // ============================================================================
 
-export type AuthTokenState = 'none' | 'valid' | 'expired';
+export type AuthTokenState = 'none' | 'valid' | 'expired' | 'invalid';
 
 export function getJwtExpiryMs(token: string): number | null {
   const exp = decodeJwtExp(token);
@@ -963,19 +964,23 @@ export function getJwtExpiryMs(token: string): number | null {
 }
 
 /**
- * Inspect local JWT expiration without network round-trips so Popup and Options can
- * accurately report "登录已过期（待重登）" instead of falsely claiming active cloud sync.
+ * Inspect local JWT expiration without network round-trips using `@webdesk/shared`
+ * fail-closed JWT helpers (`decodeJwtExp` / `isJwtExpired`).
+ * Explicitly distinguishes missing (`'none'`), malformed or missing-`exp` (`'invalid'`),
+ * expired (`'expired'`), and valid (`'valid'`) tokens so corrupted values never falsely
+ * display active cloud sync in Popup or Options UI.
  */
 export function inspectAuthTokenState(
   token: string | null | undefined,
   nowMs: number = Date.now(),
+  skewSeconds: number = 0,
 ): AuthTokenState {
   if (typeof token !== 'string' || !token.trim()) {
     return 'none';
   }
-  const expiryMs = getJwtExpiryMs(token);
-  if (expiryMs !== null && nowMs >= expiryMs) {
-    return 'expired';
+  const exp = decodeJwtExp(token);
+  if (exp === null) {
+    return 'invalid';
   }
-  return 'valid';
+  return isJwtExpired(token, skewSeconds, nowMs) ? 'expired' : 'valid';
 }

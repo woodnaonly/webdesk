@@ -7,6 +7,7 @@ import {
   chromeStorageLocalSetAsync,
   isLoopbackHostname,
   isNonLoopbackHttpUrl,
+  normalizeServerBaseUrl,
   type ExtensionMetaFolder,
   type ExtensionMetaPage,
   type ExtensionMetaUser,
@@ -82,8 +83,23 @@ export interface ChromeApiLike {
       callback?: (removed: boolean) => void,
     ) => Promise<boolean> | void;
   };
+  action?: {
+    getBadgeText?: (
+      details: { tabId?: number },
+      callback?: (result: string) => void,
+    ) => Promise<string> | void;
+    setBadgeText?: (
+      details: { text: string },
+      callback?: () => void,
+    ) => Promise<void> | void;
+    setBadgeBackgroundColor?: (
+      details: { color: string },
+      callback?: () => void,
+    ) => Promise<void> | void;
+  };
   storage?: {
     local?: unknown;
+    session?: unknown;
     onChanged?: {
       addListener: (
         cb: (changes: Record<string, ChromeStorageChange>, areaName: string) => void,
@@ -97,6 +113,7 @@ export interface ChromeApiLike {
 
 export interface WebDeskPreloadPayload extends Record<string, unknown> {
   __preloadError?: boolean;
+  __preloadSessionResolved?: boolean;
   __clearSensitive?: () => void;
   clearSensitive?: () => void;
 }
@@ -128,16 +145,11 @@ export function chromeStorageRemove(keys: string | string[]): void {
 
 export const isLoopbackServerHost = isLoopbackHostname;
 export const isNonLoopbackHttpServerUrl = isNonLoopbackHttpUrl;
+export { normalizeServerBaseUrl };
 
 export function isChromeExtension(): boolean {
   const api = getChromeApi();
   return Boolean(api?.runtime?.id);
-}
-
-export function normalizeServerBaseUrl(url: string): string {
-  const trimmed = url.trim();
-  if (!trimmed) return '';
-  return trimmed.replace(/\/+$/, '');
 }
 
 export function extractOriginForComparison(baseUrl: string): string {

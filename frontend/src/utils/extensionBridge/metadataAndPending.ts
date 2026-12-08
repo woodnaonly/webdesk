@@ -3,6 +3,7 @@ import {
   chromeStorageLocalGetByPrefix,
   chromeStorageLocalRemoveAsync,
   chromeStorageLocalSetAsync,
+  countPendingBookmarksInStorage,
   enqueuePendingBookmark,
   isValidPendingExtensionBookmark,
   safePendingBookmarkCreatedAt,
@@ -66,6 +67,71 @@ export function syncExtensionMetadata(
 
 export const enqueuePendingExtensionBookmark = enqueuePendingBookmark;
 
+const TRANSIENT_FEEDBACK_BADGE_TEXTS = new Set(['✓', '!']);
+
+function readActionBadgeTextSafe(): Promise<string | null> {
+  const api = getChromeApi();
+  const getFn = api?.action?.getBadgeText;
+  if (typeof getFn !== 'function') return Promise.resolve(null);
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (text: string | null) => {
+      if (!settled) {
+        settled = true;
+        resolve(text);
+      }
+    };
+    try {
+      const maybePromise = getFn.call(api?.action, {}, (text) => {
+        if (api?.runtime?.lastError) {
+          finish(null);
+        } else {
+          finish(typeof text === 'string' ? text : '');
+        }
+      });
+      if (maybePromise && typeof (maybePromise as Promise<string>).then === 'function') {
+        (maybePromise as Promise<string>).then(
+          (text) => finish(api?.runtime?.lastError ? null : typeof text === 'string' ? text : ''),
+          () => finish(null),
+        );
+      }
+    } catch {
+      finish(null);
+    }
+  });
+}
+
+function clearActionBadgeSafe(): void {
+  const api = getChromeApi();
+  if (!api?.action?.setBadgeText) return;
+  try {
+    api.action.setBadgeText({ text: '' }, () => {
+      void api.runtime?.lastError;
+    });
+  } catch {
+    // Ignore action badge errors
+  }
+}
+
+async function syncOrHealActionBadgeAfterDrain(drainedAny: boolean): Promise<void> {
+  const api = getChromeApi();
+  if (!api?.action?.setBadgeText) return;
+
+  const currentBadge = await readActionBadgeTextSafe();
+  const isStaleTransient =
+    typeof currentBadge === 'string' && TRANSIENT_FEEDBACK_BADGE_TEXTS.has(currentBadge);
+
+  if (!drainedAny && !isStaleTransient) {
+    return;
+  }
+
+  const remaining = await countPendingBookmarksInStorage();
+  if (remaining <= 0 || isStaleTransient) {
+    clearActionBadgeSafe();
+  }
+}
+
 function pruneProcessedIdsIfNeeded(processedIds: Set<string>): void {
   const maxTracked = MAX_PENDING_EXTENSION_BOOKMARKS * 4;
   while (processedIds.size > maxTracked) {
@@ -111,6 +177,7 @@ async function drainPendingStorageUnderLock(
       !hasLegacyKey &&
       keysToRemove.length === 0
     ) {
+      await syncOrHealActionBadgeAfterDrain(false);
       return;
     }
 
@@ -185,6 +252,7 @@ async function drainPendingStorageUnderLock(
     if (keysToRemove.length > 0) {
       await chromeStorageLocalRemoveAsync(keysToRemove);
     }
+    await syncOrHealActionBadgeAfterDrain(keysToRemove.length > 0);
   });
 }
 

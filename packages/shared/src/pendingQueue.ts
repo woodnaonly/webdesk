@@ -54,6 +54,7 @@ interface MinimalChromeGlobal {
   };
   storage?: {
     local?: MinimalStorageArea;
+    session?: MinimalStorageArea;
   };
 }
 
@@ -72,16 +73,13 @@ function getChromeGlobal(): MinimalChromeGlobal | null {
   return candidate ?? null;
 }
 
-/**
- * Dual-mode (callback + Promise) `chrome.storage.local.get` wrapper that distinguishes
- * storage read failures (`runtime.lastError` / Promise rejection) from empty keys.
- */
-export function chromeStorageLocalGetDetailed(
+function chromeStorageAreaGetDetailed(
+  areaName: 'local' | 'session',
   keys: string[] | null = null,
 ): Promise<ChromeStorageReadOutcome> {
   const api = getChromeGlobal();
-  const local = api?.storage?.local;
-  if (!local) return Promise.resolve({ data: {}, hasError: false });
+  const area = api?.storage?.[areaName];
+  if (!area) return Promise.resolve({ data: {}, hasError: false });
 
   return new Promise((resolve) => {
     let settled = false;
@@ -96,7 +94,7 @@ export function chromeStorageLocalGetDetailed(
     };
 
     try {
-      const maybePromise = local.get(keys, (items) => {
+      const maybePromise = area.get(keys, (items) => {
         if (api?.runtime?.lastError) {
           finish({}, true);
         } else {
@@ -124,10 +122,146 @@ export function chromeStorageLocalGetDetailed(
   });
 }
 
+function chromeStorageAreaSetAsync(
+  areaName: 'local' | 'session',
+  items: Record<string, unknown>,
+): Promise<void> {
+  const api = getChromeGlobal();
+  const area = api?.storage?.[areaName];
+  if (!area) return Promise.resolve();
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finishResolve = () => {
+      if (!settled) {
+        settled = true;
+        resolve();
+      }
+    };
+    const finishReject = (err: unknown) => {
+      if (!settled) {
+        settled = true;
+        reject(
+          err instanceof Error
+            ? err
+            : new Error(typeof err === 'string' && err ? err : 'Storage write failed'),
+        );
+      }
+    };
+
+    try {
+      const maybePromise = area.set(items, () => {
+        const lastErr = api?.runtime?.lastError;
+        if (lastErr) {
+          finishReject(new Error(lastErr.message || 'Storage write failed'));
+        } else {
+          finishResolve();
+        }
+      });
+      if (maybePromise && typeof (maybePromise as Promise<void>).then === 'function') {
+        (maybePromise as Promise<void>).then(() => {
+          const lastErr = api?.runtime?.lastError;
+          if (lastErr) {
+            finishReject(new Error(lastErr.message || 'Storage write failed'));
+          } else {
+            finishResolve();
+          }
+        }, finishReject);
+      }
+    } catch (err) {
+      finishReject(err);
+    }
+  });
+}
+
+function chromeStorageAreaRemoveAsync(
+  areaName: 'local' | 'session',
+  keys: string | string[],
+): Promise<void> {
+  const api = getChromeGlobal();
+  const area = api?.storage?.[areaName];
+  if (!area) return Promise.resolve();
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finishResolve = () => {
+      if (!settled) {
+        settled = true;
+        resolve();
+      }
+    };
+    const finishReject = (err: unknown) => {
+      if (!settled) {
+        settled = true;
+        reject(
+          err instanceof Error
+            ? err
+            : new Error(typeof err === 'string' && err ? err : 'Storage remove failed'),
+        );
+      }
+    };
+
+    try {
+      const maybePromise = area.remove(keys, () => {
+        const lastErr = api?.runtime?.lastError;
+        if (lastErr) {
+          finishReject(new Error(lastErr.message || 'Storage remove failed'));
+        } else {
+          finishResolve();
+        }
+      });
+      if (maybePromise && typeof (maybePromise as Promise<void>).then === 'function') {
+        (maybePromise as Promise<void>).then(() => {
+          const lastErr = api?.runtime?.lastError;
+          if (lastErr) {
+            finishReject(new Error(lastErr.message || 'Storage remove failed'));
+          } else {
+            finishResolve();
+          }
+        }, finishReject);
+      }
+    } catch (err) {
+      finishReject(err);
+    }
+  });
+}
+
+export function isChromeStorageSessionAvailable(): boolean {
+  const session = getChromeGlobal()?.storage?.session;
+  return Boolean(
+    session &&
+      typeof session.get === 'function' &&
+      typeof session.set === 'function' &&
+      typeof session.remove === 'function',
+  );
+}
+
+/**
+ * Dual-mode (callback + Promise) `chrome.storage.local.get` wrapper that distinguishes
+ * storage read failures (`runtime.lastError` / Promise rejection) from empty keys.
+ */
+export function chromeStorageLocalGetDetailed(
+  keys: string[] | null = null,
+): Promise<ChromeStorageReadOutcome> {
+  return chromeStorageAreaGetDetailed('local', keys);
+}
+
 export function chromeStorageLocalGet(
   keys: string[] | null = null,
 ): Promise<Record<string, unknown>> {
   return chromeStorageLocalGetDetailed(keys).then((res) => res.data);
+}
+
+export function chromeStorageSessionGetDetailed(
+  keys: string[] | null = null,
+): Promise<ChromeStorageReadOutcome> {
+  return chromeStorageAreaGetDetailed('session', keys);
+}
+
+export function chromeStorageSessionGet(
+  keys: string[] | null = null,
+): Promise<Record<string, unknown>> {
+  return chromeStorageSessionGetDetailed(keys).then((res) => res.data);
 }
 
 /**
@@ -206,101 +340,19 @@ export async function chromeStorageLocalGetByPrefix(
 }
 
 export function chromeStorageLocalSetAsync(items: Record<string, unknown>): Promise<void> {
-  const api = getChromeGlobal();
-  const local = api?.storage?.local;
-  if (!local) return Promise.resolve();
-
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    const finishResolve = () => {
-      if (!settled) {
-        settled = true;
-        resolve();
-      }
-    };
-    const finishReject = (err: unknown) => {
-      if (!settled) {
-        settled = true;
-        reject(
-          err instanceof Error
-            ? err
-            : new Error(typeof err === 'string' && err ? err : 'Storage write failed'),
-        );
-      }
-    };
-
-    try {
-      const maybePromise = local.set(items, () => {
-        const lastErr = api?.runtime?.lastError;
-        if (lastErr) {
-          finishReject(new Error(lastErr.message || 'Storage write failed'));
-        } else {
-          finishResolve();
-        }
-      });
-      if (maybePromise && typeof (maybePromise as Promise<void>).then === 'function') {
-        (maybePromise as Promise<void>).then(() => {
-          const lastErr = api?.runtime?.lastError;
-          if (lastErr) {
-            finishReject(new Error(lastErr.message || 'Storage write failed'));
-          } else {
-            finishResolve();
-          }
-        }, finishReject);
-      }
-    } catch (err) {
-      finishReject(err);
-    }
-  });
+  return chromeStorageAreaSetAsync('local', items);
 }
 
 export function chromeStorageLocalRemoveAsync(keys: string | string[]): Promise<void> {
-  const api = getChromeGlobal();
-  const local = api?.storage?.local;
-  if (!local) return Promise.resolve();
+  return chromeStorageAreaRemoveAsync('local', keys);
+}
 
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    const finishResolve = () => {
-      if (!settled) {
-        settled = true;
-        resolve();
-      }
-    };
-    const finishReject = (err: unknown) => {
-      if (!settled) {
-        settled = true;
-        reject(
-          err instanceof Error
-            ? err
-            : new Error(typeof err === 'string' && err ? err : 'Storage remove failed'),
-        );
-      }
-    };
+export function chromeStorageSessionSetAsync(items: Record<string, unknown>): Promise<void> {
+  return chromeStorageAreaSetAsync('session', items);
+}
 
-    try {
-      const maybePromise = local.remove(keys, () => {
-        const lastErr = api?.runtime?.lastError;
-        if (lastErr) {
-          finishReject(new Error(lastErr.message || 'Storage remove failed'));
-        } else {
-          finishResolve();
-        }
-      });
-      if (maybePromise && typeof (maybePromise as Promise<void>).then === 'function') {
-        (maybePromise as Promise<void>).then(() => {
-          const lastErr = api?.runtime?.lastError;
-          if (lastErr) {
-            finishReject(new Error(lastErr.message || 'Storage remove failed'));
-          } else {
-            finishResolve();
-          }
-        }, finishReject);
-      }
-    } catch (err) {
-      finishReject(err);
-    }
-  });
+export function chromeStorageSessionRemoveAsync(keys: string | string[]): Promise<void> {
+  return chromeStorageAreaRemoveAsync('session', keys);
 }
 
 let fallbackQueueLockChain: Promise<void> = Promise.resolve();

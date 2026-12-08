@@ -1,5 +1,9 @@
 import { afterEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+import { fileURLToPath } from 'node:url';
 import {
   DEFAULT_OFFICIAL_SERVER_URL,
   EXTENSION_STORAGE_KEYS,
@@ -68,13 +72,21 @@ import {
   hydrateExtensionStorage,
   isDefaultPermittedServer,
   isNonLoopbackHttpServerUrl,
+  normalizeServerBaseUrl,
   removeExtensionHostPermission,
   requestServerHostPermission,
   resolveHostPermissionTarget,
   setAuthToken,
   setServerBaseUrl,
+  subscribeExtensionStorageChanges,
   switchServerEndpointWithCleanup,
 } from '../../frontend/src/utils/extensionBridge.ts';
+import {
+  clearExtensionAuthTokenEverywhere,
+  getAuthStorageMode,
+  readExtensionAuthTokenAndMode,
+  setAuthStorageMode,
+} from '../../frontend/src/utils/extensionBridge/authAndServer.ts';
 import { openExtensionOptionsUrl } from '../../frontend/src/utils/extensionOptionalApis.ts';
 
 interface MemoryWindowStorage {
@@ -138,6 +150,10 @@ interface MockChromeController {
   activeContexts: MockExtensionContext[];
   badgeState: { text: string; color: string };
   options: MockChromeOptions;
+  emitStorageChange: (
+    changes: Record<string, { oldValue?: unknown; newValue?: unknown }>,
+    areaName: 'local' | 'session',
+  ) => void;
 }
 
 const EXT_ID = 'gcjapfhfjkajhphodmbapdfgafoodajg';
@@ -185,6 +201,9 @@ function installMockChrome(initialOptions: MockChromeOptions = {}): MockChromeCo
   const queriedTabs: MockTabEntry[] = [];
   const activeContexts: MockExtensionContext[] = [];
   const badgeState = { text: '', color: '' };
+  const storageListeners = new Set<
+    (changes: Record<string, { oldValue?: unknown; newValue?: unknown }>, areaName: string) => void
+  >();
   const options: MockChromeOptions = {
     permissionGrantResult: true,
     ...initialOptions,
@@ -455,8 +474,22 @@ function installMockChrome(initialOptions: MockChromeOptions = {}): MockChromeCo
       local: localArea,
       ...(sessionArea ? { session: sessionArea } : {}),
       onChanged: {
-        addListener: () => {},
-        removeListener: () => {},
+        addListener: (
+          cb: (
+            changes: Record<string, { oldValue?: unknown; newValue?: unknown }>,
+            areaName: string,
+          ) => void,
+        ) => {
+          storageListeners.add(cb);
+        },
+        removeListener: (
+          cb: (
+            changes: Record<string, { oldValue?: unknown; newValue?: unknown }>,
+            areaName: string,
+          ) => void,
+        ) => {
+          storageListeners.delete(cb);
+        },
       },
     },
     permissions: {
@@ -496,11 +529,17 @@ function installMockChrome(initialOptions: MockChromeOptions = {}): MockChromeCo
     activeContexts,
     badgeState,
     options,
+    emitStorageChange: (changes, areaName) => {
+      for (const listener of storageListeners) {
+        listener(changes, areaName);
+      }
+    },
   };
 }
 
 async function restoreAllGlobals(): Promise<void> {
   await clearCachedPopupServerHealth();
+  await setAuthStorageMode('local').catch(() => undefined);
   setAuthToken(null);
   if (originalWindow === undefined) {
     delete globalRecord.window;
@@ -1272,11 +1311,19 @@ describe('Extension MV3 Core Reliability, Security Filtering & Protocol Parity',
       const exactBoundaryJwt = makeMockJwt({ sub: 'u1', exp: nowSec });
       assert.equal(inspectAuthTokenState(exactBoundaryJwt, nowMs), 'expired');
 
-      // Token without exp or opaque token does not false-positive as expired
+      // Fail-closed: token without numeric `exp`, malformed JWT, or opaque token must return 'invalid' (never 'valid')
       const noExpJwt = makeMockJwt({ sub: 'u1' });
       assert.equal(getJwtExpiryMs(noExpJwt), null);
-      assert.equal(inspectAuthTokenState(noExpJwt, nowMs), 'valid');
-      assert.equal(inspectAuthTokenState('opaque-token', nowMs), 'valid');
+      assert.equal(inspectAuthTokenState(noExpJwt, nowMs), 'invalid');
+      assert.equal(inspectAuthTokenState('opaque-token', nowMs), 'invalid');
+      assert.equal(inspectAuthTokenState('header.payload', nowMs), 'invalid');
+      assert.equal(inspectAuthTokenState('a.!!!invalid-b64!!!.c', nowMs), 'invalid');
+      assert.equal(inspectAuthTokenState(makeMockJwt({ sub: 'u1', exp: 'not-a-number' }), nowMs), 'invalid');
+
+      // Custom skewSeconds works via @webdesk/shared isJwtExpired
+      const nearExpiryJwt = makeMockJwt({ sub: 'u1', exp: nowSec + 15 });
+      assert.equal(inspectAuthTokenState(nearExpiryJwt, nowMs, 0), 'valid');
+      assert.equal(inspectAuthTokenState(nearExpiryJwt, nowMs, 30), 'expired');
     });
 
     it('generates full UUID bookmark IDs without 32-bit truncation', () => {
@@ -1323,6 +1370,225 @@ describe('Extension MV3 Core Reliability, Security Filtering & Protocol Parity',
       assert.equal(jsRes.ok, false);
       const longRes = validateCustomFaviconUrl(`https://example.com/${'a'.repeat(MAX_FAVICON_URL_LENGTH)}`);
       assert.equal(longRes.ok, false);
+    });
+  });
+
+  describe('7. normalizeServerBaseUrl parity, preload.js normalization & session-only auth mode', () => {
+    const currentDir = path.dirname(fileURLToPath(import.meta.url));
+    const preloadScriptPath = path.resolve(currentDir, '../public/preload.js');
+
+    it('re-exports strict @webdesk/shared normalizeServerBaseUrl from extensionBridge without weakening', () => {
+      assert.equal(normalizeServerBaseUrl('https://example.com/api/v1/'), 'https://example.com');
+      assert.equal(normalizeServerBaseUrl('https://example.com/sub/api/?foo=1'), 'https://example.com/sub');
+      assert.equal(
+        normalizeServerBaseUrl('https://example.com/sub/api/v1/?foo=1#frag'),
+        'https://example.com/sub',
+      );
+      assert.equal(normalizeServerBaseUrl('http://localhost:3000/api/v1'), 'http://localhost:3000');
+      assert.equal(normalizeServerBaseUrl('javascript:alert(1)'), '');
+      assert.equal(normalizeServerBaseUrl('not-a-valid-url'), '');
+    });
+
+    it('normalizes server URLs and respects session auth mode in extension/public/preload.js', async () => {
+      const preloadCode = fs.readFileSync(preloadScriptPath, 'utf8');
+
+      const runPreload = async (
+        localInitial: Record<string, unknown>,
+        sessionInitial: Record<string, unknown>,
+      ) => {
+        const localStorage = createMemoryLocalStorage();
+        localStorage.setItem(EXTENSION_STORAGE_KEYS.AUTH_TOKEN, 'legacy-plaintext-jwt');
+
+        const classListAdded: string[] = [];
+        const sandboxChrome = {
+          runtime: { id: EXT_ID },
+          storage: {
+            local: {
+              get: (keys: string[], cb: (items: Record<string, unknown>) => void) => {
+                const out: Record<string, unknown> = {};
+                for (const k of keys) {
+                  if (k in localInitial) out[k] = localInitial[k];
+                }
+                cb(out);
+              },
+            },
+            session: {
+              get: (keys: string[], cb: (items: Record<string, unknown>) => void) => {
+                const out: Record<string, unknown> = {};
+                for (const k of keys) {
+                  if (k in sessionInitial) out[k] = sessionInitial[k];
+                }
+                cb(out);
+              },
+            },
+          },
+        };
+
+        const sandbox: Record<string, unknown> = {
+          URL,
+          Promise,
+          Object,
+          chrome: sandboxChrome,
+          window: { localStorage },
+          document: {
+            documentElement: {
+              classList: {
+                add: (cls: string) => classListAdded.push(cls),
+              },
+            },
+          },
+        };
+        sandbox.globalThis = sandbox;
+
+        vm.runInNewContext(preloadCode, sandbox);
+        const preloadPromise = sandbox.__WEBDESK_PRELOAD__ as Promise<Record<string, unknown>>;
+        const payload = await preloadPromise;
+        return { payload, localStorage, classListAdded };
+      };
+
+      // Case A: Strips /api/v1/ and query/hash while preserving reverse-proxy subpath
+      const caseA = await runPreload(
+        {
+          [EXTENSION_STORAGE_KEYS.SERVER_URL]: 'https://example.com/sub/api/?foo=1#bar',
+          [EXTENSION_STORAGE_KEYS.AUTH_TOKEN]: 'local-jwt-a',
+        },
+        {},
+      );
+      assert.equal(caseA.localStorage.getItem(EXTENSION_STORAGE_KEYS.SERVER_URL), 'https://example.com/sub');
+      assert.equal(caseA.localStorage.getItem(EXTENSION_STORAGE_KEYS.AUTH_TOKEN), null);
+      assert.equal(caseA.payload[EXTENSION_STORAGE_KEYS.AUTH_TOKEN], 'local-jwt-a');
+      assert.equal(caseA.payload[EXTENSION_STORAGE_KEYS.AUTH_STORAGE_MODE], 'local');
+
+      // Case B: Strips root /api/v1/ and reads JWT exclusively from chrome.storage.session when mode is 'session'
+      const caseB = await runPreload(
+        {
+          [EXTENSION_STORAGE_KEYS.SERVER_URL]: 'https://example.com/api/v1/',
+          [EXTENSION_STORAGE_KEYS.AUTH_STORAGE_MODE]: 'session',
+          [EXTENSION_STORAGE_KEYS.AUTH_TOKEN]: 'stale-local-jwt-must-be-ignored',
+        },
+        {
+          [EXTENSION_STORAGE_KEYS.AUTH_TOKEN]: 'live-session-jwt-b',
+        },
+      );
+      assert.equal(caseB.localStorage.getItem(EXTENSION_STORAGE_KEYS.SERVER_URL), 'https://example.com');
+      assert.equal(caseB.localStorage.getItem(EXTENSION_STORAGE_KEYS.AUTH_TOKEN), null);
+      assert.equal(caseB.payload[EXTENSION_STORAGE_KEYS.AUTH_STORAGE_MODE], 'session');
+      assert.equal(caseB.payload[EXTENSION_STORAGE_KEYS.AUTH_TOKEN], 'live-session-jwt-b');
+
+      // Case C: After browser restart (session empty), session mode does NOT resurrect stale local token
+      const caseC = await runPreload(
+        {
+          [EXTENSION_STORAGE_KEYS.SERVER_URL]: 'https://example.com/api/v1/',
+          [EXTENSION_STORAGE_KEYS.AUTH_STORAGE_MODE]: 'session',
+          [EXTENSION_STORAGE_KEYS.AUTH_TOKEN]: 'stale-local-jwt',
+        },
+        {},
+      );
+      assert.equal(caseC.payload[EXTENSION_STORAGE_KEYS.AUTH_TOKEN], undefined);
+    });
+
+    it('migrates JWT cleanly between chrome.storage.local and chrome.storage.session and syncs readers', async () => {
+      installMockWindow();
+      const mock = installMockChrome({ enableSessionStorage: true });
+
+      // Default mode is 'local' for backward compatibility
+      setAuthToken('jwt-initial-local');
+      assert.equal(getAuthStorageMode(), 'local');
+      assert.equal(mock.localStore.get(EXTENSION_STORAGE_KEYS.AUTH_TOKEN), 'jwt-initial-local');
+      assert.equal(mock.sessionStore.has(EXTENSION_STORAGE_KEYS.AUTH_TOKEN), false);
+
+      // Enable "auto-logout on browser close" -> migrates JWT to session & deletes local copy
+      const toSession = await setAuthStorageMode('session');
+      assert.equal(toSession.mode, 'session');
+      assert.equal(toSession.token, 'jwt-initial-local');
+      assert.equal(getAuthStorageMode(), 'session');
+      assert.equal(mock.localStore.get(EXTENSION_STORAGE_KEYS.AUTH_STORAGE_MODE), 'session');
+      assert.equal(mock.localStore.has(EXTENSION_STORAGE_KEYS.AUTH_TOKEN), false);
+      assert.equal(mock.sessionStore.get(EXTENSION_STORAGE_KEYS.AUTH_TOKEN), 'jwt-initial-local');
+
+      // New login writes go to session storage only
+      setAuthToken('jwt-fresh-session');
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(mock.sessionStore.get(EXTENSION_STORAGE_KEYS.AUTH_TOKEN), 'jwt-fresh-session');
+      assert.equal(mock.localStore.has(EXTENSION_STORAGE_KEYS.AUTH_TOKEN), false);
+
+      // Consistent reads across Popup/Options helper & NewTab hydration
+      const snapshot = await readExtensionAuthTokenAndMode();
+      assert.equal(snapshot.mode, 'session');
+      assert.equal(snapshot.token, 'jwt-fresh-session');
+
+      const hydrated = await hydrateExtensionStorage();
+      assert.equal(hydrated.token, 'jwt-fresh-session');
+
+      // Storage change subscription ignores local AUTH_TOKEN deletions while in session mode,
+      // and reacts to session AUTH_TOKEN updates
+      const observedTokens: Array<string | null> = [];
+      const unsub = subscribeExtensionStorageChanges({
+        onAuthTokenChange: (tok) => observedTokens.push(tok),
+      });
+      mock.emitStorageChange(
+        { [EXTENSION_STORAGE_KEYS.AUTH_TOKEN]: { oldValue: 'old-local', newValue: undefined } },
+        'local',
+      );
+      assert.deepEqual(observedTokens, []);
+      mock.emitStorageChange(
+        { [EXTENSION_STORAGE_KEYS.AUTH_TOKEN]: { oldValue: 'jwt-fresh-session', newValue: 'jwt-session-2' } },
+        'session',
+      );
+      assert.deepEqual(observedTokens, ['jwt-session-2']);
+      assert.equal(getAuthToken(), 'jwt-session-2');
+      unsub();
+
+      // Simulate browser close (chrome.storage.session cleared, chrome.storage.local preserved)
+      mock.sessionStore.clear();
+      const afterRestart = await hydrateExtensionStorage();
+      assert.equal(afterRestart.token, null);
+      assert.equal(getAuthStorageMode(), 'session');
+
+      // Switch back to 'local' with an active session token -> migrates back & cleans session
+      setAuthToken('jwt-back-to-local');
+      await new Promise((r) => setTimeout(r, 10));
+      const toLocal = await setAuthStorageMode('local');
+      assert.equal(toLocal.mode, 'local');
+      assert.equal(toLocal.token, 'jwt-back-to-local');
+      assert.equal(mock.localStore.get(EXTENSION_STORAGE_KEYS.AUTH_STORAGE_MODE), 'local');
+      assert.equal(mock.localStore.get(EXTENSION_STORAGE_KEYS.AUTH_TOKEN), 'jwt-back-to-local');
+      assert.equal(mock.sessionStore.has(EXTENSION_STORAGE_KEYS.AUTH_TOKEN), false);
+
+      // Clear everywhere removes from both areas
+      mock.sessionStore.set(EXTENSION_STORAGE_KEYS.AUTH_TOKEN, 'leftover');
+      await clearExtensionAuthTokenEverywhere();
+      assert.equal(mock.localStore.has(EXTENSION_STORAGE_KEYS.AUTH_TOKEN), false);
+      assert.equal(mock.sessionStore.has(EXTENSION_STORAGE_KEYS.AUTH_TOKEN), false);
+      assert.equal(getAuthToken(), null);
+
+      // Throws explicit error if chrome.storage.session is unavailable
+      installMockChrome({ enableSessionStorage: false });
+      await assert.rejects(() => setAuthStorageMode('session'), /chrome\.storage\.session/);
+    });
+
+    it('heals stale transient action feedback badge ("✓"/"!") automatically after newtab consumes pending queue', async () => {
+      installMockWindow();
+      const mock = installMockChrome({ enableGetKeys: true });
+
+      mock.badgeState.text = '✓';
+      await enqueuePendingBookmarkZeroDom({
+        id: 'heal-after-consume-1',
+        title: 'Example',
+        url: 'https://example.com',
+        targetType: 'page',
+        createdAt: 1000,
+      });
+
+      const consumed: string[] = [];
+      const unsub = consumePendingExtensionAdds((entry) => {
+        consumed.push(entry.id);
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      unsub();
+
+      assert.deepEqual(consumed, ['heal-after-consume-1']);
+      assert.equal(mock.badgeState.text, '');
     });
   });
 });

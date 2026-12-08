@@ -1,0 +1,386 @@
+/**
+ * Zero-DOM, dependency-injectable MV3 Service Worker event handlers.
+ * Keeps `service-worker.ts` thin while enabling deterministic unit testing of:
+ * - context menu bookmarking (page & link targets, selection text, favicon fallback)
+ * - non-HTTP(S) / invalid URL interception with error feedback
+ * - concurrent context-menu rebuild serialization & signature deduplication
+ * - storage.onChanged pending-queue badge synchronization & feedback timer cancellation
+ */
+import {
+  EXTENSION_STORAGE_KEYS,
+  QUOTA_LIMITS,
+  chromeStorageLocalGet,
+  enqueuePendingBookmark,
+  pickFallbackColor,
+  type PendingExtensionBookmark,
+} from '@webdesk/shared';
+import {
+  buildContextMenuDefinitions,
+  computeContextMenuPagesSignature,
+  createExtensionBookmarkId,
+  extractValidMetaPages,
+  getPersistedContextMenuSignature,
+  openOrFocusWebDeskTab,
+  parseContextMenuClickTarget,
+  setPersistedContextMenuSignature,
+  syncPendingQueueActionBadge,
+  type ContextMenuItemDefinition,
+} from '../shared/extensionUx.ts';
+import {
+  deriveLinkFallbackTitle,
+  extractWebHostname,
+  sanitizeBookmarkFaviconUrl,
+  validateAndNormalizeWebUrl,
+} from '../shared/urlUtils.ts';
+
+export const COMMAND_OPEN_WEBDESK = 'open-webdesk';
+export const ACTION_FEEDBACK_BADGE_DURATION_MS = 2500;
+
+export interface SwContextMenuClickInfo {
+  menuItemId: string | number;
+  linkUrl?: string;
+  pageUrl?: string;
+  selectionText?: string;
+}
+
+export interface SwContextMenuTab {
+  url?: string;
+  title?: string;
+  favIconUrl?: string;
+}
+
+export interface SwStorageChange {
+  oldValue?: unknown;
+  newValue?: unknown;
+}
+
+export interface ServiceWorkerControllerDeps {
+  setBadgeFeedback?: (text: string, color: string) => void;
+  removeAllContextMenus?: () => Promise<void>;
+  createContextMenuItem?: (def: ContextMenuItemDefinition) => Promise<void>;
+  hasContextMenusCreate?: () => boolean;
+  readStoredMeta?: () => Promise<unknown>;
+  getPersistedMenuSignature?: () => Promise<string | null>;
+  setPersistedMenuSignature?: (sig: string) => Promise<void>;
+  enqueueBookmark?: (entry: PendingExtensionBookmark) => Promise<void>;
+  syncPendingBadge?: () => Promise<unknown>;
+  openOrFocusWebDesk?: () => Promise<unknown>;
+  createBookmarkId?: () => string;
+  now?: () => number;
+  scheduleTimeout?: (cb: () => void, ms: number) => ReturnType<typeof setTimeout>;
+  cancelTimeout?: (id: ReturnType<typeof setTimeout>) => void;
+}
+
+export interface ContextMenuClickOutcome {
+  ok: boolean;
+  reason?: 'ignored' | 'invalid-url' | 'storage-error';
+  entry?: PendingExtensionBookmark;
+}
+
+export interface ContextMenuRebuildOutcome {
+  rebuilt: boolean;
+  signature: string;
+  itemCount: number;
+}
+
+export interface StorageChangedOutcome {
+  ignored: boolean;
+  rebuiltMenu: boolean;
+  syncedBadge: boolean;
+  clearedFeedbackTimer: boolean;
+}
+
+function defaultSetBadgeFeedback(text: string, color: string): void {
+  try {
+    if (typeof chrome === 'undefined' || !chrome.action?.setBadgeText) return;
+    chrome.action.setBadgeBackgroundColor?.({ color }, () => {
+      void chrome.runtime?.lastError;
+    });
+    chrome.action.setBadgeText({ text }, () => {
+      void chrome.runtime?.lastError;
+    });
+  } catch {
+    // Ignore action badge errors
+  }
+}
+
+function defaultCreateContextMenuItem(def: ContextMenuItemDefinition): Promise<void> {
+  return new Promise((resolve) => {
+    if (typeof chrome === 'undefined' || !chrome.contextMenus?.create) {
+      resolve();
+      return;
+    }
+    try {
+      chrome.contextMenus.create(
+        {
+          id: def.id,
+          parentId: def.parentId,
+          title: def.title,
+          type: def.type,
+          contexts: def.contexts,
+        },
+        () => {
+          // Consume lastError to prevent duplicate-ID console warnings on concurrent SW wakeups
+          void chrome.runtime?.lastError;
+          resolve();
+        },
+      );
+    } catch {
+      resolve();
+    }
+  });
+}
+
+function defaultRemoveAllContextMenus(): Promise<void> {
+  return new Promise((resolve) => {
+    if (typeof chrome === 'undefined' || !chrome.contextMenus?.removeAll) {
+      resolve();
+      return;
+    }
+    try {
+      chrome.contextMenus.removeAll(() => {
+        void chrome.runtime?.lastError;
+        resolve();
+      });
+    } catch {
+      resolve();
+    }
+  });
+}
+
+export function createServiceWorkerController(deps: ServiceWorkerControllerDeps = {}) {
+  const setBadgeFeedback = deps.setBadgeFeedback ?? defaultSetBadgeFeedback;
+  const removeAllContextMenus = deps.removeAllContextMenus ?? defaultRemoveAllContextMenus;
+  const createContextMenuItem = deps.createContextMenuItem ?? defaultCreateContextMenuItem;
+  const hasContextMenusCreate =
+    deps.hasContextMenusCreate ??
+    (() => typeof chrome !== 'undefined' && typeof chrome.contextMenus?.create === 'function');
+  const readStoredMeta =
+    deps.readStoredMeta ??
+    (async () => {
+      const stored = await chromeStorageLocalGet([EXTENSION_STORAGE_KEYS.META]);
+      return stored[EXTENSION_STORAGE_KEYS.META];
+    });
+  const getPersistedMenuSignature =
+    deps.getPersistedMenuSignature ?? getPersistedContextMenuSignature;
+  const setPersistedMenuSignature =
+    deps.setPersistedMenuSignature ?? setPersistedContextMenuSignature;
+  const enqueueBookmark =
+    deps.enqueueBookmark ??
+    ((entry: PendingExtensionBookmark) =>
+      enqueuePendingBookmark(entry, QUOTA_LIMITS.MAX_PENDING_BOOKMARKS));
+  const syncPendingBadge = deps.syncPendingBadge ?? syncPendingQueueActionBadge;
+  const openOrFocusWebDesk = deps.openOrFocusWebDesk ?? openOrFocusWebDeskTab;
+  const createBookmarkId = deps.createBookmarkId ?? createExtensionBookmarkId;
+  const now = deps.now ?? (() => Date.now());
+  const scheduleTimeout = deps.scheduleTimeout ?? ((cb, ms) => setTimeout(cb, ms));
+  const cancelTimeout = deps.cancelTimeout ?? ((id) => clearTimeout(id));
+
+  let badgeClearTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastAppliedMenuSignature: string | null = null;
+  let menuRebuildChain: Promise<ContextMenuRebuildOutcome> = Promise.resolve({
+    rebuilt: false,
+    signature: '',
+    itemCount: 0,
+  });
+
+  function notifyActionFeedback(ok: boolean): void {
+    try {
+      setBadgeFeedback(ok ? '✓' : '!', ok ? '#10B981' : '#EF4444');
+      if (badgeClearTimer !== null) {
+        cancelTimeout(badgeClearTimer);
+      }
+      badgeClearTimer = scheduleTimeout(() => {
+        badgeClearTimer = null;
+        void syncPendingBadge();
+      }, ACTION_FEEDBACK_BADGE_DURATION_MS);
+    } catch {
+      // Ignore action badge errors
+    }
+  }
+
+  function rebuildContextMenusFromMeta(
+    rawMeta: unknown,
+    force = false,
+  ): Promise<ContextMenuRebuildOutcome> {
+    const nextTask = async (): Promise<ContextMenuRebuildOutcome> => {
+      if (!hasContextMenusCreate()) {
+        return { rebuilt: false, signature: '', itemCount: 0 };
+      }
+
+      const pages = extractValidMetaPages(rawMeta);
+      const signature = computeContextMenuPagesSignature(pages);
+      if (!force) {
+        if (lastAppliedMenuSignature === null) {
+          lastAppliedMenuSignature = await getPersistedMenuSignature();
+        }
+        if (signature === lastAppliedMenuSignature) {
+          return { rebuilt: false, signature, itemCount: 0 };
+        }
+      }
+
+      await removeAllContextMenus();
+      const definitions = buildContextMenuDefinitions(pages);
+      // Create sequentially so parent menu items are always registered before submenu children
+      for (const def of definitions) {
+        await createContextMenuItem(def);
+      }
+      lastAppliedMenuSignature = signature;
+      await setPersistedMenuSignature(signature);
+      return { rebuilt: true, signature, itemCount: definitions.length };
+    };
+
+    const nextPromise = menuRebuildChain.then(nextTask, nextTask);
+    menuRebuildChain = nextPromise;
+    return nextPromise;
+  }
+
+  async function refreshContextMenusFromStorage(force = false): Promise<ContextMenuRebuildOutcome> {
+    const rawMeta = await readStoredMeta();
+    return rebuildContextMenusFromMeta(rawMeta, force);
+  }
+
+  async function handleLifecycleInit(): Promise<void> {
+    await Promise.all([
+      Promise.resolve(syncPendingBadge()).catch(() => undefined),
+      refreshContextMenusFromStorage(true).catch(() => undefined),
+    ]);
+  }
+
+  async function handleStorageChanged(
+    changes: Record<string, SwStorageChange>,
+    areaName: string,
+  ): Promise<StorageChangedOutcome> {
+    if (areaName !== 'local') {
+      return {
+        ignored: true,
+        rebuiltMenu: false,
+        syncedBadge: false,
+        clearedFeedbackTimer: false,
+      };
+    }
+
+    let rebuiltMenu = false;
+    if (EXTENSION_STORAGE_KEYS.META in changes) {
+      const nextMeta = changes[EXTENSION_STORAGE_KEYS.META]?.newValue;
+      const rebuildRes = await rebuildContextMenusFromMeta(nextMeta, false);
+      rebuiltMenu = rebuildRes.rebuilt;
+    }
+
+    const pendingPrefix = EXTENSION_STORAGE_KEYS.PENDING_ADD_PREFIX;
+    let hasPendingMutation = false;
+    let hasPendingRemoval = false;
+
+    for (const [key, change] of Object.entries(changes)) {
+      if (key.startsWith(pendingPrefix) || key === EXTENSION_STORAGE_KEYS.PENDING_ADDS) {
+        hasPendingMutation = true;
+        if (change?.newValue === undefined) {
+          hasPendingRemoval = true;
+        }
+      }
+    }
+
+    let syncedBadge = false;
+    let clearedFeedbackTimer = false;
+    if (hasPendingMutation) {
+      if (hasPendingRemoval && badgeClearTimer !== null) {
+        cancelTimeout(badgeClearTimer);
+        badgeClearTimer = null;
+        clearedFeedbackTimer = true;
+      }
+      if (badgeClearTimer === null) {
+        await syncPendingBadge();
+        syncedBadge = true;
+      }
+    }
+
+    return {
+      ignored: false,
+      rebuiltMenu,
+      syncedBadge,
+      clearedFeedbackTimer,
+    };
+  }
+
+  async function handleContextMenuClick(
+    info: SwContextMenuClickInfo,
+    tab?: SwContextMenuTab,
+  ): Promise<ContextMenuClickOutcome> {
+    const actionTarget = parseContextMenuClickTarget(info.menuItemId);
+    if (!actionTarget) {
+      return { ok: false, reason: 'ignored' };
+    }
+
+    const isLinkAction = actionTarget.source === 'link';
+    const rawUrl = (isLinkAction ? info.linkUrl : info.pageUrl || tab?.url) ?? '';
+    const validUrl = validateAndNormalizeWebUrl(rawUrl);
+
+    if (!validUrl || !/^https?:\/\//i.test(rawUrl.trim())) {
+      notifyActionFeedback(false);
+      return { ok: false, reason: 'invalid-url' };
+    }
+
+    const hostname = extractWebHostname(validUrl);
+    const selectedText = info.selectionText?.trim();
+    const title = isLinkAction
+      ? selectedText || deriveLinkFallbackTitle(validUrl)
+      : selectedText || tab?.title?.trim() || hostname;
+
+    const icon = sanitizeBookmarkFaviconUrl(
+      !isLinkAction ? tab?.favIconUrl : undefined,
+      validUrl,
+    );
+
+    const entry: PendingExtensionBookmark = {
+      id: createBookmarkId(),
+      title,
+      url: validUrl,
+      icon: icon || undefined,
+      bgColor: pickFallbackColor(title + validUrl),
+      size: '1x1',
+      targetType: actionTarget.targetType,
+      targetPageId: actionTarget.targetPageId,
+      createdAt: now(),
+    };
+
+    try {
+      await enqueueBookmark(entry);
+      notifyActionFeedback(true);
+      return { ok: true, entry };
+    } catch {
+      notifyActionFeedback(false);
+      return { ok: false, reason: 'storage-error', entry };
+    }
+  }
+
+  async function handleCommand(command: string): Promise<boolean> {
+    if (command !== COMMAND_OPEN_WEBDESK) {
+      return false;
+    }
+    await openOrFocusWebDesk();
+    return true;
+  }
+
+  function hasActiveFeedbackTimer(): boolean {
+    return badgeClearTimer !== null;
+  }
+
+  function dispose(): void {
+    if (badgeClearTimer !== null) {
+      cancelTimeout(badgeClearTimer);
+      badgeClearTimer = null;
+    }
+  }
+
+  return {
+    notifyActionFeedback,
+    rebuildContextMenusFromMeta,
+    refreshContextMenusFromStorage,
+    handleLifecycleInit,
+    handleStorageChanged,
+    handleContextMenuClick,
+    handleCommand,
+    hasActiveFeedbackTimer,
+    dispose,
+  };
+}

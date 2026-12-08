@@ -5,11 +5,33 @@
  * asynchronously under a cross-tab Web Lock by `consumePendingExtensionAdds`.
  */
 (function () {
-  var PRELOAD_KEYS = [
+  var PRELOAD_LOCAL_KEYS = [
     'webdesk_server_url',
     'webdesk_auth_token',
+    'webdesk_auth_storage_mode',
     'webdesk_potato_detect_v1',
   ];
+  var PRELOAD_SESSION_KEYS = ['webdesk_auth_token'];
+
+  function normalizeServerBaseUrl(rawUrl) {
+    if (typeof rawUrl !== 'string') return '';
+    var trimmed = rawUrl.trim();
+    if (!trimmed || /[\u0000-\u001F\u007F]/.test(trimmed)) return '';
+    var parsed;
+    try {
+      parsed = new URL(trimmed);
+    } catch (_err) {
+      return '';
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return '';
+    }
+    var pathname = parsed.pathname.replace(/\/+$/, '');
+    while (/\/api(?:\/v1)?$/i.test(pathname)) {
+      pathname = pathname.replace(/\/api(?:\/v1)?$/i, '').replace(/\/+$/, '');
+    }
+    return parsed.origin + pathname;
+  }
 
   function applyPotatoIfNeeded(rawValue) {
     if (!rawValue) return;
@@ -27,11 +49,9 @@
     if (!items || typeof items !== 'object') return;
     try {
       var rawUrl = items.webdesk_server_url;
-      if (typeof rawUrl === 'string' && rawUrl.trim()) {
-        window.localStorage.setItem(
-          'webdesk_server_url',
-          rawUrl.trim().replace(/\/+$/, ''),
-        );
+      var normalizedUrl = normalizeServerBaseUrl(rawUrl);
+      if (normalizedUrl) {
+        window.localStorage.setItem('webdesk_server_url', normalizedUrl);
       }
       // Never write plaintext JWT into localStorage; keep it solely in __WEBDESK_PRELOAD__ memory
       // for extensionBridge hydration and actively remove any legacy plaintext entry.
@@ -82,61 +102,96 @@
     return attachCleanupHelper(payload);
   }
 
-  function startChromeStoragePreload() {
-    var chromeApi = typeof globalThis !== 'undefined' ? globalThis.chrome : undefined;
-    var localArea = chromeApi && chromeApi.storage && chromeApi.storage.local;
-    if (!localArea || typeof localArea.get !== 'function') {
-      return Promise.resolve(buildErrorPayload('chrome.storage.local unavailable'));
+  function readStorageAreaSafe(chromeApi, area, keys) {
+    if (!area || typeof area.get !== 'function') {
+      return Promise.resolve({ ok: false, error: 'storage area unavailable', data: {} });
     }
-
     return new Promise(function (resolve) {
       var settled = false;
-
-      function finishSuccess(data) {
+      function finishOk(data) {
         if (settled) return;
         settled = true;
         if (!data || typeof data !== 'object') {
-          resolve(buildErrorPayload('chrome.storage.local.get returned non-object'));
+          resolve({ ok: false, error: 'storage.get returned non-object', data: {} });
           return;
         }
-        var safeData = Object.assign({}, data);
-        cachedPayloadRef = safeData;
-        attachCleanupHelper(safeData);
-        preHydrateLocalStorage(safeData);
-        resolve(safeData);
+        resolve({ ok: true, error: '', data: data });
       }
-
-      function finishError(reason) {
+      function finishErr(reason) {
         if (settled) return;
         settled = true;
-        resolve(buildErrorPayload(reason));
+        resolve({ ok: false, error: reason, data: {} });
       }
-
       try {
-        var maybePromise = localArea.get(PRELOAD_KEYS, function (items) {
+        var maybePromise = area.get(keys, function (items) {
           var lastErr = chromeApi && chromeApi.runtime && chromeApi.runtime.lastError;
           if (lastErr) {
-            finishError(lastErr.message || 'chrome.storage.local.get runtime.lastError');
+            finishErr(lastErr.message || 'storage.get runtime.lastError');
             return;
           }
-          finishSuccess(items);
+          finishOk(items);
         });
         if (maybePromise && typeof maybePromise.then === 'function') {
-          maybePromise.then(finishSuccess, function (err) {
-            finishError(
-              err && typeof err.message === 'string'
-                ? err.message
-                : 'chrome.storage.local.get rejected',
+          maybePromise.then(finishOk, function (err) {
+            finishErr(
+              err && typeof err.message === 'string' ? err.message : 'storage.get rejected',
             );
           });
         }
       } catch (err) {
-        finishError(
-          err && typeof err.message === 'string'
-            ? err.message
-            : 'chrome.storage.local.get threw',
-        );
+        finishErr(err && typeof err.message === 'string' ? err.message : 'storage.get threw');
       }
+    });
+  }
+
+  function startChromeStoragePreload() {
+    var chromeApi = typeof globalThis !== 'undefined' ? globalThis.chrome : undefined;
+    var localArea = chromeApi && chromeApi.storage && chromeApi.storage.local;
+    var sessionArea = chromeApi && chromeApi.storage && chromeApi.storage.session;
+    if (!localArea || typeof localArea.get !== 'function') {
+      return Promise.resolve(buildErrorPayload('chrome.storage.local unavailable'));
+    }
+
+    var localPromise = readStorageAreaSafe(chromeApi, localArea, PRELOAD_LOCAL_KEYS);
+    var sessionPromise =
+      sessionArea && typeof sessionArea.get === 'function'
+        ? readStorageAreaSafe(chromeApi, sessionArea, PRELOAD_SESSION_KEYS)
+        : Promise.resolve({ ok: false, error: 'chrome.storage.session unavailable', data: {} });
+
+    return Promise.all([localPromise, sessionPromise]).then(function (results) {
+      var localResult = results[0];
+      var sessionResult = results[1];
+      if (!localResult.ok) {
+        return buildErrorPayload(localResult.error || 'chrome.storage.local.get failed');
+      }
+
+      var safeData = Object.assign({}, localResult.data);
+      var storageMode =
+        safeData.webdesk_auth_storage_mode === 'session' ? 'session' : 'local';
+      safeData.webdesk_auth_storage_mode = storageMode;
+
+      if (storageMode === 'session') {
+        if (
+          sessionResult.ok &&
+          typeof sessionResult.data.webdesk_auth_token === 'string' &&
+          sessionResult.data.webdesk_auth_token.trim()
+        ) {
+          safeData.webdesk_auth_token = sessionResult.data.webdesk_auth_token.trim();
+        } else {
+          delete safeData.webdesk_auth_token;
+        }
+      }
+
+      Object.defineProperty(safeData, '__preloadSessionResolved', {
+        value: true,
+        configurable: true,
+        enumerable: false,
+      });
+
+      cachedPayloadRef = safeData;
+      attachCleanupHelper(safeData);
+      preHydrateLocalStorage(safeData);
+      return safeData;
     });
   }
 

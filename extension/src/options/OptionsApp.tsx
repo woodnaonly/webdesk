@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Bookmark,
@@ -9,6 +9,7 @@ import {
   ExternalLink,
   Keyboard,
   Loader2,
+  Lock,
   LogOut,
   MousePointerClick,
   Puzzle,
@@ -23,6 +24,8 @@ import {
 import {
   DEFAULT_OFFICIAL_SERVER_URL,
   EXTENSION_STORAGE_KEYS,
+  normalizeExtensionAuthStorageMode,
+  type ExtensionAuthStorageMode,
 } from '@webdesk/shared';
 import {
   clearExtensionStoredMetadataUser,
@@ -33,10 +36,15 @@ import {
   requestServerHostPermission,
   resolveHostPermissionTarget,
   revokeRemoteSessionBestEffort,
-  setAuthToken as setBridgeAuthToken,
   switchServerEndpointWithCleanup,
   type ExtensionMetadata,
 } from '@/utils/extensionBridge';
+import {
+  clearExtensionAuthTokenEverywhere,
+  isSessionAuthStorageSupported,
+  readExtensionAuthTokenAndMode,
+  setAuthStorageMode,
+} from '@/utils/extensionBridge/authAndServer';
 import { testServerConnection, type ServerConnectionTestResult } from '@/api/client';
 import { inspectAuthTokenState, openOrFocusWebDeskTab } from '../shared/extensionUx.ts';
 
@@ -57,6 +65,11 @@ export default function OptionsApp() {
   const [serverInput, setServerInput] = useState<string>(DEFAULT_OFFICIAL_SERVER_URL);
   const [savedServerUrl, setSavedServerUrl] = useState<string>(DEFAULT_OFFICIAL_SERVER_URL);
   const [authToken, setAuthToken] = useState<string | null>(null);
+  const [authStorageMode, setAuthStorageModeState] = useState<ExtensionAuthStorageMode>('local');
+  const [switchingAuthMode, setSwitchingAuthMode] = useState(false);
+  const [authModeNotice, setAuthModeNotice] = useState<string | null>(null);
+  const [authModeError, setAuthModeError] = useState<string | null>(null);
+  const authStorageModeRef = useRef<ExtensionAuthStorageMode>('local');
   const [meta, setMeta] = useState<ExtensionMetadata | null>(null);
   const [insecureHttpConfirmed, setInsecureHttpConfirmed] = useState(false);
 
@@ -139,10 +152,12 @@ export default function OptionsApp() {
 
       if (api?.storage?.local) {
         try {
-          const data = await api.storage.local.get([
-            EXTENSION_STORAGE_KEYS.SERVER_URL,
-            EXTENSION_STORAGE_KEYS.AUTH_TOKEN,
-            EXTENSION_STORAGE_KEYS.META,
+          const [data, authSnapshot] = await Promise.all([
+            api.storage.local.get([
+              EXTENSION_STORAGE_KEYS.SERVER_URL,
+              EXTENSION_STORAGE_KEYS.META,
+            ]),
+            readExtensionAuthTokenAndMode(),
           ]);
           if (!mounted) return;
 
@@ -151,8 +166,9 @@ export default function OptionsApp() {
             currentUrl = normalizeServerBaseUrl(rawUrl) || DEFAULT_OFFICIAL_SERVER_URL;
           }
 
-          const rawToken = data[EXTENSION_STORAGE_KEYS.AUTH_TOKEN];
-          setAuthToken(typeof rawToken === 'string' && rawToken.trim() ? rawToken.trim() : null);
+          authStorageModeRef.current = authSnapshot.mode;
+          setAuthStorageModeState(authSnapshot.mode);
+          setAuthToken(authSnapshot.token);
 
           const rawMeta = data[EXTENSION_STORAGE_KEYS.META] as ExtensionMetadata | undefined;
           if (rawMeta) {
@@ -176,9 +192,23 @@ export default function OptionsApp() {
       changes: Record<string, chrome.storage.StorageChange>,
       areaName: string,
     ) => {
-      if (areaName !== 'local') return;
+      if (areaName !== 'local' && areaName !== 'session') return;
 
-      if (EXTENSION_STORAGE_KEYS.SERVER_URL in changes) {
+      if (areaName === 'local' && EXTENSION_STORAGE_KEYS.AUTH_STORAGE_MODE in changes) {
+        const nextMode = normalizeExtensionAuthStorageMode(
+          changes[EXTENSION_STORAGE_KEYS.AUTH_STORAGE_MODE]?.newValue,
+        );
+        authStorageModeRef.current = nextMode;
+        setAuthStorageModeState(nextMode);
+        void readExtensionAuthTokenAndMode().then((snapshot) => {
+          if (!mounted) return;
+          authStorageModeRef.current = snapshot.mode;
+          setAuthStorageModeState(snapshot.mode);
+          setAuthToken(snapshot.token);
+        });
+      }
+
+      if (areaName === 'local' && EXTENSION_STORAGE_KEYS.SERVER_URL in changes) {
         const nextRaw = changes[EXTENSION_STORAGE_KEYS.SERVER_URL]?.newValue;
         const nextUrl =
           typeof nextRaw === 'string' && nextRaw.trim()
@@ -197,11 +227,16 @@ export default function OptionsApp() {
       }
 
       if (EXTENSION_STORAGE_KEYS.AUTH_TOKEN in changes) {
-        const next = changes[EXTENSION_STORAGE_KEYS.AUTH_TOKEN]?.newValue;
-        setAuthToken(typeof next === 'string' && next.trim() ? next.trim() : null);
+        const ownsTokenArea =
+          (authStorageModeRef.current === 'session' && areaName === 'session') ||
+          (authStorageModeRef.current === 'local' && areaName === 'local');
+        if (ownsTokenArea) {
+          const next = changes[EXTENSION_STORAGE_KEYS.AUTH_TOKEN]?.newValue;
+          setAuthToken(typeof next === 'string' && next.trim() ? next.trim() : null);
+        }
       }
 
-      if (EXTENSION_STORAGE_KEYS.META in changes) {
+      if (areaName === 'local' && EXTENSION_STORAGE_KEYS.META in changes) {
         const next = changes[EXTENSION_STORAGE_KEYS.META]?.newValue as
           | ExtensionMetadata
           | undefined;
@@ -308,17 +343,15 @@ export default function OptionsApp() {
   const handleClearAuth = async () => {
     if (clearingAuth) return;
     setClearingAuth(true);
-    const api = getChromeSafe();
     const targetServerUrl =
       normalizeServerBaseUrl(savedServerUrl) || DEFAULT_OFFICIAL_SERVER_URL;
 
     let oldToken = authToken;
-    if (!oldToken && api?.storage?.local) {
+    if (!oldToken) {
       try {
-        const stored = await api.storage.local.get(EXTENSION_STORAGE_KEYS.AUTH_TOKEN);
-        const rawToken = stored[EXTENSION_STORAGE_KEYS.AUTH_TOKEN];
-        if (typeof rawToken === 'string' && rawToken.trim()) {
-          oldToken = rawToken.trim();
+        const authSnapshot = await readExtensionAuthTokenAndMode();
+        if (authSnapshot.token) {
+          oldToken = authSnapshot.token;
         }
       } catch {
         // Ignore storage read error
@@ -330,19 +363,38 @@ export default function OptionsApp() {
         await revokeRemoteSessionBestEffort(targetServerUrl, oldToken, { timeoutMs: 3000 });
       }
     } finally {
-      setBridgeAuthToken(null);
-      if (api?.storage?.local) {
-        await api.storage.local.remove(EXTENSION_STORAGE_KEYS.AUTH_TOKEN);
-      }
-      try {
-        window.localStorage.removeItem(EXTENSION_STORAGE_KEYS.AUTH_TOKEN);
-      } catch {
-        // ignore
-      }
+      await clearExtensionAuthTokenEverywhere();
       const clearedMeta = await clearExtensionStoredMetadataUser(meta);
       setMeta(clearedMeta);
       setAuthToken(null);
       setClearingAuth(false);
+    }
+  };
+
+  const handleToggleAuthStorageMode = async (enableSessionOnly: boolean) => {
+    if (switchingAuthMode) return;
+    const targetMode: ExtensionAuthStorageMode = enableSessionOnly ? 'session' : 'local';
+    setSwitchingAuthMode(true);
+    setAuthModeNotice(null);
+    setAuthModeError(null);
+    try {
+      const migrated = await setAuthStorageMode(targetMode);
+      authStorageModeRef.current = migrated.mode;
+      setAuthStorageModeState(migrated.mode);
+      setAuthToken(migrated.token);
+      setAuthModeNotice(
+        migrated.mode === 'session'
+          ? '已开启「关闭浏览器后自动退出」：登录凭证已迁移至内存会话存储，旧本地凭证已清理。'
+          : '已切换为「保持登录」：登录凭证已迁移至扩展本地存储，重启浏览器后仍可自动同步。',
+      );
+    } catch (err) {
+      setAuthModeError(
+        err instanceof Error && err.message
+          ? err.message
+          : '切换会话存储模式失败，请稍后重试',
+      );
+    } finally {
+      setSwitchingAuthMode(false);
     }
   };
 
@@ -370,6 +422,7 @@ export default function OptionsApp() {
     meta?.pages?.reduce((sum, p) => sum + (p.folders?.length ?? 0), 0) ?? 0;
   const isDirty = normalizeServerBaseUrl(serverInput) !== normalizeServerBaseUrl(savedServerUrl);
   const authState = inspectAuthTokenState(authToken);
+  const sessionStorageSupported = isSessionAuthStorageSupported();
 
   return (
     <div className="min-h-screen py-10 px-4 sm:px-6 text-slate-100">
@@ -654,7 +707,9 @@ export default function OptionsApp() {
                     ? `已登录：${meta?.user?.nickname || meta?.user?.username || 'WebDesk 用户'}`
                     : authState === 'expired'
                       ? `登录已过期：${meta?.user?.nickname || meta?.user?.username || 'WebDesk 用户'}`
-                      : '未登录'}
+                      : authState === 'invalid'
+                        ? '登录凭证无效'
+                        : '未登录'}
                 </div>
                 <div className="mt-0.5 text-[11px] text-slate-400">
                   {authState === 'valid'
@@ -663,7 +718,9 @@ export default function OptionsApp() {
                       : 'Bearer Token 已就绪'
                     : authState === 'expired'
                       ? '本地登录凭证已过期，请打开 WebDesk 新标签页重新登录以恢复云同步'
-                      : '请在 WebDesk 新标签页右上角登录账号'}
+                      : authState === 'invalid'
+                        ? '检测到畸形或缺少过期时间的凭证，请点击右上角清除凭证后重新登录'
+                        : '请在 WebDesk 新标签页右上角登录账号'}
                 </div>
               </div>
               <span
@@ -672,14 +729,18 @@ export default function OptionsApp() {
                     ? 'bg-emerald-500/15 border-emerald-400/30 text-emerald-300'
                     : authState === 'expired'
                       ? 'bg-amber-500/15 border-amber-400/35 text-amber-200'
-                      : 'bg-white/5 border-white/10 text-slate-300'
+                      : authState === 'invalid'
+                        ? 'bg-rose-500/15 border-rose-400/35 text-rose-200'
+                        : 'bg-white/5 border-white/10 text-slate-300'
                 }`}
               >
                 {authState === 'valid'
                   ? '云同步已开启'
                   : authState === 'expired'
                     ? '登录已过期（待重登）'
-                    : '本地模式'}
+                    : authState === 'invalid'
+                      ? '凭证无效（待重登）'
+                      : '本地模式'}
               </span>
             </div>
 
@@ -697,6 +758,68 @@ export default function OptionsApp() {
               </div>
               <Cloud className="w-6 h-6 text-sky-400/75 shrink-0" />
             </div>
+          </div>
+
+          {/* Session Security Option: Auto-logout on browser close */}
+          <div className="ext-glass-card rounded-xl p-3.5 space-y-2">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-start gap-2.5 min-w-0">
+                <div className="w-7 h-7 rounded-lg bg-sky-500/15 border border-sky-400/30 flex items-center justify-center text-sky-300 shrink-0 mt-0.5">
+                  <Lock className="w-3.5 h-3.5" />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-white flex items-center gap-2 flex-wrap">
+                    <span>关闭浏览器后自动退出</span>
+                    <span
+                      className={`px-1.5 py-0.5 rounded text-[10px] font-medium border ${
+                        authStorageMode === 'session'
+                          ? 'bg-sky-500/20 border-sky-400/35 text-sky-200'
+                          : 'bg-white/5 border-white/10 text-slate-300'
+                      }`}
+                    >
+                      {authStorageMode === 'session' ? '会话模式 (session)' : '持久模式 (local)'}
+                    </span>
+                  </div>
+                  <p className="mt-0.5 text-[11px] text-slate-400 leading-relaxed">
+                    {authStorageMode === 'session'
+                      ? '已开启：JWT 登录凭证仅存放在内存级会话存储（chrome.storage.session），浏览器完全关闭后自动清除，适合共享或公用电脑。'
+                      : '默认关闭：JWT 登录凭证保存在扩展本地存储（chrome.storage.local），重启浏览器后保持已登录状态。'}
+                  </p>
+                </div>
+              </div>
+
+              <label className="relative inline-flex items-center shrink-0 cursor-pointer select-none mt-0.5">
+                <input
+                  type="checkbox"
+                  checked={authStorageMode === 'session'}
+                  disabled={switchingAuthMode || (!sessionStorageSupported && authStorageMode !== 'session')}
+                  onChange={(e) => void handleToggleAuthStorageMode(e.target.checked)}
+                  aria-label="关闭浏览器后自动退出"
+                  className="sr-only peer"
+                />
+                <div className="w-10 h-5.5 rounded-full bg-white/15 border border-white/15 peer-checked:bg-sky-500/80 peer-disabled:opacity-50 transition-colors after:content-[''] after:absolute after:top-0.5 after:left-0.5 after:w-4.5 after:h-4.5 after:rounded-full after:bg-white after:shadow after:transition-transform peer-checked:after:translate-x-4.5" />
+              </label>
+            </div>
+
+            {!sessionStorageSupported && chromeApi && (
+              <p className="text-[11px] text-amber-200/90">
+                当前浏览器运行时未提供 <code className="font-mono">chrome.storage.session</code>，仅支持扩展本地持久存储。
+              </p>
+            )}
+
+            {authModeError && (
+              <div className="rounded-lg px-3 py-2 bg-rose-500/15 border border-rose-400/35 text-[11px] text-rose-200 flex items-center gap-1.5">
+                <XCircle className="w-3.5 h-3.5 shrink-0 text-rose-400" />
+                <span>{authModeError}</span>
+              </div>
+            )}
+
+            {authModeNotice && (
+              <div className="rounded-lg px-3 py-2 bg-sky-500/15 border border-sky-400/30 text-[11px] text-sky-200 flex items-center gap-1.5">
+                <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                <span>{authModeNotice}</span>
+              </div>
+            )}
           </div>
         </section>
 

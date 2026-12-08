@@ -7,6 +7,13 @@ import {
   chromeStorageLocalGetDetailed,
   chromeStorageLocalRemoveAsync,
   chromeStorageLocalSetAsync,
+  chromeStorageSessionGet,
+  chromeStorageSessionGetDetailed,
+  chromeStorageSessionRemoveAsync,
+  chromeStorageSessionSetAsync,
+  isChromeStorageSessionAvailable,
+  normalizeExtensionAuthStorageMode,
+  type ExtensionAuthStorageMode,
 } from '@webdesk/shared';
 import {
   chromeStorageRemove,
@@ -24,10 +31,15 @@ import {
 import { removeExtensionHostPermission } from './hostPermissions.ts';
 
 let inMemoryAuthToken: string | null = null;
+let currentAuthStorageMode: ExtensionAuthStorageMode = 'local';
 let hydrationPromise: Promise<{
   serverUrl: string;
   token: string | null;
 }> | null = null;
+
+function extractCleanToken(raw: unknown): string | null {
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : null;
+}
 
 function purgePlaintextLocalStorageToken(): void {
   if (typeof window === 'undefined' || !window.localStorage) {
@@ -42,6 +54,156 @@ function purgePlaintextLocalStorageToken(): void {
 
 // Immediately purge any historical plaintext JWT in localStorage on module evaluation
 purgePlaintextLocalStorageToken();
+
+export function getAuthStorageMode(): ExtensionAuthStorageMode {
+  return currentAuthStorageMode;
+}
+
+export function isSessionAuthStorageSupported(): boolean {
+  return isChromeStorageSessionAvailable();
+}
+
+/**
+ * Read the authoritative extension auth storage mode and active JWT token across
+ * `chrome.storage.local` and `chrome.storage.session`, ensuring Popup, Options, and New Tab
+ * always observe identical session state.
+ */
+export async function readExtensionAuthTokenAndMode(): Promise<{
+  mode: ExtensionAuthStorageMode;
+  token: string | null;
+  hasError: boolean;
+}> {
+  if (!isChromeExtension()) {
+    return {
+      mode: currentAuthStorageMode,
+      token: inMemoryAuthToken,
+      hasError: false,
+    };
+  }
+
+  const localRes = await chromeStorageLocalGetDetailed([
+    EXTENSION_STORAGE_KEYS.AUTH_STORAGE_MODE,
+    EXTENSION_STORAGE_KEYS.AUTH_TOKEN,
+  ]);
+  const mode = normalizeExtensionAuthStorageMode(
+    localRes.data[EXTENSION_STORAGE_KEYS.AUTH_STORAGE_MODE],
+  );
+  if (!localRes.hasError) {
+    currentAuthStorageMode = mode;
+  }
+
+  if (mode === 'session') {
+    if (!isChromeStorageSessionAvailable()) {
+      return { mode, token: null, hasError: localRes.hasError };
+    }
+    const sessionRes = await chromeStorageSessionGetDetailed([
+      EXTENSION_STORAGE_KEYS.AUTH_TOKEN,
+    ]);
+    return {
+      mode,
+      token: sessionRes.hasError
+        ? null
+        : extractCleanToken(sessionRes.data[EXTENSION_STORAGE_KEYS.AUTH_TOKEN]),
+      hasError: localRes.hasError || sessionRes.hasError,
+    };
+  }
+
+  return {
+    mode,
+    token: localRes.hasError
+      ? null
+      : extractCleanToken(localRes.data[EXTENSION_STORAGE_KEYS.AUTH_TOKEN]),
+    hasError: localRes.hasError,
+  };
+}
+
+/**
+ * Switch JWT persistence between `'local'` (`chrome.storage.local`, default) and
+ * `'session'` (`chrome.storage.session`, auto-logout when browser closes), safely
+ * migrating any active JWT to the target storage area and wiping the old area.
+ */
+export async function setAuthStorageMode(
+  nextMode: ExtensionAuthStorageMode,
+): Promise<{
+  mode: ExtensionAuthStorageMode;
+  token: string | null;
+}> {
+  const mode = normalizeExtensionAuthStorageMode(nextMode);
+
+  if (!isChromeExtension()) {
+    currentAuthStorageMode = mode;
+    return { mode, token: inMemoryAuthToken };
+  }
+
+  if (mode === 'session' && !isChromeStorageSessionAvailable()) {
+    throw new Error('当前浏览器环境不支持 chrome.storage.session，无法开启关闭浏览器后自动退出');
+  }
+
+  const localData = await chromeStorageLocalGet([
+    EXTENSION_STORAGE_KEYS.AUTH_STORAGE_MODE,
+    EXTENSION_STORAGE_KEYS.AUTH_TOKEN,
+  ]);
+  const prevMode = normalizeExtensionAuthStorageMode(
+    localData[EXTENSION_STORAGE_KEYS.AUTH_STORAGE_MODE] ?? currentAuthStorageMode,
+  );
+  const localToken = extractCleanToken(localData[EXTENSION_STORAGE_KEYS.AUTH_TOKEN]);
+  const sessionData = isChromeStorageSessionAvailable()
+    ? await chromeStorageSessionGet([EXTENSION_STORAGE_KEYS.AUTH_TOKEN])
+    : {};
+  const sessionToken = extractCleanToken(sessionData[EXTENSION_STORAGE_KEYS.AUTH_TOKEN]);
+
+  const activeToken =
+    prevMode === 'session'
+      ? (sessionToken ?? inMemoryAuthToken)
+      : (localToken ?? inMemoryAuthToken);
+
+  if (mode === 'session') {
+    // Persist mode first so storage.onChanged listeners know session is authoritative
+    // before old local token is removed.
+    await chromeStorageLocalSetAsync({
+      [EXTENSION_STORAGE_KEYS.AUTH_STORAGE_MODE]: 'session',
+    });
+    if (activeToken) {
+      await chromeStorageSessionSetAsync({
+        [EXTENSION_STORAGE_KEYS.AUTH_TOKEN]: activeToken,
+      });
+    } else {
+      await chromeStorageSessionRemoveAsync(EXTENSION_STORAGE_KEYS.AUTH_TOKEN).catch(() => {});
+    }
+    await chromeStorageLocalRemoveAsync(EXTENSION_STORAGE_KEYS.AUTH_TOKEN);
+  } else {
+    if (activeToken) {
+      await chromeStorageLocalSetAsync({
+        [EXTENSION_STORAGE_KEYS.AUTH_STORAGE_MODE]: 'local',
+        [EXTENSION_STORAGE_KEYS.AUTH_TOKEN]: activeToken,
+      });
+    } else {
+      await chromeStorageLocalSetAsync({
+        [EXTENSION_STORAGE_KEYS.AUTH_STORAGE_MODE]: 'local',
+      });
+      await chromeStorageLocalRemoveAsync(EXTENSION_STORAGE_KEYS.AUTH_TOKEN).catch(() => {});
+    }
+    if (isChromeStorageSessionAvailable()) {
+      await chromeStorageSessionRemoveAsync(EXTENSION_STORAGE_KEYS.AUTH_TOKEN).catch(() => {});
+    }
+  }
+
+  purgePlaintextLocalStorageToken();
+  currentAuthStorageMode = mode;
+  inMemoryAuthToken = activeToken;
+  return { mode, token: activeToken };
+}
+
+export async function clearExtensionAuthTokenEverywhere(): Promise<void> {
+  inMemoryAuthToken = null;
+  setLastMirroredUser(null);
+  purgePlaintextLocalStorageToken();
+  if (!isChromeExtension()) return;
+  await chromeStorageLocalRemoveAsync(EXTENSION_STORAGE_KEYS.AUTH_TOKEN).catch(() => {});
+  if (isChromeStorageSessionAvailable()) {
+    await chromeStorageSessionRemoveAsync(EXTENSION_STORAGE_KEYS.AUTH_TOKEN).catch(() => {});
+  }
+}
 
 export function getAuthToken(): string | null {
   purgePlaintextLocalStorageToken();
@@ -62,10 +224,23 @@ export function setAuthToken(token: string | null): void {
   }
 
   if (clean) {
-    chromeStorageSet({ [EXTENSION_STORAGE_KEYS.AUTH_TOKEN]: clean });
+    if (currentAuthStorageMode === 'session' && isChromeStorageSessionAvailable()) {
+      void chromeStorageSessionSetAsync({
+        [EXTENSION_STORAGE_KEYS.AUTH_TOKEN]: clean,
+      }).catch(() => {});
+      chromeStorageRemove(EXTENSION_STORAGE_KEYS.AUTH_TOKEN);
+    } else {
+      chromeStorageSet({ [EXTENSION_STORAGE_KEYS.AUTH_TOKEN]: clean });
+      if (isChromeStorageSessionAvailable()) {
+        void chromeStorageSessionRemoveAsync(EXTENSION_STORAGE_KEYS.AUTH_TOKEN).catch(() => {});
+      }
+    }
   } else {
     setLastMirroredUser(null);
     chromeStorageRemove(EXTENSION_STORAGE_KEYS.AUTH_TOKEN);
+    if (isChromeStorageSessionAvailable()) {
+      void chromeStorageSessionRemoveAsync(EXTENSION_STORAGE_KEYS.AUTH_TOKEN).catch(() => {});
+    }
   }
 }
 
@@ -268,10 +443,9 @@ export async function switchServerEndpointWithCleanup(
   if (originChanged) {
     let oldToken = options?.currentAuthToken?.trim() || getAuthToken();
     if (!oldToken && inExtension) {
-      const storedAuth = await chromeStorageLocalGet([EXTENSION_STORAGE_KEYS.AUTH_TOKEN]);
-      const rawTok = storedAuth[EXTENSION_STORAGE_KEYS.AUTH_TOKEN];
-      if (typeof rawTok === 'string' && rawTok.trim()) {
-        oldToken = rawTok.trim();
+      const authState = await readExtensionAuthTokenAndMode();
+      if (authState.token) {
+        oldToken = authState.token;
       }
     }
 
@@ -290,6 +464,9 @@ export async function switchServerEndpointWithCleanup(
           [EXTENSION_STORAGE_KEYS.SERVER_URL]: persistedUrl,
         }).catch(() => {});
         await chromeStorageLocalRemoveAsync(EXTENSION_STORAGE_KEYS.AUTH_TOKEN).catch(() => {});
+        if (isChromeStorageSessionAvailable()) {
+          await chromeStorageSessionRemoveAsync(EXTENSION_STORAGE_KEYS.AUTH_TOKEN).catch(() => {});
+        }
         clearedMeta = await clearExtensionStoredMetadataUser();
         hostPermissionRemoved = await removeExtensionHostPermission(previousUrl, persistedUrl);
       }
@@ -336,6 +513,12 @@ export function hydrateExtensionStorage(): Promise<{
     let data: Record<string, unknown> = {};
     let readFailed = false;
 
+    const localHydrateKeys = [
+      EXTENSION_STORAGE_KEYS.SERVER_URL,
+      EXTENSION_STORAGE_KEYS.AUTH_TOKEN,
+      EXTENSION_STORAGE_KEYS.AUTH_STORAGE_MODE,
+    ];
+
     try {
       if (preloadPromise && typeof preloadPromise.then === 'function') {
         try {
@@ -343,14 +526,12 @@ export function hydrateExtensionStorage(): Promise<{
           if (preloaded && typeof preloaded === 'object') {
             preloadedObj = preloaded;
             if (preloaded.__preloadError === true) {
-              const fallback = await chromeStorageLocalGetDetailed([
-                EXTENSION_STORAGE_KEYS.SERVER_URL,
-                EXTENSION_STORAGE_KEYS.AUTH_TOKEN,
-              ]);
+              const fallback = await chromeStorageLocalGetDetailed(localHydrateKeys);
               if (
                 !fallback.hasError &&
                 (EXTENSION_STORAGE_KEYS.SERVER_URL in fallback.data ||
-                  EXTENSION_STORAGE_KEYS.AUTH_TOKEN in fallback.data)
+                  EXTENSION_STORAGE_KEYS.AUTH_TOKEN in fallback.data ||
+                  EXTENSION_STORAGE_KEYS.AUTH_STORAGE_MODE in fallback.data)
               ) {
                 data = fallback.data;
                 readFailed = false;
@@ -365,18 +546,12 @@ export function hydrateExtensionStorage(): Promise<{
             readFailed = true;
           }
         } catch {
-          const fallback = await chromeStorageLocalGetDetailed([
-            EXTENSION_STORAGE_KEYS.SERVER_URL,
-            EXTENSION_STORAGE_KEYS.AUTH_TOKEN,
-          ]);
+          const fallback = await chromeStorageLocalGetDetailed(localHydrateKeys);
           data = fallback.data;
           readFailed = fallback.hasError;
         }
       } else {
-        const direct = await chromeStorageLocalGetDetailed([
-          EXTENSION_STORAGE_KEYS.SERVER_URL,
-          EXTENSION_STORAGE_KEYS.AUTH_TOKEN,
-        ]);
+        const direct = await chromeStorageLocalGetDetailed(localHydrateKeys);
         data = direct.data;
         readFailed = direct.hasError;
       }
@@ -399,13 +574,30 @@ export function hydrateExtensionStorage(): Promise<{
 
       purgePlaintextLocalStorageToken();
 
-      if (!readFailed || EXTENSION_STORAGE_KEYS.AUTH_TOKEN in data) {
-        const rawToken = data[EXTENSION_STORAGE_KEYS.AUTH_TOKEN];
-        if (typeof rawToken === 'string' && rawToken.trim()) {
-          inMemoryAuthToken = rawToken.trim();
+      const resolvedMode = normalizeExtensionAuthStorageMode(
+        data[EXTENSION_STORAGE_KEYS.AUTH_STORAGE_MODE],
+      );
+      if (!readFailed || EXTENSION_STORAGE_KEYS.AUTH_STORAGE_MODE in data) {
+        currentAuthStorageMode = resolvedMode;
+      }
+
+      if (resolvedMode === 'session') {
+        if (preloadedObj?.__preloadSessionResolved === true) {
+          inMemoryAuthToken = extractCleanToken(data[EXTENSION_STORAGE_KEYS.AUTH_TOKEN]);
+        } else if (isChromeStorageSessionAvailable()) {
+          const sessionRes = await chromeStorageSessionGetDetailed([
+            EXTENSION_STORAGE_KEYS.AUTH_TOKEN,
+          ]);
+          if (!sessionRes.hasError) {
+            inMemoryAuthToken = extractCleanToken(
+              sessionRes.data[EXTENSION_STORAGE_KEYS.AUTH_TOKEN],
+            );
+          }
         } else {
           inMemoryAuthToken = null;
         }
+      } else if (!readFailed || EXTENSION_STORAGE_KEYS.AUTH_TOKEN in data) {
+        inMemoryAuthToken = extractCleanToken(data[EXTENSION_STORAGE_KEYS.AUTH_TOKEN]);
       }
 
       return { serverUrl: getServerBaseUrl(), token: inMemoryAuthToken };
@@ -453,6 +645,7 @@ export function hydrateExtensionStorage(): Promise<{
 export function subscribeExtensionStorageChanges(handlers: {
   onServerUrlChange?: (url: string) => void;
   onAuthTokenChange?: (token: string | null) => void;
+  onAuthStorageModeChange?: (mode: ExtensionAuthStorageMode) => void;
 }): () => void {
   const api = getChromeApi();
   const onChanged = api?.storage?.onChanged;
@@ -461,9 +654,17 @@ export function subscribeExtensionStorageChanges(handlers: {
   }
 
   const listener = (changes: Record<string, ChromeStorageChange>, areaName: string) => {
-    if (areaName !== 'local') return;
+    if (areaName !== 'local' && areaName !== 'session') return;
 
-    if (EXTENSION_STORAGE_KEYS.SERVER_URL in changes) {
+    if (areaName === 'local' && EXTENSION_STORAGE_KEYS.AUTH_STORAGE_MODE in changes) {
+      const nextMode = normalizeExtensionAuthStorageMode(
+        changes[EXTENSION_STORAGE_KEYS.AUTH_STORAGE_MODE]?.newValue,
+      );
+      currentAuthStorageMode = nextMode;
+      handlers.onAuthStorageModeChange?.(nextMode);
+    }
+
+    if (areaName === 'local' && EXTENSION_STORAGE_KEYS.SERVER_URL in changes) {
       const prevRaw = changes[EXTENSION_STORAGE_KEYS.SERVER_URL]?.oldValue;
       const prevUrl =
         typeof prevRaw === 'string' && prevRaw.trim()
@@ -485,6 +686,9 @@ export function subscribeExtensionStorageChanges(handlers: {
           }
         }
         chromeStorageRemove(EXTENSION_STORAGE_KEYS.AUTH_TOKEN);
+        if (isChromeStorageSessionAvailable()) {
+          void chromeStorageSessionRemoveAsync(EXTENSION_STORAGE_KEYS.AUTH_TOKEN).catch(() => {});
+        }
       }
 
       if (typeof window !== 'undefined') {
@@ -498,8 +702,12 @@ export function subscribeExtensionStorageChanges(handlers: {
     }
 
     if (EXTENSION_STORAGE_KEYS.AUTH_TOKEN in changes) {
-      const next = changes[EXTENSION_STORAGE_KEYS.AUTH_TOKEN]?.newValue;
-      const clean = typeof next === 'string' && next.trim() ? next.trim() : null;
+      const ownsTokenArea =
+        (currentAuthStorageMode === 'session' && areaName === 'session') ||
+        (currentAuthStorageMode === 'local' && areaName === 'local');
+      if (!ownsTokenArea) return;
+
+      const clean = extractCleanToken(changes[EXTENSION_STORAGE_KEYS.AUTH_TOKEN]?.newValue);
       inMemoryAuthToken = clean;
       if (!clean) {
         setLastMirroredUser(null);

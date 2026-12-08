@@ -30,12 +30,15 @@ import {
   type ExtensionMetaPage,
   type ExtensionMetadata,
 } from '@/utils/extensionBridge';
-import { createId, getFallbackIconText } from '@/utils/layout';
+import { readExtensionAuthTokenAndMode } from '@/utils/extensionBridge/authAndServer';
+import { getFallbackIconText } from '@/utils/layout';
 import { sanitizeHttpUrl } from '@/utils/urlSafety';
 import { testServerConnection, type ServerConnectionTestResult } from '@/api/client';
 import {
+  createExtensionBookmarkId,
   getCachedPopupServerHealth,
   hasActiveWebDeskNewTab,
+  healStaleActionFeedbackBadge,
   inspectAuthTokenState,
   openOrFocusWebDeskTab,
   setCachedPopupServerHealth,
@@ -156,14 +159,19 @@ export default function PopupApp() {
     const api = getChromeSafe();
 
     const loadInitialState = async () => {
+      // Self-heal stale `'✓'` / `'!'` transient feedback badge if SW suspended before clearing it
+      void healStaleActionFeedbackBadge();
+
       let resolvedServerUrl: string = DEFAULT_OFFICIAL_SERVER_URL;
 
       if (api?.storage?.local) {
         try {
-          const data = await api.storage.local.get([
-            EXTENSION_STORAGE_KEYS.META,
-            EXTENSION_STORAGE_KEYS.SERVER_URL,
-            EXTENSION_STORAGE_KEYS.AUTH_TOKEN,
+          const [data, authSnapshot] = await Promise.all([
+            api.storage.local.get([
+              EXTENSION_STORAGE_KEYS.META,
+              EXTENSION_STORAGE_KEYS.SERVER_URL,
+            ]),
+            readExtensionAuthTokenAndMode(),
           ]);
           if (!active) return;
 
@@ -172,9 +180,7 @@ export default function PopupApp() {
             resolvedServerUrl = normalizeServerBaseUrl(rawServer) || DEFAULT_OFFICIAL_SERVER_URL;
           }
           setServerUrl(resolvedServerUrl);
-
-          const rawToken = data[EXTENSION_STORAGE_KEYS.AUTH_TOKEN];
-          setAuthToken(typeof rawToken === 'string' && rawToken.trim() ? rawToken.trim() : null);
+          setAuthToken(authSnapshot.token);
 
           const rawMeta = data[EXTENSION_STORAGE_KEYS.META] as ExtensionMetadata | undefined;
           if (rawMeta && Array.isArray(rawMeta.pages)) {
@@ -311,7 +317,7 @@ export default function PopupApp() {
     );
 
     const entry: PendingExtensionBookmark = {
-      id: createId('ext'),
+      id: createExtensionBookmarkId(),
       title: finalTitle,
       url: normalized,
       icon: safeIcon || undefined,
@@ -411,14 +417,18 @@ export default function PopupApp() {
                 ? 'bg-sky-500/15 border-sky-400/30 text-sky-200'
                 : authState === 'expired'
                   ? 'bg-amber-500/15 border-amber-400/35 text-amber-200'
-                  : 'bg-white/5 border-white/10 text-slate-300'
+                  : authState === 'invalid'
+                    ? 'bg-rose-500/15 border-rose-400/35 text-rose-200'
+                    : 'bg-white/5 border-white/10 text-slate-300'
             }`}
             title={
               authState === 'valid'
                 ? `当前登录账号：${userDisplay}`
                 : authState === 'expired'
                   ? '登录已过期（待重登），请打开 WebDesk 新标签页重新登录以恢复云同步'
-                  : '未登录，可在 WebDesk 新标签页登录以开启云同步'
+                  : authState === 'invalid'
+                    ? '本地登录凭证无效，请打开 WebDesk 新标签页重新登录以恢复云同步'
+                    : '未登录，可在 WebDesk 新标签页登录以开启云同步'
             }
           >
             <User className="w-3 h-3 shrink-0" />
@@ -427,7 +437,9 @@ export default function PopupApp() {
                 ? userDisplay
                 : authState === 'expired'
                   ? '登录已过期'
-                  : '游客模式'}
+                  : authState === 'invalid'
+                    ? '凭证无效'
+                    : '游客模式'}
             </span>
           </div>
         </header>
@@ -450,7 +462,9 @@ export default function PopupApp() {
                 ? '，并自动触发云端同步。'
                 : addedInfo.authState === 'expired'
                   ? '，但当前登录已过期（待重登），请在新标签页重新登录后同步云端。'
-                  : '。'}
+                  : addedInfo.authState === 'invalid'
+                    ? '，但当前本地登录凭证无效，请在新标签页重新登录后同步云端。'
+                    : '。'}
             </div>
             <div className="mt-4 flex items-center gap-2">
               <button

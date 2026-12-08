@@ -90,10 +90,17 @@ export const WEB_STORAGE_KEYS = {
 export const EXTENSION_STORAGE_KEYS = {
   SERVER_URL: 'webdesk_server_url',
   AUTH_TOKEN: 'webdesk_auth_token',
+  AUTH_STORAGE_MODE: 'webdesk_auth_storage_mode',
   META: 'webdesk_meta',
   PENDING_ADDS: 'webdesk_pending_adds',
   PENDING_ADD_PREFIX: 'webdesk_pending_add:',
 } as const;
+
+export type ExtensionAuthStorageMode = 'local' | 'session';
+
+export function normalizeExtensionAuthStorageMode(value: unknown): ExtensionAuthStorageMode {
+  return value === 'session' ? 'session' : 'local';
+}
 
 export interface ExtensionMetaFolder {
   id: string;
@@ -318,8 +325,13 @@ export {
   chromeStorageLocalGetDetailed,
   chromeStorageLocalRemoveAsync,
   chromeStorageLocalSetAsync,
+  chromeStorageSessionGet,
+  chromeStorageSessionGetDetailed,
+  chromeStorageSessionRemoveAsync,
+  chromeStorageSessionSetAsync,
   countPendingBookmarksInStorage,
   enqueuePendingBookmark,
+  isChromeStorageSessionAvailable,
   isValidPendingExtensionBookmark,
   safePendingBookmarkCreatedAt,
   withPendingQueueLock,
