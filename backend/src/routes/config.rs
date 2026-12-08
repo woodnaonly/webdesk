@@ -44,7 +44,7 @@ async fn get_config(
         "SELECT user_id, config_json, version, updated_at FROM user_configs WHERE user_id = ?1",
     )
     .bind(&auth.user_id)
-    .fetch_optional(&state.db)
+    .fetch_optional(&state.read_db)
     .await?;
 
     match row {
@@ -372,7 +372,7 @@ async fn list_backups(
         "#,
     )
     .bind(&auth.user_id)
-    .fetch_all(&state.db)
+    .fetch_all(&state.read_db)
     .await?;
 
     Ok(ApiResponse::ok(BackupListResponse { items }))
@@ -484,7 +484,7 @@ async fn restore_backup(
     )
     .bind(&backup_id)
     .bind(&auth.user_id)
-    .fetch_optional(&state.db)
+    .fetch_optional(&state.read_db)
     .await?;
 
     let target = target.ok_or_else(|| AppError::NotFound("备份不存在".to_string()))?;
@@ -555,7 +555,7 @@ async fn latest_backup_time(
     let row: (Option<String>, i64) =
         sqlx::query_as("SELECT MAX(created_at), COUNT(*) FROM config_backups WHERE user_id = ?1")
             .bind(&auth.user_id)
-            .fetch_one(&state.db)
+            .fetch_one(&state.read_db)
             .await?;
 
     Ok(ApiResponse::ok(LatestBackupTimeResponse {

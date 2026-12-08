@@ -1,6 +1,7 @@
 use std::{
-    path::Path,
-    sync::{Arc, OnceLock},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
 };
 
 use axum::{
@@ -9,11 +10,11 @@ use axum::{
     Json, Router,
 };
 use chrono::Utc;
-use regex::Regex;
 use tokio::{fs, io::AsyncWriteExt};
 use uuid::Uuid;
 
 use crate::{
+    db,
     error::{AppError, AppResult},
     middleware::auth::AuthUser,
     models::{
@@ -21,6 +22,9 @@ use crate::{
         UploadResponse, UploadRow,
     },
 };
+
+mod svg;
+pub use svg::validate_safe_svg;
 
 const MAX_UPLOAD_BYTES: usize = 10 * 1024 * 1024; // 10 MB file size cap for raster images
 pub const MAX_SVG_UPLOAD_BYTES: usize = 256 * 1024; // 256 KB file size cap for SVG icons
@@ -37,469 +41,63 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/uploads/{id}", delete(delete_upload))
 }
 
-fn is_allowed_svg_tag(local_name: &str) -> bool {
-    matches!(
-        local_name.to_ascii_lowercase().as_str(),
-        "svg"
-            | "g"
-            | "defs"
-            | "symbol"
-            | "use"
-            | "title"
-            | "desc"
-            | "metadata"
-            | "path"
-            | "circle"
-            | "ellipse"
-            | "rect"
-            | "line"
-            | "polyline"
-            | "polygon"
-            | "text"
-            | "tspan"
-            | "textpath"
-            | "lineargradient"
-            | "radialgradient"
-            | "stop"
-            | "pattern"
-            | "clippath"
-            | "mask"
-            | "filter"
-            | "feblend"
-            | "fecolormatrix"
-            | "fecomponenttransfer"
-            | "fecomposite"
-            | "feconvolvematrix"
-            | "fediffuselighting"
-            | "fedisplacementmap"
-            | "fedistantlight"
-            | "fedropshadow"
-            | "feflood"
-            | "fefunca"
-            | "fefuncb"
-            | "fefuncg"
-            | "fefuncr"
-            | "fegaussianblur"
-            | "femerge"
-            | "femergenode"
-            | "femorphology"
-            | "feoffset"
-            | "fepointlight"
-            | "fespecularlighting"
-            | "fespotlight"
-            | "fetile"
-            | "feturbulence"
-            | "marker"
-            | "view"
-            | "switch"
-            | "style"
-    )
+/// RAII guard for temporary or uncommitted uploaded files.
+/// Automatically deletes the file on `Drop` unless `disarm()` or `persist()` has succeeded,
+/// preventing leaked files on validation failure, quota rejection, panic, or client disconnect.
+#[derive(Debug)]
+pub struct TempUploadGuard {
+    path: Option<PathBuf>,
 }
 
-fn is_allowed_svg_namespace_uri(uri: &str) -> bool {
-    let trimmed = uri.trim();
-    trimmed.eq_ignore_ascii_case("http://www.w3.org/2000/svg")
-        || trimmed.eq_ignore_ascii_case("http://www.w3.org/1999/xlink")
-        || trimmed.eq_ignore_ascii_case("http://www.w3.org/XML/1998/namespace")
-        || trimmed.eq_ignore_ascii_case("http://www.w3.org/2000/xmlns/")
-}
+impl TempUploadGuard {
+    pub fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
 
-fn xml_numeric_entity_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?i)&#(?:x([0-9a-f]{1,6})|([0-9]{1,7}));?")
-            .expect("valid xml numeric entity regex")
-    })
-}
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
 
-fn svg_unsafe_css_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(
-            r#"(?is)(@import\b|expression\s*\(|-moz-binding\s*:|behavior\s*:|javascript\s*:|vbscript\s*:)"#,
-        )
-        .expect("valid svg css regex")
-    })
-}
+    /// Disarm automatic cleanup once the file has been durably committed.
+    pub fn disarm(&mut self) -> Option<PathBuf> {
+        self.path.take()
+    }
 
-fn svg_css_url_call_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r#"(?is)url\s*\(\s*["']?\s*([^)"']*)"#).expect("valid svg url() regex")
-    })
-}
-
-fn decode_xml_entities_for_scan(input: &str) -> String {
-    let decoded_numeric =
-        xml_numeric_entity_regex().replace_all(input, |caps: &regex::Captures| {
-            let code = if let Some(hex) = caps.get(1) {
-                u32::from_str_radix(hex.as_str(), 16).ok()
-            } else if let Some(dec) = caps.get(2) {
-                dec.as_str().parse::<u32>().ok()
-            } else {
-                None
-            };
-            code.and_then(char::from_u32)
-                .map(|c| c.to_string())
-                .unwrap_or_else(|| " ".to_string())
-        });
-
-    decoded_numeric
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&colon;", ":")
-        .replace("&tab;", "\t")
-        .replace("&newline;", "\n")
-        .replace("&amp;", "&")
-}
-
-fn contains_dangerous_svg_value(val: &str) -> bool {
-    let pass1 = decode_xml_entities_for_scan(val);
-    let pass2 = decode_xml_entities_for_scan(&pass1);
-    for candidate in [val, &pass1, &pass2] {
-        let compact: String = candidate
-            .chars()
-            .filter(|c| !c.is_control() && !c.is_whitespace())
-            .collect::<String>()
-            .to_ascii_lowercase();
-        if compact.contains("javascript:")
-            || compact.contains("vbscript:")
-            || compact.contains("data:text/")
-            || compact.contains("data:image/svg")
-        {
-            return true;
-        }
-        if svg_unsafe_css_regex().is_match(candidate) {
-            return true;
-        }
-        for caps in svg_css_url_call_regex().captures_iter(candidate) {
-            let arg = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-            let cleaned: String = arg
-                .chars()
-                .filter(|c| !c.is_control() && !c.is_whitespace())
-                .collect();
-            if !cleaned.starts_with('#') || cleaned.len() < 2 {
-                return true;
+    /// Persist the staged temporary file to `dest` via atomic rename (falling back to copy + remove
+    /// across mount boundaries), disarming automatic cleanup on success.
+    pub async fn persist(mut self, dest: &Path) -> Result<(), std::io::Error> {
+        let Some(src) = self.path.as_ref() else {
+            return Ok(());
+        };
+        match fs::rename(src, dest).await {
+            Ok(()) => {
+                self.path = None;
+                Ok(())
+            }
+            Err(rename_err) => {
+                fs::copy(src, dest).await.map_err(|_| rename_err)?;
+                let _ = fs::remove_file(src).await;
+                self.path = None;
+                Ok(())
             }
         }
     }
-    false
 }
 
-fn is_xml_name_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':')
-}
-
-fn split_xml_qname(qname: &str) -> (Option<&str>, &str) {
-    match qname.split_once(':') {
-        Some((prefix, local)) => (Some(prefix), local),
-        None => (None, qname),
-    }
-}
-
-/// Strict zero-dependency XML/SVG parser & whitelist validator.
-/// Properly tokenizes tags and adjacent attributes even without whitespace separation
-/// (defeating `<use href="#ok"xlink:href="https://evil.com/x.svg"/>` regex bypasses).
-pub fn validate_safe_svg(bytes: &[u8]) -> AppResult<()> {
-    if bytes.contains(&0) {
-        return Err(AppError::UnprocessableEntity(
-            "SVG 文件包含非法空字节".to_string(),
-        ));
-    }
-
-    let raw_svg = std::str::from_utf8(bytes).map_err(|_| {
-        AppError::UnprocessableEntity("SVG 文件必须为有效的 UTF-8 文本".to_string())
-    })?;
-
-    let trimmed = raw_svg.trim_start_matches('\u{feff}').trim();
-    if trimmed.is_empty() {
-        return Err(AppError::UnprocessableEntity(
-            "SVG 文件内容为空".to_string(),
-        ));
-    }
-
-    let b = trimmed.as_bytes();
-    let len = b.len();
-    let mut i = 0usize;
-    let mut stack: Vec<String> = Vec::new();
-    let mut saw_root_svg = false;
-    let mut in_style_element = false;
-    const MAX_SVG_DEPTH: usize = 64;
-    const MAX_SVG_ELEMENTS: usize = 4096;
-    let mut element_count = 0usize;
-
-    while i < len {
-        if b[i] != b'<' {
-            let text_start = i;
-            while i < len && b[i] != b'<' {
-                i += 1;
-            }
-            let text_chunk = &trimmed[text_start..i];
-            if in_style_element && contains_dangerous_svg_value(text_chunk) {
-                return Err(AppError::UnprocessableEntity(
-                    "SVG <style> 内容包含不安全的外部引用或脚本".to_string(),
-                ));
-            }
-            continue;
-        }
-
-        // Comment `<!-- ... -->`
-        if trimmed[i..].starts_with("<!--") {
-            let Some(end_rel) = trimmed[i + 4..].find("-->") else {
-                return Err(AppError::UnprocessableEntity(
-                    "SVG 文件包含未闭合的 XML 注释".to_string(),
-                ));
-            };
-            i += 4 + end_rel + 3;
-            continue;
-        }
-
-        // Reject DOCTYPE, ENTITY, CDATA, and any `<!...>` declarations
-        if trimmed[i..].starts_with("<!") {
-            return Err(AppError::UnprocessableEntity(
-                "SVG 文件禁止包含 DOCTYPE、ENTITY 或 CDATA 声明".to_string(),
-            ));
-        }
-
-        // Processing instruction `<?...?>`: ONLY allow `<?xml ...?>`, reject `<?xml-stylesheet ...?>` etc.
-        if trimmed[i..].starts_with("<?") {
-            let Some(end_rel) = trimmed[i + 2..].find("?>") else {
-                return Err(AppError::UnprocessableEntity(
-                    "SVG 文件包含未闭合的 XML 处理指令".to_string(),
-                ));
-            };
-            let pi_body = trimmed[i + 2..i + 2 + end_rel].trim_start();
-            let pi_target = pi_body
-                .split(|c: char| c.is_ascii_whitespace())
-                .next()
-                .unwrap_or("");
-            if !pi_target.eq_ignore_ascii_case("xml") {
-                return Err(AppError::UnprocessableEntity(
-                    "SVG 文件禁止包含非 <?xml?> 的处理指令".to_string(),
-                ));
-            }
-            i += 2 + end_rel + 2;
-            continue;
-        }
-
-        // Closing tag `</name>`
-        if trimmed[i..].starts_with("</") {
-            i += 2;
-            while i < len && b[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            let name_start = i;
-            while i < len && is_xml_name_char(b[i]) {
-                i += 1;
-            }
-            let close_qname = &trimmed[name_start..i];
-            if close_qname.is_empty() {
-                return Err(AppError::UnprocessableEntity(
-                    "SVG 文件包含非法的闭合标签".to_string(),
-                ));
-            }
-            while i < len && b[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if i >= len || b[i] != b'>' {
-                return Err(AppError::UnprocessableEntity(
-                    "SVG 文件闭合标签格式错误".to_string(),
-                ));
-            }
-            i += 1;
-
-            let Some(expected) = stack.pop() else {
-                return Err(AppError::UnprocessableEntity(
-                    "SVG 文件包含多余的闭合标签".to_string(),
-                ));
-            };
-            if !expected.eq_ignore_ascii_case(close_qname) {
-                return Err(AppError::UnprocessableEntity(
-                    "SVG 文件标签嵌套不匹配".to_string(),
-                ));
-            }
-            let (_, local) = split_xml_qname(close_qname);
-            if local.eq_ignore_ascii_case("style") {
-                in_style_element = false;
-            }
-            continue;
-        }
-
-        // Opening or self-closing tag `<name ...>`
-        i += 1; // skip '<'
-        let name_start = i;
-        while i < len && is_xml_name_char(b[i]) {
-            i += 1;
-        }
-        let tag_qname = &trimmed[name_start..i];
-        if tag_qname.is_empty() {
-            return Err(AppError::UnprocessableEntity(
-                "SVG 文件包含非法标签名".to_string(),
-            ));
-        }
-
-        element_count += 1;
-        if element_count > MAX_SVG_ELEMENTS {
-            return Err(AppError::UnprocessableEntity(
-                "SVG 文件元素数量超出安全上限".to_string(),
-            ));
-        }
-
-        let (_, tag_local) = split_xml_qname(tag_qname);
-        if !is_allowed_svg_tag(tag_local) {
-            return Err(AppError::UnprocessableEntity(
-                "SVG 文件包含不允许的标签、外部引用或脚本属性".to_string(),
-            ));
-        }
-
-        if stack.is_empty() {
-            if saw_root_svg || !tag_local.eq_ignore_ascii_case("svg") {
-                return Err(AppError::UnprocessableEntity(
-                    "SVG 文件缺少合法的 <svg> 根节点结构".to_string(),
-                ));
-            }
-            saw_root_svg = true;
-        }
-
-        // Parse attributes strictly (no whitespace required between closing quote and next attribute!)
-        let mut self_closing = false;
-        loop {
-            while i < len && b[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if i >= len {
-                return Err(AppError::UnprocessableEntity(
-                    "SVG 文件包含未闭合的标签".to_string(),
-                ));
-            }
-            if b[i] == b'>' {
-                i += 1;
-                break;
-            }
-            if b[i] == b'/' {
-                if i + 1 < len && b[i + 1] == b'>' {
-                    self_closing = true;
-                    i += 2;
-                    break;
+impl Drop for TempUploadGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            if let Err(err) = std::fs::remove_file(&path) {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(
+                        error = %err,
+                        path = %path.display(),
+                        "TempUploadGuard failed to remove unpersisted upload file"
+                    );
                 }
-                return Err(AppError::UnprocessableEntity(
-                    "SVG 文件标签内包含非法字符 '/'".to_string(),
-                ));
-            }
-
-            let attr_start = i;
-            while i < len && is_xml_name_char(b[i]) {
-                i += 1;
-            }
-            let attr_qname = &trimmed[attr_start..i];
-            if attr_qname.is_empty() {
-                return Err(AppError::UnprocessableEntity(
-                    "SVG 文件包含非法的属性名称".to_string(),
-                ));
-            }
-
-            while i < len && b[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if i >= len || b[i] != b'=' {
-                return Err(AppError::UnprocessableEntity(
-                    "SVG 文件属性缺少 '=' 赋值符".to_string(),
-                ));
-            }
-            i += 1;
-            while i < len && b[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if i >= len || (b[i] != b'"' && b[i] != b'\'') {
-                return Err(AppError::UnprocessableEntity(
-                    "SVG 文件属性值必须使用引号包裹".to_string(),
-                ));
-            }
-            let quote = b[i];
-            i += 1;
-            let val_start = i;
-            while i < len && b[i] != quote {
-                i += 1;
-            }
-            if i >= len {
-                return Err(AppError::UnprocessableEntity(
-                    "SVG 文件属性值引号未闭合".to_string(),
-                ));
-            }
-            let raw_val = &trimmed[val_start..i];
-            i += 1; // skip closing quote
-
-            let (attr_prefix, attr_local) = split_xml_qname(attr_qname);
-            let attr_local_lower = attr_local.to_ascii_lowercase();
-
-            // 1. Block all event handler attributes (`on*`, including namespaced `ev:onload`)
-            if attr_local_lower.starts_with("on") {
-                return Err(AppError::UnprocessableEntity(
-                    "SVG 文件禁止包含事件处理器脚本属性".to_string(),
-                ));
-            }
-
-            // 2. Validate XML namespace URIs (`xmlns` / `xmlns:*`)
-            if attr_qname.eq_ignore_ascii_case("xmlns")
-                || attr_prefix.is_some_and(|p| p.eq_ignore_ascii_case("xmlns"))
-            {
-                let decoded = decode_xml_entities_for_scan(raw_val);
-                if !is_allowed_svg_namespace_uri(&decoded) {
-                    return Err(AppError::UnprocessableEntity(
-                        "SVG 文件包含不允许的 XML 命名空间声明".to_string(),
-                    ));
-                }
-                continue;
-            }
-
-            // 3. Strictly restrict `href` / `xlink:href` / `src` to internal `#id` fragments
-            if attr_local_lower == "href" || attr_local_lower == "src" {
-                let pass1 = decode_xml_entities_for_scan(raw_val);
-                let pass2 = decode_xml_entities_for_scan(&pass1);
-                for candidate in [raw_val, &pass1, &pass2] {
-                    let cleaned: String = candidate
-                        .chars()
-                        .filter(|c| !c.is_control() && !c.is_whitespace())
-                        .collect();
-                    if !cleaned.starts_with('#') || cleaned.len() < 2 {
-                        return Err(AppError::UnprocessableEntity(
-                            "SVG 文件的 href/src 属性仅允许引用内部 #id 片段".to_string(),
-                        ));
-                    }
-                }
-                continue;
-            }
-
-            // 4. Reject dangerous scripts, CSS expressions, or external `url(...)` in any attribute value
-            if contains_dangerous_svg_value(raw_val) {
-                return Err(AppError::UnprocessableEntity(
-                    "SVG 文件包含不安全的脚本协议或外部资源引用".to_string(),
-                ));
             }
         }
-
-        if !self_closing {
-            if stack.len() >= MAX_SVG_DEPTH {
-                return Err(AppError::UnprocessableEntity(
-                    "SVG 文件嵌套层级过深".to_string(),
-                ));
-            }
-            if tag_local.eq_ignore_ascii_case("style") {
-                in_style_element = true;
-            }
-            stack.push(tag_qname.to_string());
-        }
     }
-
-    if !saw_root_svg || !stack.is_empty() {
-        return Err(AppError::UnprocessableEntity(
-            "SVG 文件缺少合法的 <svg> 根节点结构".to_string(),
-        ));
-    }
-
-    Ok(())
 }
 
 fn validate_magic_bytes(ext: &str, bytes: &[u8]) -> AppResult<()> {
@@ -656,7 +254,7 @@ async fn list_uploads(
         "#,
     )
     .bind(&auth.user_id)
-    .fetch_all(&state.db)
+    .fetch_all(&state.read_db)
     .await?;
 
     let mut used_bytes: i64 = 0;
@@ -687,24 +285,12 @@ async fn list_uploads(
     }))
 }
 
-async fn remove_file_quietly(path: &Path) {
-    if let Err(rm_err) = fs::remove_file(path).await {
-        if rm_err.kind() != std::io::ErrorKind::NotFound {
-            tracing::warn!(
-                error = %rm_err,
-                path = %path.display(),
-                "Failed to remove temporary or rolled-back upload file"
-            );
-        }
-    }
-}
-
 enum StagedUpload {
     /// Small SVG icon buffered in memory for full XML validation (<= 256KB)
     InMemory(Vec<u8>),
-    /// Raster image streamed directly to a temporary file on disk to avoid 10MB RAM spikes
+    /// Raster image streamed directly to an isolated temporary file guarded by RAII `TempUploadGuard`
     TempFile {
-        path: std::path::PathBuf,
+        guard: TempUploadGuard,
         size: usize,
         header: Vec<u8>,
     },
@@ -715,12 +301,46 @@ async fn upload_image(
     auth: AuthUser,
     mut multipart: Multipart,
 ) -> AppResult<Json<ApiResponse<UploadResponse>>> {
+    // 1. Per-user sliding-window upload rate limit (e.g. 20 req/min)
+    if !state.upload_rate_limiter.check_and_record(
+        &format!("upload:user:{}", auth.user_id),
+        Duration::from_secs(60),
+        state.config.upload_rate_limit_per_min,
+    ) {
+        tracing::warn!(
+            event = "upload.rate_limited",
+            user_id = %auth.user_id,
+            username = %auth.username,
+            limit_per_min = state.config.upload_rate_limit_per_min,
+            "Upload rate limit exceeded (429)"
+        );
+        return Err(AppError::TooManyRequests(
+            "上传请求过于频繁，请稍后再试".to_string(),
+        ));
+    }
+
+    // 2. Fast quota precheck on read_db BEFORE reading multipart body or creating any temp file
+    let quota_bytes = (state.config.max_upload_quota_mb as i64).saturating_mul(1024 * 1024);
+    let initial_used_bytes: i64 =
+        sqlx::query_scalar("SELECT COALESCE(SUM(size_bytes), 0) FROM uploads WHERE user_id = ?1")
+            .bind(&auth.user_id)
+            .fetch_one(&state.read_db)
+            .await?;
+
+    if initial_used_bytes >= quota_bytes {
+        return Err(AppError::PayloadTooLarge(format!(
+            "上传存储配额已满（上限 {}MB），请删除旧上传文件后再试",
+            state.config.max_upload_quota_mb
+        )));
+    }
+
     let mut explicit_purpose: Option<String> = None;
     let mut staged: Option<StagedUpload> = None;
     let mut original_name = "upload".to_string();
     let mut resolved_type: Option<(&'static str, &'static str)> = None;
 
     let upload_dir = Path::new(&state.config.upload_dir);
+    let temp_dir = db::upload_temp_dir(upload_dir);
 
     while let Some(mut field) = multipart
         .next_field()
@@ -737,17 +357,11 @@ async fn upload_image(
                 let trimmed = val.trim();
                 if !trimmed.is_empty() {
                     if !matches!(trimmed, "wallpaper" | "icon" | "avatar") {
-                        if let Some(StagedUpload::TempFile { path, .. }) = staged.take() {
-                            remove_file_quietly(&path).await;
-                        }
                         return Err(AppError::BadRequest(
                             "purpose 仅支持 wallpaper、icon 或 avatar".to_string(),
                         ));
                     }
                     if resolved_type.is_some_and(|(ext, _)| ext == "svg") && trimmed != "icon" {
-                        if let Some(StagedUpload::TempFile { path, .. }) = staged.take() {
-                            remove_file_quietly(&path).await;
-                        }
                         return Err(AppError::UnprocessableEntity(
                             "SVG 文件仅允许用于图标上传".to_string(),
                         ));
@@ -757,9 +371,6 @@ async fn upload_image(
             }
             "file" => {
                 if staged.is_some() {
-                    if let Some(StagedUpload::TempFile { path, .. }) = staged.take() {
-                        remove_file_quietly(&path).await;
-                    }
                     return Err(AppError::BadRequest(
                         "单次请求仅允许上传一个文件".to_string(),
                     ));
@@ -795,23 +406,37 @@ async fn upload_image(
                                 "SVG 图标文件大小不能超过 256KB".to_string(),
                             ));
                         }
+                        if initial_used_bytes
+                            .saturating_add(buf.len().saturating_add(chunk.len()) as i64)
+                            > quota_bytes
+                        {
+                            return Err(AppError::PayloadTooLarge(format!(
+                                "上传存储配额已满（上限 {}MB），请删除旧上传文件后再试",
+                                state.config.max_upload_quota_mb
+                            )));
+                        }
                         buf.extend_from_slice(&chunk);
                     }
                     staged = Some(StagedUpload::InMemory(buf));
                 } else {
-                    // Stream raster image directly to a temporary file on disk to avoid 10MB RAM buffering
-                    fs::create_dir_all(upload_dir).await.map_err(|e| {
-                        AppError::Internal(format!("create upload dir failed: {e}"))
+                    // Stream raster image to an isolated temp directory outside `upload_dir`
+                    // so `ServeDir` can never expose `.tmp-*` files.
+                    fs::create_dir_all(&temp_dir).await.map_err(|e| {
+                        AppError::Internal(format!("create temp upload dir failed: {e}"))
                     })?;
                     let tmp_path =
-                        upload_dir.join(format!(".tmp-{}.{}", Uuid::new_v4(), img_type.0));
-                    let mut tmp_file = fs::File::create(&tmp_path).await.map_err(|e| {
-                        AppError::Internal(format!("create temp upload file failed: {e}"))
-                    })?;
+                        temp_dir.join(format!(".tmp-{}.{}", Uuid::new_v4(), img_type.0));
+                    // Declare RAII guard BEFORE opening file handle so on early return/cancel/drop
+                    // the file handle closes first (required on Windows) and the guard unlinks the file.
+                    let tmp_guard = TempUploadGuard::new(tmp_path.clone());
 
                     let mut total_size = 0usize;
                     let mut header = Vec::with_capacity(16);
-                    let stream_res: AppResult<()> = async {
+                    {
+                        let mut tmp_file = fs::File::create(&tmp_path).await.map_err(|e| {
+                            AppError::Internal(format!("create temp upload file failed: {e}"))
+                        })?;
+
                         while let Some(chunk) = field.chunk().await.map_err(|e| {
                             let msg = e.to_string();
                             if msg.to_ascii_lowercase().contains("length limit")
@@ -822,10 +447,17 @@ async fn upload_image(
                                 AppError::BadRequest(format!("读取上传文件失败: {e}"))
                             }
                         })? {
-                            if total_size.saturating_add(chunk.len()) > MAX_UPLOAD_BYTES {
+                            let next_size = total_size.saturating_add(chunk.len());
+                            if next_size > MAX_UPLOAD_BYTES {
                                 return Err(AppError::PayloadTooLarge(
                                     "上传文件大小不能超过 10MB".to_string(),
                                 ));
+                            }
+                            if initial_used_bytes.saturating_add(next_size as i64) > quota_bytes {
+                                return Err(AppError::PayloadTooLarge(format!(
+                                    "上传存储配额已满（上限 {}MB），请删除旧上传文件后再试",
+                                    state.config.max_upload_quota_mb
+                                )));
                             }
                             if header.len() < 16 {
                                 let take = (16 - header.len()).min(chunk.len());
@@ -834,23 +466,15 @@ async fn upload_image(
                             tmp_file.write_all(&chunk).await.map_err(|e| {
                                 AppError::Internal(format!("write temp upload file failed: {e}"))
                             })?;
-                            total_size = total_size.saturating_add(chunk.len());
+                            total_size = next_size;
                         }
                         tmp_file.flush().await.map_err(|e| {
                             AppError::Internal(format!("flush temp upload file failed: {e}"))
                         })?;
-                        Ok(())
-                    }
-                    .await;
-
-                    if let Err(err) = stream_res {
-                        drop(tmp_file);
-                        remove_file_quietly(&tmp_path).await;
-                        return Err(err);
                     }
 
                     staged = Some(StagedUpload::TempFile {
-                        path: tmp_path,
+                        guard: tmp_guard,
                         size: total_size,
                         header,
                     });
@@ -865,16 +489,10 @@ async fn upload_image(
         return Err(AppError::BadRequest("缺少上传文件字段 file".to_string()));
     };
 
-    let (ext, mime_type) = match resolved_type {
-        Some(t) => t,
-        None => {
-            if let StagedUpload::TempFile { path, .. } = staged_upload {
-                remove_file_quietly(&path).await;
-            }
-            return Err(AppError::UnprocessableEntity(
-                "无法识别上传文件的图片类型".to_string(),
-            ));
-        }
+    let Some((ext, mime_type)) = resolved_type else {
+        return Err(AppError::UnprocessableEntity(
+            "无法识别上传文件的图片类型".to_string(),
+        ));
     };
 
     let file_len = match &staged_upload {
@@ -882,9 +500,6 @@ async fn upload_image(
         StagedUpload::TempFile { size, .. } => *size,
     };
     if file_len == 0 {
-        if let StagedUpload::TempFile { path, .. } = staged_upload {
-            remove_file_quietly(&path).await;
-        }
         return Err(AppError::BadRequest("上传文件不能为空".to_string()));
     }
 
@@ -901,21 +516,14 @@ async fn upload_image(
         }
     }
 
-    let magic_res = match &staged_upload {
-        StagedUpload::InMemory(bytes) => validate_magic_bytes(ext, bytes),
-        StagedUpload::TempFile { header, .. } => validate_magic_bytes(ext, header),
-    };
-    if let Err(err) = magic_res {
-        if let StagedUpload::TempFile { path, .. } = staged_upload {
-            remove_file_quietly(&path).await;
-        }
-        return Err(err);
+    match &staged_upload {
+        StagedUpload::InMemory(bytes) => validate_magic_bytes(ext, bytes)?,
+        StagedUpload::TempFile { header, .. } => validate_magic_bytes(ext, header)?,
     }
 
     let size_bytes = file_len as i64;
-    let quota_bytes = (state.config.max_upload_quota_mb as i64).saturating_mul(1024 * 1024);
 
-    // Fast pre-check before touching final path so clearly over-quota requests fail fast
+    // Fresh pre-check before touching final path so clearly over-quota requests fail fast
     let precheck_used_bytes: i64 =
         sqlx::query_scalar("SELECT COALESCE(SUM(size_bytes), 0) FROM uploads WHERE user_id = ?1")
             .bind(&auth.user_id)
@@ -923,9 +531,6 @@ async fn upload_image(
             .await?;
 
     if precheck_used_bytes.saturating_add(size_bytes) > quota_bytes {
-        if let StagedUpload::TempFile { path, .. } = staged_upload {
-            remove_file_quietly(&path).await;
-        }
         return Err(AppError::PayloadTooLarge(format!(
             "上传存储配额已满（上限 {}MB），请删除旧上传文件后再试",
             state.config.max_upload_quota_mb
@@ -945,62 +550,54 @@ async fn upload_image(
                 .await
                 .map_err(|e| AppError::Internal(format!("save uploaded file failed: {e}")))?;
         }
-        StagedUpload::TempFile { path: tmp_path, .. } => {
-            if let Err(err) = fs::rename(&tmp_path, &file_path).await {
-                remove_file_quietly(&tmp_path).await;
-                return Err(AppError::Internal(format!(
-                    "finalize uploaded file failed: {err}"
-                )));
-            }
+        StagedUpload::TempFile { guard, .. } => {
+            guard
+                .persist(&file_path)
+                .await
+                .map_err(|e| AppError::Internal(format!("finalize uploaded file failed: {e}")))?;
         }
     }
+
+    // Guard the finalized file until the SQLite `BEGIN IMMEDIATE` transaction commits cleanly
+    let mut final_file_guard = TempUploadGuard::new(file_path);
 
     let created_at = Utc::now().to_rfc3339();
 
     // Exclusive SQLite write transaction (`BEGIN IMMEDIATE`) eliminates concurrent upload TOCTOU quota bypass!
-    let tx_result: AppResult<()> = async {
-        let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
-        let used_bytes: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(SUM(size_bytes), 0) FROM uploads WHERE user_id = ?1",
-        )
-        .bind(&auth.user_id)
-        .fetch_one(&mut *tx)
-        .await?;
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    let used_bytes: i64 =
+        sqlx::query_scalar("SELECT COALESCE(SUM(size_bytes), 0) FROM uploads WHERE user_id = ?1")
+            .bind(&auth.user_id)
+            .fetch_one(&mut *tx)
+            .await?;
 
-        if used_bytes.saturating_add(size_bytes) > quota_bytes {
-            let _ = tx.rollback().await;
-            return Err(AppError::PayloadTooLarge(format!(
-                "上传存储配额已满（上限 {}MB），请删除旧上传文件后再试",
-                state.config.max_upload_quota_mb
-            )));
-        }
-
-        sqlx::query(
-            r#"
-            INSERT INTO uploads (id, user_id, purpose, filename, original_name, mime_type, size_bytes, created_at)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-            "#,
-        )
-        .bind(&id)
-        .bind(&auth.user_id)
-        .bind(&purpose)
-        .bind(&filename)
-        .bind(&original_name)
-        .bind(mime_type)
-        .bind(size_bytes)
-        .bind(&created_at)
-        .execute(&mut *tx)
-        .await?;
-
-        tx.commit().await?;
-        Ok(())
+    if used_bytes.saturating_add(size_bytes) > quota_bytes {
+        let _ = tx.rollback().await;
+        return Err(AppError::PayloadTooLarge(format!(
+            "上传存储配额已满（上限 {}MB），请删除旧上传文件后再试",
+            state.config.max_upload_quota_mb
+        )));
     }
-    .await;
 
-    if let Err(err) = tx_result {
-        remove_file_quietly(&file_path).await;
-        return Err(err);
-    }
+    sqlx::query(
+        r#"
+        INSERT INTO uploads (id, user_id, purpose, filename, original_name, mime_type, size_bytes, created_at)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+        "#,
+    )
+    .bind(&id)
+    .bind(&auth.user_id)
+    .bind(&purpose)
+    .bind(&filename)
+    .bind(&original_name)
+    .bind(mime_type)
+    .bind(size_bytes)
+    .bind(&created_at)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    final_file_guard.disarm();
 
     Ok(ApiResponse::ok(UploadResponse {
         id,
@@ -1028,7 +625,7 @@ async fn delete_upload(
     )
     .bind(target)
     .bind(&auth.user_id)
-    .fetch_optional(&state.db)
+    .fetch_optional(&state.read_db)
     .await?;
 
     let Some((id, filename)) = row else {
@@ -1067,33 +664,35 @@ async fn delete_upload(
 mod tests {
     use super::*;
 
-    #[test]
-    fn svg_validator_blocks_xml_namespaced_tags_events_and_external_refs() {
-        let safe_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 24 24">
-            <defs>
-                <linearGradient id="g1"><stop offset="0%" stop-color="#3b82f6" stop-opacity="0.9"/></linearGradient>
-                <linearGradient id="g2" xlink:href="#g1"/>
-                <circle id="dot" cx="12" cy="12" r="8"/>
-            </defs>
-            <use href="#dot" fill="url(#g2)"/>
-        </svg>"##;
-        assert!(validate_safe_svg(safe_svg).is_ok());
+    #[tokio::test]
+    async fn test_temp_upload_guard_cleans_up_on_drop_and_preserves_on_persist() {
+        let base_dir =
+            std::env::temp_dir().join(format!("webdesk-temp-guard-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&base_dir).unwrap();
 
-        for malicious in [
-            r#"<svg xmlns:svg="http://www.w3.org/2000/svg"><svg:script>alert(1)</svg:script></svg>"#,
-            r#"<svg:svg xmlns:svg="http://www.w3.org/2000/svg"><svg:script>alert(1)</svg:script></svg:svg>"#,
-            r#"<svg xmlns:x="http://www.w3.org/2000/svg"><x:foreignObject><div xmlns="http://www.w3.org/1999/xhtml">xss</div></x:foreignObject></svg>"#,
-            r#"<svg xmlns:a="http://www.w3.org/2000/svg"><a:iframe src="https://evil.example.com"/></svg>"#,
-            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"><a xlink:href="javascript:alert(1)"><rect width="10" height="10"/></a></svg>"#,
-            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:ev="http://example.com/ev"><rect ev:onload="alert(1)" width="10" height="10"/></svg>"#,
-            r#"<svg xmlns="http://www.w3.org/2000/svg"><use href="http://evil.example.com/sprite.svg#x"/></svg>"#,
-            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"><use xlink:href="//evil.example.com/sprite.svg#x"/></svg>"#,
-            r#"<?xml-stylesheet type="text/xsl" href="https://evil.example.com/a.xsl"?><svg xmlns="http://www.w3.org/2000/svg"></svg>"#,
-        ] {
-            assert!(
-                validate_safe_svg(malicious.as_bytes()).is_err(),
-                "expected SVG validator to reject: {malicious}"
-            );
+        // 1. Dropping an unpersisted TempUploadGuard deletes the file automatically
+        let leaked_path = base_dir.join(".tmp-leaked.png");
+        std::fs::write(&leaked_path, b"partial-bytes").unwrap();
+        assert!(leaked_path.exists());
+        {
+            let _guard = TempUploadGuard::new(leaked_path.clone());
+            assert_eq!(_guard.path(), Some(leaked_path.as_path()));
         }
+        assert!(
+            !leaked_path.exists(),
+            "TempUploadGuard must unlink unpersisted file on drop"
+        );
+
+        // 2. Persisting moves the file to dest and disarms drop cleanup
+        let staged_path = base_dir.join(".tmp-ok.png");
+        let dest_path = base_dir.join("final.png");
+        std::fs::write(&staged_path, b"good-bytes").unwrap();
+        let guard = TempUploadGuard::new(staged_path.clone());
+        guard.persist(&dest_path).await.expect("persist temp file");
+        assert!(!staged_path.exists());
+        assert!(dest_path.exists());
+        assert_eq!(std::fs::read(&dest_path).unwrap(), b"good-bytes");
+
+        let _ = std::fs::remove_dir_all(&base_dir);
     }
 }

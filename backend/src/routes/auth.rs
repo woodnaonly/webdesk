@@ -47,14 +47,14 @@ fn email_regex() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"^[^\s@]+@[^\s@]+\.[^\s@]+$").expect("valid email regex"))
 }
 
+/// Pre-generated valid Argon2id PHC hash matching `Argon2::default()` (`m=19456,t=2,p=1`)
+/// used to equalize login timing when an account does not exist, without running a synchronous
+/// Argon2id derivation on a Tokio worker thread.
+const DUMMY_ARGON2_HASH: &str =
+    "$argon2id$v=19$m=19456,t=2,p=1$d2ViZGVza19kdW1teV9zYQ$4cQ5p8rK2mN9vX1bL7wZ3qT6yF0hJ4nP8sR2uV5wY1E";
+
 fn dummy_argon2_hash() -> String {
-    static DUMMY_HASH: OnceLock<String> = OnceLock::new();
-    DUMMY_HASH
-        .get_or_init(|| {
-            crypto::hash_password("webdesk-dummy-timing-guard-2026")
-                .expect("valid dummy Argon2id PHC hash")
-        })
-        .clone()
+    DUMMY_ARGON2_HASH.to_string()
 }
 
 fn validate_avatar_url(raw: &str) -> AppResult<Option<String>> {
@@ -180,7 +180,7 @@ async fn register(
     let existing_username: Option<String> =
         sqlx::query_scalar("SELECT id FROM users WHERE username = ?1 LIMIT 1")
             .bind(&username)
-            .fetch_optional(&state.db)
+            .fetch_optional(&state.read_db)
             .await?;
     if existing_username.is_some() {
         return Err(AppError::Conflict("用户名已被注册".to_string()));
@@ -190,7 +190,7 @@ async fn register(
         let existing_email: Option<String> =
             sqlx::query_scalar("SELECT id FROM users WHERE email = ?1 LIMIT 1")
                 .bind(em)
-                .fetch_optional(&state.db)
+                .fetch_optional(&state.read_db)
                 .await?;
         if existing_email.is_some() {
             return Err(AppError::Conflict("邮箱已被注册".to_string()));
@@ -313,7 +313,7 @@ async fn login(
         "#,
     )
     .bind(account)
-    .fetch_optional(&state.db)
+    .fetch_optional(&state.read_db)
     .await?;
 
     let user = match user {
@@ -410,15 +410,21 @@ async fn logout(
 ) -> AppResult<(HeaderMap, Json<ApiResponse<LogoutResponse>>)> {
     if let Some(auth_user) = maybe_user {
         let now = Utc::now().to_rfc3339();
-        sqlx::query(
-            "UPDATE users SET token_version = token_version + 1, updated_at = ?1 WHERE id = ?2",
+        let new_token_version: Option<i64> = sqlx::query_scalar(
+            "UPDATE users SET token_version = token_version + 1, updated_at = ?1 WHERE id = ?2 RETURNING token_version",
         )
         .bind(&now)
         .bind(&auth_user.user_id)
-        .execute(&state.db)
+        .fetch_optional(&state.db)
         .await?;
 
-        state.invalidate_auth_cache(&auth_user.user_id).await;
+        if let Some(new_ver) = new_token_version {
+            state
+                .invalidate_auth_cache_with_version(&auth_user.user_id, new_ver)
+                .await;
+        } else {
+            state.invalidate_auth_cache(&auth_user.user_id).await;
+        }
 
         tracing::info!(
             event = "auth.logout",
@@ -454,7 +460,7 @@ async fn get_me(
         "#,
     )
     .bind(&auth.user_id)
-    .fetch_optional(&state.db)
+    .fetch_optional(&state.read_db)
     .await?;
 
     let user = user.ok_or_else(|| AppError::Unauthorized("用户不存在或登录已过期".to_string()))?;
@@ -599,7 +605,7 @@ async fn update_password(
         "#,
     )
     .bind(&auth.user_id)
-    .fetch_optional(&state.db)
+    .fetch_optional(&state.read_db)
     .await?
     .ok_or_else(|| AppError::Unauthorized("用户不存在或登录已过期".to_string()))?;
 
@@ -635,27 +641,30 @@ async fn update_password(
     .await?;
     let now = Utc::now().to_rfc3339();
 
-    sqlx::query(
-        "UPDATE users SET password_hash = ?1, token_version = token_version + 1, updated_at = ?2 WHERE id = ?3",
+    let new_token_version: i64 = sqlx::query_scalar(
+        "UPDATE users SET password_hash = ?1, token_version = token_version + 1, updated_at = ?2 WHERE id = ?3 RETURNING token_version",
     )
     .bind(&new_hash)
     .bind(&now)
     .bind(&user.id)
-    .execute(&state.db)
-    .await?;
+    .fetch_optional(&state.db)
+    .await?
+    .unwrap_or(user.token_version.saturating_add(1));
 
     state
         .auth_rate_limiter
         .lock()
         .await
         .clear_password_change_failures(&user.id);
-    state.invalidate_auth_cache(&user.id).await;
+    state
+        .invalidate_auth_cache_with_version(&user.id, new_token_version)
+        .await;
 
     tracing::info!(
         event = "auth.password_change.success",
         user_id = %user.id,
         username = %user.username,
-        new_token_version = user.token_version + 1,
+        new_token_version = new_token_version,
         "User changed password and revoked previous sessions"
     );
 
@@ -698,5 +707,15 @@ mod tests {
                 "expected avatar URL {dangerous} to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn test_dummy_argon2_hash_is_valid_static_phc_and_never_matches() {
+        let h = dummy_argon2_hash();
+        assert_eq!(h, DUMMY_ARGON2_HASH);
+        assert!(h.starts_with("$argon2id$v=19$m=19456,t=2,p=1$"));
+        assert!(!crypto::verify_password("Password123!", &h).expect("valid PHC format"));
+        assert!(!crypto::verify_password("webdesk-dummy-timing-guard-2026", &h)
+            .expect("valid PHC format"));
     }
 }

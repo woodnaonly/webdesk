@@ -1,7 +1,7 @@
 use std::{path::Path, sync::Arc};
 
 use axum::{
-    extract::{DefaultBodyLimit, Request},
+    extract::{DefaultBodyLimit, Request, State},
     http::{header, header::HeaderName, HeaderValue, Method},
     middleware::{self as axum_middleware, Next},
     response::Response,
@@ -174,7 +174,11 @@ fn build_cors_layer(config: &AppConfig) -> CorsLayer {
         .allow_credentials(true)
 }
 
-async fn global_security_headers(req: Request, next: Next) -> Response {
+async fn global_security_headers(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
     let mut res = next.run(req).await;
     let headers = res.headers_mut();
     headers
@@ -183,6 +187,14 @@ async fn global_security_headers(req: Request, next: Next) -> Response {
     headers
         .entry(header::REFERRER_POLICY)
         .or_insert_with(|| HeaderValue::from_static("strict-origin-when-cross-origin"));
+    headers
+        .entry(header::X_FRAME_OPTIONS)
+        .or_insert_with(|| HeaderValue::from_static("DENY"));
+    if state.config.cookie_secure {
+        headers
+            .entry(header::STRICT_TRANSPORT_SECURITY)
+            .or_insert_with(|| HeaderValue::from_static("max-age=31536000; includeSubDomains"));
+    }
     res
 }
 
@@ -245,7 +257,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             }),
         )
         .layer(axum_middleware::from_fn(request_id_middleware))
-        .layer(axum_middleware::from_fn(global_security_headers))
+        .layer(axum_middleware::from_fn_with_state(
+            state.clone(),
+            global_security_headers,
+        ))
         .with_state(state)
 }
 

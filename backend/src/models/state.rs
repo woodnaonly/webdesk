@@ -11,7 +11,18 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use sqlx::SqlitePool;
 use tokio::sync::{Mutex, OwnedSemaphorePermit, RwLock, Semaphore};
 
-use crate::{config::AppConfig, db, net_guard, seed};
+use crate::{
+    config::AppConfig,
+    db,
+    infra::rate_limit,
+    net_guard, seed,
+};
+
+pub use crate::infra::rate_limit::{
+    AuthRateLimiter, ShareRateLimiter, ShardedRateLimiter, DEFAULT_RATE_LIMIT_SHARDS,
+    MAX_LOGIN_FAILURES_PER_WINDOW, MAX_LOGIN_IP_FAILURES_PER_WINDOW,
+    MAX_PASSWORD_FAILURES_PER_WINDOW, MAX_RATE_LIMIT_KEYS, MAX_SHARES_PER_WINDOW, SHARE_WINDOW,
+};
 
 use super::presets::PresetsFile;
 
@@ -25,348 +36,9 @@ pub const MAX_CONCURRENT_ANON_AI_STREAMS_PER_IP: usize = 2;
 pub const ARGON2_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
 
 const SINGLEFLIGHT_CLEANUP_THRESHOLD: usize = 256;
-pub const MAX_RATE_LIMIT_KEYS: usize = 65_536;
-const LOGIN_WINDOW: Duration = Duration::from_secs(300);
-pub const MAX_LOGIN_FAILURES_PER_WINDOW: usize = 10;
-pub const MAX_LOGIN_IP_FAILURES_PER_WINDOW: usize = 25;
-pub const MAX_PASSWORD_FAILURES_PER_WINDOW: usize = 10;
-const REGISTER_WINDOW: Duration = Duration::from_secs(60);
+// Kept in sync with `infra::rate_limit::MAX_REGISTERS_PER_WINDOW` (checked by contract_parity.rs).
 const MAX_REGISTERS_PER_WINDOW: usize = 15;
-pub const SHARE_WINDOW: Duration = Duration::from_secs(3600);
-pub const MAX_SHARES_PER_WINDOW: usize = 10;
-
-fn check_bucket_allowed(
-    map: &mut HashMap<String, Vec<Instant>>,
-    key: &str,
-    window: Duration,
-    max_failures: usize,
-    now: Instant,
-) -> bool {
-    if let Some(timestamps) = map.get_mut(key) {
-        timestamps.retain(|&t| now.saturating_duration_since(t) < window);
-        if timestamps.len() >= max_failures {
-            return false;
-        }
-        if timestamps.is_empty() {
-            map.remove(key);
-        }
-    }
-    true
-}
-
-fn record_bucket_event(
-    map: &mut HashMap<String, Vec<Instant>>,
-    key: String,
-    window: Duration,
-    now: Instant,
-) {
-    if !map.contains_key(&key) && map.len() >= MAX_RATE_LIMIT_KEYS {
-        prune_instant_map(map, window, now);
-        if map.len() >= MAX_RATE_LIMIT_KEYS {
-            if let Some(oldest_key) = map
-                .iter()
-                .min_by_key(|(_, list)| list.last().copied().unwrap_or(now))
-                .map(|(k, _)| k.clone())
-            {
-                map.remove(&oldest_key);
-            }
-        }
-    }
-    let list = map.entry(key).or_default();
-    list.retain(|&t| now.saturating_duration_since(t) < window);
-    list.push(now);
-}
-
-fn prune_instant_map(map: &mut HashMap<String, Vec<Instant>>, window: Duration, now: Instant) {
-    map.retain(|_, list| {
-        list.retain(|&t| now.saturating_duration_since(t) < window);
-        !list.is_empty()
-    });
-}
-
-#[derive(Debug, Default)]
-pub struct AuthRateLimiter {
-    login_ip_failures: HashMap<String, Vec<Instant>>,
-    login_failures: HashMap<String, Vec<Instant>>,
-    password_failures: HashMap<String, Vec<Instant>>,
-    register_attempts: HashMap<String, Vec<Instant>>,
-}
-
-impl AuthRateLimiter {
-    fn login_account_key(client_ip: &str, account: &str) -> String {
-        format!("login:{client_ip}:{}", account.trim().to_ascii_lowercase())
-    }
-
-    /// Dual-dimension login check: enforces both per-IP failure budget (prevents random-account
-    /// cache eviction bypass) and per-(IP, account) failure budget.
-    pub fn check_login_ip_and_account(&mut self, client_ip: &str, account: &str) -> bool {
-        let now = Instant::now();
-        let ip_ok = check_bucket_allowed(
-            &mut self.login_ip_failures,
-            client_ip,
-            LOGIN_WINDOW,
-            MAX_LOGIN_IP_FAILURES_PER_WINDOW,
-            now,
-        );
-        let acct_key = Self::login_account_key(client_ip, account);
-        let acct_ok = check_bucket_allowed(
-            &mut self.login_failures,
-            &acct_key,
-            LOGIN_WINDOW,
-            MAX_LOGIN_FAILURES_PER_WINDOW,
-            now,
-        );
-        ip_ok && acct_ok
-    }
-
-    pub fn record_login_ip_and_account_failure(&mut self, client_ip: &str, account: &str) {
-        let now = Instant::now();
-        record_bucket_event(
-            &mut self.login_ip_failures,
-            client_ip.to_string(),
-            LOGIN_WINDOW,
-            now,
-        );
-        record_bucket_event(
-            &mut self.login_failures,
-            Self::login_account_key(client_ip, account),
-            LOGIN_WINDOW,
-            now,
-        );
-    }
-
-    /// Clear per-(IP, account) failures on successful login without resetting per-IP failure budget.
-    pub fn clear_login_account_failures(&mut self, client_ip: &str, account: &str) {
-        let acct_key = Self::login_account_key(client_ip, account);
-        self.login_failures.remove(&acct_key);
-    }
-
-    pub fn check_password_change_allowed(&mut self, user_id: &str, client_ip: &str) -> bool {
-        let now = Instant::now();
-        let ip_key = format!("pw_ip:{client_ip}");
-        let user_key = format!("pw_user:{user_id}");
-        let ip_ok = check_bucket_allowed(
-            &mut self.password_failures,
-            &ip_key,
-            LOGIN_WINDOW,
-            MAX_LOGIN_IP_FAILURES_PER_WINDOW,
-            now,
-        );
-        let user_ok = check_bucket_allowed(
-            &mut self.password_failures,
-            &user_key,
-            LOGIN_WINDOW,
-            MAX_PASSWORD_FAILURES_PER_WINDOW,
-            now,
-        );
-        ip_ok && user_ok
-    }
-
-    pub fn record_password_change_failure(&mut self, user_id: &str, client_ip: &str) {
-        let now = Instant::now();
-        record_bucket_event(
-            &mut self.password_failures,
-            format!("pw_ip:{client_ip}"),
-            LOGIN_WINDOW,
-            now,
-        );
-        record_bucket_event(
-            &mut self.password_failures,
-            format!("pw_user:{user_id}"),
-            LOGIN_WINDOW,
-            now,
-        );
-    }
-
-    pub fn clear_password_change_failures(&mut self, user_id: &str) {
-        self.password_failures.remove(&format!("pw_user:{user_id}"));
-    }
-
-    pub fn check_login_allowed(&mut self, key: &str) -> bool {
-        check_bucket_allowed(
-            &mut self.login_failures,
-            key,
-            LOGIN_WINDOW,
-            MAX_LOGIN_FAILURES_PER_WINDOW,
-            Instant::now(),
-        )
-    }
-
-    pub fn record_login_failure(&mut self, key: String) {
-        record_bucket_event(&mut self.login_failures, key, LOGIN_WINDOW, Instant::now());
-    }
-
-    pub fn clear_login_failures(&mut self, key: &str) {
-        self.login_failures.remove(key);
-    }
-
-    pub fn check_and_record_register(&mut self, key: String) -> bool {
-        let now = Instant::now();
-        if !self.register_attempts.contains_key(&key)
-            && self.register_attempts.len() >= MAX_RATE_LIMIT_KEYS
-        {
-            prune_instant_map(&mut self.register_attempts, REGISTER_WINDOW, now);
-            if self.register_attempts.len() >= MAX_RATE_LIMIT_KEYS {
-                if let Some(oldest_key) = self
-                    .register_attempts
-                    .iter()
-                    .min_by_key(|(_, list)| list.last().copied().unwrap_or(now))
-                    .map(|(k, _)| k.clone())
-                {
-                    self.register_attempts.remove(&oldest_key);
-                }
-            }
-        }
-
-        let list = self.register_attempts.entry(key).or_default();
-        list.retain(|&t| now.saturating_duration_since(t) < REGISTER_WINDOW);
-        if list.len() >= MAX_REGISTERS_PER_WINDOW {
-            return false;
-        }
-        list.push(now);
-        true
-    }
-
-    pub fn prune_expired(&mut self) {
-        let now = Instant::now();
-        prune_instant_map(&mut self.login_ip_failures, LOGIN_WINDOW, now);
-        prune_instant_map(&mut self.login_failures, LOGIN_WINDOW, now);
-        prune_instant_map(&mut self.password_failures, LOGIN_WINDOW, now);
-        prune_instant_map(&mut self.register_attempts, REGISTER_WINDOW, now);
-    }
-
-    pub fn has_login_failure_entry(&self, client_ip: &str, account: &str) -> bool {
-        let acct_key = Self::login_account_key(client_ip, account);
-        self.login_failures.contains_key(&acct_key)
-    }
-
-    pub fn login_failure_keys_len(&self) -> usize {
-        self.login_failures.len()
-    }
-}
-
-#[derive(Debug, Clone)]
-struct RateLimitBucket {
-    window: Duration,
-    timestamps: Vec<Instant>,
-}
-
-impl RateLimitBucket {
-    fn expires_at(&self, fallback_now: Instant) -> Instant {
-        self.timestamps
-            .last()
-            .and_then(|&last| last.checked_add(self.window))
-            .unwrap_or(fallback_now)
-    }
-}
-
-#[derive(Debug, Default)]
-pub struct ShareRateLimiter {
-    by_prefix: HashMap<String, HashMap<String, RateLimitBucket>>,
-    total_len: usize,
-}
-
-impl ShareRateLimiter {
-    fn extract_prefix(key: &str) -> &str {
-        key.split(':').next().unwrap_or("default")
-    }
-
-    pub fn prune_expired(&mut self) {
-        self.prune_expired_at(Instant::now());
-    }
-
-    fn prune_expired_at(&mut self, now: Instant) {
-        let mut remaining = 0usize;
-        self.by_prefix.retain(|_, submap| {
-            submap.retain(|_, bucket| {
-                let entry_window = bucket.window;
-                bucket
-                    .timestamps
-                    .retain(|&t| now.saturating_duration_since(t) < entry_window);
-                !bucket.timestamps.is_empty()
-            });
-            remaining += submap.len();
-            !submap.is_empty()
-        });
-        self.total_len = remaining;
-    }
-
-    pub fn len(&self) -> usize {
-        self.total_len
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.total_len == 0
-    }
-
-    pub fn check_and_record_with_window(
-        &mut self,
-        key: String,
-        window: Duration,
-        max_attempts: usize,
-    ) -> bool {
-        let now = Instant::now();
-        let prefix = Self::extract_prefix(&key).to_string();
-        let already_exists = self
-            .by_prefix
-            .get(&prefix)
-            .is_some_and(|sub| sub.contains_key(&key));
-
-        if !already_exists && self.total_len >= MAX_RATE_LIMIT_KEYS {
-            // Prune each entry using its OWN recorded window so short-window callers never wipe long-window buckets!
-            self.prune_expired_at(now);
-            if self.total_len >= MAX_RATE_LIMIT_KEYS {
-                // Prefix-isolated eviction: evict from the prefix sub-map occupying the most slots so noisy
-                // endpoints (e.g. `search_suggest`) can NEVER evict active `ai_chat` or `share` buckets.
-                if let Some(largest_prefix) = self
-                    .by_prefix
-                    .iter()
-                    .max_by_key(|(_, sub)| sub.len())
-                    .map(|(p, _)| p.clone())
-                {
-                    if let Some(sub) = self.by_prefix.get_mut(&largest_prefix) {
-                        if let Some(earliest_expiring_key) = sub
-                            .iter()
-                            .min_by_key(|(_, bucket)| bucket.expires_at(now))
-                            .map(|(k, _)| k.clone())
-                        {
-                            if sub.remove(&earliest_expiring_key).is_some() {
-                                self.total_len = self.total_len.saturating_sub(1);
-                            }
-                        }
-                        if sub.is_empty() {
-                            self.by_prefix.remove(&largest_prefix);
-                        }
-                    }
-                }
-            }
-        }
-
-        let submap = self.by_prefix.entry(prefix).or_default();
-        if !submap.contains_key(&key) {
-            self.total_len += 1;
-        }
-        let bucket = submap.entry(key).or_insert_with(|| RateLimitBucket {
-            window,
-            timestamps: Vec::new(),
-        });
-        let retain_window = bucket.window.max(window);
-        bucket.window = retain_window;
-        bucket
-            .timestamps
-            .retain(|&t| now.saturating_duration_since(t) < window);
-        bucket.window = window;
-        if bucket.timestamps.len() >= max_attempts {
-            return false;
-        }
-        bucket.timestamps.push(now);
-        true
-    }
-
-    pub fn check_and_record(&mut self, key: String) -> bool {
-        self.check_and_record_with_window(key, SHARE_WINDOW, MAX_SHARES_PER_WINDOW)
-    }
-}
+const _: () = assert!(MAX_REGISTERS_PER_WINDOW == rate_limit::MAX_REGISTERS_PER_WINDOW);
 
 /// RAII guard that automatically decrements and cleans up per-IP active anonymous AI stream count on drop.
 #[derive(Debug)]
@@ -415,9 +87,21 @@ impl Clone for MemoryCacheEntry {
 
 #[derive(Debug, Clone)]
 pub struct AuthUserCacheEntry {
-    pub username: String,
+    pub username: Option<String>,
     pub token_version: i64,
     pub expires_at: Instant,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthCacheLookup {
+    Hit {
+        username: String,
+        token_version: i64,
+    },
+    /// Monotonic version-floor tombstone written on invalidation (logout / password change)
+    /// to prevent concurrent stale reads from backfilling older `token_version` values.
+    VersionFloor(i64),
+    Miss,
 }
 
 pub struct AppState {
@@ -441,6 +125,8 @@ pub struct AppState {
     pub auth_rate_limiter: Mutex<AuthRateLimiter>,
     pub share_rate_limiter: Mutex<ShareRateLimiter>,
     pub proxy_rate_limiter: Mutex<ShareRateLimiter>,
+    pub ai_rate_limiter: ShardedRateLimiter,
+    pub upload_rate_limiter: ShardedRateLimiter,
 }
 
 impl AppState {
@@ -492,57 +178,133 @@ impl AppState {
             auth_rate_limiter: Mutex::new(AuthRateLimiter::default()),
             share_rate_limiter: Mutex::new(ShareRateLimiter::default()),
             proxy_rate_limiter: Mutex::new(ShareRateLimiter::default()),
+            ai_rate_limiter: ShardedRateLimiter::default(),
+            upload_rate_limiter: ShardedRateLimiter::default(),
+        }
+    }
+
+    fn ensure_auth_cache_capacity(
+        guard: &mut HashMap<String, AuthUserCacheEntry>,
+        user_id: &str,
+        now: Instant,
+    ) {
+        if guard.contains_key(user_id) || guard.len() < MAX_AUTH_USER_CACHE_ENTRIES {
+            return;
+        }
+        guard.retain(|_, entry| entry.expires_at > now);
+        while guard.len() >= MAX_AUTH_USER_CACHE_ENTRIES {
+            // Prefer evicting normal cached entries before active revocation tombstones
+            let evict_key = guard
+                .iter()
+                .filter(|(_, entry)| entry.username.is_some())
+                .min_by_key(|(_, entry)| entry.expires_at)
+                .or_else(|| guard.iter().min_by_key(|(_, entry)| entry.expires_at))
+                .map(|(k, _)| k.clone());
+            if let Some(key) = evict_key {
+                guard.remove(&key);
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub async fn lookup_cached_auth_user(&self, user_id: &str) -> AuthCacheLookup {
+        let now = Instant::now();
+        let guard = self.auth_user_cache.read().await;
+        let Some(entry) = guard.get(user_id) else {
+            return AuthCacheLookup::Miss;
+        };
+        if entry.expires_at <= now {
+            return AuthCacheLookup::Miss;
+        }
+        match &entry.username {
+            Some(username) => AuthCacheLookup::Hit {
+                username: username.clone(),
+                token_version: entry.token_version,
+            },
+            None => AuthCacheLookup::VersionFloor(entry.token_version),
         }
     }
 
     pub async fn get_cached_auth_user(&self, user_id: &str) -> Option<(String, i64)> {
-        let now = Instant::now();
-        let guard = self.auth_user_cache.read().await;
-        let entry = guard.get(user_id)?;
-        if entry.expires_at > now {
-            Some((entry.username.clone(), entry.token_version))
-        } else {
-            None
+        match self.lookup_cached_auth_user(user_id).await {
+            AuthCacheLookup::Hit {
+                username,
+                token_version,
+            } => Some((username, token_version)),
+            AuthCacheLookup::VersionFloor(_) | AuthCacheLookup::Miss => None,
         }
     }
 
+    /// Monotonically cache `(username, token_version)` for `user_id`.
+    /// Rejects stale concurrent backfills where `token_version < existing.token_version`,
+    /// returning the effective highest known `token_version`.
     pub async fn set_cached_auth_user(
         &self,
         user_id: String,
         username: String,
         token_version: i64,
-    ) {
+    ) -> i64 {
         let now = Instant::now();
         let expires_at = now + AUTH_USER_CACHE_TTL;
         let mut guard = self.auth_user_cache.write().await;
 
-        if !guard.contains_key(&user_id) && guard.len() >= MAX_AUTH_USER_CACHE_ENTRIES {
-            guard.retain(|_, entry| entry.expires_at > now);
-            while guard.len() >= MAX_AUTH_USER_CACHE_ENTRIES {
-                if let Some(evict_key) = guard
-                    .iter()
-                    .min_by_key(|(_, entry)| entry.expires_at)
-                    .map(|(k, _)| k.clone())
-                {
-                    guard.remove(&evict_key);
-                } else {
-                    break;
-                }
+        if let Some(existing) = guard.get(&user_id) {
+            if existing.expires_at > now && token_version < existing.token_version {
+                return existing.token_version;
             }
         }
+
+        Self::ensure_auth_cache_capacity(&mut guard, &user_id, now);
 
         guard.insert(
             user_id,
             AuthUserCacheEntry {
-                username,
+                username: Some(username),
                 token_version,
+                expires_at,
+            },
+        );
+        token_version
+    }
+
+    /// Invalidate cached auth user while pinning a short-lived monotonic `new_token_version`
+    /// floor so in-flight DB reads cannot backfill an older `token_version`.
+    pub async fn invalidate_auth_cache_with_version(&self, user_id: &str, new_token_version: i64) {
+        let now = Instant::now();
+        let expires_at = now + AUTH_USER_CACHE_TTL;
+        let mut guard = self.auth_user_cache.write().await;
+
+        let effective_floor = guard
+            .get(user_id)
+            .filter(|entry| entry.expires_at > now)
+            .map(|entry| entry.token_version.max(new_token_version))
+            .unwrap_or(new_token_version);
+
+        Self::ensure_auth_cache_capacity(&mut guard, user_id, now);
+
+        guard.insert(
+            user_id.to_string(),
+            AuthUserCacheEntry {
+                username: None,
+                token_version: effective_floor,
                 expires_at,
             },
         );
     }
 
     pub async fn invalidate_auth_cache(&self, user_id: &str) {
-        self.auth_user_cache.write().await.remove(user_id);
+        let now = Instant::now();
+        let mut guard = self.auth_user_cache.write().await;
+        if let Some(existing) = guard.get_mut(user_id) {
+            if existing.expires_at > now {
+                // Convert to version-floor tombstone while preserving monotonic token_version
+                existing.username = None;
+                existing.expires_at = now + AUTH_USER_CACHE_TTL;
+                return;
+            }
+        }
+        guard.remove(user_id);
     }
 
     pub async fn prune_expired_auth_cache(&self) {
@@ -565,6 +327,8 @@ impl AppState {
         self.auth_rate_limiter.lock().await.prune_expired();
         self.share_rate_limiter.lock().await.prune_expired();
         self.proxy_rate_limiter.lock().await.prune_expired();
+        self.ai_rate_limiter.prune_expired();
+        self.upload_rate_limiter.prune_expired();
     }
 
     /// Acquire a per-key async Mutex for coalescing concurrent upstream cache-miss requests (Singleflight).
@@ -881,6 +645,79 @@ mod tests {
 
         state.prune_idle_singleflight_locks();
         assert_eq!(state.singleflight_locks.lock().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_auth_user_cache_prevents_stale_backfill_race_after_invalidation() {
+        let pool = db::init_db("sqlite::memory:").await.unwrap();
+        let state = AppState::new_with_presets(
+            pool,
+            AppConfig::default(),
+            Arc::new(PresetsFile::default()),
+        );
+
+        // 1. Warm cache with token_version = 0, then logout bumps to version = 1
+        assert_eq!(
+            state
+                .set_cached_auth_user("u-race".to_string(), "alice".to_string(), 0)
+                .await,
+            0
+        );
+        state.invalidate_auth_cache_with_version("u-race", 1).await;
+        assert!(state.get_cached_auth_user("u-race").await.is_none());
+        assert_eq!(
+            state.lookup_cached_auth_user("u-race").await,
+            AuthCacheLookup::VersionFloor(1)
+        );
+
+        // 2. Stale concurrent read (from before logout) tries to backfill version = 0 -> MUST be rejected!
+        assert_eq!(
+            state
+                .set_cached_auth_user("u-race".to_string(), "alice".to_string(), 0)
+                .await,
+            1
+        );
+        assert_eq!(
+            state.lookup_cached_auth_user("u-race").await,
+            AuthCacheLookup::VersionFloor(1)
+        );
+
+        // 3. Fresh read with version = 1 upgrades tombstone to active Hit(1)
+        assert_eq!(
+            state
+                .set_cached_auth_user("u-race".to_string(), "alice".to_string(), 1)
+                .await,
+            1
+        );
+        assert_eq!(
+            state.get_cached_auth_user("u-race").await,
+            Some(("alice".to_string(), 1))
+        );
+
+        // 4. Stale backfill after Hit(1) STILL cannot downgrade version back to 0
+        assert_eq!(
+            state
+                .set_cached_auth_user("u-race".to_string(), "alice".to_string(), 0)
+                .await,
+            1
+        );
+        assert_eq!(
+            state.get_cached_auth_user("u-race").await,
+            Some(("alice".to_string(), 1))
+        );
+
+        // 5. Cold cache invalidation also plants a version floor that blocks stale version = 0
+        state.invalidate_auth_cache_with_version("u-cold", 2).await;
+        assert_eq!(
+            state
+                .set_cached_auth_user("u-cold".to_string(), "bob".to_string(), 1)
+                .await,
+            2
+        );
+        assert_eq!(
+            state.lookup_cached_auth_user("u-cold").await,
+            AuthCacheLookup::VersionFloor(2)
+        );
     }
 
     #[tokio::test]

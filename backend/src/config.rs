@@ -9,6 +9,7 @@ pub const DEFAULT_DEV_JWT_SECRET: &str = "webdesk-dev-jwt-secret-change-in-produ
 pub const DEFAULT_DEV_ENCRYPTION_KEY: &str = "webdesk-dev-ai-encryption-key-change-in-production";
 pub const DEFAULT_EXTENSION_ID: &str = "gcjapfhfjkajhphodmbapdfgafoodajg";
 pub const DEFAULT_MAX_UPLOAD_QUOTA_MB: u64 = 100;
+pub const DEFAULT_UPLOAD_RATE_LIMIT_PER_MIN: usize = 20;
 pub const DEFAULT_AI_CHAT_RATE_LIMIT_PER_MIN: usize = 30;
 pub const DEFAULT_DIRECTORY_PROXY_RATE_LIMIT_PER_MIN: usize = 60;
 pub const DEFAULT_MAX_CONCURRENT_AI_STREAMS: usize = 32;
@@ -32,10 +33,12 @@ pub struct AppConfig {
     pub cors_origins: Vec<String>,
     pub allowed_extension_ids: Vec<String>,
     pub ai_allow_local_base_url: bool,
+    pub ai_require_auth_for_proxy: bool,
     pub daily_hot_api_url: Option<String>,
     pub trust_proxy_headers: bool,
     pub trusted_proxies: Vec<IpNet>,
     pub max_upload_quota_mb: u64,
+    pub upload_rate_limit_per_min: usize,
     pub ai_chat_rate_limit_per_min: usize,
     pub directory_proxy_rate_limit_per_min: usize,
     pub max_concurrent_ai_streams: usize,
@@ -480,6 +483,12 @@ impl AppConfig {
 
         let ai_allow_local_base_url =
             parse_bool_strict(&get_var, "AI_ALLOW_LOCAL_BASE_URL", false, strict_env)?;
+        let ai_require_auth_for_proxy = parse_bool_strict(
+            &get_var,
+            "AI_REQUIRE_AUTH_FOR_PROXY",
+            strict_env,
+            strict_env,
+        )?;
 
         let daily_hot_api_url = get_var("DAILY_HOT_API_URL")
             .map(|s| s.trim().trim_end_matches('/').to_string())
@@ -504,6 +513,19 @@ impl AppConfig {
                 }
             },
             _ => DEFAULT_MAX_UPLOAD_QUOTA_MB,
+        };
+
+        let upload_rate_limit_per_min = match get_var("UPLOAD_RATE_LIMIT_PER_MIN") {
+            Some(raw) if !raw.trim().is_empty() => match raw.trim().parse::<usize>() {
+                Ok(n) if n > 0 => n,
+                _ if strict_env => {
+                    return Err(format!(
+                        "安全启动校验失败：UPLOAD_RATE_LIMIT_PER_MIN 环境变量值无效（{raw:?}），必须为正整数"
+                    ));
+                }
+                _ => DEFAULT_UPLOAD_RATE_LIMIT_PER_MIN,
+            },
+            _ => DEFAULT_UPLOAD_RATE_LIMIT_PER_MIN,
         };
 
         let ai_chat_rate_limit_per_min = match get_var("AI_CHAT_RATE_LIMIT_PER_MIN") {
@@ -574,10 +596,12 @@ impl AppConfig {
             cors_origins,
             allowed_extension_ids,
             ai_allow_local_base_url,
+            ai_require_auth_for_proxy,
             daily_hot_api_url,
             trust_proxy_headers,
             trusted_proxies,
             max_upload_quota_mb,
+            upload_rate_limit_per_min,
             ai_chat_rate_limit_per_min,
             directory_proxy_rate_limit_per_min,
             max_concurrent_ai_streams,
@@ -704,10 +728,12 @@ impl Default for AppConfig {
             ],
             allowed_extension_ids: vec![DEFAULT_EXTENSION_ID.to_string()],
             ai_allow_local_base_url: false,
+            ai_require_auth_for_proxy: false,
             daily_hot_api_url: None,
             trust_proxy_headers: false,
             trusted_proxies: default_trusted_proxies(),
             max_upload_quota_mb: DEFAULT_MAX_UPLOAD_QUOTA_MB,
+            upload_rate_limit_per_min: DEFAULT_UPLOAD_RATE_LIMIT_PER_MIN,
             ai_chat_rate_limit_per_min: DEFAULT_AI_CHAT_RATE_LIMIT_PER_MIN,
             directory_proxy_rate_limit_per_min: DEFAULT_DIRECTORY_PROXY_RATE_LIMIT_PER_MIN,
             max_concurrent_ai_streams: DEFAULT_MAX_CONCURRENT_AI_STREAMS,
@@ -838,5 +864,51 @@ mod tests {
         let keep_primary =
             resolve_default_path("__nonexistent_primary__", "__nonexistent_fallback__");
         assert_eq!(keep_primary, "__nonexistent_primary__");
+    }
+
+    #[test]
+    fn test_ai_require_auth_for_proxy_defaults_and_overrides() {
+        // Local loopback dev defaults to false
+        let dev_cfg = AppConfig::try_from_lookup(|_| None).expect("default loopback config");
+        assert!(!dev_cfg.ai_require_auth_for_proxy);
+
+        // Explicitly enabling in local dev works
+        let dev_enabled = AppConfig::try_from_lookup(|k| match k {
+            "AI_REQUIRE_AUTH_FOR_PROXY" => Some("true".to_string()),
+            _ => None,
+        })
+        .expect("dev explicit true");
+        assert!(dev_enabled.ai_require_auth_for_proxy);
+
+        // Production env defaults to true
+        let prod_cfg = AppConfig::try_from_lookup(|k| match k {
+            "WEBDESK_ENV" => Some("production".to_string()),
+            "JWT_SECRET" => Some("distinct-jwt-secret-key-at-least-32-bytes!!".to_string()),
+            "AI_ENCRYPTION_KEY" => Some("distinct-aes-encryption-key-at-least-32b!!".to_string()),
+            _ => None,
+        })
+        .expect("prod config");
+        assert!(prod_cfg.ai_require_auth_for_proxy);
+
+        // Non-loopback host also defaults to true
+        let non_loopback_cfg = AppConfig::try_from_lookup(|k| match k {
+            "HOST" => Some("0.0.0.0".to_string()),
+            "JWT_SECRET" => Some("distinct-jwt-secret-key-at-least-32-bytes!!".to_string()),
+            "AI_ENCRYPTION_KEY" => Some("distinct-aes-encryption-key-at-least-32b!!".to_string()),
+            _ => None,
+        })
+        .expect("non-loopback config");
+        assert!(non_loopback_cfg.ai_require_auth_for_proxy);
+
+        // Explicit opt-out in production works
+        let prod_opt_out = AppConfig::try_from_lookup(|k| match k {
+            "WEBDESK_ENV" => Some("production".to_string()),
+            "JWT_SECRET" => Some("distinct-jwt-secret-key-at-least-32-bytes!!".to_string()),
+            "AI_ENCRYPTION_KEY" => Some("distinct-aes-encryption-key-at-least-32b!!".to_string()),
+            "AI_REQUIRE_AUTH_FOR_PROXY" => Some("false".to_string()),
+            _ => None,
+        })
+        .expect("prod explicit false");
+        assert!(!prod_opt_out.ai_require_auth_for_proxy);
     }
 }

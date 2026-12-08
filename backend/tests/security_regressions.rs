@@ -2193,3 +2193,304 @@ async fn test_p0_p1_p2_audit_regressions_argon2_svg_fragment_shares_cors_and_val
         "custom CSS > 64KB UTF-8 bytes must be rejected"
     );
 }
+
+#[tokio::test]
+async fn test_upload_rate_limit_temp_guard_quota_precheck_auth_cache_race_ai_auth_and_headers() {
+    use axum::{http::StatusCode, response::IntoResponse, routing::post, Json, Router};
+
+    // 1. Upload rate limit, early quota precheck, TempUploadGuard leak cleanup, & auth cache race
+    let srv = spawn_security_server(|cfg, _| {
+        cfg.upload_rate_limit_per_min = 3;
+        cfg.max_upload_quota_mb = 1;
+        cfg.cookie_secure = false;
+    })
+    .await;
+    let client = reqwest::Client::new();
+    let (token, _, user_id) = register_test_user(
+        &client,
+        &srv.base_url,
+        "upload_rl_user",
+        "uploadrl@example.com",
+    )
+    .await;
+
+    // Verify X-Frame-Options: DENY is present and HSTS is absent when cookie_secure=false
+    let health_no_hsts = client
+        .get(format!("{}/api/v1/health", srv.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        health_no_hsts
+            .headers()
+            .get(header::X_FRAME_OPTIONS)
+            .and_then(|v| v.to_str().ok()),
+        Some("DENY")
+    );
+    assert!(
+        health_no_hsts
+            .headers()
+            .get(header::STRICT_TRANSPORT_SECURITY)
+            .is_none(),
+        "HSTS must not be emitted when cookie_secure=false"
+    );
+
+    let boundary = "webdesk-upload-guard-boundary";
+    let valid_png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+
+    // 1a. Invalid magic-bytes raster upload fails with 422 AND leaves ZERO `.tmp-*` files in upload_dir or temp_dir
+    let bad_png = build_multipart_body(
+        boundary,
+        Some("wallpaper"),
+        "bad.png",
+        "image/png",
+        b"NOT-A-VALID-PNG-PAYLOAD",
+    );
+    let bad_res = client
+        .post(format!("{}/api/v1/upload", srv.base_url))
+        .bearer_auth(&token)
+        .header(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(bad_png)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_res.status(), 422);
+
+    let upload_dir = PathBuf::from(&srv.state.config.upload_dir);
+    let tmp_dir = webdesk_backend::db::upload_temp_dir(&upload_dir);
+    for dir in [&upload_dir, &tmp_dir] {
+        if dir.exists() {
+            let leftover: Vec<_> = std::fs::read_dir(dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .collect();
+            assert!(
+                leftover.is_empty(),
+                "expected zero leftover temp files in {} after failed upload",
+                dir.display()
+            );
+        }
+    }
+
+    // 1b. Two more valid uploads consume slots 2 and 3; 4th upload within 1 minute hits 429!
+    for i in 0..2 {
+        let body = build_multipart_body(
+            boundary,
+            Some("wallpaper"),
+            &format!("ok_{i}.png"),
+            "image/png",
+            &valid_png,
+        );
+        let res = client
+            .post(format!("{}/api/v1/upload", srv.base_url))
+            .bearer_auth(&token)
+            .header(
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+    }
+
+    let rate_limited = client
+        .post(format!("{}/api/v1/upload", srv.base_url))
+        .bearer_auth(&token)
+        .header(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(build_multipart_body(
+            boundary,
+            Some("wallpaper"),
+            "fourth.png",
+            "image/png",
+            &valid_png,
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        rate_limited.status(),
+        429,
+        "4th upload within 1 minute must be rate-limited with 429"
+    );
+
+    // 1c. Early quota precheck: register a second user already at 100% quota -> 413 without creating temp files
+    let (full_token, _, full_user_id) = register_test_user(
+        &client,
+        &srv.base_url,
+        "full_quota_user",
+        "fullquota@example.com",
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO uploads (id, user_id, purpose, filename, original_name, mime_type, size_bytes, created_at) VALUES ('full-1', ?1, 'wallpaper', 'full.png', 'full.png', 'image/png', ?2, '2026-01-01T00:00:00Z')",
+    )
+    .bind(&full_user_id)
+    .bind(1024_i64 * 1024_i64)
+    .execute(&srv.state.db)
+    .await
+    .unwrap();
+
+    let precheck_413 = client
+        .post(format!("{}/api/v1/upload", srv.base_url))
+        .bearer_auth(&full_token)
+        .header(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(build_multipart_body(
+            boundary,
+            Some("wallpaper"),
+            "over.png",
+            "image/png",
+            &valid_png,
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        precheck_413.status(),
+        413,
+        "user already at quota must be rejected immediately with 413"
+    );
+
+    // 1d. Auth cache race: logout writes monotonic version floor; stale backfill (ver=0) is rejected
+    let me_before = client
+        .get(format!("{}/api/v1/user/me", srv.base_url))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(me_before.status(), 200);
+
+    let logout_res = client
+        .post(format!("{}/api/v1/auth/logout", srv.base_url))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logout_res.status(), 200);
+
+    // Simulate a lagging concurrent reader trying to backfill old token_version=0 after logout
+    let effective_ver = srv
+        .state
+        .set_cached_auth_user(user_id.clone(), "upload_rl_user".to_string(), 0)
+        .await;
+    assert_eq!(
+        effective_ver, 1,
+        "stale token_version=0 backfill must be blocked by monotonic version floor=1"
+    );
+
+    let me_after_stale_backfill = client
+        .get(format!("{}/api/v1/user/me", srv.base_url))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        me_after_stale_backfill.status(),
+        401,
+        "revoked token must remain rejected even after concurrent stale cache backfill attempt"
+    );
+
+    // 2. AI_REQUIRE_AUTH_FOR_PROXY=true rejects anonymous requests with 401 while allowing authenticated users,
+    //    and cookie_secure=true emits Strict-Transport-Security + X-Frame-Options: DENY
+    let mock_ai = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "id": "auth-proxy-1",
+                    "model": "gpt-4o-mini",
+                    "choices": [{ "index": 0, "message": { "role": "assistant", "content": "authed_proxy_ok" } }]
+                })),
+            )
+                .into_response()
+        }),
+    );
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(mock_listener, mock_ai).await.unwrap();
+    });
+    let local_ai_base = format!("http://{mock_addr}/v1");
+
+    let strict_srv = spawn_security_server(|cfg, _| {
+        cfg.ai_require_auth_for_proxy = true;
+        cfg.ai_allow_local_base_url = true;
+        cfg.cookie_secure = true;
+    })
+    .await;
+
+    // Verify HSTS + X-Frame-Options when cookie_secure=true
+    let health_hsts = client
+        .get(format!("{}/api/v1/health", strict_srv.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        health_hsts
+            .headers()
+            .get(header::X_FRAME_OPTIONS)
+            .and_then(|v| v.to_str().ok()),
+        Some("DENY")
+    );
+    assert_eq!(
+        health_hsts
+            .headers()
+            .get(header::STRICT_TRANSPORT_SECURITY)
+            .and_then(|v| v.to_str().ok()),
+        Some("max-age=31536000; includeSubDomains")
+    );
+
+    // Anonymous AI chat proxy -> 401 Unauthorized
+    let anon_ai_res = client
+        .post(format!("{}/api/v1/ai/chat", strict_srv.base_url))
+        .json(&json!({
+            "baseUrl": "https://api.openai.com/v1",
+            "apiKey": "sk-guest-blocked",
+            "stream": false,
+            "messages": [{ "role": "user", "content": "hello" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        anon_ai_res.status(),
+        401,
+        "anonymous /api/v1/ai/chat must return 401 when AI_REQUIRE_AUTH_FOR_PROXY=true"
+    );
+
+    // Authenticated user AI chat proxy -> 200 OK
+    let (ai_token, _, _) = register_test_user(
+        &client,
+        &strict_srv.base_url,
+        "ai_auth_user",
+        "aiauth@example.com",
+    )
+    .await;
+    let authed_ai_res: Value = client
+        .post(format!("{}/api/v1/ai/chat", strict_srv.base_url))
+        .bearer_auth(&ai_token)
+        .json(&json!({
+            "baseUrl": local_ai_base,
+            "stream": false,
+            "messages": [{ "role": "user", "content": "hello" }]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(authed_ai_res["code"], 0);
+    assert_eq!(authed_ai_res["data"]["content"], "authed_proxy_ok");
+}

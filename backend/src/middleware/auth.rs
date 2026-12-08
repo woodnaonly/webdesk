@@ -6,7 +6,12 @@ use axum::{
 };
 use axum_extra::extract::CookieJar;
 
-use crate::{config::AppConfig, crypto, error::AppError, models::AppState};
+use crate::{
+    config::AppConfig,
+    crypto,
+    error::AppError,
+    models::{AppState, AuthCacheLookup},
+};
 
 pub const AUTH_COOKIE_NAME: &str = "webdesk_token";
 
@@ -132,35 +137,46 @@ fn validate_cookie_csrf_origin(parts: &Parts, config: &AppConfig) -> Result<(), 
 async fn verify_token_and_version(token: &str, app_state: &AppState) -> Result<AuthUser, AppError> {
     let claims = crypto::verify_jwt(token, &app_state.config.jwt_secret)?;
 
-    if let Some((username, cached_token_version)) =
-        app_state.get_cached_auth_user(&claims.sub).await
-    {
-        if claims.ver != cached_token_version {
-            return Err(AppError::Unauthorized(
-                "登录状态已失效，请重新登录".to_string(),
-            ));
-        }
-        return Ok(AuthUser {
-            user_id: claims.sub,
+    match app_state.lookup_cached_auth_user(&claims.sub).await {
+        AuthCacheLookup::Hit {
             username,
-        });
+            token_version: cached_token_version,
+        } => {
+            if claims.ver != cached_token_version {
+                return Err(AppError::Unauthorized(
+                    "登录状态已失效，请重新登录".to_string(),
+                ));
+            }
+            return Ok(AuthUser {
+                user_id: claims.sub,
+                username,
+            });
+        }
+        AuthCacheLookup::VersionFloor(min_token_version) => {
+            if claims.ver < min_token_version {
+                return Err(AppError::Unauthorized(
+                    "登录状态已失效，请重新登录".to_string(),
+                ));
+            }
+        }
+        AuthCacheLookup::Miss => {}
     }
 
     let row: Option<(String, i64)> =
         sqlx::query_as("SELECT username, token_version FROM users WHERE id = ?1 LIMIT 1")
             .bind(&claims.sub)
-            .fetch_optional(&app_state.db)
+            .fetch_optional(&app_state.read_db)
             .await
             .map_err(AppError::Database)?;
 
     let (username, db_token_version) =
         row.ok_or_else(|| AppError::Unauthorized("用户不存在或登录已过期".to_string()))?;
 
-    app_state
+    let effective_token_version = app_state
         .set_cached_auth_user(claims.sub.clone(), username.clone(), db_token_version)
         .await;
 
-    if claims.ver != db_token_version {
+    if claims.ver != effective_token_version {
         return Err(AppError::Unauthorized(
             "登录状态已失效，请重新登录".to_string(),
         ));

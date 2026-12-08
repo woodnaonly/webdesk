@@ -20,7 +20,7 @@ pub mod widgets;
 
 async fn health(State(state): State<Arc<AppState>>) -> AppResult<Json<ApiResponse<HealthData>>> {
     sqlx::query_scalar::<_, i32>("SELECT 1")
-        .fetch_one(&state.db)
+        .fetch_one(&state.read_db)
         .await?;
 
     Ok(ApiResponse::ok(HealthData {

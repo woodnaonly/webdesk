@@ -1,4 +1,9 @@
-use std::{collections::HashSet, path::Path, str::FromStr, time::Duration};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+    str::FromStr,
+    time::{Duration, SystemTime},
+};
 
 use chrono::{Duration as ChronoDuration, Utc};
 use sqlx::{
@@ -353,8 +358,107 @@ pub async fn purge_expired_cache_with_watermark(
     Ok(removed)
 }
 
+/// Maximum age for stale `.tmp-*` upload staging files before periodic cleanup deletes them.
+pub const ORPHAN_TMP_MAX_AGE: Duration = Duration::from_secs(3600);
+
+/// Sibling staging directory outside `upload_dir` so `ServeDir` never exposes `.tmp-*` files
+/// while remaining on the same filesystem/volume for atomic `rename`.
+pub fn upload_temp_dir(upload_dir: &Path) -> PathBuf {
+    let dir_name = upload_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("uploads");
+    let tmp_name = format!(".{dir_name}_tmp");
+    match upload_dir.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+        _ => PathBuf::from(tmp_name),
+    }
+}
+
+/// Remove orphaned `.tmp-*` staging files in `dir` whose last modification time is older than `max_age`.
+pub async fn cleanup_stale_tmp_files(dir: &Path, max_age: Duration) -> u64 {
+    let mut entries = match tokio::fs::read_dir(dir).await {
+        Ok(entries) => entries,
+        Err(err) => {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(
+                    error = %err,
+                    dir = %dir.display(),
+                    "Failed to scan directory for stale .tmp-* upload files"
+                );
+            }
+            return 0;
+        }
+    };
+
+    let now = SystemTime::now();
+    let mut removed = 0u64;
+
+    loop {
+        let entry = match entries.next_entry().await {
+            Ok(Some(e)) => e,
+            Ok(None) => break,
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    dir = %dir.display(),
+                    "Failed to read directory entry while cleaning stale .tmp-* files"
+                );
+                break;
+            }
+        };
+
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with(".tmp-") {
+            continue;
+        }
+
+        let path = entry.path();
+        let meta = match entry.metadata().await {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if !meta.is_file() {
+            continue;
+        }
+
+        let is_stale = if max_age.is_zero() {
+            true
+        } else {
+            meta.modified()
+                .ok()
+                .and_then(|m| now.duration_since(m).ok())
+                .is_some_and(|age| age >= max_age)
+        };
+
+        if !is_stale {
+            continue;
+        }
+
+        match tokio::fs::remove_file(&path).await {
+            Ok(()) => {
+                removed = removed.saturating_add(1);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    path = %path.display(),
+                    "Failed to remove stale .tmp-* upload file"
+                );
+            }
+        }
+    }
+
+    removed
+}
+
 /// Reclaim orphaned `uploads` rows (`user_id IS NULL`, e.g. after user deletion)
-/// along with their physical files on disk.
+/// along with their physical files on disk, and remove stale `.tmp-*` staging files (> 1h).
 pub async fn cleanup_orphan_uploads(
     pool: &SqlitePool,
     upload_dir: &Path,
@@ -387,6 +491,12 @@ pub async fn cleanup_orphan_uploads(
             .await?;
         reclaimed = reclaimed.saturating_add(res.rows_affected());
     }
+
+    // Also reclaim stale `.tmp-*` staging files (> 1h) from both the sibling temp dir and legacy upload_dir
+    let tmp_dir = upload_temp_dir(upload_dir);
+    reclaimed = reclaimed.saturating_add(cleanup_stale_tmp_files(&tmp_dir, ORPHAN_TMP_MAX_AGE).await);
+    reclaimed =
+        reclaimed.saturating_add(cleanup_stale_tmp_files(upload_dir, ORPHAN_TMP_MAX_AGE).await);
 
     Ok(reclaimed)
 }
@@ -557,5 +667,38 @@ mod tests {
                 .as_deref(),
             Some(r#"{"source":"github"}"#)
         );
+    }
+
+    #[tokio::test]
+    async fn test_upload_temp_dir_isolation_and_cleanup_stale_tmp_files() {
+        let root = std::env::temp_dir().join(format!(
+            "webdesk-db-tmp-cleanup-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let upload_dir = root.join("uploads");
+        let tmp_dir = upload_temp_dir(&upload_dir);
+
+        assert_ne!(tmp_dir, upload_dir);
+        assert!(
+            !tmp_dir.starts_with(&upload_dir),
+            "temp upload dir must reside outside ServeDir upload_dir"
+        );
+
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let stale_tmp = tmp_dir.join(".tmp-stale.png");
+        let keep_normal = tmp_dir.join("normal.png");
+        std::fs::write(&stale_tmp, b"tmp").unwrap();
+        std::fs::write(&keep_normal, b"keep").unwrap();
+
+        // With 1-hour threshold, newly created `.tmp-*` is preserved
+        assert_eq!(cleanup_stale_tmp_files(&tmp_dir, ORPHAN_TMP_MAX_AGE).await, 0);
+        assert!(stale_tmp.exists());
+
+        // With zero threshold, `.tmp-*` is removed while non-`.tmp-*` file is untouched
+        assert_eq!(cleanup_stale_tmp_files(&tmp_dir, Duration::ZERO).await, 1);
+        assert!(!stale_tmp.exists());
+        assert!(keep_normal.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

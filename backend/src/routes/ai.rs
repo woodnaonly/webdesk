@@ -85,7 +85,7 @@ async fn get_ai_settings(
         "#,
     )
     .bind(&auth.user_id)
-    .fetch_optional(&state.db)
+    .fetch_optional(&state.read_db)
     .await?;
 
     let resp = match row {
@@ -377,6 +377,16 @@ async fn ai_chat_proxy(
     OptionalAuthUser(maybe_user): OptionalAuthUser,
     AppJson(req): AppJson<AiChatRequest>,
 ) -> AppResult<Response> {
+    if state.config.ai_require_auth_for_proxy && maybe_user.is_none() {
+        tracing::warn!(
+            event = "ai.chat.auth_required_rejected",
+            "Rejected unauthenticated AI chat proxy request (AI_REQUIRE_AUTH_FOR_PROXY=true)"
+        );
+        return Err(AppError::Unauthorized(
+            "当前服务器已开启 AI 代理鉴权保护，请先登录账号".to_string(),
+        ));
+    }
+
     let anon_rate_ip = if maybe_user.is_none() {
         let raw_ip = extract_client_ip(
             &req_headers,
@@ -392,22 +402,19 @@ async fn ai_chat_proxy(
         Some(u) => format!("user:{}", u.user_id),
         None => format!("ip:{}", anon_rate_ip.as_deref().unwrap_or("local")),
     };
-    {
-        let mut limiter = state.proxy_rate_limiter.lock().await;
-        if !limiter.check_and_record_with_window(
-            format!("ai_chat:{rate_subject}"),
-            Duration::from_secs(60),
-            state.config.ai_chat_rate_limit_per_min,
-        ) {
-            tracing::warn!(
-                event = "ai.chat.rate_limited",
-                subject = %rate_subject,
-                "AI chat proxy rate limit exceeded (429)"
-            );
-            return Err(AppError::TooManyRequests(
-                "AI 请求过于频繁，请稍后再试".to_string(),
-            ));
-        }
+    if !state.ai_rate_limiter.check_and_record(
+        &format!("ai_chat:{rate_subject}"),
+        Duration::from_secs(60),
+        state.config.ai_chat_rate_limit_per_min,
+    ) {
+        tracing::warn!(
+            event = "ai.chat.rate_limited",
+            subject = %rate_subject,
+            "AI chat proxy rate limit exceeded (429)"
+        );
+        return Err(AppError::TooManyRequests(
+            "AI 请求过于频繁，请稍后再试".to_string(),
+        ));
     }
 
     validate_ai_chat_messages(&req.messages)?;
@@ -429,7 +436,7 @@ async fn ai_chat_proxy(
             "#,
         )
         .bind(&user.user_id)
-        .fetch_optional(&state.db)
+        .fetch_optional(&state.read_db)
         .await?;
 
         let row = row.ok_or_else(|| {

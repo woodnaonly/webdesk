@@ -18,6 +18,7 @@ struct TestServer {
 impl Drop for TestServer {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.upload_dir);
+        let _ = std::fs::remove_dir_all(webdesk_backend::db::upload_temp_dir(&self.upload_dir));
     }
 }
 
