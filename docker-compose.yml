@@ -16,6 +16,10 @@ services:
       - "no-new-privileges:true"
     cap_drop:
       - "ALL"
+    # 【可选极致非特权加固】若您已在宿主机提前执行 `mkdir -p ./data/uploads && chown -R 1000:1000 ./data`，
+    # 可取消下方 `user: "1000:1000"` 注释并完全移除 `cap_add` 块，实现容器零 Linux Capabilities 纯非 root 启动
+    # （Dockerfile HEALTHCHECK 与 docker-entrypoint.sh 均已原生兼容非 root 直接运行）：
+    # user: "1000:1000"
     cap_add:
       - "CHOWN"
       - "SETUID"

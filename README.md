@@ -12,9 +12,11 @@
 
 ```text
 webdesk/
-├── .github/workflows/
-│   ├── ci.yml                  # GitHub Actions 全栈质量门禁（Rustfmt + Clippy + Lint + Typecheck + Test + Build + CWS 打包审计 + Docker 冒烟验证）
-│   └── release.yml             # Tag 发布工作流（v*.*.* 自动推送 GHCR 多架构镜像并上传 Chrome MV3 扩展 ZIP 至 GitHub Release）
+├── .github/
+│   ├── dependabot.yml          # Cargo / pnpm / GitHub Actions 定期依赖安全更新配置
+│   └── workflows/
+│       ├── ci.yml              # GitHub Actions 全栈质量门禁（Presets + Rustfmt + Clippy + Lint + Typecheck + Test + Build + CWS 审计 + Docker 双模式 HEALTHCHECK 冒烟验证）
+│       └── release.yml         # Tag 发布工作流（v*.*.* 自动推送 GHCR 多架构镜像并上传 Chrome MV3 扩展 ZIP 至 GitHub Release）
 ├── docs/
 │   ├── api-contract.md         # 前后端统一接口契约、安全机制与 SQLite 表结构
 │   ├── design-and-presets.md   # 视觉设计令牌、右键菜单规范与预置数据说明
@@ -23,9 +25,12 @@ webdesk/
 ├── packages/
 │   └── shared/                 # @webdesk/shared 跨端共享 API 响应信封契约、存储键名、枚举与配额/限流常量
 ├── scripts/
+│   ├── dev-all.mjs             # Node 22 原生并行拉起后端与前端开发服务（统一前缀日志与优雅信号转发）
 │   ├── lint-check.mjs          # Node 22 零外部依赖静态编码（UTF-8 无 BOM / LF）、跨包版本一致性与安全审计脚本
 │   ├── backup-sqlite.mjs       # Node 22 原生 node:sqlite 在线一致性热备份、uploads 归档与按天数自动清理脚本
-│   └── sync-boot-presets.mjs   # 从 docs/presets.json 同步/校验前端首屏冷启动预设（--check）脚本
+│   ├── restore-sqlite.mjs      # Node 22 零依赖备份包校验（backup-meta.json + PRAGMA integrity_check）与安全恢复引导脚本
+│   ├── sync-boot-presets.mjs   # 从 docs/presets.json 同步/校验前端首屏冷启动预设（--check）脚本
+│   └── tests/scripts.test.mjs  # 工程脚本自动化单元测试（node:test）
 ├── backend/                    # Rust (Axum + SQLx + SQLite) 后端服务
 │   ├── Cargo.toml
 │   ├── .env.example
@@ -49,6 +54,7 @@ webdesk/
 │   ├── store-assets/           # 商店提审宣传图与图标素材
 │   ├── src/
 │   └── tests/                  # 扩展纯逻辑与消息协议单元测试套件
+├── .gitattributes              # 跨平台统一 LF 行尾与二进制资源声明（避免 Windows CRLF 破坏脚本与 lint）
 ├── .env.example                # Docker Compose 生产部署环境变量模板
 ├── Dockerfile                  # 三阶段全栈容器构建（多级依赖缓存 + Debian Slim 非 root 运行）
 ├── docker-entrypoint.sh        # 容器启动宿主机卷权限自动初始化与 setpriv 降权入口脚本
@@ -72,10 +78,13 @@ webdesk/
 
 | 命令 | 说明 |
 | --- | --- |
+| `pnpm dev` | 一键并行启动 Rust 后端与前端 Vite 开发服务器（带前缀日志与 `Ctrl+C` 信号转发） |
 | `pnpm dev:backend` | 启动 Rust 后端开发服务（默认监听 `127.0.0.1:3000`） |
 | `pnpm dev:frontend` | 启动前端 Vite 开发服务器（默认 `http://localhost:5173`，自动代理 `/api` 与 `/uploads`） |
-| `pnpm dev:extension` | 启动浏览器扩展开发监听构建 |
-| `pnpm check` | **全栈一键总门禁**：顺序执行 `fmt:backend` → `lint` → `typecheck` → `test` → `build` → `audit:extension` |
+| `pnpm dev:extension` | 启动浏览器扩展开发监听构建（`extension build:watch`，实时产出 `extension/dist`） |
+| `pnpm sync:presets` | 从 `docs/presets.json` 同步生成前端首屏冷启动预设 `frontend/src/data/bootPresets.ts` |
+| `pnpm check:presets` | 校验 `frontend/src/data/bootPresets.ts` 与唯一真源 `docs/presets.json` 是否严格一致 |
+| `pnpm check` | **全栈一键总门禁**：顺序执行 `check:presets` → `fmt:backend` → `lint` → `typecheck` → `test` → `build` → `audit:extension` |
 | `pnpm lint` | 一键执行前端/扩展/脚本静态编码与依赖审计（`lint:web`）及后端 Clippy 零警告门禁（`lint:backend`） |
 | `pnpm lint:web` | 执行零外部依赖静态检查（UTF-8 无 BOM、`.sh` LF 行尾、跨包与 `Cargo.toml` 版本一致性及危险调用审计） |
 | `pnpm typecheck` | 一键执行 `@webdesk/shared`、前端（含 `tests/**/*.ts`）与扩展全量 TypeScript 类型检查 |
@@ -88,15 +97,17 @@ webdesk/
 | `pnpm build` | 顺序构建前端 SPA 与 Chrome 扩展 |
 | `pnpm audit:manifest` | 审计源码 `extension/public/manifest.json` 的 MV3 最小权限、CSP 与版本号一致性 |
 | `pnpm audit:extension` | 审计构建产物 `extension/dist/manifest.json` 及全部声明静态资源的物理完整性（`--verify-dist`） |
+| `pnpm zip:extension` | 将已构建的 `extension/dist` 直接归档为商店提审 ZIP（跳过重复编译，适合 CI/构建后使用） |
 | `pnpm pack:extension` | 构建扩展、通过 `audit:extension` 审计并打包商店提审归档至 `extension/release/webdesk-extension-v<version>.zip` |
+| `pnpm test:scripts` | 运行根目录运维与工程脚本单元测试（`node --test scripts/tests/scripts.test.mjs`） |
 | `pnpm test:frontend` | 运行前端核心纯函数单元测试（`node --experimental-strip-types --test`） |
 | `pnpm test:extension` | 运行浏览器扩展逻辑与消息协议单元测试（`node --experimental-strip-types --test`） |
 | `pnpm test:backend` | 运行后端全量单元测试与 API 集成测试 |
-| `pnpm test` | 一键运行前端、扩展与后端全量自动化测试 |
+| `pnpm test` | 一键运行脚本、前端、扩展与后端全量自动化测试 |
 | `pnpm fmt:backend` | 检查 Rust 代码格式（`cargo fmt --all -- --check`） |
 | `pnpm lint:backend` | 运行 `cargo clippy --all-targets -- -D warnings` 零警告门禁 |
-| `node scripts/backup-sqlite.mjs` | 执行 SQLite WAL 零停机在线一致性热备份、`uploads/` `.tar.gz` 归档及旧备份自动清理（默认保留 `--keep-days=14`，支持 `--help`） |
-| `node scripts/sync-boot-presets.mjs --check` | 校验前端首屏冷启动预设与唯一真源 `docs/presets.json` 是否严格一致 |
+| `node scripts/backup-sqlite.mjs` | 执行 SQLite WAL 零停机在线一致性热备份、`uploads/` `.tar.gz` 归档及旧备份自动清理（需宿主机 Node.js >= 22，默认保留 `--keep-days=14`，支持 `--keep-standalone-db` / `--help`） |
+| `node scripts/restore-sqlite.mjs --archive=<path>` | 校验备份包内 `backup-meta.json` 与 `PRAGMA integrity_check` 并输出安全恢复指引（传 `--apply --force` 可落盘恢复，需宿主机 Node.js >= 22） |
 
 ### 分步启动本地联调
 
@@ -181,7 +192,11 @@ docker compose up -d --build
 
 | 变量名 | 默认值（容器/生产） | 必填 | 安全与功能说明 |
 | --- | --- | --- | --- |
+| `HOST` | `0.0.0.0`（本地开发 `127.0.0.1`） | 否 | 监听网卡地址；只要绑定非回环地址即强制触发生产高强度密钥安全校验 |
+| `PORT` | `3000` | 否 | 宿主机对外映射端口（容器内部固定监听 `3000`） |
+| `MEM_LIMIT` | `512m` | 否 | Docker Compose 容器内存硬上限（如 `512m` / `1g`） |
 | `JWT_SECRET` | 无（生产强制校验） | **是** | HS256 JWT 签名密钥。`DEV_MODE=false` 且处于生产/非回环监听时，长度必须 **>= 32 字节**且不得使用开发默认值 |
+| `JWT_EXPIRES_DAYS` | `7` | 否 | JWT 登录会话有效天数（合法范围 `1..=365`） |
 | `AI_ENCRYPTION_KEY` | 无（生产强制校验） | **是** | 经 SHA-256 派生 32 字节 AES-256-GCM 密钥加密云端 AI API Key，生产环境严禁使用开发默认值 |
 | `WEBDESK_ENV` | `production` | 推荐 | 设为 `production` 时强制开启生产密钥安全校验 |
 | `DEV_MODE` | `false` | 否 | **生产环境必须保持 `false`**。仅设为 `true` 时才放行任意 `localhost` 端口与任意开发态扩展 ID |
@@ -200,6 +215,7 @@ docker compose up -d --build
 | `PRESETS_PATH` | `/app/presets.json` | 否 | 预置数据 JSON 路径（容器内规范为绝对路径 `/app/presets.json`，本地开发默认为 `../docs/presets.json`） |
 | `DATABASE_URL` | `sqlite:/app/data/webdesk.db?mode=rwc` | 否 | SQLite 数据库连接串（自动开启 WAL、`synchronous=NORMAL` 与外键约束） |
 | `UPLOAD_DIR` | `/app/data/uploads` | 否 | 上传图片存储目录，挂载于 `/uploads` 并强制注入 `Content-Security-Policy: ... sandbox` 与 `nosniff` 响应头 |
+| `RUST_LOG` | `info` | 否 | 服务端结构化日志级别（`trace \| debug \| info \| warn \| error`，支持模块级过滤指令） |
 
 ### 4. Nginx 反向代理配置要点
 
@@ -256,9 +272,9 @@ server {
 
 后端默认开启 SQLite **WAL（Write-Ahead Logging）** 模式，运行期间增量事务会写入 `webdesk.db-wal`。**切勿在服务运行中仅直接 `cp data/webdesk.db`**（可能导致快照丢失未 checkpoint 的 WAL 数据或出现页面不一致）。
 
-#### 方式一：使用内置零依赖跨平台热备脚本（推荐，Windows / Linux 通用）
+#### 方式一：使用内置零依赖跨平台热备与恢复校验脚本（推荐，Windows / Linux 通用，需宿主机安装 Node.js >= 22）
 
-仓库内置 `scripts/backup-sqlite.mjs`（基于 Node.js >= 22 原生 `node:sqlite` Online Backup API），无需停机即可生成经 `PRAGMA quick_check` 校验的一致性单文件 `.db` 快照、流式打包 `uploads/` 为 `.tar.gz` 归档，并自动按 `--keep-days`（默认保留 14 天）清理过期备份：
+仓库内置 `scripts/backup-sqlite.mjs`（基于宿主机 **Node.js >= 22** 原生 `node:sqlite` Online Backup API），无需停机即可生成经 `PRAGMA quick_check` 校验的一致性单文件 `.db` 快照、容错流式打包 `uploads/` 为 `.tar.gz` 归档（打包成功后自动清理临时 `.db` 避免双倍磁盘占用，传入 `--keep-standalone-db` 可保留），并自动按 `--keep-days`（默认保留 14 天）清理过期备份；配套 `scripts/restore-sqlite.mjs` 支持校验 `backup-meta.json` 与 `PRAGMA integrity_check` 并安全引导恢复：
 
 ```bash
 # 查看完整参数说明
@@ -266,6 +282,9 @@ node scripts/backup-sqlite.mjs --help
 
 # 一键执行在线热备份（默认输出至 ./backups，自动清理 14 天前的旧备份）
 node scripts/backup-sqlite.mjs --db=./data/webdesk.db --out-dir=./backups --keep-days=14
+
+# 只读校验备份包完整性并输出安全恢复指引（停容器 + 清理旧 -wal/-shm）
+node scripts/restore-sqlite.mjs --archive=./backups/webdesk-full-YYYYMMDD-HHMMSS.tar.gz
 ```
 
 #### 方式二：使用宿主机 `sqlite3` CLI 原生 `.backup` 命令

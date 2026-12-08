@@ -33,6 +33,7 @@ Options:
   --uploads=<dir>      Path to uploaded static assets directory.
                        Default: <dirname(db)>/uploads
   --no-uploads         Only snapshot the SQLite database; skip .tar.gz archiving with uploads/.
+  --keep-standalone-db Keep the standalone webdesk-db-*.db snapshot after creating the full .tar.gz archive.
   --out-dir=<dir>      Output directory for backup snapshots and archives.
                        Default: ./backups
   --keep-days=<days>   Delete webdesk-* backup artifacts in --out-dir older than <days> days.
@@ -66,12 +67,13 @@ function resolveDefaultDbPath() {
   return composeDb;
 }
 
-function parseCliArgs(argv) {
+export function parseCliArgs(argv) {
   const opts = {
     help: false,
     dbPath: null,
     uploadsDir: null,
     includeUploads: true,
+    keepStandaloneDb: false,
     outDir: path.join(rootDir, 'backups'),
     keepDays: DEFAULT_KEEP_DAYS,
     dryRun: false,
@@ -85,6 +87,10 @@ function parseCliArgs(argv) {
     }
     if (arg === '--no-uploads') {
       opts.includeUploads = false;
+      continue;
+    }
+    if (arg === '--keep-standalone-db') {
+      opts.keepStandaloneDb = true;
       continue;
     }
     if (arg === '--dry-run') {
@@ -158,11 +164,22 @@ function formatBytes(bytes) {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
 }
 
-function collectRegularFiles(baseDir, currentDir = baseDir, acc = []) {
+export function collectRegularFiles(baseDir, currentDir = baseDir, acc = []) {
   if (!fs.existsSync(currentDir)) return acc;
-  const entries = fs
-    .readdirSync(currentDir, { withFileTypes: true })
-    .sort((a, b) => a.name.localeCompare(b.name));
+  let entries;
+  try {
+    entries = fs
+      .readdirSync(currentDir, { withFileTypes: true })
+      .sort((a, b) => a.name.localeCompare(b.name));
+  } catch (err) {
+    if (err && err.code === 'ENOENT') {
+      console.warn(
+        `[backup-sqlite] WARN: Directory disappeared during scan, skipping: ${currentDir}`,
+      );
+      return acc;
+    }
+    throw err;
+  }
 
   for (const entry of entries) {
     // Never follow symlinks inside data/uploads
@@ -230,71 +247,115 @@ async function writeChunk(stream, buf) {
 }
 
 async function appendTarEntry(gzipStream, archivePath, sourceBufferOrFilePath, mtimeMs) {
-  const mtimeSec = Math.floor(mtimeMs / 1000);
   const isBuffer = Buffer.isBuffer(sourceBufferOrFilePath);
-  const size = isBuffer ? sourceBufferOrFilePath.length : fs.statSync(sourceBufferOrFilePath).size;
+  let fd = null;
+  let size = 0;
+  let effectiveMtimeMs = mtimeMs;
+
+  if (isBuffer) {
+    size = sourceBufferOrFilePath.length;
+  } else {
+    // Open file descriptor before emitting TAR headers so an ENOENT race aborts cleanly
+    // without corrupting the TAR stream, and POSIX unlink-after-open still streams safely.
+    fd = fs.openSync(sourceBufferOrFilePath, 'r');
+    try {
+      const st = fs.fstatSync(fd);
+      size = st.size;
+      effectiveMtimeMs = st.mtimeMs;
+    } catch (err) {
+      fs.closeSync(fd);
+      throw err;
+    }
+  }
+
+  const mtimeSec = Math.floor(effectiveMtimeMs / 1000);
 
   const isAsciiPath = /^[\x20-\x7e]+$/.test(archivePath);
   const pathByteLen = Buffer.byteLength(archivePath, 'utf8');
   const needsPax = !isAsciiPath || pathByteLen > 100 || size > 0o77777777777;
 
-  let shortName = archivePath;
-  if (needsPax) {
-    const paxRecords = [formatPaxRecord('path', archivePath)];
-    if (size > 0o77777777777) {
-      paxRecords.push(formatPaxRecord('size', String(size)));
+  try {
+    let shortName = archivePath;
+    if (needsPax) {
+      const paxRecords = [formatPaxRecord('path', archivePath)];
+      if (size > 0o77777777777) {
+        paxRecords.push(formatPaxRecord('size', String(size)));
+      }
+      const paxPayload = Buffer.concat(paxRecords);
+      const paxHeader = buildUstarHeader({
+        name: `PaxHeaders.0/${path.posix.basename(archivePath).slice(0, 80) || 'entry'}`,
+        size: paxPayload.length,
+        mtimeSec,
+        typeflag: 'x',
+        mode: 0o644,
+      });
+      await writeChunk(gzipStream, paxHeader);
+      await writeChunk(gzipStream, paxPayload);
+      const paxRem = paxPayload.length % 512;
+      if (paxRem > 0) {
+        await writeChunk(gzipStream, Buffer.alloc(512 - paxRem, 0));
+      }
+      shortName = Buffer.from(archivePath, 'utf8').subarray(0, 99).toString('ascii');
     }
-    const paxPayload = Buffer.concat(paxRecords);
-    const paxHeader = buildUstarHeader({
-      name: `PaxHeaders.0/${path.posix.basename(archivePath).slice(0, 80) || 'entry'}`,
-      size: paxPayload.length,
+
+    const entryHeader = buildUstarHeader({
+      name: shortName,
+      size: size > 0o77777777777 ? 0 : size,
       mtimeSec,
-      typeflag: 'x',
-      mode: 0o644,
+      typeflag: '0',
+      mode: 0o640,
     });
-    await writeChunk(gzipStream, paxHeader);
-    await writeChunk(gzipStream, paxPayload);
-    const paxRem = paxPayload.length % 512;
-    if (paxRem > 0) {
-      await writeChunk(gzipStream, Buffer.alloc(512 - paxRem, 0));
-    }
-    shortName = Buffer.from(archivePath, 'utf8').subarray(0, 99).toString('ascii');
-  }
+    await writeChunk(gzipStream, entryHeader);
 
-  const entryHeader = buildUstarHeader({
-    name: shortName,
-    size: size > 0o77777777777 ? 0 : size,
-    mtimeSec,
-    typeflag: '0',
-    mode: 0o640,
-  });
-  await writeChunk(gzipStream, entryHeader);
+    if (isBuffer) {
+      if (size > 0) {
+        await writeChunk(gzipStream, sourceBufferOrFilePath);
+      }
+    } else if (size > 0) {
+      const fileStream = fs.createReadStream('', {
+        fd,
+        autoClose: true,
+        highWaterMark: 64 * 1024,
+      });
+      fd = null; // ownership transferred to ReadStream
+      let bytesWritten = 0;
+      for await (const chunk of fileStream) {
+        bytesWritten += chunk.length;
+        await writeChunk(gzipStream, chunk);
+      }
+      if (bytesWritten !== size) {
+        throw new Error(
+          `Concurrent size change detected while archiving "${archivePath}" (expected ${size}, read ${bytesWritten})`,
+        );
+      }
+    } else if (fd !== null) {
+      fs.closeSync(fd);
+      fd = null;
+    }
 
-  if (isBuffer) {
-    if (size > 0) {
-      await writeChunk(gzipStream, sourceBufferOrFilePath);
+    const remainder = size % 512;
+    if (remainder > 0) {
+      await writeChunk(gzipStream, Buffer.alloc(512 - remainder, 0));
     }
-  } else if (size > 0) {
-    const fileStream = fs.createReadStream(sourceBufferOrFilePath, { highWaterMark: 64 * 1024 });
-    let bytesWritten = 0;
-    for await (const chunk of fileStream) {
-      bytesWritten += chunk.length;
-      await writeChunk(gzipStream, chunk);
+  } catch (err) {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close error
+      }
     }
-    if (bytesWritten !== size) {
-      throw new Error(
-        `Concurrent size change detected while archiving "${archivePath}" (expected ${size}, read ${bytesWritten})`,
-      );
-    }
-  }
-
-  const remainder = size % 512;
-  if (remainder > 0) {
-    await writeChunk(gzipStream, Buffer.alloc(512 - remainder, 0));
+    throw err;
   }
 }
 
-async function createFullTarGzArchive({ outTarGzPath, snapshotDbPath, uploadsDir, timestampIso }) {
+export async function createFullTarGzArchive({
+  outTarGzPath,
+  snapshotDbPath,
+  uploadsDir,
+  timestampIso,
+  uploadFilesOverride = null,
+}) {
   const tempTarGzPath = `${outTarGzPath}.tmp-${process.pid}`;
   const outStream = fs.createWriteStream(tempTarGzPath);
   const gzipStream = zlib.createGzip({ level: 6 });
@@ -304,10 +365,22 @@ async function createFullTarGzArchive({ outTarGzPath, snapshotDbPath, uploadsDir
     const dbStat = fs.statSync(snapshotDbPath);
     await appendTarEntry(gzipStream, 'webdesk.db', snapshotDbPath, dbStat.mtimeMs);
 
-    const uploadFiles = collectRegularFiles(uploadsDir);
+    const uploadFiles = uploadFilesOverride ?? collectRegularFiles(uploadsDir);
+    let archivedUploadsCount = 0;
     for (const file of uploadFiles) {
-      const st = fs.statSync(file.absPath);
-      await appendTarEntry(gzipStream, `uploads/${file.relPosix}`, file.absPath, st.mtimeMs);
+      try {
+        const st = fs.statSync(file.absPath);
+        await appendTarEntry(gzipStream, `uploads/${file.relPosix}`, file.absPath, st.mtimeMs);
+        archivedUploadsCount += 1;
+      } catch (err) {
+        if (err && err.code === 'ENOENT') {
+          console.warn(
+            `[backup-sqlite] WARN: Upload file disappeared during archiving, skipping: uploads/${file.relPosix}`,
+          );
+          continue;
+        }
+        throw err;
+      }
     }
 
     const metaJson = Buffer.from(
@@ -316,7 +389,7 @@ async function createFullTarGzArchive({ outTarGzPath, snapshotDbPath, uploadsDir
           createdAt: timestampIso,
           databaseFile: 'webdesk.db',
           databaseBytes: dbStat.size,
-          uploadFilesCount: uploadFiles.length,
+          uploadFilesCount: archivedUploadsCount,
         },
         null,
         2,
@@ -330,7 +403,7 @@ async function createFullTarGzArchive({ outTarGzPath, snapshotDbPath, uploadsDir
     gzipStream.end();
     await once(outStream, 'finish');
     fs.renameSync(tempTarGzPath, outTarGzPath);
-    return uploadFiles.length;
+    return archivedUploadsCount;
   } catch (err) {
     gzipStream.destroy();
     outStream.destroy();
@@ -341,7 +414,7 @@ async function createFullTarGzArchive({ outTarGzPath, snapshotDbPath, uploadsDir
   }
 }
 
-async function createOnlineSqliteSnapshot(sourceDbPath, destDbPath) {
+export async function createOnlineSqliteSnapshot(sourceDbPath, destDbPath) {
   const sqlite = await import('node:sqlite');
   const { DatabaseSync } = sqlite;
   const tempDestPath = `${destDbPath}.tmp-${process.pid}`;
@@ -402,7 +475,7 @@ async function createOnlineSqliteSnapshot(sourceDbPath, destDbPath) {
   fs.renameSync(tempDestPath, destDbPath);
 }
 
-function pruneExpiredBackups(outDir, keepDays, dryRun = false) {
+export function pruneExpiredBackups(outDir, keepDays, dryRun = false) {
   if (keepDays <= 0 || !fs.existsSync(outDir)) {
     return [];
   }
@@ -492,6 +565,12 @@ async function main() {
     console.log(
       `[backup-sqlite] OK — Full archive (${uploadCount} upload file(s)): ${path.relative(process.cwd(), archivePath)} (${formatBytes(archiveStat.size)})`,
     );
+    if (!opts.keepStandaloneDb && fs.existsSync(snapshotDbPath)) {
+      fs.rmSync(snapshotDbPath, { force: true });
+      console.log(
+        `[backup-sqlite] Cleaned up temporary standalone snapshot: ${path.relative(process.cwd(), snapshotDbPath)} (pass --keep-standalone-db to retain)`,
+      );
+    }
   }
 
   const pruned = pruneExpiredBackups(opts.outDir, opts.keepDays, false);
@@ -502,7 +581,13 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error(`[backup-sqlite] FAILED: ${err instanceof Error ? err.message : String(err)}`);
-  process.exit(1);
-});
+const isDirectExecution =
+  process.argv[1] &&
+  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+
+if (isDirectExecution) {
+  main().catch((err) => {
+    console.error(`[backup-sqlite] FAILED: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  });
+}

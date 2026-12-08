@@ -95,6 +95,7 @@ JWT 使用 **HS256** 签名，Payload 结构包含与 `users.token_version` 绑�
 | `DIRECTORY_PROXY_RATE_LIMIT_PER_MIN` | `60` | 单客户端 IP 每分钟调用 `/api/v1/directory/fetch-icon` 与 `/api/v1/directory/check-embed` 站点探测接口的滑动窗口请求上限（超限返回 HTTP `429`） |
 | `AI_ALLOW_LOCAL_BASE_URL` | `false` | 是否允许 AI 代理请求本机/内网地址（默认 `false` 严格阻断内网探测防 SSRF；仅本机连接本地 Ollama / LM Studio 时按需设为 `true`） |
 | `DAILY_HOT_API_URL` | 空（未配置） | 可选外置 `DailyHotApi` 实例地址（例如 `http://localhost:6688`）；配置后 `/api/v1/widgets/hot` 优先请求该实例，未配置或上游不可达时自动回退至 Rust 原生各平台直连抓取 |
+| `RUST_LOG` | `info` | 服务端日志输出级别（`trace \| debug \| info \| warn \| error`，兼容 `tracing_subscriber::EnvFilter` 模块级过滤语法） |
 
 ---
 
@@ -728,8 +729,8 @@ export interface DesktopConfig {
   - `purpose`：可选，`'wallpaper' | 'icon' | 'avatar'`，默认 `'wallpaper'`
 - 多层安全校验规则：
   1. **流式读取前预检**：先校验扩展名与声明的 `Content-Type` 是否匹配白名单（`.png`, `.jpg`/`.jpeg`, `.webp`, `.gif`, `.ico`, `.svg`），不合法直接拒绝，不读入内存。
-  2. **流式体积硬限与单用户存储配额**：单文件最大 **10MB**（超出立即中止流式读取并返回 HTTP `413`）；同时按登录用户统计 `uploads` 表累计已用空间，不得超过 `MAX_UPLOAD_QUOTA_MB`（默认 **100MB**，超限返回 HTTP `413` 提示配额已满，防止单账号耗尽服务器磁盘）。
-  3. **二进制文件头（Magic Bytes）与 SVG 深度净化**：严格核对 PNG / JPEG / GIF / WebP / ICO 二进制魔数；`.svg` **仅允许 `purpose = 'icon'`**，并经过多轮数字/命名 XML 实体解码与空白折叠扫描，拒绝包含 `<script>`、`<foreignObject>`、`<iframe>`、`on*=` 事件属性、外部 `http(s):` / `data:` 引用、`@import` 等危险内容的 SVG（返回 HTTP `422`）。
+  2. **流式体积硬限与单用户存储配额**：常规图片单文件最大 **10MB**，`.svg` 图标单文件额外硬限 **256KB**（超出立即中止流式读取并返回 HTTP `413`）；同时按登录用户统计 `uploads` 表累计已用空间，不得超过 `MAX_UPLOAD_QUOTA_MB`（默认 **100MB**，超限返回 HTTP `413` 提示配额已满，防止单账号耗尽服务器磁盘）。
+  3. **二进制文件头（Magic Bytes）与 SVG 深度净化**：严格核对 PNG / JPEG / GIF / WebP / ICO 二进制魔数；`.svg` **仅允许 `purpose = 'icon'` 且体积 <= 256KB**，并经过多轮数字/命名 XML 实体解码与空白折叠扫描，拒绝包含 `<script>`、`<foreignObject>`、`<iframe>`、`on*=` 事件属性、外部 `http(s):` / `data:` 引用、`@import` 等危险内容的 SVG（返回 HTTP `422`）。
 - **静态访问与沙箱隔离**：文件重写为 `{uuid}.{ext}` 存入 `UPLOAD_DIR`，通过静态路由 `/uploads/{uuid}.{ext}` 访问；所有 `/uploads/*` 响应强制携带：
   - `Content-Security-Policy: default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox`
   - `X-Content-Type-Options: nosniff`
@@ -1130,7 +1131,7 @@ CREATE TABLE IF NOT EXISTS ai_user_settings (
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 );
 
--- 10. 通用外部接口缓存表（Bing 壁纸、天气、搜索建议、翻译）
+-- 10. 通用外部接口与短期数据缓存表（Bing 壁纸、天气、翻译、多源热榜、网页嵌入预检与免登录 6 位短码分享；高频搜索联想仅驻留内存缓存不落库）
 CREATE TABLE IF NOT EXISTS cache_entries (
     cache_key  TEXT PRIMARY KEY,
     value_json TEXT NOT NULL,

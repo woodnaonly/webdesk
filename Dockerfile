@@ -5,7 +5,7 @@ ARG RUST_VERSION=1.99
 # ==============================================================================
 # Stage 1: Build Frontend SPA (Node 22 + pnpm 10 workspace frozen lockfile)
 # ==============================================================================
-FROM node:22-bookworm-slim AS frontend-builder
+FROM --platform=$BUILDPLATFORM node:22-bookworm-slim AS frontend-builder
 
 WORKDIR /workspace
 ENV PNPM_HOME="/pnpm" \
@@ -21,9 +21,11 @@ RUN --mount=type=cache,id=pnpm-store,target=/pnpm/store \
     pnpm --filter webdesk-frontend... install --frozen-lockfile --store-dir=/pnpm/store
 
 COPY docs/presets.json ./docs/presets.json
+COPY scripts/sync-boot-presets.mjs ./scripts/sync-boot-presets.mjs
 COPY packages/shared ./packages/shared
 COPY frontend ./frontend
-RUN pnpm --filter webdesk-frontend build
+RUN node scripts/sync-boot-presets.mjs --check \
+    && pnpm --filter webdesk-frontend build
 
 # ==============================================================================
 # Stage 2: Build Rust Backend Binary (Pinned Rust + BuildKit Cargo registry cache)
@@ -96,7 +98,7 @@ ENV HOST=0.0.0.0 \
 EXPOSE 3000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD ["setpriv", "--reuid=webdesk", "--regid=webdesk", "--init-groups", "--inh-caps=-all", "--", "/app/webdesk-backend", "--healthcheck"]
+    CMD ["sh", "-c", "if [ \"$(id -u)\" = \"0\" ]; then exec setpriv --reuid=webdesk --regid=webdesk --init-groups --inh-caps=-all -- /app/webdesk-backend --healthcheck; else exec /app/webdesk-backend --healthcheck; fi"]
 
 ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
 CMD ["/app/webdesk-backend"]

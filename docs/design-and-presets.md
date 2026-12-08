@@ -25,6 +25,8 @@
   --glass-modal-bg: rgba(255, 255, 255, 0.62);
   --glass-folder-bg: rgba(255, 255, 255, 0.3);
   --glass-dock-bg: rgba(255, 255, 255, 0.4);
+  --dock-bg-rgb: 255, 255, 255;        /* Dock 动态透明度基底 RGB（深色切换为 24, 24, 27） */
+  --dock-border-alpha: 0.22;           /* Dock 边框透明度（深色切换为 0.14） */
   --glass-search-suggest-bg: rgba(255, 255, 255, 0.68);
   --glass-dark-popover: rgba(12, 12, 12, 0.72);
   --glass-widget-bg: rgba(255, 255, 255, 0.22);
@@ -45,12 +47,15 @@
   --icon-dialog-height: 657px;
   --icon-dialog-width: 1124px;
 
-  /* 动态壁纸与分页指示器变量（默认值与 presets.json 一致，运行时由 store 同步） */
+  /* 动态壁纸、搜索景深与分页指示器变量（默认值与 presets.json 一致，运行时由 store 同步） */
   --font-color: 255 255 255;
   --bg-color: 111 114 185;
   --bg-filter: 4px;                    /* 壁纸默认模糊半径 4px（范围 0px ~ 30px） */
   --bg-mask: 0.16;                     /* 壁纸默认遮罩暗度 0.16（范围 0 ~ 0.8） */
+  --search-focus-blur: 0px;            /* 搜索框聚焦景深附加模糊半径（聚焦时动态抬升） */
+  --search-focus-mask: 0;              /* 搜索框聚焦景深附加暗度遮罩（聚焦时动态抬升） */
   --dots-bottom: 86px;                 /* 分页圆点距底部默认高度（dock.iconSize 50 + 36 = 86px） */
+  /* --custom-font-family: 运行时由 layout.customFontFamily 注入的自定义字体栈覆盖变量 */
 }
 ```
 
@@ -241,6 +246,8 @@ font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text",
 | 开启快捷翻译 | `searchBar.enableTranslate` | Switch | `true` |
 | 搜索后清空输入 | `searchBar.autoClearInput` | Switch | `false` |
 | 占位提示语 | `searchBar.placeholder` | Input | `"请输入搜索内容"` |
+| 偏好翻译引擎 | `searchBar.preferredTranslateEngine` | Select（`'auto' \| 'google' \| 'mymemory' \| 'baidu' \| 'deepl'`，可选扩展字段） | `'auto'`（省略） |
+| 优先本地书签/工具检索 | `searchBar.localSearchFirst` | Switch（可选扩展字段） | `false`（省略） |
 
 ### 5.3 Dock 栏（`dock`）
 | 设置项 | 字段 | 控件与范围 | 默认值 |
@@ -278,6 +285,9 @@ font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text",
 | 时钟字号 | `clock.fontSize` | Slider `36 ~ 96` px（原站默认 62） | `62` |
 | 字体粗细 | `clock.fontWeight` | 300 / 400 / 500 / 600 / 700（对应原站「粗体」开关扩展） | `500` |
 | 时钟颜色 | `clock.color` | 8 色快捷点 + 取色器 | `"#ffffff"` |
+| 显示五时段人文问候语 | `clock.showGreeting` | Switch（可选扩展字段） | `false`（省略） |
+| 个性化问候称呼 | `clock.greetingName` | Input（最长 64 字符，可选扩展字段） | `""`（省略） |
+| 显示自然语言天气摘要 | `clock.showNaturalWeather` | Switch（可选扩展字段） | `false`（省略） |
 
 ### 5.6 主题壁纸（`wallpaper`）
 | 设置项 | 字段 | 控件与范围 | 默认值 |
@@ -295,6 +305,11 @@ font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text",
 | 界面主题 | `layout.theme` | 分段选择：`light` / `dark` / `auto` / `sunset` | `'light'` |
 | 滚轮切换分页 | `layout.scrollSwitchPage` | Switch | `true` |
 | 显示底部分页指示器 | `layout.showPageIndicator` | Switch | `true` |
+| 显示高级设置选项 | `layout.showAdvancedSettings` | Switch（可选扩展字段） | `false`（省略） |
+| 低性能设备省电模式 | `layout.potatoMode` | 分段选择：`'auto' \| 'on' \| 'off'`（可选扩展字段） | `'auto'`（省略） |
+| 自定义全局字体族 | `layout.customFontFamily` | Input（最长 256 字符，绑定 `--custom-font-family`，可选扩展字段） | `""`（省略） |
+| 自定义字体 CSS 链接 | `layout.customFontUrl` | Input（最长 2048 字符，可选扩展字段） | `""`（省略） |
+| 自定义样式 CSS | `layout.customCss` | Textarea（最长 65536 字符，经 `cssSafety.ts` 消毒注入，可选扩展字段） | `""`（省略） |
 
 ### 5.8 备份 / 恢复
 - 展示**上次云端备份时间**（`GET /api/v1/backups/latest-time`）。

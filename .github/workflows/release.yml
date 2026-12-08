@@ -60,10 +60,12 @@ jobs:
       - name: Install workspace dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Run web lint, typecheck, unit tests & frontend build
+      - name: Run presets parity, web lint, typecheck, unit tests & frontend build
         run: |
+          pnpm check:presets
           pnpm lint:web
           pnpm typecheck
+          pnpm test:scripts
           pnpm test:frontend
           pnpm test:extension
           pnpm build:frontend
@@ -87,6 +89,10 @@ jobs:
   docker-ghcr:
     name: Build & Push Multi-Arch Docker Image to GHCR
     needs: verify-and-pack
+    # Note: Dockerfile Stage 1 uses `FROM --platform=$BUILDPLATFORM` so frontend SPA builds natively
+    # once on the host architecture. For even faster linux/arm64 Rust Thin-LTO builds on public repos,
+    # this job can be split into a native matrix (`ubuntu-latest` + `ubuntu-24.04-arm`) pushing by digest
+    # followed by a `docker buildx imagetools create` manifest-merge job.
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -127,8 +133,8 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=release-docker
+          cache-to: type=gha,mode=max,scope=release-docker
 
   github-release:
     name: Publish GitHub Release & Attach Extension ZIP

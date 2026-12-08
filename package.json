@@ -9,8 +9,9 @@
     "pnpm": ">=10.0.0"
   },
   "scripts": {
+    "dev": "node scripts/dev-all.mjs",
     "dev:frontend": "pnpm --dir frontend dev",
-    "dev:extension": "pnpm --dir extension dev",
+    "dev:extension": "pnpm --dir extension build:watch",
     "dev:backend": "cargo run --manifest-path backend/Cargo.toml",
     "build:frontend": "pnpm --dir frontend build",
     "build:extension": "pnpm --dir extension build",
@@ -20,13 +21,15 @@
     "typecheck:frontend": "pnpm --dir frontend typecheck",
     "typecheck:extension": "pnpm --dir extension typecheck",
     "typecheck": "pnpm typecheck:shared && pnpm typecheck:frontend && pnpm typecheck:extension",
+    "test:scripts": "node --test scripts/tests/scripts.test.mjs",
     "test:frontend": "pnpm --dir frontend test",
     "test:extension": "pnpm --dir extension test",
     "test:backend": "cargo test --manifest-path backend/Cargo.toml",
-    "test": "pnpm test:frontend && pnpm test:extension && pnpm test:backend",
+    "test": "pnpm test:scripts && pnpm test:frontend && pnpm test:extension && pnpm test:backend",
     "audit:manifest": "node extension/scripts/verify-manifest.mjs",
     "audit:extension": "node extension/scripts/verify-manifest.mjs --verify-dist",
-    "pack:extension": "pnpm build:extension && pnpm audit:extension && node extension/scripts/pack-extension.mjs",
+    "zip:extension": "node extension/scripts/pack-extension.mjs",
+    "pack:extension": "pnpm build:extension && pnpm audit:extension && pnpm zip:extension",
     "fmt:backend": "cargo fmt --manifest-path backend/Cargo.toml --all -- --check",
     "sync:presets": "node scripts/sync-boot-presets.mjs",
     "check:presets": "node scripts/sync-boot-presets.mjs --check",
@@ -34,10 +37,5 @@
     "lint:backend": "cargo clippy --manifest-path backend/Cargo.toml --all-targets -- -D warnings",
     "lint": "pnpm lint:web && pnpm lint:backend",
     "check": "pnpm check:presets && pnpm fmt:backend && pnpm lint && pnpm typecheck && pnpm test && pnpm build && pnpm audit:extension"
-  },
-  "pnpm": {
-    "onlyBuiltDependencies": [
-      "esbuild"
-    ]
   }
 }

@@ -6,6 +6,7 @@ const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(scriptDir, '..');
 
 const SOURCE_DIRS = ['frontend/src', 'extension/src', 'packages/shared/src'];
+const TEST_AUDIT_DIRS = ['frontend/tests', 'extension/tests'];
 const SCRIPT_AUDIT_DIRS = ['scripts', 'extension/scripts'];
 const UTF8_DIRS = [
   'frontend/tests',
@@ -848,6 +849,7 @@ function runMain() {
     const shouldAuditCode =
       CODE_EXTENSIONS.has(ext) &&
       (SOURCE_DIRS.some((d) => rel.startsWith(`${d}/`)) ||
+        TEST_AUDIT_DIRS.some((d) => rel.startsWith(`${d}/`)) ||
         (ext === '.mjs' && SCRIPT_AUDIT_DIRS.some((d) => rel.startsWith(`${d}/`))) ||
         EXTRA_AUDITED_CODE_FILES.has(rel));
     if (shouldAuditCode) {
