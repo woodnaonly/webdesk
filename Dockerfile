@@ -5,7 +5,7 @@ ARG RUST_VERSION=1.99.0
 # ==============================================================================
 # Stage 1: Build Frontend SPA (Node 22 + pnpm 10 workspace frozen lockfile)
 # ==============================================================================
-FROM --platform=$BUILDPLATFORM node:22-bookworm-slim AS frontend-builder
+FROM --platform=$BUILDPLATFORM node:26-bookworm-slim AS frontend-builder
 
 WORKDIR /workspace
 ENV PNPM_HOME="/pnpm" \
