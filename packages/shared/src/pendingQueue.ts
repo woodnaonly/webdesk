@@ -6,12 +6,17 @@
  * avoiding any `window` / `document` references.
  */
 
-const PENDING_ADD_PREFIX = 'webdesk_pending_add:';
-const PENDING_ADDS_LEGACY_KEY = 'webdesk_pending_adds';
-const DEFAULT_MAX_PENDING_BOOKMARKS = 200;
+import {
+  EXTENSION_STORAGE_KEYS,
+  QUOTA_LIMITS,
+  buildPendingBookmarkKey,
+  isItemSize,
+  type ItemSize,
+} from './index.ts';
+
 const PENDING_QUEUE_LOCK_NAME = 'webdesk_pending_consumer';
 
-export type PendingBookmarkItemSize = '1x1' | '2x1' | '1x2' | '2x2' | '4x2';
+export type PendingBookmarkItemSize = ItemSize;
 export type PendingBookmarkTargetType = 'page' | 'folder' | 'dock';
 
 export interface PendingExtensionBookmark {
@@ -128,14 +133,16 @@ export function chromeStorageLocalGet(
 /**
  * Scan `chrome.storage.local` keys using Chromium 130+ `getKeys()` when available,
  * deserializing only matching prefix/extra keys and seamlessly falling back to `get(null)`.
+ * Preserves `hasError` when `chrome.runtime.lastError` or a storage rejection occurs so
+ * callers (such as capacity-bounded queue writers) never mistake transient read failures for empty storage.
  */
-export async function chromeStorageLocalGetByPrefix(
+export async function chromeStorageLocalGetByPrefixDetailed(
   prefixes: readonly string[],
   extraKeys: readonly string[] = [],
-): Promise<Record<string, unknown>> {
+): Promise<ChromeStorageReadOutcome> {
   const api = getChromeGlobal();
   const local = api?.storage?.local;
-  if (!local) return {};
+  if (!local) return { data: {}, hasError: false };
 
   if (typeof local.getKeys === 'function') {
     const allKeys = await new Promise<string[] | null>((resolve) => {
@@ -178,13 +185,24 @@ export async function chromeStorageLocalGetByPrefix(
         (key) => extraSet.has(key) || prefixes.some((prefix) => key.startsWith(prefix)),
       );
       if (matchingKeys.length === 0) {
-        return {};
+        return { data: {}, hasError: false };
       }
-      return chromeStorageLocalGet(matchingKeys);
+      return chromeStorageLocalGetDetailed(matchingKeys);
     }
   }
 
-  return chromeStorageLocalGet(null);
+  return chromeStorageLocalGetDetailed(null);
+}
+
+/**
+ * Convenience wrapper over `chromeStorageLocalGetByPrefixDetailed` returning only `data`.
+ */
+export async function chromeStorageLocalGetByPrefix(
+  prefixes: readonly string[],
+  extraKeys: readonly string[] = [],
+): Promise<Record<string, unknown>> {
+  const outcome = await chromeStorageLocalGetByPrefixDetailed(prefixes, extraKeys);
+  return outcome.data;
 }
 
 export function chromeStorageLocalSetAsync(items: Record<string, unknown>): Promise<void> {
@@ -313,16 +331,45 @@ export function withPendingQueueLock(task: () => Promise<void>): Promise<void> {
 export function isValidPendingExtensionBookmark(
   entry: unknown,
 ): entry is PendingExtensionBookmark {
-  if (!entry || typeof entry !== 'object') return false;
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false;
   const candidate = entry as Record<string, unknown>;
-  return (
-    typeof candidate.id === 'string' &&
-    typeof candidate.url === 'string' &&
-    candidate.url.trim().length > 0 &&
-    (candidate.targetType === 'page' ||
-      candidate.targetType === 'folder' ||
-      candidate.targetType === 'dock')
-  );
+
+  if (typeof candidate.id !== 'string' || candidate.id.trim().length === 0) {
+    return false;
+  }
+  if (typeof candidate.title !== 'string') {
+    return false;
+  }
+  if (typeof candidate.url !== 'string' || candidate.url.trim().length === 0) {
+    return false;
+  }
+  if (
+    candidate.targetType !== 'page' &&
+    candidate.targetType !== 'folder' &&
+    candidate.targetType !== 'dock'
+  ) {
+    return false;
+  }
+  if (typeof candidate.createdAt !== 'number' || !Number.isFinite(candidate.createdAt)) {
+    return false;
+  }
+  if (candidate.size !== undefined && !isItemSize(candidate.size)) {
+    return false;
+  }
+  if (candidate.icon !== undefined && typeof candidate.icon !== 'string') {
+    return false;
+  }
+  if (candidate.bgColor !== undefined && typeof candidate.bgColor !== 'string') {
+    return false;
+  }
+  if (candidate.targetPageId !== undefined && typeof candidate.targetPageId !== 'string') {
+    return false;
+  }
+  if (candidate.targetFolderId !== undefined && typeof candidate.targetFolderId !== 'string') {
+    return false;
+  }
+
+  return true;
 }
 
 export function safePendingBookmarkCreatedAt(entry: { createdAt?: unknown }): number {
@@ -334,25 +381,32 @@ export function safePendingBookmarkCreatedAt(entry: { createdAt?: unknown }): nu
 /**
  * Enqueue a pending bookmark into `chrome.storage.local` under `webdesk_pending_add:<id>`
  * synchronized via Web Lock `'webdesk_pending_consumer'`.
- * - Enforces a strict capacity cap (default 200), evicting oldest entries by `createdAt` (and malformed keys).
- * - Uses Chromium 130+ `getKeys()` when available to avoid full-storage deserialization.
+ * - Enforces a strict capacity cap (default `QUOTA_LIMITS.MAX_PENDING_BOOKMARKS`), evicting oldest
+ *   entries by `createdAt` (and malformed keys) **before** writing the new entry so the queue
+ *   can self-heal even when storage quota is full.
+ * - Uses `chromeStorageLocalGetByPrefixDetailed` and rejects on transient read errors so capacity
+ *   pruning is never silently skipped.
  * - Propagates storage write failures (`chrome.runtime.lastError` / quota exceeded) by rejecting.
  */
 export async function enqueuePendingBookmark(
   entry: PendingExtensionBookmark,
-  maxCapacity: number = DEFAULT_MAX_PENDING_BOOKMARKS,
+  maxCapacity: number = QUOTA_LIMITS.MAX_PENDING_BOOKMARKS,
 ): Promise<void> {
   const cap = Math.max(1, Math.floor(maxCapacity));
-  const targetKey = `${PENDING_ADD_PREFIX}${entry.id.trim()}`;
+  const prefix = EXTENSION_STORAGE_KEYS.PENDING_ADD_PREFIX;
+  const targetKey = buildPendingBookmarkKey(entry.id);
 
   await withPendingQueueLock(async () => {
-    const existingData = await chromeStorageLocalGetByPrefix([PENDING_ADD_PREFIX]);
+    const existingOutcome = await chromeStorageLocalGetByPrefixDetailed([prefix]);
+    if (existingOutcome.hasError) {
+      throw new Error('Failed to read pending bookmark queue from storage');
+    }
 
     const existingValid: Array<{ key: string; id: string; createdAt: number }> = [];
     const keysToEvict: string[] = [];
 
-    for (const [key, rawVal] of Object.entries(existingData)) {
-      if (!key.startsWith(PENDING_ADD_PREFIX) || key === targetKey) continue;
+    for (const [key, rawVal] of Object.entries(existingOutcome.data)) {
+      if (!key.startsWith(prefix) || key === targetKey) continue;
       if (isValidPendingExtensionBookmark(rawVal)) {
         existingValid.push({
           key,
@@ -374,10 +428,10 @@ export async function enqueuePendingBookmark(
       }
     }
 
-    await chromeStorageLocalSetAsync({ [targetKey]: entry });
     if (keysToEvict.length > 0) {
       await chromeStorageLocalRemoveAsync(keysToEvict);
     }
+    await chromeStorageLocalSetAsync({ [targetKey]: entry });
   });
 }
 
@@ -386,19 +440,18 @@ export async function enqueuePendingBookmark(
  * (`webdesk_pending_add:*` + legacy `webdesk_pending_adds`).
  */
 export async function countPendingBookmarksInStorage(): Promise<number> {
-  const allData = await chromeStorageLocalGetByPrefix(
-    [PENDING_ADD_PREFIX],
-    [PENDING_ADDS_LEGACY_KEY],
-  );
+  const prefix = EXTENSION_STORAGE_KEYS.PENDING_ADD_PREFIX;
+  const legacyKey = EXTENSION_STORAGE_KEYS.PENDING_ADDS;
+  const allData = await chromeStorageLocalGetByPrefix([prefix], [legacyKey]);
 
   const uniqueIds = new Set<string>();
   for (const [key, rawVal] of Object.entries(allData)) {
-    if (key.startsWith(PENDING_ADD_PREFIX) && isValidPendingExtensionBookmark(rawVal)) {
+    if (key.startsWith(prefix) && isValidPendingExtensionBookmark(rawVal)) {
       uniqueIds.add(rawVal.id);
     }
   }
 
-  const rawLegacy = allData[PENDING_ADDS_LEGACY_KEY];
+  const rawLegacy = allData[legacyKey];
   if (Array.isArray(rawLegacy)) {
     for (const item of rawLegacy) {
       if (isValidPendingExtensionBookmark(item)) {

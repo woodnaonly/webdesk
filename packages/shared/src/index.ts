@@ -31,7 +31,7 @@ export const API_ERROR_CODES = {
 export type ApiErrorCode = (typeof API_ERROR_CODES)[keyof typeof API_ERROR_CODES];
 
 export interface ApiResponse<T> {
-  code: number;
+  code: typeof API_SUCCESS_CODE;
   data: T;
   message: string;
 }
@@ -95,6 +95,30 @@ export const EXTENSION_STORAGE_KEYS = {
   PENDING_ADD_PREFIX: 'webdesk_pending_add:',
 } as const;
 
+export interface ExtensionMetaFolder {
+  id: string;
+  name: string;
+}
+
+export interface ExtensionMetaPage {
+  id: string;
+  name: string;
+  folders: ExtensionMetaFolder[];
+}
+
+export interface ExtensionMetaUser {
+  id: string;
+  username: string;
+  nickname: string;
+  avatar: string | null;
+}
+
+export interface ExtensionMetadata {
+  pages: ExtensionMetaPage[];
+  user: ExtensionMetaUser | null;
+  updatedAt: number;
+}
+
 export function buildAccountScopedStorageKey(
   baseKey: string,
   userId?: string | number | null,
@@ -114,7 +138,7 @@ export function buildPendingBookmarkKey(id: string): string {
 }
 
 // ============================================================================
-// 3. Widget, Tile, Size, Action & Share Enumerations
+// 3. Widget, Tile, Size, Action, Backup & Share Enumerations
 // ============================================================================
 
 export const WIDGET_TYPES = [
@@ -180,12 +204,16 @@ export type HotlistSource = (typeof HOTLIST_SOURCES)[number];
 export const SHARE_TTLS = ['15m', '24h', '7d'] as const;
 export type ShareTtl = (typeof SHARE_TTLS)[number];
 
+export const BACKUP_SOURCES = ['manual', 'auto', 'pre-restore', 'pre-reset'] as const;
+export type BackupSource = (typeof BACKUP_SOURCES)[number];
+
 const WIDGET_TYPE_SET = new Set<string>(WIDGET_TYPES);
 const ITEM_TYPE_SET = new Set<string>(ITEM_TYPES);
 const ITEM_SIZE_SET = new Set<string>(ITEM_SIZES);
 const SYSTEM_ACTION_SET = new Set<string>(SYSTEM_ACTIONS);
 const HOTLIST_SOURCE_SET = new Set<string>(HOTLIST_SOURCES);
 const SHARE_TTL_SET = new Set<string>(SHARE_TTLS);
+const BACKUP_SOURCE_SET = new Set<string>(BACKUP_SOURCES);
 
 export function isWidgetType(value: unknown): value is WidgetType {
   return typeof value === 'string' && WIDGET_TYPE_SET.has(value);
@@ -209,6 +237,10 @@ export function isHotlistSource(value: unknown): value is HotlistSource {
 
 export function isShareTtl(value: unknown): value is ShareTtl {
   return typeof value === 'string' && SHARE_TTL_SET.has(value);
+}
+
+export function isBackupSource(value: unknown): value is BackupSource {
+  return typeof value === 'string' && BACKUP_SOURCE_SET.has(value);
 }
 
 // ============================================================================
@@ -235,6 +267,7 @@ export const RATE_LIMIT_DEFAULTS = {
 export const QUOTA_LIMITS = {
   DEFAULT_MAX_UPLOAD_QUOTA_MB: 100,
   MAX_SINGLE_UPLOAD_BYTES: 10 * 1024 * 1024,
+  MAX_SVG_UPLOAD_BYTES: 256 * 1024,
   UPLOAD_ROUTE_BODY_LIMIT_BYTES: 12 * 1024 * 1024,
   JSON_BODY_LIMIT_BYTES: 1024 * 1024,
   MAX_SHARE_PAYLOAD_BYTES: 256 * 1024,
@@ -246,25 +279,42 @@ export const QUOTA_LIMITS = {
 } as const;
 
 // ============================================================================
-// 5. Shared Zero-DOM Palette, URL/Icon Security & MV3 Pending Bookmark Queue
+// 5. Shared Zero-DOM Palette, JWT, URL/Icon Security & MV3 Pending Bookmark Queue
 // ============================================================================
 
-export { ICON_FALLBACK_COLORS, pickFallbackColor } from './palette.ts';
+export {
+  DIRECTORY_FALLBACK_COLORS,
+  ICON_FALLBACK_COLORS,
+  pickFallbackColor,
+} from './palette.ts';
+
+export {
+  decodeJwtExp,
+  decodeJwtPayload,
+  isJwtExpired,
+  type JwtPayloadClaims,
+} from './jwt.ts';
 
 export {
   IDB_ASSET_URL_RE,
   MAX_FAVICON_URL_LENGTH,
   SAFE_DATA_IMAGE_RE,
+  deriveFaviconFromUrl,
+  extractWebHostname,
   isIdbAssetUrl,
   isIpv6LiteralHost,
   isLoopbackHostname,
   isNonLoopbackHttpUrl,
+  normalizeServerBaseUrl,
+  sanitizeBookmarkFaviconUrl,
   sanitizeIconCandidateUrl,
+  validateAndNormalizeWebUrl,
 } from './urlSecurity.ts';
 
 export {
   chromeStorageLocalGet,
   chromeStorageLocalGetByPrefix,
+  chromeStorageLocalGetByPrefixDetailed,
   chromeStorageLocalGetDetailed,
   chromeStorageLocalRemoveAsync,
   chromeStorageLocalSetAsync,
