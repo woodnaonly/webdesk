@@ -43,14 +43,22 @@ const EXTRA_UTF8_TARGETS = [
   '.github/workflows/release.yml',
   'Dockerfile',
   'docker-compose.yml',
+  'docker-compose.build.yml',
   'docker-entrypoint.sh',
+  '.gitattributes',
+  '.gitignore',
+  '.dockerignore',
   '.env.example',
   'backend/.env.example',
   'docs/presets.json',
   'docs/design-and-presets.md',
   'docs/privacy-policy.html',
   'docs/api-contract.md',
+  'LICENSE',
+  'SECURITY.md',
+  'CONTRIBUTING.md',
   'README.md',
+  'README_EN.md',
 ];
 
 const EXTRA_AUDITED_CODE_FILES = new Set(['extension/public/preload.js']);
@@ -670,18 +678,9 @@ function auditCodeContent(absPath, rawText) {
   const rawLines = rawText.split('\n');
   const strippedLines = stripped.split('\n');
 
+  // Zero-dependency defense-in-depth security audit (complements Biome in node_modules-free environments)
   // webdesk-lint-self-rules-start
   const rules = [
-    {
-      id: 'debugger',
-      regex: /\bdebugger\b/,
-      message: 'Forbidden residual `debugger` statement',
-    },
-    {
-      id: 'eval',
-      regex: /\beval\s*\(/,
-      message: 'Forbidden dangerous `eval(...)` invocation',
-    },
     {
       id: 'new-function',
       regex: /\bnew\s+Function\s*\(/,
@@ -691,11 +690,6 @@ function auditCodeContent(absPath, rawText) {
       id: 'document-write',
       regex: /\bdocument\s*\.\s*write(?:ln)?\s*\(/,
       message: 'Forbidden `document.write(...)` invocation',
-    },
-    {
-      id: 'dangerouslySetInnerHTML',
-      regex: /\bdangerouslySetInnerHTML\b/,
-      message: 'Forbidden `dangerouslySetInnerHTML` usage without explicit security allowlist',
     },
   ];
   // webdesk-lint-self-rules-end
@@ -857,6 +851,71 @@ function checkWorkspaceDependencyParity() {
   return sharedCount;
 }
 
+/**
+ * Verifies that the pinned Rust toolchain version matches across all 4 sources:
+ * `rust-toolchain.toml`, `Dockerfile`, `.github/workflows/ci.yml`, and `.github/workflows/release.yml`.
+ */
+export function checkRustToolchainParity(baseDir = rootDir) {
+  const specs = [
+    {
+      relPath: 'rust-toolchain.toml',
+      regex: /^\s*channel\s*=\s*"([^"]+)"/m,
+      label: 'rust-toolchain.toml [toolchain].channel',
+    },
+    {
+      relPath: 'Dockerfile',
+      regex: /^\s*ARG\s+RUST_VERSION\s*=\s*([^\s#]+)/m,
+      label: 'Dockerfile ARG RUST_VERSION',
+    },
+    {
+      relPath: '.github/workflows/ci.yml',
+      regex: /^\s*toolchain\s*:\s*['"]?([^\s'"#]+)['"]?/m,
+      label: '.github/workflows/ci.yml toolchain',
+    },
+    {
+      relPath: '.github/workflows/release.yml',
+      regex: /^\s*toolchain\s*:\s*['"]?([^\s'"#]+)['"]?/m,
+      label: '.github/workflows/release.yml toolchain',
+    },
+  ];
+
+  const found = [];
+  const parityErrors = [];
+
+  for (const spec of specs) {
+    const absPath = path.join(baseDir, spec.relPath);
+    if (!fs.existsSync(absPath)) {
+      parityErrors.push(`Missing Rust toolchain version source: ${spec.relPath}`);
+      continue;
+    }
+    const text = fs.readFileSync(absPath, 'utf8');
+    const match = text.match(spec.regex);
+    if (!match || !match[1]) {
+      parityErrors.push(`Failed to parse Rust version from ${spec.label}`);
+      continue;
+    }
+    found.push({ relPath: spec.relPath, label: spec.label, version: match[1].trim() });
+  }
+
+  if (found.length > 0) {
+    const canonical = found[0];
+    for (let i = 1; i < found.length; i += 1) {
+      if (found[i].version !== canonical.version) {
+        parityErrors.push(
+          `Rust toolchain version drift: ${found[i].relPath} (${found[i].version}) !== ${canonical.relPath} (${canonical.version})`,
+        );
+      }
+    }
+  }
+
+  return {
+    ok: parityErrors.length === 0,
+    version: found[0]?.version ?? null,
+    sources: found,
+    errors: parityErrors,
+  };
+}
+
 function runMain() {
   // 1. Collect all source files + test/script/backend dirs + shell scripts + critical configs
   const sourceFiles = [];
@@ -902,6 +961,12 @@ function runMain() {
   // 2. Verify dependency & package version parity across workspace packages
   const sharedDepCount = checkWorkspaceDependencyParity();
 
+  // 3. Verify 4-way Rust toolchain version parity (rust-toolchain.toml, Dockerfile, ci.yml, release.yml)
+  const rustParity = checkRustToolchainParity(rootDir);
+  if (!rustParity.ok) {
+    errors.push(...rustParity.errors);
+  }
+
   if (errors.length > 0) {
     console.error(`[lint-check] FAILED with ${errors.length} issue(s):`);
     for (const err of errors) {
@@ -911,7 +976,7 @@ function runMain() {
   }
 
   console.log(
-    `[lint-check] OK — Checked ${visited.size} UTF-8/no-BOM files (${shellFiles.length} .sh LF-only), audited ${auditedCodeCount} source modules, verified ${sharedDepCount} shared dependency versions.`,
+    `[lint-check] OK — Checked ${visited.size} UTF-8/no-BOM files (${shellFiles.length} .sh LF-only), audited ${auditedCodeCount} source modules, verified ${sharedDepCount} shared dependency versions and Rust ${rustParity.version} parity across ${rustParity.sources.length} files.`,
   );
 }
 

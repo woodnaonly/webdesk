@@ -1,0 +1,17 @@
+# ==============================================================================
+# WebDesk 云桌面 — 本地源码构建 Compose Override
+#
+# 使用方式：
+#   docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
+#
+# 如需构建严格非 root 镜像（需提前在宿主机 chown -R 1000:1000 ./data）：
+#   DOCKER_TARGET=runtime-rootless docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
+# ==============================================================================
+
+services:
+  webdesk:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: "${DOCKER_TARGET:-runtime}"
+    image: "${WEBDESK_IMAGE:-webdesk:local}"

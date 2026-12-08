@@ -458,10 +458,11 @@
         </table>
       </div>
 
-      <h3>4. 第三方网站访问与本地代码安全</h3>
+      <h3>4. 第三方网站访问、图标库检索与本地代码安全</h3>
       <ul>
         <li>当您在云桌面展示已收藏网站的图标、加载外链壁纸、使用搜索框跳转外部搜索引擎（如 Google、Bing、百度等）或点击桌面快捷方式访问目标网站时，您的浏览器会直接连接对应第三方网站，该等交互适用各目标网站自身的隐私权政策。</li>
-        <li>扩展所有可执行脚本与界面代码均完整打包于扩展程序本地运行，<strong>绝不加载或执行任何远程托管代码</strong>，内容安全策略严格锁定为 <code>script-src 'self'; object-src 'none'; base-uri 'self'</code>。</li>
+        <li><strong>第三方开源图标搜索（<code>https://api.iconify.design</code>）</strong>：仅当您在「自定义图标」编辑器中主动搜索在线矢量图标时，前端会直接向公共开源图标接口 <code>https://api.iconify.design</code> 发送您输入的搜索关键词以获取图标预览与 SVG 资源；该请求仅携带检索词，<strong>不发送您的 WebDesk 账号凭证、Token 或浏览历史</strong>。</li>
+        <li>扩展所有可执行脚本与界面代码均完整打包于扩展程序本地运行，<strong>绝不加载或执行任何远程托管代码</strong>，内容安全策略严格锁定为 <code>script-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'</code>。</li>
       </ul>
 
       <h3>5. Chrome 应用商店有限使用承诺（Limited Use）</h3>
@@ -481,7 +482,7 @@
       <ul>
         <li><strong>本地数据清除</strong>：您可随时在 WebDesk 桌面内编辑、删除任意快捷方式、文件夹、待办、便签或重置本地桌面配置；从 Chrome 中移除本扩展时，浏览器将自动彻底清除扩展的 <code>chrome.storage.local</code> 本地存储数据。</li>
         <li><strong>可选权限撤回</strong>：您可随时在浏览器的扩展详情页（<code>chrome://extensions/</code>）或站点权限设置中撤回已授予的可选权限或自定义服务器域名权限。</li>
-        <li><strong>云同步数据管理与注销</strong>：如您登录并启用了账号云同步，可在云桌面备份管理中随时删除历史备份快照、在扩展设置中一键清除登录凭证，或发送邮件至下方联系邮箱申请注销账号并永久删除云端存储的配置与快照数据。</li>
+        <li><strong>云同步数据管理与自助注销账号</strong>：如您登录并启用了账号云同步，可在云桌面备份管理中随时删除历史备份快照、在扩展设置中一键清除登录凭证，或随时在账号设置中通过校验当前密码调用自助注销接口（<code>DELETE /api/v1/user/me</code>）立即永久注销账号并清除云端存储的桌面配置、备份快照、壁纸收藏、加密 AI 配置及关联上传文件；如遇账号异常无法登录，也可发送邮件至下方联系邮箱申请人工协助删除。</li>
       </ul>
 
       <h3>7. 未成年人隐私</h3>
@@ -606,10 +607,11 @@
         </table>
       </div>
 
-      <h3>4. Third-Party Websites and Local Code Security</h3>
+      <h3>4. Third-Party Websites, Icon Search, and Local Code Security</h3>
       <ul>
         <li>When your browser loads favicons of bookmarked sites, external wallpapers, search engine results, or websites you open from your desktop tiles, your browser connects directly to those third-party sites under their respective privacy policies.</li>
-        <li>All executable code in WebDesk is bundled locally inside the extension package. <strong>No remotely hosted executable code is ever loaded or run</strong>, enforced by <code>script-src 'self'; object-src 'none'; base-uri 'self'</code>.</li>
+        <li><strong>Third-Party Open-Source Icon Search (<code>https://api.iconify.design</code>):</strong> Strictly when you actively search for vector icons in the Custom Icon editor, the frontend queries the public Iconify API (<code>https://api.iconify.design</code>) with your search keywords to preview and fetch open-source SVG icons. No WebDesk account credentials, auth tokens, or browsing history are sent in these requests.</li>
+        <li>All executable code in WebDesk is bundled locally inside the extension package. <strong>No remotely hosted executable code is ever loaded or run</strong>, enforced by <code>script-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'</code>.</li>
       </ul>
 
       <h3>5. Chrome Web Store Limited Use Compliance</h3>
@@ -629,7 +631,7 @@
       <ul>
         <li><strong>Local Data:</strong> Edit or delete individual tiles, folders, notes, or to-dos, or reset your workspace inside WebDesk. Uninstalling the extension from Chrome automatically deletes all local <code>chrome.storage.local</code> data.</li>
         <li><strong>Revoking Optional Permissions:</strong> You can revoke granted optional permissions or custom host permissions anytime in <code>chrome://extensions/</code>.</li>
-        <li><strong>Cloud Data &amp; Account Deletion:</strong> If you signed in to cloud sync, you can delete backup snapshots inside WebDesk, clear login credentials in Extension Options, or email us at the address below to request complete account and server data deletion.</li>
+        <li><strong>Cloud Data &amp; Self-Service Account Deletion:</strong> If you signed in to cloud sync, you can delete backup snapshots inside WebDesk, clear login credentials in Extension Options, or permanently delete your account and all cloud-stored workspace configs, backups, wallpaper favorites, encrypted AI settings, and associated uploads directly via the self-service deletion endpoint (<code>DELETE /api/v1/user/me</code>, verified with your current password). You may also email us at the address below if you need manual assistance deleting your data.</li>
       </ul>
 
       <h3>7. Children's Privacy</h3>

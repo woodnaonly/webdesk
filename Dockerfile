@@ -3,20 +3,23 @@
 ARG RUST_VERSION=1.99.0
 
 # ==============================================================================
-# Stage 1: Build Frontend SPA (Node 22 + pnpm 10 workspace frozen lockfile)
+# Stage 1: Build Frontend SPA (Node 22 + Corepack auto-detected pnpm workspace)
 # ==============================================================================
 FROM --platform=$BUILDPLATFORM node:22-bookworm-slim AS frontend-builder
 
 WORKDIR /workspace
 ENV PNPM_HOME="/pnpm" \
-    PATH="/pnpm:$PATH"
-RUN corepack enable && corepack prepare pnpm@10.32.1 --activate
+    PATH="/pnpm:$PATH" \
+    COREPACK_ENABLE_DOWNLOAD_PROMPT=0
 
-# Copy workspace topology manifests first to maximize dependency layer cache hits
+# Copy workspace topology manifests first so Corepack auto-reads `packageManager`
+# from package.json (no hardcoded pnpm version drift) and maximizes dependency cache hits
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
 COPY frontend/package.json ./frontend/package.json
 COPY extension/package.json ./extension/package.json
 COPY packages/shared/package.json ./packages/shared/package.json
+RUN corepack enable && corepack install
+
 RUN --mount=type=cache,id=pnpm-store,target=/pnpm/store \
     pnpm --filter webdesk-frontend... install --frozen-lockfile --store-dir=/pnpm/store
 
@@ -63,7 +66,8 @@ RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
     cargo build --release --locked
 
 # ==============================================================================
-# Stage 3: Minimal Production Runtime (Debian Bookworm Slim, non-root execution)
+# Stage 3: Minimal Production Runtime (Debian Bookworm Slim, setpriv drop-privs)
+# Note: `docs/presets.json` is already embedded inside `webdesk-backend` at compile time.
 # ==============================================================================
 FROM debian:bookworm-slim AS runtime
 
@@ -72,7 +76,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd -g 1000 webdesk \
     && useradd -m -u 1000 -g webdesk -s /usr/sbin/nologin webdesk \
-    && mkdir -p /app/data/uploads \
+    && mkdir -p /app/data/uploads /app/data/.uploads_tmp \
     && chown -R webdesk:webdesk /app
 
 WORKDIR /app
@@ -81,7 +85,6 @@ COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN sed -i 's/\r$//' /usr/local/bin/docker-entrypoint.sh \
     && chmod 755 /usr/local/bin/docker-entrypoint.sh
 
-COPY --chown=webdesk:webdesk docs/presets.json /app/presets.json
 COPY --from=backend-builder --chown=webdesk:webdesk /workspace/backend/target/release/webdesk-backend /app/webdesk-backend
 COPY --from=frontend-builder --chown=webdesk:webdesk /workspace/frontend/dist /app/frontend-dist
 
@@ -90,7 +93,6 @@ ENV HOST=0.0.0.0 \
     WEBDESK_ENV=production \
     DEV_MODE=false \
     FRONTEND_DIST_DIR=/app/frontend-dist \
-    PRESETS_PATH=/app/presets.json \
     DATABASE_URL=sqlite:/app/data/webdesk.db?mode=rwc \
     UPLOAD_DIR=/app/data/uploads \
     RUST_LOG=info
@@ -102,3 +104,11 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
 
 ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
 CMD ["/app/webdesk-backend"]
+
+# ==============================================================================
+# Stage 4: Strictly Non-Root Runtime Target (Kubernetes / Hadolint DL3002 compliant)
+# Pre-create & chown `./data` to `1000:1000` on host or configure fsGroup: 1000 in K8s.
+# ==============================================================================
+FROM runtime AS runtime-rootless
+
+USER 1000:1000

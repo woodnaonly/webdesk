@@ -1,11 +1,20 @@
-# Version control & CI
+# Version control, CI & repository metadata
 .git
+.gitattributes
 .gitignore
 .github
+biome.json
+rust-toolchain.toml
+docker-compose.yml
+docker-compose.build.yml
 
 # Dependencies & package manager caches
 **/node_modules
 .pnpm-store
+
+# Engineering & ops scripts (only sync-boot-presets.mjs is needed during frontend build)
+scripts/*
+!scripts/sync-boot-presets.mjs
 
 # Browser extension (preserve extension/package.json for pnpm workspace lockfile topology)
 extension/*
@@ -15,8 +24,12 @@ extension/*
 **/tests
 coverage
 
-# Documentation & store/static pages not used at runtime (keep docs/presets.json!)
+# Documentation, compliance & static pages not used at runtime (keep docs/presets.json!)
+LICENSE
+SECURITY.md
+CONTRIBUTING.md
 README.md
+README_EN.md
 docs/*.md
 docs/privacy-policy.html
 
@@ -30,7 +43,8 @@ docs/privacy-policy.html
 *.zip
 **/*.zip
 
-# Runtime data & local SQLite databases
+# Runtime data, backups & local SQLite databases
+backups/
 backend/data
 data
 *.db

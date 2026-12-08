@@ -6,21 +6,23 @@
  * `scripts/backup-sqlite.mjs` using streaming gunzip + streaming TAR extraction into a temporary
  * staging directory (keeping only entry metadata in memory to prevent OOM on large archives),
  * validates `backup-meta.json` and runs `PRAGMA integrity_check` via Node.js >= 22 built-in
- * `node:sqlite`, then guides or applies safe offline restoration with explicit POSIX permission
- * baselines (`0755` directories, `0644` files) compatible with non-DAC_OVERRIDE containers.
+ * `node:sqlite`, detects active SQLite WAL writes before destructive restore, atomically swaps
+ * `uploads/` to eliminate post-backup dirty files, and applies explicit POSIX permission baselines
+ * (`0755` directories, `0644` files) compatible with non-DAC_OVERRIDE containers.
  */
 
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
+import zlib from 'node:zlib';
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(scriptDir, '..');
 
 export const SAFE_DIR_MODE = 0o755;
 export const SAFE_FILE_MODE = 0o644;
+export const ACTIVE_WAL_WINDOW_MS = 5000;
 
 const MAX_PAX_HEADER_BYTES = 1024 * 1024; // 1 MiB safety cap for PAX metadata blocks
 const MAX_META_JSON_BYTES = 1024 * 1024; // 1 MiB safety cap for backup-meta.json
@@ -38,6 +40,8 @@ Options:
   --apply              Actually restore files into --target-dir after passing all integrity checks.
                        Without --apply, runs in read-only verify + guided instructions mode.
   --force              Allow overwriting existing data in --target-dir when --apply is set.
+  --allow-active-wal   Override the active WAL (< 5s recent write) safety guard during --apply.
+                       Only use if you are certain no WebDesk process is accessing the database.
   -h, --help           Show this help message and exit.
 
 Safety Checklist (ALWAYS follow before --apply):
@@ -57,6 +61,7 @@ export function parseCliArgs(argv) {
     targetDir: path.join(rootDir, 'data'),
     apply: false,
     force: false,
+    allowActiveWal: false,
   };
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -71,6 +76,10 @@ export function parseCliArgs(argv) {
     }
     if (arg === '--force') {
       opts.force = true;
+      continue;
+    }
+    if (arg === '--allow-active-wal') {
+      opts.allowActiveWal = true;
       continue;
     }
     if (arg.startsWith('--archive=')) {
@@ -99,6 +108,30 @@ export function parseCliArgs(argv) {
   }
 
   return opts;
+}
+
+/**
+ * Checks whether a target SQLite `-wal` file shows recent write activity within `activeWindowMs`
+ * (default 5 seconds), which strongly indicates a live WebDesk server/container is still running.
+ */
+export function checkActiveWalWrite(
+  walPath,
+  activeWindowMs = ACTIVE_WAL_WINDOW_MS,
+  nowMs = Date.now(),
+) {
+  if (!fs.existsSync(walPath)) {
+    return { active: false, ageMs: null, sizeBytes: 0 };
+  }
+  const stat = fs.statSync(walPath);
+  if (!stat.isFile() || stat.size === 0) {
+    return { active: false, ageMs: Math.max(0, nowMs - stat.mtimeMs), sizeBytes: stat.size };
+  }
+  const ageMs = nowMs - stat.mtimeMs;
+  return {
+    active: ageMs < activeWindowMs,
+    ageMs: Math.max(0, Math.round(ageMs)),
+    sizeBytes: stat.size,
+  };
 }
 
 function applySafeMode(targetPath, mode) {
@@ -575,7 +608,65 @@ function copyFileAtomicallyWithSafeMode(srcPath, destPath) {
   }
 }
 
-export async function applyRestore(verified, archivePath, targetDir, force) {
+/**
+ * Atomically replaces `uploads/` inside `targetDir` with a cleanly staged directory built from
+ * the backup archive, removing any post-backup dirty files while rolling back on rename failure.
+ */
+function replaceUploadsAtomically(targetDir, entries) {
+  const resolvedTargetDir = path.resolve(targetDir);
+  const uploadsTarget = path.join(resolvedTargetDir, 'uploads');
+  const uniqueSuffix = `${process.pid}-${Date.now()}`;
+  const uploadsTempDir = path.join(resolvedTargetDir, `.uploads-restore-tmp-${uniqueSuffix}`);
+  const uploadsPrevDir = path.join(resolvedTargetDir, `.uploads-pre-restore-${uniqueSuffix}`);
+
+  ensureSafeDir(uploadsTempDir, resolvedTargetDir);
+
+  let restoredUploads = 0;
+  let movedPrevious = false;
+  try {
+    for (const entry of entries) {
+      if (!entry.path.startsWith('uploads/')) continue;
+      const relUploadPath = entry.path.slice('uploads/'.length);
+      if (!relUploadPath) continue;
+      const destPath = path.resolve(uploadsTempDir, relUploadPath);
+      if (!destPath.startsWith(uploadsTempDir + path.sep)) {
+        throw new Error(`Refusing to write outside uploads directory: "${entry.path}"`);
+      }
+      ensureSafeDir(path.dirname(destPath), uploadsTempDir);
+      copyFileAtomicallyWithSafeMode(entry.stagingPath, destPath);
+      restoredUploads += 1;
+    }
+
+    if (fs.existsSync(uploadsTarget)) {
+      fs.renameSync(uploadsTarget, uploadsPrevDir);
+      movedPrevious = true;
+    }
+
+    fs.renameSync(uploadsTempDir, uploadsTarget);
+    applySafeMode(uploadsTarget, SAFE_DIR_MODE);
+
+    if (movedPrevious && fs.existsSync(uploadsPrevDir)) {
+      fs.rmSync(uploadsPrevDir, { recursive: true, force: true });
+    }
+
+    return restoredUploads;
+  } catch (err) {
+    if (movedPrevious && !fs.existsSync(uploadsTarget) && fs.existsSync(uploadsPrevDir)) {
+      try {
+        fs.renameSync(uploadsPrevDir, uploadsTarget);
+      } catch {
+        // Best-effort rollback if swap failed mid-flight
+      }
+    }
+    if (fs.existsSync(uploadsTempDir)) {
+      fs.rmSync(uploadsTempDir, { recursive: true, force: true });
+    }
+    throw err;
+  }
+}
+
+export async function applyRestore(verified, archivePath, targetDir, force, options = {}) {
+  const { allowActiveWal = false, activeWalWindowMs = ACTIVE_WAL_WINDOW_MS } = options;
   const targetDbPath = path.join(targetDir, 'webdesk.db');
   const walPath = `${targetDbPath}-wal`;
   const shmPath = `${targetDbPath}-shm`;
@@ -583,6 +674,22 @@ export async function applyRestore(verified, archivePath, targetDir, force) {
   if (fs.existsSync(targetDbPath) && !force) {
     throw new Error(
       `Target database already exists at "${targetDbPath}". Stop the container first and re-run with --apply --force.`,
+    );
+  }
+
+  // Guard against restoring over a live SQLite database that is still actively writing to WAL
+  const walCheck = checkActiveWalWrite(walPath, activeWalWindowMs);
+  if (walCheck.active) {
+    if (!allowActiveWal) {
+      throw new Error(
+        `Refusing to restore: active SQLite WAL writes detected at "${walPath}" ` +
+          `(${walCheck.sizeBytes} bytes, modified ${walCheck.ageMs}ms ago < ${activeWalWindowMs}ms). ` +
+          'Stop the running WebDesk server/container (`docker compose stop webdesk`) first, ' +
+          'or pass --allow-active-wal if you are certain no process is using the database.',
+      );
+    }
+    console.warn(
+      `[restore-sqlite] WARN: Overriding active WAL guard (--allow-active-wal); "${walPath}" was modified ${walCheck.ageMs}ms ago.`,
     );
   }
 
@@ -622,24 +729,9 @@ export async function applyRestore(verified, archivePath, targetDir, force) {
     console.log(`[restore-sqlite] Restored SQLite database to: ${targetDbPath}`);
 
     const uploadsTarget = path.join(targetDir, 'uploads');
-    const resolvedUploadsTarget = path.resolve(uploadsTarget);
-    ensureSafeDir(resolvedUploadsTarget, path.resolve(targetDir));
-
-    let restoredUploads = 0;
-    for (const entry of effectiveVerified.entries) {
-      if (!entry.path.startsWith('uploads/')) continue;
-      const relUploadPath = entry.path.slice('uploads/'.length);
-      if (!relUploadPath) continue;
-      const destPath = path.resolve(resolvedUploadsTarget, relUploadPath);
-      if (!destPath.startsWith(resolvedUploadsTarget + path.sep)) {
-        throw new Error(`Refusing to write outside uploads directory: "${entry.path}"`);
-      }
-      ensureSafeDir(path.dirname(destPath), resolvedUploadsTarget);
-      copyFileAtomicallyWithSafeMode(entry.stagingPath, destPath);
-      restoredUploads += 1;
-    }
+    const restoredUploads = replaceUploadsAtomically(targetDir, effectiveVerified.entries);
     console.log(
-      `[restore-sqlite] Restored ${restoredUploads} upload file(s) into: ${uploadsTarget} (dir=0755, file=0644)`,
+      `[restore-sqlite] Atomically replaced ${uploadsTarget} with ${restoredUploads} upload file(s) (dir=0755, file=0644)`,
     );
     return { restoredUploads };
   } finally {
@@ -673,7 +765,7 @@ async function main() {
     }
     console.log(`  Database Bytes   : ${verified.databaseBytes}`);
     console.log(`  Upload Files     : ${verified.uploadFilesCount}`);
-    console.log(`  PRAGMA integrity : ok`);
+    console.log('  PRAGMA integrity : ok');
 
     if (!opts.apply) {
       const targetDb = path.join(opts.targetDir, 'webdesk.db');
@@ -694,7 +786,9 @@ async function main() {
       return;
     }
 
-    await applyRestore(verified, opts.archivePath, opts.targetDir, opts.force);
+    await applyRestore(verified, opts.archivePath, opts.targetDir, opts.force, {
+      allowActiveWal: opts.allowActiveWal,
+    });
     console.log('');
     console.log(
       '[restore-sqlite] Restore completed. Remember to start the container (`docker compose start webdesk`) and verify `/api/v1/health`.',

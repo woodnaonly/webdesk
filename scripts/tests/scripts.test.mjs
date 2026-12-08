@@ -8,17 +8,35 @@ import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 
-import { parseWorkspaceCatalog, stripCommentsAndStrings } from '../lint-check.mjs';
-import { evalSafeIntExpr, verifySharedConstants } from '../check-shared-constants.mjs';
 import {
+  TAR_FILE_MODE,
   createFullTarGzArchive,
   createOnlineSqliteSnapshot,
+  formatTimestamp,
   parseCliArgs as parseBackupArgs,
 } from '../backup-sqlite.mjs';
+import {
+  SHARED_CONSTANT_SPECS,
+  evalSafeIntExpr,
+  verifySharedConstants,
+} from '../check-shared-constants.mjs';
+import {
+  buildChildEnv,
+  buildServiceSpecs,
+  parseCliArgs as parseDevAllArgs,
+  terminateChild,
+} from '../dev-all.mjs';
+import { initEnvFile, parseCliArgs as parseInitEnvArgs, renderEnvContent } from '../init-env.mjs';
+import {
+  checkRustToolchainParity,
+  parseWorkspaceCatalog,
+  stripCommentsAndStrings,
+} from '../lint-check.mjs';
 import {
   SAFE_DIR_MODE,
   SAFE_FILE_MODE,
   applyRestore,
+  checkActiveWalWrite,
   extractTarGzStream,
   verifyBackupArchive,
 } from '../restore-sqlite.mjs';
@@ -27,8 +45,9 @@ const testDir = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(testDir, '..', '..');
 const backupScriptPath = path.join(rootDir, 'scripts', 'backup-sqlite.mjs');
 const restoreScriptPath = path.join(rootDir, 'scripts', 'restore-sqlite.mjs');
+const initEnvScriptPath = path.join(rootDir, 'scripts', 'init-env.mjs');
 
-describe('lint-check.mjs: stripCommentsAndStrings', () => {
+describe('lint-check.mjs: stripCommentsAndStrings & Rust toolchain parity', () => {
   it('strips line comments, block comments, and string literals while preserving exact line count', () => {
     const source = [
       'const a = "eval(1)"; // debugger',
@@ -91,19 +110,46 @@ describe('lint-check.mjs: stripCommentsAndStrings', () => {
     assert.match(stripped, /total \/ count \/ 2/);
     assert.match(stripped, /keepAfterRegex\(\)/);
   });
+
+  it('verifies 4-way Rust toolchain parity on repo and catches version drift', () => {
+    const repoCheck = checkRustToolchainParity(rootDir);
+    assert.equal(repoCheck.ok, true, repoCheck.errors.join('; '));
+    assert.equal(repoCheck.sources.length, 4);
+
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'webdesk-rust-parity-'));
+    try {
+      fs.mkdirSync(path.join(tmpRoot, '.github', 'workflows'), { recursive: true });
+      fs.writeFileSync(path.join(tmpRoot, 'rust-toolchain.toml'), '[toolchain]\nchannel = "1.99.0"\n');
+      fs.writeFileSync(path.join(tmpRoot, 'Dockerfile'), 'ARG RUST_VERSION=1.98.0\n');
+      fs.writeFileSync(path.join(tmpRoot, '.github', 'workflows', 'ci.yml'), 'toolchain: 1.99.0\n');
+      fs.writeFileSync(
+        path.join(tmpRoot, '.github', 'workflows', 'release.yml'),
+        'toolchain: 1.99.0\n',
+      );
+
+      const drift = checkRustToolchainParity(tmpRoot);
+      assert.equal(drift.ok, false);
+      assert.match(drift.errors[0], /Dockerfile \(1\.98\.0\) !== rust-toolchain\.toml \(1\.99\.0\)/);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('backup-sqlite.mjs & restore-sqlite.mjs: online WAL hot backup flow', () => {
-  it('parses --keep-standalone-db flag properly', () => {
+  it('parses --keep-standalone-db flag and formats backup timestamps strictly in UTC', () => {
     const defaultOpts = parseBackupArgs([]);
     assert.equal(defaultOpts.keepStandaloneDb, false);
 
     const keepOpts = parseBackupArgs(['--keep-standalone-db', '--keep-days=7']);
     assert.equal(keepOpts.keepStandaloneDb, true);
     assert.equal(keepOpts.keepDays, 7);
+
+    assert.equal(formatTimestamp(new Date('2026-12-08T01:02:03.456Z')), '20261208-010203');
+    assert.equal(TAR_FILE_MODE, 0o644);
   });
 
-  it('creates verified WAL snapshot, packs tar.gz, tolerates ENOENT uploads, and verifies restore', async () => {
+  it('creates verified WAL snapshot, packs tar.gz with 0644 TAR mode, tolerates ENOENT uploads, and verifies restore', async () => {
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'webdesk-backup-test-'));
     try {
       const dataDir = path.join(tmpRoot, 'data');
@@ -139,10 +185,18 @@ describe('backup-sqlite.mjs & restore-sqlite.mjs: online WAL hot backup flow', (
         timestampIso: '2026-12-08T12:00:00.000Z',
         uploadFilesOverride: [
           { absPath: sampleUpload, relPosix: 'sample.txt' },
-          { absPath: path.join(uploadsDir, 'deleted-concurrently.png'), relPosix: 'deleted-concurrently.png' },
+          {
+            absPath: path.join(uploadsDir, 'deleted-concurrently.png'),
+            relPosix: 'deleted-concurrently.png',
+          },
         ],
       });
       assert.equal(archivedCount, 1);
+
+      // Verify first TAR entry header mode is strictly 0644
+      const rawTar = zlib.gunzipSync(fs.readFileSync(tarGzPath));
+      const modeField = rawTar.subarray(100, 107).toString('ascii');
+      assert.equal(modeField, '0000644');
 
       // 3. Verify archive with restore-sqlite.mjs (backup-meta.json + PRAGMA integrity_check)
       const verified = await verifyBackupArchive(tarGzPath);
@@ -155,12 +209,24 @@ describe('backup-sqlite.mjs & restore-sqlite.mjs: online WAL hot backup flow', (
       const cliOutAuto = path.join(tmpRoot, 'cli-auto');
       execFileSync(
         process.execPath,
-        [backupScriptPath, `--db=${dbPath}`, `--uploads=${uploadsDir}`, `--out-dir=${cliOutAuto}`, '--keep-days=0'],
+        [
+          backupScriptPath,
+          `--db=${dbPath}`,
+          `--uploads=${uploadsDir}`,
+          `--out-dir=${cliOutAuto}`,
+          '--keep-days=0',
+        ],
         { stdio: 'pipe' },
       );
       const autoFiles = fs.readdirSync(cliOutAuto);
-      assert.equal(autoFiles.some((f) => f.endsWith('.tar.gz')), true);
-      assert.equal(autoFiles.some((f) => f.endsWith('.db')), false);
+      assert.equal(
+        autoFiles.some((f) => f.endsWith('.tar.gz')),
+        true,
+      );
+      assert.equal(
+        autoFiles.some((f) => f.endsWith('.db')),
+        false,
+      );
 
       const cliOutKeep = path.join(tmpRoot, 'cli-keep');
       execFileSync(
@@ -176,14 +242,20 @@ describe('backup-sqlite.mjs & restore-sqlite.mjs: online WAL hot backup flow', (
         { stdio: 'pipe' },
       );
       const keepFiles = fs.readdirSync(cliOutKeep);
-      assert.equal(keepFiles.some((f) => f.endsWith('.tar.gz')), true);
-      assert.equal(keepFiles.some((f) => f.endsWith('.db')), true);
+      assert.equal(
+        keepFiles.some((f) => f.endsWith('.tar.gz')),
+        true,
+      );
+      assert.equal(
+        keepFiles.some((f) => f.endsWith('.db')),
+        true,
+      );
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
 
-  it('streams tar.gz verification & restore (PAX Unicode/long paths, multi-chunk files, WAL cleanup, no RAM payload retention)', async () => {
+  it('streams tar.gz verification & restore (PAX Unicode/long paths, multi-chunk files, WAL guard, atomic uploads cleanup)', async () => {
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'webdesk-stream-restore-test-'));
     try {
       const dataDir = path.join(tmpRoot, 'src-data');
@@ -231,12 +303,15 @@ describe('backup-sqlite.mjs & restore-sqlite.mjs: online WAL hot backup flow', (
         true,
       );
 
-      // Apply restore into a target directory with pre-existing DB and stale WAL/SHM sidecars
+      // Apply restore into a target directory with pre-existing DB, WAL/SHM sidecars, and post-backup dirty upload
       const targetDir = path.join(tmpRoot, 'restored-data');
-      fs.mkdirSync(targetDir, { recursive: true });
+      const dirtyUploadsDir = path.join(targetDir, 'uploads');
+      fs.mkdirSync(dirtyUploadsDir, { recursive: true });
       fs.writeFileSync(path.join(targetDir, 'webdesk.db'), 'stale-db');
-      fs.writeFileSync(path.join(targetDir, 'webdesk.db-wal'), 'stale-wal');
+      const targetWalPath = path.join(targetDir, 'webdesk.db-wal');
+      fs.writeFileSync(targetWalPath, 'active-wal-bytes');
       fs.writeFileSync(path.join(targetDir, 'webdesk.db-shm'), 'stale-shm');
+      fs.writeFileSync(path.join(dirtyUploadsDir, 'dirty-after-backup.png'), 'dirty-payload');
 
       // Refuses overwrite without --force
       const verifiedKeep = await verifyBackupArchive(tarGzPath, { keepStagingDir: true });
@@ -247,12 +322,29 @@ describe('backup-sqlite.mjs & restore-sqlite.mjs: online WAL hot backup flow', (
         /Target database already exists/,
       );
 
-      // Succeeds with force=true and cleans up staging directory
+      // Rejects restore when active WAL write (< 5s) is detected
+      assert.equal(checkActiveWalWrite(targetWalPath).active, true);
+      await assert.rejects(
+        () => applyRestore(verifiedKeep, tarGzPath, targetDir, true),
+        /active SQLite WAL writes detected/,
+      );
+
+      // Age WAL file past 5s window to simulate a stopped server with stale WAL
+      const staleDate = new Date(Date.now() - 60_000);
+      fs.utimesSync(targetWalPath, staleDate, staleDate);
+      assert.equal(checkActiveWalWrite(targetWalPath).active, false);
+
+      // Succeeds with force=true, atomically replaces uploads/ (removing dirty file), and cleans stagingDir
       const result = await applyRestore(verifiedKeep, tarGzPath, targetDir, true);
       assert.equal(result.restoredUploads, 2);
       assert.equal(fs.existsSync(stagingDirPath), false);
-      assert.equal(fs.existsSync(path.join(targetDir, 'webdesk.db-wal')), false);
+      assert.equal(fs.existsSync(targetWalPath), false);
       assert.equal(fs.existsSync(path.join(targetDir, 'webdesk.db-shm')), false);
+      assert.equal(fs.existsSync(path.join(dirtyUploadsDir, 'dirty-after-backup.png')), false);
+      assert.equal(
+        fs.readdirSync(targetDir).some((name) => name.startsWith('.uploads-')),
+        false,
+      );
 
       // Validate restored DB rows and restored upload payloads
       const restoredDb = new DatabaseSync(path.join(targetDir, 'webdesk.db'), { readOnly: true });
@@ -282,7 +374,13 @@ describe('backup-sqlite.mjs & restore-sqlite.mjs: online WAL hot backup flow', (
         );
       }
 
-      // End-to-end CLI --apply --force execution
+      // Active WAL override works when --allow-active-wal is explicitly passed
+      fs.writeFileSync(targetWalPath, 'fresh-wal-bytes');
+      const verifiedOverride = await verifyBackupArchive(tarGzPath, { keepStagingDir: true });
+      await applyRestore(verifiedOverride, tarGzPath, targetDir, true, { allowActiveWal: true });
+      assert.equal(fs.existsSync(targetWalPath), false);
+
+      // End-to-end CLI --apply execution
       const cliTargetDir = path.join(tmpRoot, 'cli-restored');
       execFileSync(
         process.execPath,
@@ -329,30 +427,176 @@ describe('backup-sqlite.mjs & restore-sqlite.mjs: online WAL hot backup flow', (
   });
 });
 
+describe('init-env.mjs: cross-platform .env & secret initializer', () => {
+  it('generates distinct 64-hex secrets, respects --fill-missing/--http-local/--bind-loopback, and guards overwrite', () => {
+    const opts = parseInitEnvArgs(['--http-local', '--bind-loopback', '--fill-missing']);
+    assert.equal(opts.httpLocal, true);
+    assert.equal(opts.bindLoopback, true);
+    assert.equal(opts.fillMissing, true);
+
+    const template = [
+      'BIND_HOST=0.0.0.0',
+      'JWT_SECRET=',
+      'AI_ENCRYPTION_KEY=',
+      'COOKIE_SECURE=true',
+    ].join('\n');
+
+    const rendered = renderEnvContent(template, { httpLocal: true, bindLoopback: true });
+    assert.match(rendered.content, /^BIND_HOST=127\.0\.0\.1$/m);
+    assert.match(rendered.content, /^COOKIE_SECURE=false$/m);
+    const jwtMatch = rendered.content.match(/^JWT_SECRET=([0-9a-f]{64})$/m);
+    const aiMatch = rendered.content.match(/^AI_ENCRYPTION_KEY=([0-9a-f]{64})$/m);
+    assert.ok(jwtMatch && aiMatch);
+    assert.notEqual(jwtMatch[1], aiMatch[1]);
+
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'webdesk-init-env-'));
+    try {
+      const tplPath = path.join(tmpRoot, '.env.example');
+      const outPath = path.join(tmpRoot, '.env');
+      fs.writeFileSync(tplPath, template, 'utf8');
+
+      const first = initEnvFile({ templatePath: tplPath, outPath });
+      assert.deepEqual(first.changedKeys, ['JWT_SECRET', 'AI_ENCRYPTION_KEY']);
+      assert.throws(() => initEnvFile({ templatePath: tplPath, outPath }), /already exists/);
+
+      // Preserve existing JWT_SECRET while populating blank AI_ENCRYPTION_KEY via --fill-missing
+      fs.writeFileSync(
+        outPath,
+        'JWT_SECRET=custom-existing-secret-value-at-least-32-chars\nAI_ENCRYPTION_KEY=\n',
+        'utf8',
+      );
+      const filled = initEnvFile({ templatePath: tplPath, outPath, fillMissing: true });
+      assert.deepEqual(filled.changedKeys, ['AI_ENCRYPTION_KEY']);
+      const finalText = fs.readFileSync(outPath, 'utf8');
+      assert.match(finalText, /^JWT_SECRET=custom-existing-secret-value-at-least-32-chars$/m);
+      assert.match(finalText, /^AI_ENCRYPTION_KEY=[0-9a-f]{64}$/m);
+
+      // End-to-end CLI execution
+      const cliOut = path.join(tmpRoot, 'cli.env');
+      execFileSync(
+        process.execPath,
+        [initEnvScriptPath, `--template=${tplPath}`, `--out=${cliOut}`, '--http-local'],
+        { stdio: 'pipe' },
+      );
+      const cliBuf = fs.readFileSync(cliOut);
+      assert.equal(cliBuf.includes(0x0d), false);
+      assert.match(cliBuf.toString('utf8'), /^COOKIE_SECURE=false$/m);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('dev-all.mjs: cross-platform dev runner helpers', () => {
+  it('parses CLI flags and constructs DEP0190-free service specs with backend cwd isolation', () => {
+    assert.deepEqual(parseDevAllArgs([]), {
+      help: false,
+      withExtension: false,
+      backendOnly: false,
+    });
+    assert.equal(parseDevAllArgs(['--with-extension']).withExtension, true);
+    assert.equal(parseDevAllArgs(['--backend-only']).backendOnly, true);
+    assert.throws(() => parseDevAllArgs(['--invalid']), /Unknown argument/);
+
+    const winSpecs = buildServiceSpecs(
+      { withExtension: true },
+      { platform: 'win32', repoRoot: 'C:\\repo', comspec: 'C:\\Windows\\System32\\cmd.exe' },
+    );
+    assert.deepEqual(
+      winSpecs.map((s) => s.name),
+      ['backend', 'frontend', 'extension'],
+    );
+    assert.equal(winSpecs.every((s) => s.shell === false), true);
+    assert.equal(winSpecs[0].command, 'cargo.exe');
+    assert.equal(winSpecs[0].cwd, path.join('C:\\repo', 'backend'));
+    assert.equal(winSpecs[1].command, 'C:\\Windows\\System32\\cmd.exe');
+
+    const posixBackendOnly = buildServiceSpecs(
+      { backendOnly: true },
+      { platform: 'linux', repoRoot: '/srv/webdesk' },
+    );
+    assert.equal(posixBackendOnly.length, 1);
+    assert.equal(posixBackendOnly[0].command, 'cargo');
+    assert.equal(posixBackendOnly[0].cwd, path.join('/srv/webdesk', 'backend'));
+  });
+
+  it('injects %USERPROFILE%\\.cargo\\bin on Windows without duplicating and terminates POSIX process groups', () => {
+    const injected = buildChildEnv(
+      { Path: 'C:\\Windows\\System32' },
+      {
+        platform: 'win32',
+        homeDir: 'C:\\Users\\tester',
+        existsSync: (p) => p === 'C:\\Users\\tester\\.cargo\\bin',
+      },
+    );
+    assert.equal(injected.Path, 'C:\\Users\\tester\\.cargo\\bin;C:\\Windows\\System32');
+
+    const deduped = buildChildEnv(
+      { Path: 'C:\\Users\\tester\\.cargo\\bin;C:\\Windows\\System32' },
+      {
+        platform: 'win32',
+        homeDir: 'C:\\Users\\tester',
+        existsSync: () => true,
+      },
+    );
+    assert.equal(deduped.Path, 'C:\\Users\\tester\\.cargo\\bin;C:\\Windows\\System32');
+
+    const killed = [];
+    terminateChild(
+      { pid: 4321, exitCode: null, signalCode: null, kill: () => {} },
+      'SIGTERM',
+      {
+        platform: 'linux',
+        killFn: (pid, sig) => killed.push([pid, sig]),
+      },
+    );
+    assert.deepEqual(killed, [[-4321, 'SIGTERM']]);
+
+    const spawned = [];
+    terminateChild(
+      { pid: 9876, exitCode: null, signalCode: null, kill: () => {} },
+      'SIGINT',
+      {
+        platform: 'win32',
+        spawnFn: (cmd, args) => spawned.push([cmd, args]),
+      },
+    );
+    assert.deepEqual(spawned, [['taskkill', ['/pid', '9876', '/T', '/F']]]);
+  });
+});
+
 describe('check-shared-constants.mjs & pnpm catalog parser', () => {
-  it('evaluates safe integer expressions and verifies repo shared constants parity', () => {
+  it('evaluates safe integer expressions and verifies all repo shared constants parity', () => {
     assert.equal(evalSafeIntExpr('256 * 1024'), 262144);
     assert.equal(evalSafeIntExpr('262_144'), 262144);
     assert.equal(evalSafeIntExpr('20'), 20);
-    assert.throws(() => evalSafeIntExpr('process.exit(1)'), /Unsupported integer constant expression/);
+    assert.throws(
+      () => evalSafeIntExpr('process.exit(1)'),
+      /Unsupported integer constant expression/,
+    );
 
     const repoResult = verifySharedConstants(rootDir);
     assert.equal(repoResult.ok, true, repoResult.errors.join('; '));
-    assert.equal(repoResult.verified.length, 3);
+    assert.equal(repoResult.verified.length, SHARED_CONSTANT_SPECS.length);
   });
 
-  it('detects drift when Rust constant diverges from TypeScript shared constant', () => {
+  it('scans packages/shared/src/constants.ts seamlessly and detects Rust constant drift', () => {
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'webdesk-const-drift-'));
     try {
       fs.mkdirSync(path.join(tmpRoot, 'packages', 'shared', 'src'), { recursive: true });
       fs.mkdirSync(path.join(tmpRoot, 'backend', 'src', 'routes', 'upload'), { recursive: true });
 
       fs.writeFileSync(
-        path.join(tmpRoot, 'packages', 'shared', 'src', 'index.ts'),
+        path.join(tmpRoot, 'packages', 'shared', 'src', 'constants.ts'),
         [
           "export const DEFAULT_EXTENSION_ID = 'abc123' as const;",
           'export const QUOTA_LIMITS = { MAX_SVG_UPLOAD_BYTES: 256 * 1024, MAX_MANUAL_BACKUPS: 20 } as const;',
         ].join('\n'),
+        'utf8',
+      );
+      fs.writeFileSync(
+        path.join(tmpRoot, 'packages', 'shared', 'src', 'index.ts'),
+        "export * from './constants.ts';\n",
         'utf8',
       );
       fs.writeFileSync(
@@ -371,10 +615,14 @@ describe('check-shared-constants.mjs & pnpm catalog parser', () => {
         'utf8',
       );
 
-      const res = verifySharedConstants(tmpRoot);
+      const subset = SHARED_CONSTANT_SPECS.filter((spec) =>
+        ['DEFAULT_EXTENSION_ID', 'MAX_SVG_UPLOAD_BYTES', 'MAX_MANUAL_BACKUPS'].includes(spec.name),
+      );
+      const res = verifySharedConstants(tmpRoot, subset);
       assert.equal(res.ok, false);
       assert.equal(res.errors.length, 1);
       assert.match(res.errors[0], /MAX_SVG_UPLOAD_BYTES/);
+      assert.match(res.errors[0], /packages\/shared\/src\/constants\.ts/);
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }

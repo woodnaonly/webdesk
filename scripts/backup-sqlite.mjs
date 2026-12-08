@@ -5,20 +5,23 @@
  * Uses Node.js >= 22 built-in `node:sqlite` Online Backup API (with `VACUUM INTO` fallback)
  * to create a transactionally consistent single-file SQLite snapshot without stopping the
  * WebDesk container or backend process, optionally bundles `uploads/` into a streaming
- * `.tar.gz` archive, and prunes expired backups older than `--keep-days` (default: 14).
+ * `.tar.gz` archive via `stream/promises` `pipeline`, and prunes expired backups older
+ * than `--keep-days` (default: 14).
  */
 
+import { once } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
-import zlib from 'node:zlib';
-import { once } from 'node:events';
+import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
+import zlib from 'node:zlib';
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(scriptDir, '..');
 
 const BACKUP_FILE_PATTERN = /^webdesk-(?:db|full)-\d{8}-\d{6}\.(?:db|tar\.gz)$/;
 const DEFAULT_KEEP_DAYS = 14;
+export const TAR_FILE_MODE = 0o644;
 
 function printHelp() {
   console.log(`WebDesk SQLite WAL Online Hot Backup & Retention Utility (Node.js >= 22, zero dependencies)
@@ -42,7 +45,7 @@ Options:
   -h, --help           Show this help message and exit.
 
 Examples:
-  # Standard production hot backup (Docker bind mount ./data -> ./backups, keep 14 days)
+  # Standard production hot backup (Docker bind mount ./data -> ./backups, keep 14 days, UTC filename)
   node scripts/backup-sqlite.mjs
 
   # Custom paths and 30-day retention
@@ -137,7 +140,9 @@ export function parseCliArgs(argv) {
   }
 
   if (!Number.isFinite(opts.keepDays) || opts.keepDays < 0 || !Number.isInteger(opts.keepDays)) {
-    throw new Error(`Invalid --keep-days value: expected a non-negative integer, got ${opts.keepDays}`);
+    throw new Error(
+      `Invalid --keep-days value: expected a non-negative integer, got ${opts.keepDays}`,
+    );
   }
 
   if (!opts.dbPath) {
@@ -150,11 +155,15 @@ export function parseCliArgs(argv) {
   return opts;
 }
 
-function formatTimestamp(date = new Date()) {
+/**
+ * Formats backup filename timestamp strictly in UTC (`YYYYMMDD-HHMMSS`)
+ * to prevent local timezone or DST ambiguities across hosts/containers.
+ */
+export function formatTimestamp(date = new Date()) {
   const pad = (n) => String(n).padStart(2, '0');
   return (
-    `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}-` +
-    `${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}`
+    `${date.getUTCFullYear()}${pad(date.getUTCMonth() + 1)}${pad(date.getUTCDate())}-` +
+    `${pad(date.getUTCHours())}${pad(date.getUTCMinutes())}${pad(date.getUTCSeconds())}`
   );
 }
 
@@ -203,7 +212,7 @@ function writeOctalField(buf, offset, length, value) {
   buf[offset + length - 1] = 0;
 }
 
-function buildUstarHeader({ name, size, mtimeSec, typeflag = '0', mode = 0o644 }) {
+function buildUstarHeader({ name, size, mtimeSec, typeflag = '0', mode = TAR_FILE_MODE }) {
   const header = Buffer.alloc(512, 0);
   header.write(name, 0, Math.min(Buffer.byteLength(name, 'utf8'), 100), 'utf8');
   writeOctalField(header, 100, 8, mode);
@@ -240,13 +249,26 @@ function formatPaxRecord(key, value) {
   }
 }
 
-async function writeChunk(stream, buf) {
+async function writeChunk(stream, buf, getPipeError) {
+  const pipeErr = getPipeError?.();
+  if (pipeErr) {
+    throw pipeErr;
+  }
+  if (stream.destroyed || stream.writableEnded) {
+    throw new Error('Archive output stream closed unexpectedly');
+  }
   if (!stream.write(buf)) {
     await once(stream, 'drain');
   }
 }
 
-async function appendTarEntry(gzipStream, archivePath, sourceBufferOrFilePath, mtimeMs) {
+async function appendTarEntry(
+  gzipStream,
+  archivePath,
+  sourceBufferOrFilePath,
+  mtimeMs,
+  getPipeError,
+) {
   const isBuffer = Buffer.isBuffer(sourceBufferOrFilePath);
   let fd = null;
   let size = 0;
@@ -287,13 +309,13 @@ async function appendTarEntry(gzipStream, archivePath, sourceBufferOrFilePath, m
         size: paxPayload.length,
         mtimeSec,
         typeflag: 'x',
-        mode: 0o644,
+        mode: TAR_FILE_MODE,
       });
-      await writeChunk(gzipStream, paxHeader);
-      await writeChunk(gzipStream, paxPayload);
+      await writeChunk(gzipStream, paxHeader, getPipeError);
+      await writeChunk(gzipStream, paxPayload, getPipeError);
       const paxRem = paxPayload.length % 512;
       if (paxRem > 0) {
-        await writeChunk(gzipStream, Buffer.alloc(512 - paxRem, 0));
+        await writeChunk(gzipStream, Buffer.alloc(512 - paxRem, 0), getPipeError);
       }
       shortName = Buffer.from(archivePath, 'utf8').subarray(0, 99).toString('ascii');
     }
@@ -303,13 +325,13 @@ async function appendTarEntry(gzipStream, archivePath, sourceBufferOrFilePath, m
       size: size > 0o77777777777 ? 0 : size,
       mtimeSec,
       typeflag: '0',
-      mode: 0o640,
+      mode: TAR_FILE_MODE,
     });
-    await writeChunk(gzipStream, entryHeader);
+    await writeChunk(gzipStream, entryHeader, getPipeError);
 
     if (isBuffer) {
       if (size > 0) {
-        await writeChunk(gzipStream, sourceBufferOrFilePath);
+        await writeChunk(gzipStream, sourceBufferOrFilePath, getPipeError);
       }
     } else if (size > 0) {
       const fileStream = fs.createReadStream('', {
@@ -321,7 +343,7 @@ async function appendTarEntry(gzipStream, archivePath, sourceBufferOrFilePath, m
       let bytesWritten = 0;
       for await (const chunk of fileStream) {
         bytesWritten += chunk.length;
-        await writeChunk(gzipStream, chunk);
+        await writeChunk(gzipStream, chunk, getPipeError);
       }
       if (bytesWritten !== size) {
         throw new Error(
@@ -335,7 +357,7 @@ async function appendTarEntry(gzipStream, archivePath, sourceBufferOrFilePath, m
 
     const remainder = size % 512;
     if (remainder > 0) {
-      await writeChunk(gzipStream, Buffer.alloc(512 - remainder, 0));
+      await writeChunk(gzipStream, Buffer.alloc(512 - remainder, 0), getPipeError);
     }
   } catch (err) {
     if (fd !== null) {
@@ -359,18 +381,31 @@ export async function createFullTarGzArchive({
   const tempTarGzPath = `${outTarGzPath}.tmp-${process.pid}`;
   const outStream = fs.createWriteStream(tempTarGzPath);
   const gzipStream = zlib.createGzip({ level: 6 });
-  gzipStream.pipe(outStream);
+
+  // Use `stream/promises` pipeline so disk-full (ENOSPC) / write errors propagate cleanly
+  // instead of crashing the process with an unhandled `'error'` event on the output stream.
+  let pipeError = null;
+  const pipePromise = pipeline(gzipStream, outStream).catch((err) => {
+    pipeError = err;
+  });
+  const getPipeError = () => pipeError;
 
   try {
     const dbStat = fs.statSync(snapshotDbPath);
-    await appendTarEntry(gzipStream, 'webdesk.db', snapshotDbPath, dbStat.mtimeMs);
+    await appendTarEntry(gzipStream, 'webdesk.db', snapshotDbPath, dbStat.mtimeMs, getPipeError);
 
     const uploadFiles = uploadFilesOverride ?? collectRegularFiles(uploadsDir);
     let archivedUploadsCount = 0;
     for (const file of uploadFiles) {
       try {
         const st = fs.statSync(file.absPath);
-        await appendTarEntry(gzipStream, `uploads/${file.relPosix}`, file.absPath, st.mtimeMs);
+        await appendTarEntry(
+          gzipStream,
+          `uploads/${file.relPosix}`,
+          file.absPath,
+          st.mtimeMs,
+          getPipeError,
+        );
         archivedUploadsCount += 1;
       } catch (err) {
         if (err && err.code === 'ENOENT') {
@@ -396,21 +431,26 @@ export async function createFullTarGzArchive({
       )}\n`,
       'utf8',
     );
-    await appendTarEntry(gzipStream, 'backup-meta.json', metaJson, Date.now());
+    await appendTarEntry(gzipStream, 'backup-meta.json', metaJson, Date.now(), getPipeError);
 
     // End-of-archive marker: two 512-byte zero blocks
-    await writeChunk(gzipStream, Buffer.alloc(1024, 0));
+    await writeChunk(gzipStream, Buffer.alloc(1024, 0), getPipeError);
     gzipStream.end();
-    await once(outStream, 'finish');
+    await pipePromise;
+    if (pipeError) {
+      throw pipeError;
+    }
+
     fs.renameSync(tempTarGzPath, outTarGzPath);
     return archivedUploadsCount;
   } catch (err) {
     gzipStream.destroy();
     outStream.destroy();
+    await pipePromise;
     if (fs.existsSync(tempTarGzPath)) {
       fs.rmSync(tempTarGzPath, { force: true });
     }
-    throw err;
+    throw pipeError ?? err;
   }
 }
 
@@ -529,7 +569,7 @@ async function main() {
 
   if (opts.dryRun) {
     const expired = pruneExpiredBackups(opts.outDir, opts.keepDays, true);
-    console.log(`[backup-sqlite] DRY RUN:`);
+    console.log('[backup-sqlite] DRY RUN:');
     console.log(`  Source DB     : ${opts.dbPath} (${formatBytes(dbStat.size)})`);
     console.log(
       `  Uploads Dir   : ${opts.includeUploads ? `${opts.uploadsDir} (${fs.existsSync(opts.uploadsDir) ? 'present' : 'not found, will archive empty'})` : '(skipped via --no-uploads)'}`,

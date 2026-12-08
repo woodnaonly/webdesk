@@ -28,7 +28,7 @@
     }
   },
   "formatter": {
-    "enabled": false,
+    "enabled": true,
     "indentStyle": "space",
     "indentWidth": 2,
     "lineEnding": "lf",
@@ -55,7 +55,7 @@
       },
       "correctness": {
         "useExhaustiveDependencies": "warn",
-        "useHookAtTopLevel": "warn"
+        "useHookAtTopLevel": "error"
       },
       "security": {
         "noDangerouslySetInnerHtml": "error",
@@ -66,6 +66,7 @@
         "noControlCharactersInRegex": "off",
         "noDebugger": "error",
         "noExplicitAny": "error",
+        "noPrototypeBuiltins": "error",
         "useIterableCallbackReturn": "warn"
       }
     }

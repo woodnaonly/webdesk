@@ -5,6 +5,10 @@ on:
     branches:
       - main
   pull_request:
+  schedule:
+    # 每周一 02:00 UTC 定期执行依赖与镜像安全巡检
+    - cron: '0 2 * * 1'
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -108,8 +112,29 @@ jobs:
           path: extension/release/webdesk-extension-v*.zip
           if-no-files-found: error
 
+  windows-scripts:
+    name: Cross-Platform Ops Scripts Gate (Windows)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Run cross-platform script unit tests on Windows
+        run: node --test scripts/tests/scripts.test.mjs
+
+      - name: Verify UTF-8 / LF / toolchain / catalog parity on Windows
+        run: node scripts/lint-check.mjs
+
+      - name: Verify cross-language shared constants parity on Windows
+        run: node scripts/check-shared-constants.mjs --check
+
   docker-check:
-    name: Docker Compose & Multi-Stage Runtime Smoke Gate
+    name: Docker Compose, Trivy Scan & Runtime Smoke Gate
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -118,11 +143,13 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Validate Docker Compose configuration
+      - name: Validate Docker Compose configurations (GHCR & local build override)
         env:
           JWT_SECRET: ci-validation-jwt-secret-at-least-32-bytes-long-01
           AI_ENCRYPTION_KEY: ci-validation-ai-encryption-key-distinct-32-bytes
-        run: docker compose config -q
+        run: |
+          docker compose config -q
+          docker compose -f docker-compose.yml -f docker-compose.build.yml config -q
 
       - name: Build multi-stage Dockerfile runtime target
         uses: docker/build-push-action@v6
@@ -133,6 +160,25 @@ jobs:
           tags: webdesk:ci-verify
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Build multi-stage Dockerfile runtime-rootless target
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: runtime-rootless
+          load: true
+          tags: webdesk:ci-verify-rootless
+          cache-from: type=gha
+
+      - name: Scan built runtime image for HIGH/CRITICAL vulnerabilities (Trivy)
+        uses: aquasecurity/trivy-action@0.30.0
+        with:
+          image-ref: webdesk:ci-verify
+          format: 'table'
+          exit-code: '1'
+          ignore-unfixed: true
+          vuln-type: 'os,library'
+          severity: 'HIGH,CRITICAL'
 
       - name: Run default runtime container smoke & HEALTHCHECK verification
         run: |
@@ -173,15 +219,14 @@ jobs:
           echo "ERROR: Timed out waiting for container HEALTHCHECK to become healthy" >&2
           exit 1
 
-      - name: Run rootless (--user 1000:1000, zero capabilities) HEALTHCHECK verification
+      - name: Run runtime-rootless (UID 1000, zero capabilities) HEALTHCHECK verification
         run: |
           set -euo pipefail
           NONROOT_DATA_DIR="${RUNNER_TEMP}/webdesk-ci-nonroot-data"
-          mkdir -p "${NONROOT_DATA_DIR}/uploads"
+          mkdir -p "${NONROOT_DATA_DIR}/uploads" "${NONROOT_DATA_DIR}/.uploads_tmp"
           sudo chown -R 1000:1000 "${NONROOT_DATA_DIR}"
           docker run -d \
             --name webdesk-ci-nonroot \
-            --user 1000:1000 \
             --read-only \
             --tmpfs /tmp:rw,noexec,nosuid,size=64m \
             --cap-drop ALL \
@@ -195,14 +240,14 @@ jobs:
             -e JWT_SECRET="ci-smoke-test-jwt-secret-at-least-32-bytes-long-01" \
             -e AI_ENCRYPTION_KEY="ci-smoke-test-ai-encryption-key-distinct-32-bytes" \
             -e COOKIE_SECURE="false" \
-            webdesk:ci-verify
+            webdesk:ci-verify-rootless
           trap 'docker inspect --format="{{json .State.Health}}" webdesk-ci-nonroot || true; docker logs webdesk-ci-nonroot || true; docker rm -f webdesk-ci-nonroot >/dev/null 2>&1 || true' EXIT
           for attempt in $(seq 1 30); do
             STATUS="$(docker inspect --format='{{.State.Health.Status}}' webdesk-ci-nonroot)"
             if [ "${STATUS}" = "healthy" ]; then
               curl -fsS http://127.0.0.1:3001/api/v1/health
               echo ""
-              echo "Rootless (--user 1000:1000) container HEALTHCHECK passed on attempt ${attempt}."
+              echo "Rootless runtime container HEALTHCHECK passed on attempt ${attempt}."
               exit 0
             fi
             sleep 1
