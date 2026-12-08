@@ -18,7 +18,7 @@ use url::Url;
 
 use crate::{
     error::{AppError, AppQuery, AppResult},
-    infra::TieredCache,
+    infra::{tiered_cache::CacheLookupOptions, TieredCache},
     middleware::auth::OptionalAuthUser,
     models::{
         default_desktop_config_from_presets, ApiResponse, AppState, DirectoryCategoriesResponse,
@@ -62,7 +62,7 @@ async fn get_categories(
         ORDER BY sort_order ASC, id ASC
         "#,
     )
-    .fetch_all(&state.db)
+    .fetch_all(&state.read_db)
     .await?;
 
     let mut categories = Vec::new();
@@ -345,95 +345,88 @@ async fn fetch_icon(
     let cache_key = format!("fetch_icon:{normalized_url}");
 
     let tiered = TieredCache::new(&state);
-    if let Some(cached) = tiered.get::<FetchIconResponse>(&cache_key).await {
-        return Ok(ApiResponse::ok(cached));
-    }
+    let result = tiered
+        .try_get_or_load_with(&cache_key, CacheLookupOptions::default(), || async {
+            let origin = format!("{}://{}", parsed.scheme(), host_with_optional_port(&parsed));
+            let fallback_color = color_for_domain(&host);
+            let domain_label = domain_display_title(&host);
+            let default_icon = format!("{origin}/favicon.ico");
 
-    // Singleflight coalescing: prevent concurrent thundering-herd icon scrapes on the same target URL
-    let flight_lock = state.acquire_singleflight(&cache_key);
-    let _flight_guard = flight_lock.lock().await;
+            let mut result = FetchIconResponse {
+                url: normalized_url.clone(),
+                domain: host.clone(),
+                title: domain_label.clone(),
+                icon: default_icon,
+                fallback_color,
+                icon_text: make_icon_text(&domain_label, &host),
+                fetched: false,
+            };
 
-    if let Some(cached) = tiered.get::<FetchIconResponse>(&cache_key).await {
-        return Ok(ApiResponse::ok(cached));
-    }
+            // Reuse shared SSRF-safe `state.icon_http_client` (with SafeDnsResolver + safe redirects).
+            // Fail-closed: if DNS resolution fails or resolves/redirects to a non-public IP, reject with 400!
+            match state
+                .icon_http_client
+                .get(parsed.clone())
+                .header(
+                    reqwest::header::ACCEPT,
+                    "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+                )
+                .send()
+                .await
+            {
+                Ok(mut resp) => {
+                    if resp.status().is_success() {
+                        let final_url = resp.url().clone();
+                        let mut body_bytes = Vec::new();
+                        while let Ok(Some(chunk)) = resp.chunk().await {
+                            let remaining = FETCH_ICON_MAX_BYTES.saturating_sub(body_bytes.len());
+                            if remaining == 0 {
+                                break;
+                            }
+                            if chunk.len() <= remaining {
+                                body_bytes.extend_from_slice(&chunk);
+                            } else {
+                                body_bytes.extend_from_slice(&chunk[..remaining]);
+                                break;
+                            }
+                        }
 
-    let origin = format!("{}://{}", parsed.scheme(), host_with_optional_port(&parsed));
-    let fallback_color = color_for_domain(&host);
-    let domain_label = domain_display_title(&host);
-    let default_icon = format!("{origin}/favicon.ico");
-
-    let mut result = FetchIconResponse {
-        url: normalized_url.clone(),
-        domain: host.clone(),
-        title: domain_label.clone(),
-        icon: default_icon,
-        fallback_color,
-        icon_text: make_icon_text(&domain_label, &host),
-        fetched: false,
-    };
-
-    // Reuse shared SSRF-safe `state.icon_http_client` (with SafeDnsResolver + safe redirects).
-    // Fail-closed: if DNS resolution fails or resolves/redirects to a non-public IP, reject with 400!
-    match state
-        .icon_http_client
-        .get(parsed.clone())
-        .header(
-            reqwest::header::ACCEPT,
-            "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
-        )
-        .send()
-        .await
-    {
-        Ok(mut resp) => {
-            if resp.status().is_success() {
-                let final_url = resp.url().clone();
-                let mut body_bytes = Vec::new();
-                while let Ok(Some(chunk)) = resp.chunk().await {
-                    let remaining = FETCH_ICON_MAX_BYTES.saturating_sub(body_bytes.len());
-                    if remaining == 0 {
-                        break;
+                        let html = String::from_utf8_lossy(&body_bytes);
+                        if let Some(title) = extract_html_title(&html) {
+                            result.title = title;
+                        }
+                        if let Some(icon_href) = extract_best_icon(&html, &final_url) {
+                            result.icon = icon_href;
+                        } else {
+                            let final_origin = format!(
+                                "{}://{}",
+                                final_url.scheme(),
+                                host_with_optional_port(&final_url)
+                            );
+                            result.icon = format!("{final_origin}/favicon.ico");
+                        }
+                        result.icon_text = make_icon_text(&result.title, &host);
+                        result.fetched = true;
                     }
-                    if chunk.len() <= remaining {
-                        body_bytes.extend_from_slice(&chunk);
-                    } else {
-                        body_bytes.extend_from_slice(&chunk[..remaining]);
-                        break;
+                }
+                Err(err) => {
+                    if let Some(ssrf_or_dns_err) = net_guard::classify_ssrf_or_dns_error(&err) {
+                        return Err(ssrf_or_dns_err);
                     }
+                    tracing::debug!(url = %normalized_url, error = %err, "fetch-icon HTTP request fell back to default icon");
                 }
-
-                let html = String::from_utf8_lossy(&body_bytes);
-                if let Some(title) = extract_html_title(&html) {
-                    result.title = title;
-                }
-                if let Some(icon_href) = extract_best_icon(&html, &final_url) {
-                    result.icon = icon_href;
-                } else {
-                    let final_origin = format!(
-                        "{}://{}",
-                        final_url.scheme(),
-                        host_with_optional_port(&final_url)
-                    );
-                    result.icon = format!("{final_origin}/favicon.ico");
-                }
-                result.icon_text = make_icon_text(&result.title, &host);
-                result.fetched = true;
             }
-        }
-        Err(err) => {
-            if let Some(ssrf_or_dns_err) = net_guard::classify_ssrf_or_dns_error(&err) {
-                return Err(ssrf_or_dns_err);
-            }
-            tracing::debug!(url = %normalized_url, error = %err, "fetch-icon HTTP request fell back to default icon");
-        }
-    }
 
-    let ttl = if result.fetched {
-        FETCH_ICON_CACHE_TTL_OK
-    } else {
-        FETCH_ICON_CACHE_TTL_FALLBACK
-    };
+            let ttl = if result.fetched {
+                FETCH_ICON_CACHE_TTL_OK
+            } else {
+                FETCH_ICON_CACHE_TTL_FALLBACK
+            };
 
-    tiered.set(&cache_key, &result, ttl, ttl.min(600)).await;
+            Ok::<_, AppError>(Some((result, ttl, ttl.min(600))))
+        })
+        .await?
+        .expect("fetch_icon loader always produces a response on Ok");
 
     Ok(ApiResponse::ok(result))
 }
@@ -789,94 +782,88 @@ async fn check_embed(
     let cache_key = format!("embed:v1:{:x}", hasher.finalize());
 
     let tiered = TieredCache::new(&state);
-    if let Some(cached) = tiered.get::<CheckEmbedResponse>(&cache_key).await {
-        return Ok(ApiResponse::ok(cached));
-    }
+    let result = tiered
+        .get_or_load(&cache_key, || async {
+            // Step 1: Send HEAD request via SSRF-guarded `icon_http_client` to inspect headers without body transfer.
+            // Step 2: If server rejects HEAD (e.g. 405 / 501 / 403 without framing headers), send GET and drop body immediately.
+            let head_attempt = state.icon_http_client.head(parsed.clone()).send().await;
 
-    let flight_lock = state.acquire_singleflight(&cache_key);
-    let _flight_guard = flight_lock.lock().await;
-
-    if let Some(cached) = tiered.get::<CheckEmbedResponse>(&cache_key).await {
-        return Ok(ApiResponse::ok(cached));
-    }
-
-    // Step 1: Send HEAD request via SSRF-guarded `icon_http_client` to inspect headers without body transfer.
-    // Step 2: If server rejects HEAD (e.g. 405 / 501 / 403 without framing headers), send GET and drop body immediately.
-    let head_attempt = state.icon_http_client.head(parsed.clone()).send().await;
-
-    let (result, ttl) = match head_attempt {
-        Ok(resp)
-            if !matches!(resp.status().as_u16(), 405 | 501)
-                && (resp.status().is_success()
-                    || resp.headers().contains_key("x-frame-options")
-                    || resp
-                        .headers()
-                        .contains_key(axum::http::header::CONTENT_SECURITY_POLICY)) =>
-        {
-            (
-                evaluate_embed_headers(resp.headers()),
-                CHECK_EMBED_CACHE_TTL_SECS,
-            )
-        }
-        Ok(_) => {
-            match state
-                .icon_http_client
-                .get(parsed)
-                .header(
-                    reqwest::header::ACCEPT,
-                    "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
-                )
-                .send()
-                .await
-            {
-                Ok(get_resp) => {
-                    let evaluated = evaluate_embed_headers(get_resp.headers());
-                    // Drop `get_resp` right here without reading body chunks
-                    drop(get_resp);
-                    (evaluated, CHECK_EMBED_CACHE_TTL_SECS)
-                }
-                Err(err) => (
-                    classify_embed_fetch_error(&err),
-                    CHECK_EMBED_ERR_CACHE_TTL_SECS,
-                ),
-            }
-        }
-        Err(err) => {
-            if let Some(ssrf_err) = net_guard::classify_ssrf_or_dns_error(&err) {
-                (
-                    CheckEmbedResponse {
-                        embeddable: false,
-                        reason: Some(ssrf_err.to_string()),
-                    },
-                    CHECK_EMBED_ERR_CACHE_TTL_SECS,
-                )
-            } else {
-                // Retry once with GET in case target server drops HEAD connections at TCP level
-                match state
-                    .icon_http_client
-                    .get(parsed)
-                    .header(
-                        reqwest::header::ACCEPT,
-                        "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
-                    )
-                    .send()
-                    .await
+            let (result, ttl) = match head_attempt {
+                Ok(resp)
+                    if !matches!(resp.status().as_u16(), 405 | 501)
+                        && (resp.status().is_success()
+                            || resp.headers().contains_key("x-frame-options")
+                            || resp
+                                .headers()
+                                .contains_key(axum::http::header::CONTENT_SECURITY_POLICY)) =>
                 {
-                    Ok(get_resp) => {
-                        let evaluated = evaluate_embed_headers(get_resp.headers());
-                        drop(get_resp);
-                        (evaluated, CHECK_EMBED_CACHE_TTL_SECS)
-                    }
-                    Err(get_err) => (
-                        classify_embed_fetch_error(&get_err),
-                        CHECK_EMBED_ERR_CACHE_TTL_SECS,
-                    ),
+                    (
+                        evaluate_embed_headers(resp.headers()),
+                        CHECK_EMBED_CACHE_TTL_SECS,
+                    )
                 }
-            }
-        }
-    };
+                Ok(_) => {
+                    match state
+                        .icon_http_client
+                        .get(parsed)
+                        .header(
+                            reqwest::header::ACCEPT,
+                            "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+                        )
+                        .send()
+                        .await
+                    {
+                        Ok(get_resp) => {
+                            let evaluated = evaluate_embed_headers(get_resp.headers());
+                            // Drop `get_resp` right here without reading body chunks
+                            drop(get_resp);
+                            (evaluated, CHECK_EMBED_CACHE_TTL_SECS)
+                        }
+                        Err(err) => (
+                            classify_embed_fetch_error(&err),
+                            CHECK_EMBED_ERR_CACHE_TTL_SECS,
+                        ),
+                    }
+                }
+                Err(err) => {
+                    if let Some(ssrf_err) = net_guard::classify_ssrf_or_dns_error(&err) {
+                        (
+                            CheckEmbedResponse {
+                                embeddable: false,
+                                reason: Some(ssrf_err.to_string()),
+                            },
+                            CHECK_EMBED_ERR_CACHE_TTL_SECS,
+                        )
+                    } else {
+                        // Retry once with GET in case target server drops HEAD connections at TCP level
+                        match state
+                            .icon_http_client
+                            .get(parsed)
+                            .header(
+                                reqwest::header::ACCEPT,
+                                "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+                            )
+                            .send()
+                            .await
+                        {
+                            Ok(get_resp) => {
+                                let evaluated = evaluate_embed_headers(get_resp.headers());
+                                drop(get_resp);
+                                (evaluated, CHECK_EMBED_CACHE_TTL_SECS)
+                            }
+                            Err(get_err) => (
+                                classify_embed_fetch_error(&get_err),
+                                CHECK_EMBED_ERR_CACHE_TTL_SECS,
+                            ),
+                        }
+                    }
+                }
+            };
 
-    tiered.set(&cache_key, &result, ttl, ttl).await;
+            Some((result, ttl, ttl))
+        })
+        .await
+        .expect("check_embed loader always produces a response");
 
     Ok(ApiResponse::ok(result))
 }

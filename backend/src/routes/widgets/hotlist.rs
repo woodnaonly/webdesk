@@ -10,10 +10,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    db,
     error::{AppError, AppQuery, AppResult},
+    infra::{tiered_cache::CacheLookupOptions, TieredCache},
     middleware::auth::OptionalAuthUser,
-    models::{ApiResponse, AppState, MAX_MEMORY_CACHE_TTL_SECS},
+    models::{ApiResponse, AppState},
     net_guard,
     utils::{encode_uri_component, extract_client_ip, normalize_rate_limit_ip},
 };
@@ -117,26 +117,6 @@ pub fn resolve_hot_source(raw: Option<&str>) -> AppResult<HotSourceMeta> {
     }
 }
 
-async fn get_cached_hot_list(state: &AppState, cache_key: &str) -> Option<HotListResponse> {
-    if let Some(val) = state.mem_cache_get(cache_key).await {
-        if let Ok(resp) = serde_json::from_value::<HotListResponse>(val) {
-            return Some(resp);
-        }
-    }
-    if let Some((raw, remaining_ttl)) = db::cache_get_with_ttl(&state.db, cache_key).await {
-        if let Ok(resp) = serde_json::from_str::<HotListResponse>(&raw) {
-            if let Ok(val) = serde_json::to_value(&resp) {
-                let mem_ttl = (remaining_ttl.min(MAX_MEMORY_CACHE_TTL_SECS as u64) as i64).max(1);
-                state
-                    .mem_cache_set(cache_key.to_string(), val, mem_ttl)
-                    .await;
-            }
-            return Some(resp);
-        }
-    }
-    None
-}
-
 pub(crate) async fn get_hot_list(
     State(state): State<Arc<AppState>>,
     conn: Option<Extension<ConnectInfo<SocketAddr>>>,
@@ -196,73 +176,54 @@ pub(crate) async fn get_hot_list(
     let force_refresh = params.refresh.unwrap_or(false) && maybe_user.is_some();
     let cache_key = format!("hot:v1:{}", meta.id);
 
-    if !force_refresh {
-        if let Some(cached) = get_cached_hot_list(&state, &cache_key).await {
-            return Ok(ApiResponse::ok(cached));
-        }
-    }
+    let tiered = TieredCache::new(&state);
+    let response = tiered
+        .get_or_load_with(
+            &cache_key,
+            CacheLookupOptions {
+                force_refresh,
+                stale_if_error: true,
+            },
+            || async {
+                // Track 1: Optional configured `state.config.daily_hot_api_url` (e.g. http://localhost:6688)
+                let mut fetched_items: Option<Vec<HotListItem>> = None;
+                let configured_daily_hot = state
+                    .config
+                    .daily_hot_api_url
+                    .as_deref()
+                    .map(|s| s.trim().trim_end_matches('/'))
+                    .filter(|s| !s.is_empty());
 
-    // Singleflight coalescing: prevent concurrent thundering-herd upstream scrapes when hotlist cache expires
-    let flight_lock = state.acquire_singleflight(&cache_key);
-    let _flight_guard = flight_lock.lock().await;
+                if let Some(base_url) = configured_daily_hot {
+                    fetched_items = fetch_from_daily_hot_api(&state, base_url, meta).await;
+                }
 
-    if !force_refresh {
-        if let Some(cached) = get_cached_hot_list(&state, &cache_key).await {
-            return Ok(ApiResponse::ok(cached));
-        }
-    }
+                // Track 2: Native Rust direct upstream fetchers (fallback or primary when DAILY_HOT_API_URL is unset)
+                if fetched_items.as_ref().is_none_or(|list| list.is_empty()) {
+                    fetched_items = fetch_native_hot_items(&state.http_client, meta.id).await;
+                }
 
-    // Track 1: Optional configured `state.config.daily_hot_api_url` (e.g. http://localhost:6688)
-    let mut fetched_items: Option<Vec<HotListItem>> = None;
-    let configured_daily_hot = state
-        .config
-        .daily_hot_api_url
-        .as_deref()
-        .map(|s| s.trim().trim_end_matches('/'))
-        .filter(|s| !s.is_empty());
-
-    if let Some(base_url) = configured_daily_hot {
-        fetched_items = fetch_from_daily_hot_api(&state, base_url, meta).await;
-    }
-
-    // Track 2: Native Rust direct upstream fetchers (fallback or primary when DAILY_HOT_API_URL is unset)
-    if fetched_items.as_ref().is_none_or(|list| list.is_empty()) {
-        fetched_items = fetch_native_hot_items(&state.http_client, meta.id).await;
-    }
-
-    if let Some(mut items) = fetched_items.filter(|list| !list.is_empty()) {
-        items.truncate(HOT_MAX_ITEMS);
-        let resp = HotListResponse {
+                let mut items = fetched_items.filter(|list| !list.is_empty())?;
+                items.truncate(HOT_MAX_ITEMS);
+                let resp = HotListResponse {
+                    source: meta.id.to_string(),
+                    source_name: meta.name.to_string(),
+                    updated_at: Utc::now().to_rfc3339(),
+                    items,
+                };
+                Some((resp, HOT_DB_CACHE_TTL_SECS, HOT_MEM_CACHE_TTL_SECS))
+            },
+        )
+        .await
+        .unwrap_or_else(|| HotListResponse {
+            // Cold-cache offline fallback: never panic or return 500
             source: meta.id.to_string(),
             source_name: meta.name.to_string(),
             updated_at: Utc::now().to_rfc3339(),
-            items,
-        };
-        if let Ok(raw) = serde_json::to_string(&resp) {
-            let _ = db::cache_set(&state.db, &cache_key, &raw, HOT_DB_CACHE_TTL_SECS).await;
-        }
-        if let Ok(val) = serde_json::to_value(&resp) {
-            state
-                .mem_cache_set(cache_key, val, HOT_MEM_CACHE_TTL_SECS)
-                .await;
-        }
-        return Ok(ApiResponse::ok(resp));
-    }
+            items: Vec::new(),
+        });
 
-    // Stale-if-error fallback: return expired SQLite cache entry if external upstream is offline or rate-limited
-    if let Some(stale_raw) = db::cache_get_allow_stale(&state.db, &cache_key).await {
-        if let Ok(stale_resp) = serde_json::from_str::<HotListResponse>(&stale_raw) {
-            return Ok(ApiResponse::ok(stale_resp));
-        }
-    }
-
-    // Cold-cache offline fallback: never panic or return 500
-    Ok(ApiResponse::ok(HotListResponse {
-        source: meta.id.to_string(),
-        source_name: meta.name.to_string(),
-        updated_at: Utc::now().to_rfc3339(),
-        items: Vec::new(),
-    }))
+    Ok(ApiResponse::ok(response))
 }
 
 async fn fetch_from_daily_hot_api(

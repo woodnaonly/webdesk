@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     error::{AppError, AppJson, AppQuery, AppResult},
+    infra::TieredCache,
     models::{ApiResponse, AppState, SearchEngine},
     net_guard::{read_bytes_capped, read_json_capped, DEFAULT_UPSTREAM_MAX_BYTES},
     utils::{contains_cjk, encode_uri_component, extract_client_ip, normalize_rate_limit_ip},
@@ -111,37 +112,30 @@ async fn search_suggest(
         }));
     }
 
-    // High-frequency keystroke suggestions stay strictly in bounded memory cache + Singleflight
+    // High-frequency keystroke suggestions stay strictly in bounded L1 memory cache + Singleflight
     let cache_key = format!("search_suggest:{}:{}", engine, query.to_lowercase());
-    if let Some(val) = state.mem_cache_get(&cache_key).await {
-        if let Ok(resp) = serde_json::from_value::<SearchSuggestResponse>(val) {
-            return Ok(ApiResponse::ok(resp));
-        }
-    }
-
-    let flight_lock = state.acquire_singleflight(&cache_key);
-    let _flight_guard = flight_lock.lock().await;
-
-    if let Some(val) = state.mem_cache_get(&cache_key).await {
-        if let Ok(resp) = serde_json::from_value::<SearchSuggestResponse>(val) {
-            return Ok(ApiResponse::ok(resp));
-        }
-    }
-
-    let suggestions = fetch_suggestions(&state.http_client, &engine, &query).await;
-    let resp = SearchSuggestResponse {
-        query,
-        engine,
-        suggestions,
-    };
-
-    if !resp.suggestions.is_empty() {
-        if let Ok(val) = serde_json::to_value(&resp) {
-            state
-                .mem_cache_set(cache_key, val, SUGGEST_CACHE_TTL_SECS)
-                .await;
-        }
-    }
+    let tiered = TieredCache::memory_only(&state);
+    let resp = tiered
+        .get_or_load_mem(&cache_key, false, || async {
+            let suggestions = fetch_suggestions(&state.http_client, &engine, &query).await;
+            if suggestions.is_empty() {
+                return None;
+            }
+            Some((
+                SearchSuggestResponse {
+                    query: query.clone(),
+                    engine: engine.clone(),
+                    suggestions,
+                },
+                SUGGEST_CACHE_TTL_SECS,
+            ))
+        })
+        .await
+        .unwrap_or_else(|| SearchSuggestResponse {
+            query,
+            engine,
+            suggestions: Vec::new(),
+        });
 
     Ok(ApiResponse::ok(resp))
 }
@@ -319,22 +313,6 @@ async fn translate_text(
     hasher.update(format!("{provider}|{from}|{to}|{text}").as_bytes());
     let cache_key = format!("translate:{:x}", hasher.finalize());
 
-    // High-cardinality dynamic translations stay strictly in L1 memory cache + Singleflight
-    if let Some(val) = state.mem_cache_get(&cache_key).await {
-        if let Ok(resp) = serde_json::from_value::<TranslateResponse>(val) {
-            return Ok(ApiResponse::ok(resp));
-        }
-    }
-
-    let flight_lock = state.acquire_singleflight(&cache_key);
-    let _flight_guard = flight_lock.lock().await;
-
-    if let Some(val) = state.mem_cache_get(&cache_key).await {
-        if let Ok(resp) = serde_json::from_value::<TranslateResponse>(val) {
-            return Ok(ApiResponse::ok(resp));
-        }
-    }
-
     let inferred_from = if from == "auto" {
         if has_cjk {
             "zh-CN".to_string()
@@ -345,41 +323,42 @@ async fn translate_text(
         from.clone()
     };
 
-    let attempt = if provider == "mymemory" {
-        match translate_via_mymemory(&state.http_client, &text, &inferred_from, &to).await {
-            Some(res) => Some(("mymemory".to_string(), res.0, res.1)),
-            None => translate_via_google(&state.http_client, &text, &from, &to)
-                .await
-                .map(|r| ("google".to_string(), r.0, r.1)),
-        }
-    } else {
-        match translate_via_google(&state.http_client, &text, &from, &to).await {
-            Some(res) => Some(("google".to_string(), res.0, res.1)),
-            None => translate_via_mymemory(&state.http_client, &text, &inferred_from, &to)
-                .await
-                .map(|r| ("mymemory".to_string(), r.0, r.1)),
-        }
-    };
-
-    let resp = match attempt {
-        Some((used_provider, translated, detected)) => {
-            let r = TranslateResponse {
-                text,
-                translated_text: translated,
-                detected_lang: detected,
-                target_lang: to,
-                provider: used_provider,
-                fallback_used: false,
-                external_links,
+    // High-cardinality dynamic translations stay strictly in L1 memory cache + Singleflight
+    let tiered = TieredCache::memory_only(&state);
+    let resp = tiered
+        .get_or_load_mem(&cache_key, false, || async {
+            let attempt = if provider == "mymemory" {
+                match translate_via_mymemory(&state.http_client, &text, &inferred_from, &to).await {
+                    Some(res) => Some(("mymemory".to_string(), res.0, res.1)),
+                    None => translate_via_google(&state.http_client, &text, &from, &to)
+                        .await
+                        .map(|r| ("google".to_string(), r.0, r.1)),
+                }
+            } else {
+                match translate_via_google(&state.http_client, &text, &from, &to).await {
+                    Some(res) => Some(("google".to_string(), res.0, res.1)),
+                    None => translate_via_mymemory(&state.http_client, &text, &inferred_from, &to)
+                        .await
+                        .map(|r| ("mymemory".to_string(), r.0, r.1)),
+                }
             };
-            if let Ok(val) = serde_json::to_value(&r) {
-                state
-                    .mem_cache_set(cache_key, val, TRANSLATE_CACHE_TTL_SECS)
-                    .await;
-            }
-            r
-        }
-        None => TranslateResponse {
+
+            let (used_provider, translated, detected) = attempt?;
+            Some((
+                TranslateResponse {
+                    text: text.clone(),
+                    translated_text: translated,
+                    detected_lang: detected,
+                    target_lang: to.clone(),
+                    provider: used_provider,
+                    fallback_used: false,
+                    external_links: external_links.clone(),
+                },
+                TRANSLATE_CACHE_TTL_SECS,
+            ))
+        })
+        .await
+        .unwrap_or_else(|| TranslateResponse {
             text,
             translated_text: String::new(),
             detected_lang: inferred_from,
@@ -387,8 +366,7 @@ async fn translate_text(
             provider: "fallback".to_string(),
             fallback_used: true,
             external_links,
-        },
-    };
+        });
 
     Ok(ApiResponse::ok(resp))
 }

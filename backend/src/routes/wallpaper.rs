@@ -136,7 +136,7 @@ async fn get_wallpapers(
             ORDER BY sort_order ASC, id ASC
             "#,
         )
-        .fetch_all(&state.db)
+        .fetch_all(&state.read_db)
         .await?
     } else {
         sqlx::query_as(
@@ -148,7 +148,7 @@ async fn get_wallpapers(
             "#,
         )
         .bind(&category)
-        .fetch_all(&state.db)
+        .fetch_all(&state.read_db)
         .await?
     };
 
@@ -286,7 +286,7 @@ async fn list_favorites(
         "#,
     )
     .bind(&auth.user_id)
-    .fetch_all(&state.db)
+    .fetch_all(&state.read_db)
     .await?;
 
     let items = rows.into_iter().map(WallpaperFavorite::from).collect();

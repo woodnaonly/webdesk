@@ -11,6 +11,7 @@ use serde_json::Value;
 
 use crate::{
     error::{AppError, AppQuery, AppResult},
+    infra::TieredCache,
     middleware::auth::OptionalAuthUser,
     models::{ApiResponse, AppState},
     net_guard::{read_json_capped, DEFAULT_UPSTREAM_MAX_BYTES},
@@ -439,79 +440,61 @@ pub(crate) async fn get_daily_quote(
     let force_refresh = params.refresh.unwrap_or(false) && maybe_user.is_some();
     let cache_key = format!("quote:v1:{}", hitokoto_cat.unwrap_or("all"));
 
-    if !force_refresh {
-        if let Some(val) = state.mem_cache_get(&cache_key).await {
-            if let Ok(cached) = serde_json::from_value::<QuoteResponse>(val) {
-                return Ok(ApiResponse::ok(cached));
+    let tiered = TieredCache::memory_only(&state);
+    let quote = tiered
+        .get_or_load_mem(&cache_key, force_refresh, || async {
+            let url = match hitokoto_cat {
+                Some(c) => format!("https://v1.hitokoto.cn/?c={c}&encode=json"),
+                None => "https://v1.hitokoto.cn/?encode=json".to_string(),
+            };
+
+            let resp = state
+                .http_client
+                .get(&url)
+                .timeout(Duration::from_secs(QUOTE_TIMEOUT_SECS))
+                .send()
+                .await
+                .ok()?;
+            if !resp.status().is_success() {
+                return None;
             }
-        }
-    }
+            let body = read_json_capped::<Value>(resp, DEFAULT_UPSTREAM_MAX_BYTES)
+                .await
+                .ok()?;
+            let text = body
+                .get("hitokoto")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
 
-    let flight_lock = state.acquire_singleflight(&cache_key);
-    let _flight_guard = flight_lock.lock().await;
+            let from = body
+                .get("from")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("一言")
+                .to_string();
+            let author = body
+                .get("from_who")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("佚名")
+                .to_string();
 
-    if !force_refresh {
-        if let Some(val) = state.mem_cache_get(&cache_key).await {
-            if let Ok(cached) = serde_json::from_value::<QuoteResponse>(val) {
-                return Ok(ApiResponse::ok(cached));
-            }
-        }
-    }
-
-    let url = match hitokoto_cat {
-        Some(c) => format!("https://v1.hitokoto.cn/?c={c}&encode=json"),
-        None => "https://v1.hitokoto.cn/?encode=json".to_string(),
-    };
-
-    if let Ok(resp) = state
-        .http_client
-        .get(&url)
-        .timeout(Duration::from_secs(QUOTE_TIMEOUT_SECS))
-        .send()
+            Some((
+                QuoteResponse {
+                    text: text.to_string(),
+                    from,
+                    author,
+                },
+                QUOTE_MEM_CACHE_TTL_SECS,
+            ))
+        })
         .await
-    {
-        if resp.status().is_success() {
-            if let Ok(body) = read_json_capped::<Value>(resp, DEFAULT_UPSTREAM_MAX_BYTES).await {
-                if let Some(text) = body
-                    .get("hitokoto")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    let from = body
-                        .get("from")
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("一言")
-                        .to_string();
-                    let author = body
-                        .get("from_who")
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("佚名")
-                        .to_string();
+        .unwrap_or_else(|| pick_fallback_quote(params.category.as_deref()));
 
-                    let quote = QuoteResponse {
-                        text: text.to_string(),
-                        from,
-                        author,
-                    };
-                    if let Ok(val) = serde_json::to_value(&quote) {
-                        state
-                            .mem_cache_set(cache_key, val, QUOTE_MEM_CACHE_TTL_SECS)
-                            .await;
-                    }
-                    return Ok(ApiResponse::ok(quote));
-                }
-            }
-        }
-    }
-
-    Ok(ApiResponse::ok(pick_fallback_quote(
-        params.category.as_deref(),
-    )))
+    Ok(ApiResponse::ok(quote))
 }
 
 #[cfg(test)]
