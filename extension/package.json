@@ -27,7 +27,7 @@
   },
   "devDependencies": {
     "@tailwindcss/vite": "catalog:",
-    "@types/chrome": "^0.0.321",
+    "@types/chrome": "^0.3.10",
     "@types/node": "catalog:",
     "@types/qrcode": "catalog:",
     "@types/react": "catalog:",
