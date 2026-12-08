@@ -102,7 +102,7 @@ jobs:
         run: pnpm zip:extension
 
       - name: Upload Chrome MV3 extension ZIP artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: webdesk-chrome-extension
           path: extension/release/webdesk-extension-v*.zip
