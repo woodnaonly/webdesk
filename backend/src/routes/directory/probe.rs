@@ -22,6 +22,17 @@ pub struct FetchIconResponse {
     pub fallback_color: String,
     pub icon_text: String,
     pub fetched: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HtmlMeta {
+    pub theme_color: Option<String>,
+    pub og_title: Option<String>,
+    pub description: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -66,17 +77,20 @@ fn html_link_tag_regex() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"(?is)<link\b[^>]*>").expect("valid html link tag regex"))
 }
 
+fn html_meta_tag_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?is)<meta\b[^>]*>").expect("valid html meta tag regex"))
+}
+
 fn html_attr_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r#"(?is)([a-zA-Z0-9_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#)
+        Regex::new(r#"(?is)([a-zA-Z0-9_:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#)
             .expect("valid html attribute regex")
     })
 }
 
-pub(crate) fn extract_html_title(html: &str) -> Option<String> {
-    let caps = html_title_regex().captures(html)?;
-    let raw = caps.get(1)?.as_str();
+fn clean_meta_text(raw: &str, max_chars: usize) -> Option<String> {
     let cleaned = decode_html_entities(raw)
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -85,7 +99,104 @@ pub(crate) fn extract_html_title(html: &str) -> Option<String> {
     if trimmed.is_empty() {
         None
     } else {
-        Some(trimmed.chars().take(80).collect())
+        Some(trimmed.chars().take(max_chars).collect())
+    }
+}
+
+/// Validate and normalize `#RGB` or `#RRGGBB` hex theme colors into uppercase `#RRGGBB`.
+pub fn normalize_hex_theme_color(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let hex = trimmed.strip_prefix('#')?;
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    match hex.len() {
+        3 => {
+            let mut out = String::with_capacity(7);
+            out.push('#');
+            for ch in hex.chars() {
+                let upper = ch.to_ascii_uppercase();
+                out.push(upper);
+                out.push(upper);
+            }
+            Some(out)
+        }
+        6 => Some(format!("#{}", hex.to_ascii_uppercase())),
+        _ => None,
+    }
+}
+
+pub fn extract_html_title(html: &str) -> Option<String> {
+    let caps = html_title_regex().captures(html)?;
+    let raw = caps.get(1)?.as_str();
+    clean_meta_text(raw, 80)
+}
+
+/// Extract `<meta name="theme-color">`, `<meta property="og:title">`,
+/// and `<meta name="description">` / `<meta property="og:description">` from HTML.
+pub fn extract_html_meta(html: &str) -> HtmlMeta {
+    let meta_re = html_meta_tag_regex();
+    let attr_re = html_attr_regex();
+
+    let mut theme_color_unconditioned: Option<String> = None;
+    let mut theme_color_fallback: Option<String> = None;
+    let mut og_title: Option<String> = None;
+    let mut meta_desc: Option<String> = None;
+    let mut og_desc: Option<String> = None;
+
+    for mat in meta_re.find_iter(html) {
+        let tag = mat.as_str();
+        let mut name = String::new();
+        let mut property = String::new();
+        let mut content = String::new();
+        let mut has_media = false;
+
+        for cap in attr_re.captures_iter(tag) {
+            let key = cap
+                .get(1)
+                .map(|m| m.as_str().to_ascii_lowercase())
+                .unwrap_or_default();
+            let val = cap
+                .get(2)
+                .or_else(|| cap.get(3))
+                .or_else(|| cap.get(4))
+                .map(|m| m.as_str().trim())
+                .unwrap_or_default();
+
+            match key.as_str() {
+                "name" => name = val.to_ascii_lowercase(),
+                "property" => property = val.to_ascii_lowercase(),
+                "content" => content = val.to_string(),
+                "media" if !val.is_empty() => has_media = true,
+                _ => {}
+            }
+        }
+
+        if content.is_empty() {
+            continue;
+        }
+
+        if name == "theme-color" {
+            if let Some(hex) = normalize_hex_theme_color(&content) {
+                if !has_media && theme_color_unconditioned.is_none() {
+                    theme_color_unconditioned = Some(hex);
+                } else if theme_color_fallback.is_none() {
+                    theme_color_fallback = Some(hex);
+                }
+            }
+        } else if (property == "og:title" || name == "og:title") && og_title.is_none() {
+            og_title = clean_meta_text(&content, 80);
+        } else if name == "description" && meta_desc.is_none() {
+            meta_desc = clean_meta_text(&content, 140);
+        } else if (property == "og:description" || name == "og:description") && og_desc.is_none() {
+            og_desc = clean_meta_text(&content, 140);
+        }
+    }
+
+    HtmlMeta {
+        theme_color: theme_color_unconditioned.or(theme_color_fallback),
+        og_title,
+        description: meta_desc.or(og_desc),
     }
 }
 

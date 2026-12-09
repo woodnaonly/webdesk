@@ -237,6 +237,7 @@ fn fallback_search_engines() -> Vec<SearchEngine> {
             enabled: true,
             default_active: Some(true),
             is_custom: Some(false),
+            bang: None,
         },
         SearchEngine {
             id: "google".to_string(),
@@ -246,6 +247,7 @@ fn fallback_search_engines() -> Vec<SearchEngine> {
             enabled: true,
             default_active: Some(false),
             is_custom: Some(false),
+            bang: None,
         },
         SearchEngine {
             id: "bing".to_string(),
@@ -255,6 +257,7 @@ fn fallback_search_engines() -> Vec<SearchEngine> {
             enabled: true,
             default_active: Some(false),
             is_custom: Some(false),
+            bang: None,
         },
     ]
 }

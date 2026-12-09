@@ -10,7 +10,7 @@ import { getChromeApi, isChromeExtension, readLocalServerBaseUrl } from './chrom
 
 export { chromePermissionsCall, isDefaultPermittedServer, resolveHostPermissionTarget };
 
-export type OptionalExtensionApiPermission = 'bookmarks' | 'management';
+export type OptionalExtensionApiPermission = 'bookmarks' | 'management' | 'tabs';
 
 export interface GrantedExtensionPermissionsSnapshot {
   permissions: string[];
@@ -237,7 +237,7 @@ export async function listGrantedExtensionPermissions(): Promise<GrantedExtensio
 }
 
 /**
- * Revoke an optional Chrome API permission (`bookmarks` or `management`).
+ * Revoke an optional browser API permission (`bookmarks`, `management`, or `tabs`).
  */
 export async function revokeOptionalExtensionPermission(
   permission: OptionalExtensionApiPermission,

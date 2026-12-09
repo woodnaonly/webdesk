@@ -3,22 +3,33 @@ import { afterEach, describe, it } from 'node:test';
 import {
   ACTION_FEEDBACK_BADGE_STALE_MS,
   buildPendingBookmarkKey,
+  EXTENSION_RUNTIME_MESSAGES,
   EXTENSION_STORAGE_KEYS,
   type PendingExtensionBookmark,
+  QUOTA_LIMITS,
 } from '@webdesk/shared';
 import {
   ACTION_FEEDBACK_BADGE_DURATION_MS,
   COMMAND_OPEN_WEBDESK,
   createServiceWorkerController,
   defaultCreateContextMenuItem,
+  isFlushCloudSyncMessage,
+  SW_FLUSH_TIMEOUT_MS,
 } from '../src/background/handlers.ts';
 import {
   type ContextMenuItemDefinition,
+  computeContextMenuPagesSignature,
   healStaleActionFeedbackBadge,
   MENU_ID_ADD_LINK,
   MENU_ID_ADD_LINK_DOCK,
+  MENU_ID_ADD_LINK_ROOT,
   MENU_ID_ADD_PAGE,
+  MENU_ID_ADD_PAGE_DOCK,
   MENU_ID_ADD_PAGE_ROOT,
+  MENU_ID_CLIP_NOTE,
+  MENU_ID_CLIP_TODO,
+  MENU_PREFIX_ADD_PAGE_FOLDER,
+  MENU_PREFIX_ADD_PAGE_SUBMENU,
 } from '../src/shared/extensionUx.ts';
 
 function createFakeTimerHarness() {
@@ -239,8 +250,8 @@ describe('Extension MV3 Service Worker Event Handlers', () => {
 
     assert.equal(res1.rebuilt, true);
     assert.equal(res2.rebuilt, true);
-    assert.equal(res1.itemCount, 10);
-    assert.equal(res2.itemCount, 12);
+    assert.equal(res1.itemCount, 12);
+    assert.equal(res2.itemCount, 14);
 
     const firstPersistIdx = ops.findIndex((o) => o.startsWith(`persist:${res1.signature}`));
     const secondRemoveIdx = ops.lastIndexOf('removeAll:start');
@@ -381,7 +392,7 @@ describe('Extension MV3 Service Worker Event Handlers', () => {
       'local',
     );
     assert.equal(metaChange.rebuiltMenu, true);
-    assert.equal(menuCreateCount, 10);
+    assert.equal(menuCreateCount, 12);
 
     // 6. Command handler
     assert.equal(await controller.handleCommand('other-command'), false);
@@ -557,7 +568,8 @@ describe('Extension MV3 Service Worker Event Handlers', () => {
       }
     }
 
-    // 2. Partial creation failure must clean up partial menus, clear stale signature, and retry next time
+    // 2. Partial creation failure must preserve already-created menus (NO removeAll wipe),
+    //    clear stale signature, and self-heal on next cold wakeup
     let persistedSig: string | null = 'stale-sig';
     let clearCount = 0;
     let removeAllCount = 0;
@@ -577,6 +589,7 @@ describe('Extension MV3 Service Worker Event Handlers', () => {
         return true;
       },
       readStoredMeta: async () => ({ pages: [{ id: 'p1', name: '主页' }] }),
+      readStoredLocale: async () => 'zh-CN',
       getPersistedMenuSignature: async () => persistedSig,
       setPersistedMenuSignature: async (sig) => {
         persistedSig = sig;
@@ -592,19 +605,20 @@ describe('Extension MV3 Service Worker Event Handlers', () => {
       false,
     );
     assert.equal(failedRebuild.rebuilt, false);
+    assert.equal(failedRebuild.itemCount, 3);
     assert.equal(persistedSig, null);
     assert.equal(clearCount, 1);
     assert.equal(
       removeAllCount,
-      2,
-      'Expected removeAllContextMenus before creation AND again for cleanup after partial failure',
+      1,
+      'Must NOT wipe already-created menus with a second removeAllContextMenus() on partial failure',
     );
 
     // 3. Cold wakeup with no persisted signature runs non-forced fallback and succeeds on retry
     shouldFailCreate = false;
     const wakeupOutcome = await controller.ensureContextMenusOnWakeup();
     assert.equal(wakeupOutcome?.rebuilt, true);
-    assert.equal(persistedSig, '__single__');
+    assert.equal(persistedSig, computeContextMenuPagesSignature([], 'zh-CN'));
 
     // 4. Subsequent cold wakeup with persisted signature skips rebuild
     const secondWakeup = await controller.ensureContextMenusOnWakeup();
@@ -629,6 +643,461 @@ describe('Extension MV3 Service Worker Event Handlers', () => {
     );
     assert.equal(res.syncedBadge, false);
     assert.equal(syncCount, 0);
+  });
+
+  it('creates context menu children strictly sequentially per parent after parents complete, rebuilds on LOCALE change, and deduplicates wakeup vs lifecycle init', async () => {
+    const activeByParent = new Map<string, number>();
+    let sameParentOverlap = false;
+    let parentsCompleted = 0;
+    let childStartedBeforeParentsDone = false;
+    const createdByParent = new Map<string, string[]>();
+    const createdTitles = new Map<string, string>();
+    let removeAllCalls = 0;
+    let persistedSig: string | null = null;
+    let currentLocale: 'zh-CN' | 'en-US' = 'zh-CN';
+
+    const controller = createServiceWorkerController({
+      hasContextMenusCreate: () => true,
+      removeAllContextMenus: async () => {
+        removeAllCalls += 1;
+        createdByParent.clear();
+        createdTitles.clear();
+      },
+      readStoredMeta: async () => ({
+        pages: [
+          { id: 'p1', name: '主页' },
+          { id: 'p2', name: '开发' },
+          { id: 'p3', name: '工具' },
+        ],
+      }),
+      readStoredLocale: async () => currentLocale,
+      getPersistedMenuSignature: async () => persistedSig,
+      setPersistedMenuSignature: async (sig) => {
+        persistedSig = sig;
+      },
+      syncPendingBadge: async () => undefined,
+      createContextMenuItem: async (def) => {
+        if (def.title) {
+          createdTitles.set(def.id, def.title);
+        }
+        if (!def.parentId) {
+          await new Promise((r) => setTimeout(r, 8));
+          parentsCompleted += 1;
+          return true;
+        }
+        if (parentsCompleted < 4) {
+          childStartedBeforeParentsDone = true;
+        }
+        const cur = (activeByParent.get(def.parentId) ?? 0) + 1;
+        activeByParent.set(def.parentId, cur);
+        if (cur > 1) {
+          sameParentOverlap = true;
+        }
+        // Varying delays prove order is strictly sequential within each parent
+        const delayMs = def.id.endsWith('p1') ? 15 : 3;
+        await new Promise((r) => setTimeout(r, delayMs));
+        const list = createdByParent.get(def.parentId) ?? [];
+        list.push(def.id);
+        createdByParent.set(def.parentId, list);
+        activeByParent.set(def.parentId, (activeByParent.get(def.parentId) ?? 1) - 1);
+        return true;
+      },
+    });
+
+    // 1. Concurrent cold wakeup + onInstalled/onStartup lifecycle init -> ONLY 1 removeAll + rebuild!
+    await Promise.all([controller.ensureContextMenusOnWakeup(), controller.handleLifecycleInit()]);
+    assert.equal(removeAllCalls, 1, 'Wakeup + lifecycle init must NOT rebuild menus twice');
+    assert.equal(childStartedBeforeParentsDone, false);
+    assert.equal(
+      sameParentOverlap,
+      false,
+      'Sibling children within the same parent must execute strictly sequentially for deterministic ordering',
+    );
+    assert.deepEqual(createdByParent.get(MENU_ID_ADD_PAGE_ROOT), [
+      'webdesk-add-page:page:p1',
+      'webdesk-add-page:page:p2',
+      'webdesk-add-page:page:p3',
+      'webdesk-add-page:sep',
+      MENU_ID_ADD_PAGE_DOCK,
+    ]);
+    assert.deepEqual(createdByParent.get(MENU_ID_ADD_LINK_ROOT), [
+      'webdesk-add-link:page:p1',
+      'webdesk-add-link:page:p2',
+      'webdesk-add-link:page:p3',
+      'webdesk-add-link:sep',
+      MENU_ID_ADD_LINK_DOCK,
+    ]);
+    assert.equal(createdTitles.get(MENU_ID_ADD_PAGE_ROOT), '添加到 WebDesk 云桌面');
+    assert.equal(createdTitles.get(MENU_ID_ADD_PAGE_DOCK), '底部程序坞 (Dock)');
+
+    // 2. Switching locale in chrome.storage.local triggers bilingual menu rebuild to English
+    currentLocale = 'en-US';
+    const localeChange = await controller.handleStorageChanged(
+      { [EXTENSION_STORAGE_KEYS.LOCALE]: { oldValue: 'zh-CN', newValue: 'en-US' } },
+      'local',
+    );
+    assert.equal(localeChange.rebuiltMenu, true);
+    assert.equal(removeAllCalls, 2);
+    assert.equal(createdTitles.get(MENU_ID_ADD_PAGE_ROOT), 'Add to WebDesk Cloud Desktop');
+    assert.equal(createdTitles.get(MENU_ID_ADD_LINK_ROOT), 'Bookmark Link to WebDesk');
+    assert.equal(createdTitles.get(MENU_ID_ADD_PAGE_DOCK), 'Bottom Dock');
+    assert.equal(createdTitles.get(MENU_ID_CLIP_NOTE), 'Clip Selection to WebDesk Note');
+    assert.equal(createdTitles.get(MENU_ID_CLIP_TODO), 'Clip Selection as WebDesk To-Do');
+  });
+
+  it('creates 3-level folder submenus sequentially and handles folder bookmark & selection clip (note/todo) clicks', async () => {
+    const enqueued: PendingExtensionBookmark[] = [];
+    const badgeCalls: Array<{ text: string; color: string }> = [];
+    const createdDefs: ContextMenuItemDefinition[] = [];
+    const timers = createFakeTimerHarness();
+
+    const controller = createServiceWorkerController({
+      hasContextMenusCreate: () => true,
+      removeAllContextMenus: async () => undefined,
+      createContextMenuItem: async (def) => {
+        createdDefs.push(def);
+        return true;
+      },
+      getPersistedMenuSignature: async () => null,
+      setPersistedMenuSignature: async () => undefined,
+      enqueueBookmark: async (entry) => {
+        enqueued.push(entry);
+      },
+      setBadgeFeedback: (text, color) => {
+        badgeCalls.push({ text, color });
+      },
+      syncPendingBadge: async () => undefined,
+      now: () => 1_780_000_000_000,
+      scheduleTimeout: timers.scheduleTimeout,
+      cancelTimeout: timers.cancelTimeout,
+    });
+
+    const rebuild = await controller.rebuildContextMenusFromMeta(
+      {
+        pages: [
+          {
+            id: 'p-work',
+            name: '工作台',
+            folders: [
+              { id: 'f-docs', name: '开发文档' },
+              { id: 'f-ai', name: 'AI 工具' },
+            ],
+          },
+        ],
+      },
+      true,
+    );
+    assert.equal(rebuild.rebuilt, true);
+    const subIdx = createdDefs.findIndex((d) => d.id === `${MENU_PREFIX_ADD_PAGE_SUBMENU}p-work`);
+    const folderIdx = createdDefs.findIndex(
+      (d) => d.id === `${MENU_PREFIX_ADD_PAGE_FOLDER}p-work/f-docs`,
+    );
+    assert.ok(
+      subIdx >= 0 && folderIdx > subIdx,
+      'Folder menu item must be created after page submenu',
+    );
+
+    // 1. Right-click directly into folder
+    const folderOutcome = await controller.handleContextMenuClick(
+      {
+        menuItemId: `${MENU_PREFIX_ADD_PAGE_FOLDER}p-work/f-docs`,
+        pageUrl: 'https://docs.rs/axum',
+      },
+      { title: 'Axum Docs' },
+    );
+    assert.equal(folderOutcome.ok, true);
+    assert.equal(enqueued[0]?.targetType, 'folder');
+    assert.equal(enqueued[0]?.targetPageId, 'p-work');
+    assert.equal(enqueued[0]?.targetFolderId, 'f-docs');
+    assert.equal(enqueued[0]?.title, 'Axum Docs');
+
+    // 2. Selection clip to Note
+    const noteOutcome = await controller.handleContextMenuClick(
+      {
+        menuItemId: MENU_ID_CLIP_NOTE,
+        pageUrl: 'https://example.com/article',
+        selectionText: '  Remember to benchmark MV3 cold start.  ',
+      },
+      { title: 'MV3 Guide' },
+    );
+    assert.equal(noteOutcome.ok, true);
+    assert.equal(enqueued[1]?.targetType, 'note');
+    assert.equal(enqueued[1]?.title, 'MV3 Guide');
+    assert.equal(enqueued[1]?.url, 'https://example.com/article');
+    assert.equal(enqueued[1]?.content, 'Remember to benchmark MV3 cold start.');
+
+    // 3. Selection clip to Note without page title falls back to '网页剪藏'
+    const fallbackNote = await controller.handleContextMenuClick({
+      menuItemId: MENU_ID_CLIP_NOTE,
+      pageUrl: 'https://example.com/no-title',
+      selectionText: 'Clipped body text',
+    });
+    assert.equal(fallbackNote.ok, true);
+    assert.equal(enqueued[2]?.title, '网页剪藏');
+
+    // 4. Selection clip to To-Do truncates title to 120 chars while keeping full content
+    const longSelection = '任务项：'.repeat(40);
+    const todoOutcome = await controller.handleContextMenuClick({
+      menuItemId: MENU_ID_CLIP_TODO,
+      pageUrl: 'https://example.com/tasks',
+      selectionText: longSelection,
+    });
+    assert.equal(todoOutcome.ok, true);
+    assert.equal(enqueued[3]?.targetType, 'todo');
+    assert.equal(enqueued[3]?.title, longSelection.slice(0, 120));
+    assert.equal(enqueued[3]?.content, longSelection);
+
+    // 5. Empty selection rejected with error feedback
+    const emptyOutcome = await controller.handleContextMenuClick({
+      menuItemId: MENU_ID_CLIP_TODO,
+      pageUrl: 'https://example.com/tasks',
+      selectionText: '   ',
+    });
+    assert.equal(emptyOutcome.ok, false);
+    assert.equal(emptyOutcome.reason, 'empty-selection');
+    assert.equal(badgeCalls[badgeCalls.length - 1]?.text, '!');
+
+    controller.dispose();
+  });
+
+  it('relays same-origin FLUSH_CLOUD_SYNC PUT with fail-closed sender, live storage token, 1MB cap, 12s timeout, and { version, updatedAt } parsing', async () => {
+    assert.equal(SW_FLUSH_TIMEOUT_MS, 12_000);
+
+    const fetchCalls: Array<{
+      url: string;
+      method: string;
+      headers: Record<string, string>;
+      body: string;
+      credentials: string;
+      hasSignal: boolean;
+    }> = [];
+    let configuredServerUrl = 'https://desk.example.com/sub';
+    let liveStoredToken: string | null = 'live-authoritative-jwt';
+    let nextResponseVersion = 42;
+    let nextUpdatedAt = '2026-12-09T08:00:00Z';
+
+    const controller = createServiceWorkerController({
+      getRuntimeId: () => 'own-ext-id',
+      readStoredServerUrl: async () => configuredServerUrl,
+      readStoredAuthToken: async () => liveStoredToken,
+      fetchFn: async (input, init) => {
+        fetchCalls.push({
+          url: input,
+          method: init.method,
+          headers: init.headers,
+          body: init.body,
+          credentials: init.credentials,
+          hasSignal: Boolean(init.signal),
+        });
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            code: 0,
+            message: 'ok',
+            data: { version: nextResponseVersion, updatedAt: nextUpdatedAt },
+          }),
+        };
+      },
+    });
+
+    assert.equal(
+      isFlushCloudSyncMessage({ type: EXTENSION_RUNTIME_MESSAGES.FLUSH_CLOUD_SYNC }),
+      true,
+    );
+    assert.equal(isFlushCloudSyncMessage({ type: 'OTHER' }), false);
+
+    // 1. Valid >= 60KB payload on same-origin reverse-proxy subpath -> uses live authoritative token
+    //    (overriding stale message header/token) and returns { ok, status, version, updatedAt }
+    const largeBody = JSON.stringify({
+      config: { pages: [{ id: 'p1', pad: 'x'.repeat(65_000) }] },
+      expectedVersion: 12,
+    });
+    const okOutcome = await controller.handleFlushCloudSyncMessage(
+      {
+        type: EXTENSION_RUNTIME_MESSAGES.FLUSH_CLOUD_SYNC,
+        url: 'https://desk.example.com/sub/api/v1/config',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer stale-message-jwt',
+          'X-Ignored-Header': 'drop-me',
+        },
+        body: largeBody,
+      },
+      { id: 'own-ext-id' },
+    );
+    assert.deepEqual(okOutcome, {
+      ok: true,
+      status: 200,
+      version: 42,
+      updatedAt: '2026-12-09T08:00:00Z',
+    });
+    assert.equal(fetchCalls.length, 1);
+    assert.equal(fetchCalls[0].url, 'https://desk.example.com/sub/api/v1/config');
+    assert.equal(fetchCalls[0].method, 'PUT');
+    assert.equal(fetchCalls[0].credentials, 'omit');
+    assert.equal(fetchCalls[0].hasSignal, true);
+    assert.deepEqual(fetchCalls[0].headers, {
+      'Content-Type': 'application/json',
+      Authorization: 'Bearer live-authoritative-jwt',
+    });
+    assert.equal(fetchCalls[0].body, largeBody);
+
+    // 2. Nested payload format also uses authoritative live token
+    nextResponseVersion = 43;
+    nextUpdatedAt = '2026-12-09T08:01:00Z';
+    const nestedOutcome = await controller.handleFlushCloudSyncMessage(
+      {
+        type: EXTENSION_RUNTIME_MESSAGES.FLUSH_CLOUD_SYNC,
+        payload: {
+          url: 'https://desk.example.com/sub/api/v1/config',
+          token: 'stale-raw-token',
+          body: { config: { pages: [] }, expectedVersion: 42 },
+        },
+      },
+      { id: 'own-ext-id' },
+    );
+    assert.deepEqual(nestedOutcome, {
+      ok: true,
+      status: 200,
+      version: 43,
+      updatedAt: '2026-12-09T08:01:00Z',
+    });
+    assert.equal(fetchCalls.length, 2);
+    assert.equal(fetchCalls[1].headers.Authorization, 'Bearer live-authoritative-jwt');
+
+    // 3. Fail-closed sender check: foreign extension, missing sender, missing sender.id, or missing runtimeId
+    const foreignSender = await controller.handleFlushCloudSyncMessage(
+      {
+        type: EXTENSION_RUNTIME_MESSAGES.FLUSH_CLOUD_SYNC,
+        url: 'https://desk.example.com/sub/api/v1/config',
+        body: '{}',
+      },
+      { id: 'evil-other-extension' },
+    );
+    assert.equal(foreignSender.ok, false);
+    assert.equal(foreignSender.reason, 'unauthorized-sender');
+
+    const missingSender = await controller.handleFlushCloudSyncMessage({
+      type: EXTENSION_RUNTIME_MESSAGES.FLUSH_CLOUD_SYNC,
+      url: 'https://desk.example.com/sub/api/v1/config',
+      body: '{}',
+    });
+    assert.equal(missingSender.ok, false);
+    assert.equal(missingSender.reason, 'unauthorized-sender');
+
+    const noRuntimeController = createServiceWorkerController({
+      getRuntimeId: () => null,
+      readStoredServerUrl: async () => configuredServerUrl,
+      readStoredAuthToken: async () => 'live-token',
+      fetchFn: async () => ({ ok: true, status: 200 }),
+    });
+    const noRuntimeOutcome = await noRuntimeController.handleFlushCloudSyncMessage(
+      {
+        type: EXTENSION_RUNTIME_MESSAGES.FLUSH_CLOUD_SYNC,
+        url: 'https://desk.example.com/sub/api/v1/config',
+        body: '{}',
+      },
+      { id: 'own-ext-id' },
+    );
+    assert.equal(noRuntimeOutcome.ok, false);
+    assert.equal(noRuntimeOutcome.reason, 'unauthorized-sender');
+
+    // 4. Logged-out / missing authoritative token -> MUST return 'unauthorized' and NEVER send bare PUT
+    liveStoredToken = null;
+    const unauthOutcome = await controller.handleFlushCloudSyncMessage(
+      {
+        type: EXTENSION_RUNTIME_MESSAGES.FLUSH_CLOUD_SYNC,
+        url: 'https://desk.example.com/sub/api/v1/config',
+        token: 'stale-message-token-must-not-bypass-logout',
+        body: '{}',
+      },
+      { id: 'own-ext-id' },
+    );
+    assert.equal(unauthOutcome.ok, false);
+    assert.equal(unauthOutcome.reason, 'unauthorized');
+    liveStoredToken = 'live-authoritative-jwt';
+
+    // 5. Payload exceeding backend 1MB limit (`QUOTA_LIMITS.JSON_BODY_LIMIT_BYTES`) is rejected
+    const oversizedBody = 'a'.repeat(QUOTA_LIMITS.JSON_BODY_LIMIT_BYTES + 1);
+    const oversizedOutcome = await controller.handleFlushCloudSyncMessage(
+      {
+        type: EXTENSION_RUNTIME_MESSAGES.FLUSH_CLOUD_SYNC,
+        url: 'https://desk.example.com/sub/api/v1/config',
+        body: oversizedBody,
+      },
+      { id: 'own-ext-id' },
+    );
+    assert.equal(oversizedOutcome.ok, false);
+    assert.equal(oversizedOutcome.reason, 'invalid-body');
+
+    // 6. Reject SSRF / cross-origin / scheme / port / credentials / wrong path
+    const blockedCases: Array<{ url: string; expectedReason: string }> = [
+      { url: 'https://evil.example.com/sub/api/v1/config', expectedReason: 'origin-mismatch' },
+      { url: 'http://desk.example.com/sub/api/v1/config', expectedReason: 'origin-mismatch' },
+      { url: 'https://desk.example.com:8443/sub/api/v1/config', expectedReason: 'origin-mismatch' },
+      { url: 'http://169.254.169.254/latest/meta-data/', expectedReason: 'origin-mismatch' },
+      { url: 'file:///etc/passwd', expectedReason: 'invalid-url' },
+      {
+        url: 'https://user:pass@desk.example.com/sub/api/v1/config',
+        expectedReason: 'invalid-url',
+      },
+      { url: 'https://desk.example.com/sub/api/v1/auth/logout', expectedReason: 'invalid-path' },
+      { url: 'https://desk.example.com/api/v1/config', expectedReason: 'invalid-path' },
+    ];
+    for (const c of blockedCases) {
+      const res = await controller.handleFlushCloudSyncMessage(
+        {
+          type: EXTENSION_RUNTIME_MESSAGES.FLUSH_CLOUD_SYNC,
+          url: c.url,
+          body: '{}',
+        },
+        { id: 'own-ext-id' },
+      );
+      assert.equal(res.ok, false, `Expected "${c.url}" to be blocked`);
+      assert.equal(res.reason, c.expectedReason, `Unexpected reason for "${c.url}"`);
+    }
+
+    // No blocked request ever reached fetchFn
+    assert.equal(fetchCalls.length, 2);
+
+    // 7. Timeout protection aborts hanging fetch and cleans up timer
+    let clearedTimeoutCount = 0;
+    const hangingController = createServiceWorkerController({
+      getRuntimeId: () => 'own-ext-id',
+      readStoredServerUrl: async () => 'https://desk.example.com',
+      readStoredAuthToken: async () => 'live-token',
+      flushTimeoutMs: 25,
+      cancelTimeout: (id) => {
+        clearedTimeoutCount += 1;
+        clearTimeout(id);
+      },
+      fetchFn: (_input, init) =>
+        new Promise((_resolve, reject) => {
+          init.signal?.addEventListener('abort', () => {
+            const abortErr = new Error('The operation was aborted');
+            abortErr.name = 'AbortError';
+            reject(abortErr);
+          });
+        }),
+    });
+    const timeoutOutcome = await hangingController.handleFlushCloudSyncMessage(
+      {
+        type: EXTENSION_RUNTIME_MESSAGES.FLUSH_CLOUD_SYNC,
+        url: 'https://desk.example.com/api/v1/config',
+        body: '{}',
+      },
+      { id: 'own-ext-id' },
+    );
+    assert.equal(timeoutOutcome.ok, false);
+    assert.equal(timeoutOutcome.reason, 'timeout');
+    assert.equal(clearedTimeoutCount, 1);
+
+    // Non-matching message type is safely ignored
+    configuredServerUrl = 'https://webdesk.dyos.top';
+    const ignored = await controller.handleFlushCloudSyncMessage({ type: 'UNRELATED' });
+    assert.equal(ignored.ok, false);
+    assert.equal(ignored.reason, 'ignored');
   });
 });
 

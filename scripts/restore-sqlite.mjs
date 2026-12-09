@@ -48,6 +48,8 @@ Options:
   --archive=<path>     Path to a .tar.gz full backup archive or standalone .db snapshot.
   --target-dir=<dir>   Target WebDesk data directory containing the database and uploads.
                        Default: ./data
+  --staging-dir=<dir>  Optional parent directory for temporary TAR extraction staging.
+                       Set to a directory on the same disk as --target-dir to avoid filling /tmp tmpfs.
   --db-name=<name>     Target SQLite database filename inside --target-dir.
                        Default: ${DEFAULT_DB_NAME}
   --uploads-dir=<dir>  Target uploads directory name (relative to --target-dir) or path.
@@ -57,6 +59,8 @@ Options:
   --force              Allow overwriting existing data in --target-dir when --apply is set.
   --allow-active-wal   Override the active WAL (< 5s recent write) safety guard during --apply.
                        Only use if you are certain no WebDesk process is accessing the database.
+  --allow-uid-mismatch Allow probing/restoring as POSIX root (UID 0) against a non-root owned SQLite DB.
+                       Not recommended because SQLite WAL sidecars may become root-owned.
   -h, --help           Show this help message and exit.
 
 Safety Checklist (ALWAYS follow before --apply):
@@ -97,16 +101,28 @@ function normalizeUploadsDir(rawUploadsDir) {
   return trimmed;
 }
 
+function normalizeStagingDir(rawStagingDir) {
+  const trimmed = String(rawStagingDir ?? '').trim();
+  if (!trimmed || trimmed.includes('\0')) {
+    throw new Error(
+      `Invalid --staging-dir value: "${rawStagingDir}" (must be a non-empty directory path)`,
+    );
+  }
+  return path.resolve(process.cwd(), trimmed);
+}
+
 export function parseCliArgs(argv) {
   const opts = {
     help: false,
     archivePath: null,
     targetDir: path.join(rootDir, 'data'),
+    stagingDir: null,
     dbName: DEFAULT_DB_NAME,
     uploadsDir: DEFAULT_UPLOADS_DIR,
     apply: false,
     force: false,
     allowActiveWal: false,
+    allowUidMismatch: false,
   };
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -127,6 +143,10 @@ export function parseCliArgs(argv) {
       opts.allowActiveWal = true;
       continue;
     }
+    if (arg === '--allow-uid-mismatch') {
+      opts.allowUidMismatch = true;
+      continue;
+    }
     if (arg.startsWith('--archive=')) {
       opts.archivePath = path.resolve(process.cwd(), arg.slice('--archive='.length));
       continue;
@@ -143,6 +163,15 @@ export function parseCliArgs(argv) {
     if (arg === '--target-dir' && i + 1 < argv.length) {
       i += 1;
       opts.targetDir = path.resolve(process.cwd(), argv[i]);
+      continue;
+    }
+    if (arg.startsWith('--staging-dir=')) {
+      opts.stagingDir = normalizeStagingDir(arg.slice('--staging-dir='.length));
+      continue;
+    }
+    if (arg === '--staging-dir' && i + 1 < argv.length) {
+      i += 1;
+      opts.stagingDir = normalizeStagingDir(argv[i]);
       continue;
     }
     if (arg.startsWith('--db-name=')) {
@@ -204,21 +233,62 @@ export function checkActiveWalWrite(
 }
 
 /**
+ * Guards against opening a non-root-owned SQLite WAL database as POSIX root (UID 0),
+ * which risks creating root-owned `-wal`/`-shm` sidecars during exclusive-lock probing.
+ */
+export function checkRestorePosixUidMismatch(
+  dbStat,
+  {
+    platform = process.platform,
+    getuid = typeof process.getuid === 'function' ? () => process.getuid() : null,
+    allowUidMismatch = false,
+  } = {},
+) {
+  if (platform === 'win32' || allowUidMismatch || typeof getuid !== 'function') {
+    return { mismatch: false, currentUid: null, dbUid: dbStat?.uid ?? null, message: null };
+  }
+  const currentUid = getuid();
+  const dbUid = dbStat?.uid;
+  if (currentUid === 0 && typeof dbUid === 'number' && dbUid !== 0) {
+    const dbGid = typeof dbStat?.gid === 'number' ? dbStat.gid : dbUid;
+    return {
+      mismatch: true,
+      currentUid,
+      dbUid,
+      message:
+        `Refusing to open/probe SQLite database as root (UID 0) on a file owned by UID ${dbUid} (GID ${dbGid}).\n` +
+        'Opening a WAL-mode database as root can create root-owned -wal/-shm sidecars and break non-root container writes.\n' +
+        'Recommended fixes:\n' +
+        `  1. Run as UID ${dbUid} matching the database owner:\n` +
+        `       sudo -u "#${dbUid}" node scripts/restore-sqlite.mjs ...\n` +
+        `  2. Only if you intend to fix ownership afterward (e.g. \`chown -R ${dbUid}:${dbGid} ./data\`), pass --allow-uid-mismatch to override.`,
+    };
+  }
+  return { mismatch: false, currentUid, dbUid: dbUid ?? null, message: null };
+}
+
+/**
  * Probes whether another live process currently holds a SQLite connection/lock on `dbPath`
  * (even if the process has been idle longer than the 5s WAL mtime window).
  */
-export async function probeDatabaseExclusiveLock(dbPath) {
+export async function probeDatabaseExclusiveLock(dbPath, options = {}) {
+  const { statSyncFn = fs.statSync } = options;
   if (!fs.existsSync(dbPath)) {
     return { locked: false, reason: null };
   }
   let stat;
   try {
-    stat = fs.statSync(dbPath);
+    stat = statSyncFn(dbPath);
   } catch {
     return { locked: false, reason: null };
   }
   if (!stat.isFile() || stat.size < 16) {
     return { locked: false, reason: null };
+  }
+
+  const uidCheck = checkRestorePosixUidMismatch(stat, options);
+  if (uidCheck.mismatch) {
+    throw new Error(uidCheck.message);
   }
 
   // Verify SQLite magic header before probing so fake/corrupt files do not fail open/closed unexpectedly
@@ -631,7 +701,7 @@ export async function runSqliteIntegrityCheck(dbPath) {
 }
 
 export async function verifyBackupArchive(archivePath, options = {}) {
-  const { keepStagingDir = false } = options;
+  const { keepStagingDir = false, stagingBaseDir = null } = options;
 
   if (!fs.existsSync(archivePath)) {
     throw new Error(`Backup file not found: "${archivePath}"`);
@@ -659,7 +729,12 @@ export async function verifyBackupArchive(archivePath, options = {}) {
     };
   }
 
-  const stagingDir = fs.mkdtempSync(path.join(os.tmpdir(), 'webdesk-restore-stage-'));
+  let effectiveStagingBase = os.tmpdir();
+  if (stagingBaseDir) {
+    effectiveStagingBase = path.resolve(stagingBaseDir);
+    ensureSafeDir(effectiveStagingBase);
+  }
+  const stagingDir = fs.mkdtempSync(path.join(effectiveStagingBase, 'webdesk-restore-stage-'));
   let preserveStaging = false;
 
   try {
@@ -775,7 +850,12 @@ function resolveSafeUploadsTarget(targetDir, uploadsDir = DEFAULT_UPLOADS_DIR) {
  * or a custom relative/absolute path via `--uploads-dir`) with a cleanly staged directory built
  * from the backup archive, removing any post-backup dirty files while rolling back on rename failure.
  */
-function replaceUploadsAtomically(targetDir, entries, uploadsDir = DEFAULT_UPLOADS_DIR) {
+export function replaceUploadsAtomically(
+  targetDir,
+  entries,
+  uploadsDir = DEFAULT_UPLOADS_DIR,
+  { rmSyncFn = fs.rmSync } = {},
+) {
   const uploadsTarget = resolveSafeUploadsTarget(targetDir, uploadsDir);
   const uploadsParentDir = path.dirname(uploadsTarget);
   const uploadsBaseName = path.basename(uploadsTarget);
@@ -817,12 +897,6 @@ function replaceUploadsAtomically(targetDir, entries, uploadsDir = DEFAULT_UPLOA
 
     fs.renameSync(uploadsTempDir, uploadsTarget);
     applySafeMode(uploadsTarget, SAFE_DIR_MODE);
-
-    if (movedPrevious && fs.existsSync(uploadsPrevDir)) {
-      fs.rmSync(uploadsPrevDir, { recursive: true, force: true });
-    }
-
-    return restoredUploads;
   } catch (err) {
     if (movedPrevious && !fs.existsSync(uploadsTarget) && fs.existsSync(uploadsPrevDir)) {
       try {
@@ -832,19 +906,115 @@ function replaceUploadsAtomically(targetDir, entries, uploadsDir = DEFAULT_UPLOA
       }
     }
     if (fs.existsSync(uploadsTempDir)) {
-      fs.rmSync(uploadsTempDir, { recursive: true, force: true });
+      try {
+        fs.rmSync(uploadsTempDir, { recursive: true, force: true });
+      } catch {
+        // Ignore temp staging cleanup error during unwind
+      }
+    }
+    throw err;
+  }
+
+  // Post-commit cleanup: uploadsTarget is already atomically swapped into place, so cleanup errors
+  // must NEVER throw or trigger a reverse rollback that could tear DB and uploads apart.
+  if (movedPrevious && fs.existsSync(uploadsPrevDir)) {
+    try {
+      rmSyncFn(uploadsPrevDir, { recursive: true, force: true });
+    } catch (cleanupErr) {
+      console.warn(
+        `[restore-sqlite] WARN: Uploads directory replaced successfully, but failed to remove previous uploads backup "${uploadsPrevDir}": ${
+          cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)
+        }. Please remove it manually.`,
+      );
+    }
+  }
+
+  return restoredUploads;
+}
+
+function moveDbGroupToPreRestoreDir(targetDir, dbGroupNames, preRestoreDir) {
+  const existingNames = dbGroupNames.filter((name) => fs.existsSync(path.join(targetDir, name)));
+  if (existingNames.length === 0) {
+    return { preRestoreDir: null, movedFiles: [] };
+  }
+
+  ensureSafeDir(preRestoreDir, targetDir);
+  const movedFiles = [];
+  try {
+    for (const fileName of existingNames) {
+      const origPath = path.join(targetDir, fileName);
+      const backupPath = path.join(preRestoreDir, fileName);
+      fs.renameSync(origPath, backupPath);
+      movedFiles.push({ fileName, origPath, backupPath });
+    }
+    return { preRestoreDir, movedFiles };
+  } catch (err) {
+    for (let i = movedFiles.length - 1; i >= 0; i -= 1) {
+      const item = movedFiles[i];
+      if (fs.existsSync(item.backupPath) && !fs.existsSync(item.origPath)) {
+        try {
+          fs.renameSync(item.backupPath, item.origPath);
+        } catch {
+          // Best-effort rollback of partially moved DB group
+        }
+      }
+    }
+    if (fs.existsSync(preRestoreDir)) {
+      try {
+        fs.rmSync(preRestoreDir, { recursive: true, force: true });
+      } catch {
+        // Ignore cleanup errors
+      }
     }
     throw err;
   }
 }
 
+function rollbackDbGroupFromPreRestoreDir(
+  targetDir,
+  targetDbPath,
+  dbGroupNames,
+  movedFiles,
+  preRestoreDir,
+) {
+  // Remove any newly written or half-written target DB / sidecar / temp files before restoring originals
+  const tempWritePath = `${targetDbPath}.restore-tmp-${process.pid}`;
+  if (fs.existsSync(tempWritePath)) {
+    fs.rmSync(tempWritePath, { force: true });
+  }
+  for (const fileName of dbGroupNames) {
+    const destPath = path.join(targetDir, fileName);
+    if (fs.existsSync(destPath)) {
+      fs.rmSync(destPath, { force: true });
+    }
+  }
+
+  let restoredCount = 0;
+  for (const item of movedFiles) {
+    if (fs.existsSync(item.backupPath)) {
+      fs.renameSync(item.backupPath, item.origPath);
+      restoredCount += 1;
+    }
+  }
+
+  if (preRestoreDir && fs.existsSync(preRestoreDir)) {
+    fs.rmSync(preRestoreDir, { recursive: true, force: true });
+  }
+
+  return restoredCount;
+}
+
 export async function applyRestore(verified, archivePath, targetDir, force, options = {}) {
   const {
     allowActiveWal = false,
+    allowUidMismatch = false,
     activeWalWindowMs = ACTIVE_WAL_WINDOW_MS,
     dbName = DEFAULT_DB_NAME,
     uploadsDir = DEFAULT_UPLOADS_DIR,
-    replaceUploadsFn = replaceUploadsAtomically,
+    stagingBaseDir = null,
+    replaceUploadsFn = null,
+    copyDbFn = copyFileAtomicallyWithSafeMode,
+    rmSyncFn = fs.rmSync,
   } = options;
   const normalizedDbName = normalizeDbName(dbName);
   const normalizedUploadsDir = normalizeUploadsDir(uploadsDir);
@@ -852,7 +1022,12 @@ export async function applyRestore(verified, archivePath, targetDir, force, opti
     verified.kind === 'db' ? null : resolveSafeUploadsTarget(targetDir, normalizedUploadsDir);
   const targetDbPath = path.join(targetDir, normalizedDbName);
   const walPath = `${targetDbPath}-wal`;
-  const shmPath = `${targetDbPath}-shm`;
+  const dbGroupNames = [
+    normalizedDbName,
+    `${normalizedDbName}-wal`,
+    `${normalizedDbName}-shm`,
+    `${normalizedDbName}-journal`,
+  ];
 
   if (fs.existsSync(targetDbPath) && !force) {
     throw new Error(
@@ -862,7 +1037,7 @@ export async function applyRestore(verified, archivePath, targetDir, force, opti
 
   // Guard 1: Check whether a live process currently holds an active SQLite connection/lock
   // (catches running idle servers even when the -wal mtime is older than 5 seconds).
-  const lockCheck = await probeDatabaseExclusiveLock(targetDbPath);
+  const lockCheck = await probeDatabaseExclusiveLock(targetDbPath, { allowUidMismatch });
   if (lockCheck.locked) {
     if (!allowActiveWal) {
       throw new Error(
@@ -899,105 +1074,123 @@ export async function applyRestore(verified, archivePath, targetDir, force, opti
 
   ensureSafeDir(targetDir);
 
-  // Clean stale WAL / SHM sidecar files so SQLite opens the restored snapshot cleanly
-  for (const sidecar of [walPath, shmPath, `${targetDbPath}-journal`]) {
-    if (fs.existsSync(sidecar)) {
-      fs.rmSync(sidecar, { force: true });
-      console.log(`[restore-sqlite] Removed stale SQLite sidecar: ${sidecar}`);
-    }
-  }
-
-  if (verified.kind === 'db') {
-    copyFileAtomicallyWithSafeMode(archivePath, targetDbPath);
-    console.log(`[restore-sqlite] Restored SQLite database to: ${targetDbPath}`);
-    return { restoredUploads: 0 };
-  }
-
   let effectiveVerified = verified;
   let ownedStagingDir = verified.stagingDir ?? null;
-  let dbRollbackBackupPath = null;
-  let hadPreviousDb = false;
-  let dbOverwritten = false;
+  let preRestoreDir = null;
+  let movedFiles = [];
+  let restoreAttempted = false;
+  let restoreCommitted = false;
 
   try {
-    if (!ownedStagingDir) {
-      effectiveVerified = await verifyBackupArchive(archivePath, { keepStagingDir: true });
-      ownedStagingDir = effectiveVerified.stagingDir;
-    }
+    let sourceDbPath = archivePath;
+    if (verified.kind !== 'db') {
+      if (!ownedStagingDir) {
+        effectiveVerified = await verifyBackupArchive(archivePath, {
+          keepStagingDir: true,
+          stagingBaseDir,
+        });
+        ownedStagingDir = effectiveVerified.stagingDir;
+      }
 
-    const dbEntry = effectiveVerified.entries.find(
-      (e) => e.path === effectiveVerified.meta.databaseFile,
-    );
-    if (!dbEntry?.stagingPath) {
-      throw new Error('Staged database entry is unavailable for restore.');
-    }
-
-    // Snapshot existing database before overwriting so any uploads swap failure rolls back cleanly
-    if (fs.existsSync(targetDbPath)) {
-      hadPreviousDb = true;
-      dbRollbackBackupPath = path.join(
-        targetDir,
-        `.${normalizedDbName}.pre-restore-${process.pid}-${Date.now()}`,
+      const dbEntry = effectiveVerified.entries.find(
+        (e) => e.path === effectiveVerified.meta.databaseFile,
       );
-      fs.copyFileSync(targetDbPath, dbRollbackBackupPath);
-      applySafeMode(dbRollbackBackupPath, SAFE_FILE_MODE);
+      if (!dbEntry?.stagingPath) {
+        throw new Error('Staged database entry is unavailable for restore.');
+      }
+      sourceDbPath = dbEntry.stagingPath;
     }
 
-    copyFileAtomicallyWithSafeMode(dbEntry.stagingPath, targetDbPath);
-    dbOverwritten = true;
+    // Move existing DB + all SQLite sidecars (-wal / -shm / -journal) as a cohesive unit into
+    // a hidden temporary backup directory BEFORE overwriting anything, so rollback restores the
+    // exact pre-restore DB + WAL state without ever losing uncheckpointed sidecar data.
+    const candidatePreRestoreDir = path.join(
+      targetDir,
+      `.pre-restore-${process.pid}-${Date.now()}`,
+    );
+    const moved = moveDbGroupToPreRestoreDir(targetDir, dbGroupNames, candidatePreRestoreDir);
+    preRestoreDir = moved.preRestoreDir;
+    movedFiles = moved.movedFiles;
+    restoreAttempted = true;
+
+    copyDbFn(sourceDbPath, targetDbPath);
     console.log(`[restore-sqlite] Restored SQLite database to: ${targetDbPath}`);
 
-    const uploadsTarget = validatedUploadsTarget ?? path.resolve(targetDir, normalizedUploadsDir);
-    const restoredUploads = replaceUploadsFn(
-      targetDir,
-      effectiveVerified.entries,
-      normalizedUploadsDir,
-    );
-    console.log(
-      `[restore-sqlite] Atomically replaced ${uploadsTarget} with ${restoredUploads} upload file(s) (dir=0755, file=0644)`,
-    );
+    let restoredUploads = 0;
+    if (verified.kind !== 'db') {
+      const uploadsTarget = validatedUploadsTarget ?? path.resolve(targetDir, normalizedUploadsDir);
+      restoredUploads = replaceUploadsFn
+        ? replaceUploadsFn(targetDir, effectiveVerified.entries, normalizedUploadsDir)
+        : replaceUploadsAtomically(targetDir, effectiveVerified.entries, normalizedUploadsDir, {
+            rmSyncFn,
+          });
+      console.log(
+        `[restore-sqlite] Atomically replaced ${uploadsTarget} with ${restoredUploads} upload file(s) (dir=0755, file=0644)`,
+      );
+    }
 
-    if (dbRollbackBackupPath && fs.existsSync(dbRollbackBackupPath)) {
-      fs.rmSync(dbRollbackBackupPath, { force: true });
-      dbRollbackBackupPath = null;
+    // Both DB and uploads are now committed; post-commit cleanup must NEVER trigger a reverse rollback.
+    restoreCommitted = true;
+
+    if (preRestoreDir && fs.existsSync(preRestoreDir)) {
+      try {
+        rmSyncFn(preRestoreDir, { recursive: true, force: true });
+        preRestoreDir = null;
+        movedFiles = [];
+      } catch (cleanupErr) {
+        console.warn(
+          `[restore-sqlite] WARN: Restore committed successfully, but failed to remove pre-restore backup directory "${preRestoreDir}": ${
+            cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)
+          }. Please remove it manually once verified.`,
+        );
+      }
     }
 
     return { restoredUploads };
   } catch (err) {
-    if (dbOverwritten) {
+    if (restoreAttempted && !restoreCommitted) {
       try {
-        if (hadPreviousDb && dbRollbackBackupPath && fs.existsSync(dbRollbackBackupPath)) {
-          fs.renameSync(dbRollbackBackupPath, targetDbPath);
-          applySafeMode(targetDbPath, SAFE_FILE_MODE);
-          dbRollbackBackupPath = null;
+        const restoredCount = rollbackDbGroupFromPreRestoreDir(
+          targetDir,
+          targetDbPath,
+          dbGroupNames,
+          movedFiles,
+          preRestoreDir,
+        );
+        preRestoreDir = null;
+        movedFiles = [];
+        if (restoredCount > 0) {
           console.warn(
-            `[restore-sqlite] Rolled back "${targetDbPath}" to pre-restore snapshot after uploads/ failure.`,
+            `[restore-sqlite] Rolled back "${targetDbPath}" and ${Math.max(0, restoredCount - 1)} SQLite sidecar(s) to pre-restore state after restore failure.`,
           );
-        } else if (!hadPreviousDb && fs.existsSync(targetDbPath)) {
-          fs.rmSync(targetDbPath, { force: true });
+        } else {
           console.warn(
-            `[restore-sqlite] Removed newly restored "${targetDbPath}" after uploads/ failure.`,
+            `[restore-sqlite] Cleaned up partially restored "${targetDbPath}" after restore failure.`,
           );
         }
       } catch (rollbackErr) {
+        const rescueHint = preRestoreDir
+          ? ` Original database and SQLite sidecars (-wal/-shm/-journal) may still be preserved in "${preRestoreDir}" for manual recovery.`
+          : '';
         console.error(
           `[restore-sqlite] ERROR: Failed to roll back "${targetDbPath}": ${
             rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)
-          }`,
+          }.${rescueHint}`,
         );
       }
     }
     throw err;
   } finally {
-    if (dbRollbackBackupPath && fs.existsSync(dbRollbackBackupPath)) {
-      try {
-        fs.rmSync(dbRollbackBackupPath, { force: true });
-      } catch {
-        // Ignore cleanup errors
-      }
-    }
     if (ownedStagingDir && fs.existsSync(ownedStagingDir)) {
-      fs.rmSync(ownedStagingDir, { recursive: true, force: true });
+      try {
+        fs.rmSync(ownedStagingDir, { recursive: true, force: true });
+      } catch (stageCleanupErr) {
+        console.warn(
+          `[restore-sqlite] WARN: Failed to remove temporary staging directory "${ownedStagingDir}": ${
+            stageCleanupErr instanceof Error ? stageCleanupErr.message : String(stageCleanupErr)
+          }. Please remove it manually.`,
+        );
+      }
     }
   }
 }
@@ -1017,7 +1210,10 @@ async function main() {
     return;
   }
 
-  const verified = await verifyBackupArchive(opts.archivePath, { keepStagingDir: opts.apply });
+  const verified = await verifyBackupArchive(opts.archivePath, {
+    keepStagingDir: opts.apply,
+    stagingBaseDir: opts.stagingDir,
+  });
   try {
     console.log(`[restore-sqlite] OK — Backup verification passed (${verified.kind}):`);
     console.log(`  Archive          : ${opts.archivePath}`);
@@ -1037,6 +1233,9 @@ async function main() {
       if (opts.uploadsDir !== DEFAULT_UPLOADS_DIR) {
         extraArgs.push(`--uploads-dir="${opts.uploadsDir}"`);
       }
+      if (opts.stagingDir) {
+        extraArgs.push(`--staging-dir="${opts.stagingDir}"`);
+      }
       const extraSuffix = extraArgs.length > 0 ? ` ${extraArgs.join(' ')}` : '';
       console.log('');
       console.log('[restore-sqlite] Guided Restore Steps (read-only verification completed):');
@@ -1049,7 +1248,10 @@ async function main() {
         `       node scripts/restore-sqlite.mjs --archive="${opts.archivePath}" --target-dir="${opts.targetDir}"${extraSuffix} --apply --force`,
       );
       console.log(
-        '  4. Restart WebDesk (docker-entrypoint.sh will auto-fix 1000:1000 ownership on startup):',
+        '  4. Restart WebDesk (default `runtime` image auto-fixes 1000:1000 ownership via docker-entrypoint.sh;',
+      );
+      console.log(
+        '     if using the Distroless `runtime-rootless` image which has no entrypoint, run `chown -R 1000:1000 ./data` first):',
       );
       console.log('       docker compose start webdesk');
       return;
@@ -1057,12 +1259,14 @@ async function main() {
 
     await applyRestore(verified, opts.archivePath, opts.targetDir, opts.force, {
       allowActiveWal: opts.allowActiveWal,
+      allowUidMismatch: opts.allowUidMismatch,
       dbName: opts.dbName,
       uploadsDir: opts.uploadsDir,
+      stagingBaseDir: opts.stagingDir,
     });
     console.log('');
     console.log(
-      '[restore-sqlite] Restore completed. Remember to start the container (`docker compose start webdesk`) and verify `/api/v1/health`.',
+      '[restore-sqlite] Restore completed. If using the Distroless `runtime-rootless` image, ensure `chown -R 1000:1000 ./data` before starting the container (`docker compose start webdesk`) and verifying `/api/v1/health`.',
     );
   } finally {
     if (verified.stagingDir && fs.existsSync(verified.stagingDir)) {

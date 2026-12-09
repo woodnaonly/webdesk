@@ -1,65 +1,47 @@
 import type React from 'react';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import {
-  Check,
-  ChevronDown,
-  ChevronUp,
-  Cloud,
-  HardDrive,
-  Image as ImageIcon,
-  Loader2,
-  LogIn,
-  RefreshCw,
-  Trash2,
-  Upload,
-} from 'lucide-react';
+import { Check, HardDrive, Image as ImageIcon, Loader2, LogIn, Trash2, Upload } from 'lucide-react';
 import { uploadApi } from '@/api/endpoints';
+import { markBingRotationSkippedForToday } from '@/components/desktop/WallpaperLayer';
 import { useIdbAssetUrl } from '@/hooks/useIdbAssetUrl';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import type {
   UploadListResponse,
-  UploadPurpose,
   UploadedAssetItem,
   WallpaperSettings,
   WallpaperType,
 } from '@/types';
 import { resolveAssetUrl } from '@/utils/extensionBridge';
 import { isIdbAssetUrl, sanitizeHttpUrl } from '@/utils/urlSafety';
-import { saveLocalWallpaperToIdb } from '@/utils/wallpaperCache';
+import {
+  openAssetsDb,
+  saveLocalWallpaperToIdb,
+  setTinyWallpaperPoster,
+  WALLPAPER_STORE_NAME,
+} from '@/utils/wallpaperCache';
+
+const FALLBACK_AFTER_DELETE_GRADIENT =
+  'linear-gradient(135deg, #1d2671 0%, #c33764 55%, #f2994a 100%)';
+
+async function deleteLocalWallpaperFromIdb(idbUrl: string): Promise<boolean> {
+  if (!isIdbAssetUrl(idbUrl)) return false;
+  const recordId = idbUrl.trim().slice('idb://'.length);
+  const db = await openAssetsDb();
+  if (!db) return false;
+  return new Promise<boolean>((resolve) => {
+    try {
+      const tx = db.transaction(WALLPAPER_STORE_NAME, 'readwrite');
+      tx.objectStore(WALLPAPER_STORE_NAME).delete(recordId);
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => resolve(false);
+      tx.onabort = () => resolve(false);
+    } catch {
+      resolve(false);
+    }
+  });
+}
+import { CloudAssetsQuotaCard } from './CloudAssetsQuotaCard';
 import { WallpaperThumbImg, type FavoriteWallpaperEntry } from './WallpaperGalleryGrid';
-
-function formatStorageSize(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return '0 MB';
-  const mb = bytes / (1024 * 1024);
-  if (mb >= 1) {
-    return `${mb >= 100 ? Math.round(mb) : mb.toFixed(1)} MB`;
-  }
-  const kb = bytes / 1024;
-  return `${Math.max(1, Math.round(kb))} KB`;
-}
-
-function formatUploadPurposeLabel(purpose: UploadPurpose): string {
-  switch (purpose) {
-    case 'wallpaper':
-      return '壁纸';
-    case 'icon':
-      return '图标';
-    case 'avatar':
-      return '头像';
-    default:
-      return '素材';
-  }
-}
-
-function formatUploadDate(iso: string): string {
-  if (!iso) return '';
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return '';
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${y}-${m}-${day}`;
-}
 
 export interface CustomUploadPanelProps {
   isAuthenticated: boolean;
@@ -88,12 +70,36 @@ export const CustomUploadPanel: React.FC<CustomUploadPanelProps> = ({
   const [isDragOver, setIsDragOver] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Cloud upload quota & asset management state (authenticated users only; gracefully degrades on older backends)
   const [cloudQuota, setCloudQuota] = useState<UploadListResponse | null>(null);
   const [quotaLoading, setQuotaLoading] = useState(false);
   const [quotaAvailable, setQuotaAvailable] = useState(true);
   const [quotaExpanded, setQuotaExpanded] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [deletingLocalUrl, setDeletingLocalUrl] = useState<string | null>(null);
+
+  const handleDeleteLocalWallpaper = async (item: FavoriteWallpaperEntry) => {
+    if (deletingLocalUrl) return;
+    setDeletingLocalUrl(item.url);
+    try {
+      await deleteLocalWallpaperFromIdb(item.url);
+      if (useDesktopStore.getState().favoriteWallpapers.includes(item.url)) {
+        onToggleLocalFavorite(item.url);
+      }
+      if (currentWallpaperValue === item.url) {
+        setTinyWallpaperPoster(null);
+        onSetWallpaper({
+          type: 'gradient',
+          value: FALLBACK_AFTER_DELETE_GRADIENT,
+          thumbnail: FALLBACK_AFTER_DELETE_GRADIENT,
+        });
+      }
+      onNotice({ type: 'ok', text: `已删除本地缓存壁纸「${item.title}」` });
+    } catch {
+      onNotice({ type: 'err', text: '删除本地壁纸失败，请稍后重试' });
+    } finally {
+      setDeletingLocalUrl(null);
+    }
+  };
 
   const loadCloudUploads = useCallback(
     async (signal?: AbortSignal) => {
@@ -119,7 +125,6 @@ export const CustomUploadPanel: React.FC<CustomUploadPanelProps> = ({
         if (signal?.aborted || (err as { name?: string })?.name === 'AbortError') {
           return;
         }
-        // Graceful silent degradation when connected to an older backend without GET /api/v1/uploads
         setQuotaAvailable(false);
       } finally {
         if (!signal?.aborted) {
@@ -179,6 +184,21 @@ export const CustomUploadPanel: React.FC<CustomUploadPanelProps> = ({
   const safeCustomPreviewSrc = trimmedCustom ? sanitizeHttpUrl(resolvedCustomPreviewUrl, true) : '';
   const isValidCustomCandidate = Boolean(safeCustomPreviewSrc || isIdbAssetUrl(trimmedCustom));
 
+  const applyLocalIdbHandle = (idbHandle: string) => {
+    markBingRotationSkippedForToday();
+    setCustomUrl(idbHandle);
+    setPreviewError(false);
+    onSetWallpaper({
+      type: 'image',
+      value: idbHandle,
+      thumbnail: idbHandle,
+      autoRotateBing: false,
+    });
+    if (!useDesktopStore.getState().favoriteWallpapers.includes(idbHandle)) {
+      onToggleLocalFavorite(idbHandle);
+    }
+  };
+
   const processSelectedWallpaperFile = async (file: File) => {
     if (!file.type.startsWith('image/')) {
       onNotice({ type: 'err', text: '请选择有效的图片文件（JPG / PNG / WebP）' });
@@ -190,16 +210,7 @@ export const CustomUploadPanel: React.FC<CustomUploadPanelProps> = ({
     try {
       if (!isAuthenticated) {
         const idbHandle = await saveLocalWallpaperToIdb(file);
-        setCustomUrl(idbHandle);
-        setPreviewError(false);
-        onSetWallpaper({
-          type: 'image',
-          value: idbHandle,
-          thumbnail: idbHandle,
-        });
-        if (!useDesktopStore.getState().favoriteWallpapers.includes(idbHandle)) {
-          onToggleLocalFavorite(idbHandle);
-        }
+        applyLocalIdbHandle(idbHandle);
         onNotice({
           type: 'ok',
           text: `本地高清壁纸「${file.name}」已缓存至浏览器并设为桌面背景（已加入收藏）`,
@@ -214,16 +225,7 @@ export const CustomUploadPanel: React.FC<CustomUploadPanelProps> = ({
           void loadCloudUploads();
         } catch {
           const idbHandle = await saveLocalWallpaperToIdb(file);
-          setCustomUrl(idbHandle);
-          setPreviewError(false);
-          onSetWallpaper({
-            type: 'image',
-            value: idbHandle,
-            thumbnail: idbHandle,
-          });
-          if (!useDesktopStore.getState().favoriteWallpapers.includes(idbHandle)) {
-            onToggleLocalFavorite(idbHandle);
-          }
+          applyLocalIdbHandle(idbHandle);
           onNotice({
             type: 'ok',
             text: `云端暂不可达，已将「${file.name}」存入本地高清缓存并应用`,
@@ -262,13 +264,13 @@ export const CustomUploadPanel: React.FC<CustomUploadPanelProps> = ({
               setPreviewError(false);
             }}
             placeholder="粘贴高清图片链接，例如 https://images.unsplash.com/..."
-            className="flex-1 px-3 py-2 rounded-lg text-xs bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[#1890ff]/50"
+            className="flex-1 px-3 py-2 rounded-lg text-xs bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--p-c)]/50"
           />
           <button
             type="button"
             disabled={!isValidCustomCandidate || previewError}
             onClick={() => onApplyWallpaper('image', trimmedCustom, trimmedCustom)}
-            className="px-4 py-2 rounded-lg text-xs font-medium bg-[#1890ff] hover:bg-[#1677ff] text-white cursor-pointer disabled:opacity-50 shrink-0"
+            className="px-4 py-2 rounded-lg text-xs font-medium bg-[var(--p-c)] hover:brightness-95 text-white cursor-pointer disabled:opacity-50 shrink-0"
           >
             应用为壁纸
           </button>
@@ -278,7 +280,7 @@ export const CustomUploadPanel: React.FC<CustomUploadPanelProps> = ({
           <div className="mt-2 rounded-xl overflow-hidden border border-[var(--mac-card-border)] bg-black/10 aspect-[16/9] max-h-[220px] flex items-center justify-center relative">
             {isPendingIdbResolve ? (
               <div className="text-xs text-[var(--mac-text-secondary)] flex items-center gap-1.5">
-                <Loader2 className="w-4 h-4 animate-spin text-[#1890ff]" />
+                <Loader2 className="w-4 h-4 animate-spin text-[var(--p-c)]" />
                 正在读取本地高清缓存...
               </div>
             ) : !safeCustomPreviewSrc ? (
@@ -324,16 +326,24 @@ export const CustomUploadPanel: React.FC<CustomUploadPanelProps> = ({
             <button
               type="button"
               onClick={onOpenAuthModal}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] hover:border-[#1890ff] text-[var(--mac-text-primary)] cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] hover:border-[var(--p-c)] text-[var(--mac-text-primary)] cursor-pointer"
             >
-              <LogIn className="w-3.5 h-3.5 text-[#1890ff]" />
+              <LogIn className="w-3.5 h-3.5 text-[var(--p-c)]" />
               登录开启跨端同步
             </button>
           )}
         </div>
 
         <div
+          role="button"
+          tabIndex={0}
           onClick={() => fileInputRef.current?.click()}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              fileInputRef.current?.click();
+            }
+          }}
           onDragOver={(e) => {
             e.preventDefault();
             setIsDragOver(true);
@@ -349,20 +359,20 @@ export const CustomUploadPanel: React.FC<CustomUploadPanelProps> = ({
           }}
           className={`border-2 border-dashed rounded-xl p-8 flex flex-col items-center justify-center gap-2 text-center transition-colors cursor-pointer ${
             isDragOver
-              ? 'border-[#1890ff] bg-[#1890ff]/10'
-              : 'border-[#1890ff]/40 hover:border-[#1890ff] bg-white/40 dark:bg-white/5'
+              ? 'border-[var(--p-c)] bg-[var(--p-c)]/10'
+              : 'border-[var(--p-c)]/40 hover:border-[var(--p-c)] bg-white/40 dark:bg-white/5'
           }`}
         >
           {uploading ? (
             <>
-              <Loader2 className="w-7 h-7 text-[#1890ff] animate-spin" />
+              <Loader2 className="w-7 h-7 text-[var(--p-c)] animate-spin" />
               <div className="text-xs font-medium text-[var(--mac-text-primary)]">
                 {isAuthenticated ? '正在上传高清壁纸...' : '正在解码并生成本地双分辨率高清缓存...'}
               </div>
             </>
           ) : (
             <>
-              <Upload className="w-7 h-7 text-[#1890ff]" />
+              <Upload className="w-7 h-7 text-[var(--p-c)]" />
               <div className="text-xs font-medium text-[var(--mac-text-primary)]">
                 点击选择本地图片，或直接将高清壁纸拖拽至此
               </div>
@@ -382,185 +392,24 @@ export const CustomUploadPanel: React.FC<CustomUploadPanelProps> = ({
         />
       </div>
 
-      {/* Cloud Upload Storage Quota Management (Authenticated Mode) */}
       {isAuthenticated && quotaAvailable && cloudQuota && (
-        <div className="bg-mac p-4 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <Cloud className="w-4 h-4 text-[#1890ff]" />
-              <span className="text-[13px] font-semibold text-[var(--mac-text-primary)]">
-                云端上传空间管理
-              </span>
-              <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-[#1890ff]/12 text-[#1890ff]">
-                {cloudQuota.items.length} 个素材
-              </span>
-            </div>
-
-            <div className="flex items-center gap-2">
-              <span className="text-xs font-medium tabular-nums text-[var(--mac-text-secondary)]">
-                {formatStorageSize(cloudQuota.usedBytes)} /{' '}
-                {formatStorageSize(cloudQuota.quotaBytes)}
-              </span>
-              <button
-                type="button"
-                onClick={() => void loadCloudUploads()}
-                disabled={quotaLoading}
-                title="刷新云端配额"
-                aria-label="刷新云端配额"
-                className="p-1.5 rounded-lg bg-white/70 dark:bg-white/10 border border-[var(--mac-card-border)] hover:border-[#1890ff] text-[var(--mac-text-secondary)] hover:text-[var(--mac-text-primary)] transition cursor-pointer disabled:opacity-50"
-              >
-                <RefreshCw
-                  className={`w-3.5 h-3.5 ${quotaLoading ? 'animate-spin text-[#1890ff]' : ''}`}
-                />
-              </button>
-              <button
-                type="button"
-                onClick={() => setQuotaExpanded((prev) => !prev)}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] hover:border-[#1890ff] text-[var(--mac-text-primary)] transition cursor-pointer"
-              >
-                <span>{quotaExpanded ? '收起列表' : '管理素材'}</span>
-                {quotaExpanded ? (
-                  <ChevronUp className="w-3.5 h-3.5" />
-                ) : (
-                  <ChevronDown className="w-3.5 h-3.5" />
-                )}
-              </button>
-            </div>
-          </div>
-
-          {/* Quota Progress Bar */}
-          {(() => {
-            const ratio =
-              cloudQuota.quotaBytes > 0
-                ? Math.min(100, Math.max(0, (cloudQuota.usedBytes / cloudQuota.quotaBytes) * 100))
-                : 0;
-            const barColor =
-              ratio >= 90 ? 'bg-rose-500' : ratio >= 75 ? 'bg-amber-500' : 'bg-[#1890ff]';
-            return (
-              <div className="space-y-1">
-                <div className="h-2 w-full overflow-hidden rounded-full bg-black/8 dark:bg-white/12">
-                  <div
-                    className={`h-full rounded-full transition-all duration-300 ${barColor}`}
-                    style={{ width: `${ratio > 0 ? Math.max(1.5, ratio) : 0}%` }}
-                  />
-                </div>
-                <div className="flex items-center justify-between text-[11px] text-[var(--mac-text-secondary)]">
-                  <span>
-                    已使用 {ratio.toFixed(1)}%
-                    {ratio >= 90 ? ' · 空间即将耗尽，可展开删除不常用历史素材' : ''}
-                  </span>
-                  <span>
-                    剩余可用{' '}
-                    {formatStorageSize(Math.max(0, cloudQuota.quotaBytes - cloudQuota.usedBytes))}
-                  </span>
-                </div>
-              </div>
-            );
-          })()}
-
-          {/* Expandable Historical Uploaded Assets List */}
-          {quotaExpanded && (
-            <div className="pt-2 border-t border-[var(--mac-card-border)]">
-              {cloudQuota.items.length === 0 ? (
-                <div className="py-6 text-center text-xs text-[var(--mac-text-secondary)]">
-                  当前账号暂无已上传的云端图片素材
-                </div>
-              ) : (
-                <div className="max-h-[260px] overflow-y-auto mac-scrollbar space-y-2 pr-1">
-                  {cloudQuota.items.map((asset) => {
-                    const resolvedUrl = resolveAssetUrl(asset.url);
-                    const safeSrc = sanitizeHttpUrl(resolvedUrl, true);
-                    const isCurrentWp =
-                      currentWallpaperValue === asset.url || currentWallpaperValue === resolvedUrl;
-                    const displayTitle = asset.originalName || asset.filename || '上传图片';
-                    const isDeleting = deletingId === asset.id;
-
-                    return (
-                      <div
-                        key={asset.id}
-                        className="flex items-center justify-between gap-3 rounded-xl border border-[var(--mac-card-border)] bg-white/55 dark:bg-white/6 p-2 transition hover:border-[#1890ff]/50"
-                      >
-                        <div className="flex min-w-0 items-center gap-2.5">
-                          <div className="relative h-11 w-16 shrink-0 overflow-hidden rounded-lg bg-slate-800/80 border border-black/10 dark:border-white/10">
-                            {safeSrc ? (
-                              <img
-                                src={safeSrc}
-                                alt={displayTitle}
-                                loading="lazy"
-                                className="h-full w-full object-cover"
-                              />
-                            ) : (
-                              <div className="flex h-full w-full items-center justify-center text-white/50">
-                                <ImageIcon className="h-4 w-4" />
-                              </div>
-                            )}
-                            {isCurrentWp && (
-                              <span className="absolute top-0.5 left-0.5 rounded bg-[#1890ff] px-1 py-0.2 text-[9px] font-semibold text-white shadow">
-                                使用中
-                              </span>
-                            )}
-                          </div>
-
-                          <div className="min-w-0">
-                            <div className="truncate text-xs font-medium text-[var(--mac-text-primary)]">
-                              {displayTitle}
-                            </div>
-                            <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--mac-text-secondary)]">
-                              <span className="rounded bg-black/6 dark:bg-white/10 px-1.5 py-0.2 text-[10px]">
-                                {formatUploadPurposeLabel(asset.purpose)}
-                              </span>
-                              <span>{formatStorageSize(asset.sizeBytes)}</span>
-                              {asset.createdAt && (
-                                <>
-                                  <span>·</span>
-                                  <span>{formatUploadDate(asset.createdAt)}</span>
-                                </>
-                              )}
-                            </div>
-                          </div>
-                        </div>
-
-                        <div className="flex shrink-0 items-center gap-1.5">
-                          {asset.purpose === 'wallpaper' && !isCurrentWp && (
-                            <button
-                              type="button"
-                              onClick={() => onApplyWallpaper('image', asset.url, asset.url)}
-                              className="px-2.5 py-1 rounded-lg text-[11px] font-medium bg-[#1890ff]/12 hover:bg-[#1890ff] text-[#1890ff] hover:text-white transition cursor-pointer"
-                            >
-                              设为壁纸
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            disabled={isDeleting}
-                            onClick={() => void handleDeleteCloudAsset(asset)}
-                            title="删除此云端素材并释放配额"
-                            aria-label={`删除 ${displayTitle}`}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-medium bg-rose-500/10 hover:bg-rose-500 text-rose-600 dark:text-rose-300 hover:text-white transition cursor-pointer disabled:opacity-50"
-                          >
-                            {isDeleting ? (
-                              <Loader2 className="w-3 h-3 animate-spin" />
-                            ) : (
-                              <Trash2 className="w-3 h-3" />
-                            )}
-                            <span>删除</span>
-                          </button>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-          )}
-        </div>
+        <CloudAssetsQuotaCard
+          cloudQuota={cloudQuota}
+          quotaLoading={quotaLoading}
+          quotaExpanded={quotaExpanded}
+          deletingId={deletingId}
+          currentWallpaperValue={currentWallpaperValue}
+          onRefresh={() => void loadCloudUploads()}
+          onToggleExpand={() => setQuotaExpanded((prev) => !prev)}
+          onApplyWallpaper={onApplyWallpaper}
+          onDeleteAsset={(asset) => void handleDeleteCloudAsset(asset)}
+        />
       )}
 
-      {/* Quick Local Cached Wallpapers Gallery */}
       {localIdbWallpapers.length > 0 && (
         <div className="space-y-2">
           <div className="px-1 flex items-center gap-1.5 text-xs font-semibold text-[var(--mac-text-primary)]">
-            <HardDrive className="w-3.5 h-3.5 text-[#1890ff]" />
+            <HardDrive className="w-3.5 h-3.5 text-[var(--p-c)]" />
             <span>本机已缓存的本地壁纸 ({localIdbWallpapers.length})</span>
           </div>
           <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
@@ -569,18 +418,45 @@ export const CustomUploadPanel: React.FC<CustomUploadPanelProps> = ({
               return (
                 <div
                   key={item.url}
+                  role="button"
+                  tabIndex={0}
                   onClick={() => onApplyWallpaper('image', item.url, item.url)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      onApplyWallpaper('image', item.url, item.url);
+                    }
+                  }}
                   className={`group relative aspect-[16/10] rounded-xl overflow-hidden cursor-pointer border-2 transition-all hover:-translate-y-0.5 hover:shadow-md bg-slate-800 ${
-                    active ? 'border-[#1890ff] ring-2 ring-[#1890ff]/35' : 'border-transparent'
+                    active
+                      ? 'border-[var(--p-c)] ring-2 ring-[var(--p-c)]/35'
+                      : 'border-transparent'
                   }`}
                 >
                   <WallpaperThumbImg rawSrc={item.url} alt={item.title} />
                   {active && (
-                    <div className="absolute top-2 left-2 px-2 py-0.5 rounded-full bg-[#1890ff] text-white text-[10px] font-medium flex items-center gap-1 shadow">
+                    <div className="absolute top-2 left-2 px-2 py-0.5 rounded-full bg-[var(--p-c)] text-white text-[10px] font-medium flex items-center gap-1 shadow">
                       <Check className="w-3 h-3 stroke-[3]" />
                       使用中
                     </div>
                   )}
+                  <button
+                    type="button"
+                    title="删除此本地壁纸缓存"
+                    aria-label={`删除本地壁纸 ${item.title}`}
+                    disabled={deletingLocalUrl === item.url}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void handleDeleteLocalWallpaper(item);
+                    }}
+                    className="absolute top-2 right-2 w-7 h-7 rounded-full bg-black/50 hover:bg-rose-500 text-white backdrop-blur-md flex items-center justify-center opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-all cursor-pointer disabled:opacity-50"
+                  >
+                    {deletingLocalUrl === item.url ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Trash2 className="w-3.5 h-3.5" />
+                    )}
+                  </button>
                   <div className="absolute inset-x-0 bottom-0 px-2.5 py-1.5 bg-gradient-to-t from-black/70 to-transparent text-white text-xs font-medium truncate">
                     {item.title}
                   </div>

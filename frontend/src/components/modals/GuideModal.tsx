@@ -143,25 +143,25 @@ const GUIDE_TOPICS: GuideTopic[] = [
   },
   {
     id: 'shortcuts',
-    title: '快捷键与极简模式',
+    title: '命令中心与快捷键大全',
     subtitle: '指尖高效直达，沉浸专注无打扰',
     icon: Keyboard,
     badgeBg: 'bg-amber-500',
     highlights: [
       {
-        title: '双击时钟 → 极简模式',
-        desc: '双击桌面大号时钟区域，瞬间隐藏所有桌面图标，仅保留居中的时间与毛玻璃搜索栏。',
+        title: '搜索栏 > 命令面板 / 数学计算 / Bang 前缀',
+        desc: '在搜索框输入 > 唤起命令面板（支持 >todo / >note 快速新建、切换主题与跳转分页）；输入四则运算或单位换算（如 (128+64)*2.5、100px to rem）实时出值并回车复制；输入 g / b / bi / gh / zh 加空格直切搜索引擎。',
       },
       {
-        title: '滚轮 / 方向键翻页',
-        desc: '在桌面空白处滚动鼠标滚轮，或按下键盘 ← / → 键即可在多个桌面分页间平滑切换。',
+        title: 'Ctrl/Cmd + Z 全局撤销 & Alt + 1~9 / Ctrl + Enter 直达',
+        desc: '误删分页、图标、文件夹、Dock 项或待办便签后，按 Ctrl/Cmd + Z 即可多步撤销恢复；按住 Alt + 数字键 1~9 闪现角标秒开当前页前 9 项；搜索下拉选中本地项按 Ctrl + Enter 立即定位高亮。',
       },
       {
-        title: '键盘快速聚焦、退出与救援舱',
-        desc: '按 Ctrl/Cmd + K（或非输入状态下按 /）随时聚焦主搜索框；按 Ctrl/Cmd + Shift + ? 呼出紧急救援舱（排查异常与导出备份）；任意时刻按 Esc 关闭当前弹窗、菜单或退出编辑模式。',
+        title: '双击时钟极简 · 单击日期日历 · 文件夹中键全开',
+        desc: '双击时钟区域切换极简模式，单击日期弹出农历日历与待办联动；中键或 Ctrl+单击文件夹可在后台一次打开夹内全部网址；按 Ctrl/Cmd + K 或 / 聚焦搜索，Ctrl/Cmd + Shift + ? 呼出紧急救援舱，← / → 翻页，Esc 逐层退出。',
       },
     ],
-    tip: '点击壁纸库可随时切换必应每日 4K 风景、20 款极简渐变或上传自己的专属高清壁纸。',
+    tip: '长按任意图标或右键进入「编辑模式」后，可多选图标批量移动、合并文件夹或一键按名称/类型排序，还能在底部页码点直接拖拽重排分页顺序。',
     cta: { label: '探索壁纸库', modal: 'wallpaper' },
   },
 ];
@@ -183,16 +183,23 @@ export const GuideModal: React.FC<GuideModalProps> = ({ open, onClose }) => {
       open={open}
       onClose={onClose}
       ariaLabel="使用指南"
-      className="w-[860px] max-w-[95vw] h-[580px] max-h-[88vh] flex"
+      className="w-[860px] max-w-[95vw] h-[580px] max-h-[88vh] flex flex-col sm:flex-row"
     >
-      {/* Left Navigation */}
-      <aside className="w-[220px] shrink-0 mac-sidebar border-r border-[var(--mac-divider)] flex flex-col">
-        <div className="h-12 px-4 border-b border-[var(--mac-divider)] flex items-center gap-2">
-          <BookOpen className="w-4 h-4 text-[#1890ff]" />
-          <span className="text-sm font-semibold text-[var(--mac-text-primary)]">使用指南</span>
+      {/* Responsive Navigation: Horizontal Capsule Strip on Mobile / Left Sidebar on Desktop */}
+      <aside className="w-full sm:w-[220px] shrink-0 mac-sidebar border-b sm:border-b-0 sm:border-r border-[var(--mac-divider)] flex flex-col">
+        <div className="h-11 sm:h-12 px-4 border-b border-[var(--mac-divider)] flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <BookOpen className="w-4 h-4 text-[var(--p-c)] shrink-0" />
+            <span className="text-sm font-semibold text-[var(--mac-text-primary)] truncate">
+              使用指南
+            </span>
+          </div>
+          <div className="sm:hidden shrink-0">
+            <MacCloseButton onClick={onClose} />
+          </div>
         </div>
 
-        <nav className="flex-1 p-2 space-y-1 overflow-y-auto mac-scrollbar">
+        <nav className="flex sm:flex-col sm:flex-1 overflow-x-auto sm:overflow-x-hidden sm:overflow-y-auto mac-scrollbar px-2.5 py-2 sm:p-2 gap-1.5 sm:gap-0 sm:space-y-1">
           {GUIDE_TOPICS.map((t, idx) => {
             const Icon = t.icon;
             const selected = idx === activeIdx;
@@ -201,44 +208,46 @@ export const GuideModal: React.FC<GuideModalProps> = ({ open, onClose }) => {
                 key={t.id}
                 type="button"
                 onClick={() => setActiveIdx(idx)}
-                className={`w-full flex items-center gap-2.5 px-2.5 py-2.5 rounded-lg text-left text-xs font-medium transition-colors cursor-pointer ${
+                className={`shrink-0 sm:w-full flex items-center gap-2 sm:gap-2.5 px-3 py-1.5 sm:px-2.5 sm:py-2.5 rounded-full sm:rounded-lg text-left text-xs font-medium transition-colors cursor-pointer ${
                   selected
-                    ? 'bg-[#1890ff] text-white shadow-sm'
-                    : 'text-[var(--mac-text-primary)] hover:bg-[var(--mac-sidebar-active)]'
+                    ? 'bg-[var(--p-c)] text-white shadow-sm'
+                    : 'bg-black/5 dark:bg-white/8 sm:bg-transparent sm:dark:bg-transparent text-[var(--mac-text-primary)] hover:bg-[var(--mac-sidebar-active)]'
                 }`}
               >
                 <span
-                  className={`w-6 h-6 rounded-md flex items-center justify-center shrink-0 ${
+                  className={`w-5 h-5 sm:w-6 sm:h-6 rounded-full sm:rounded-md flex items-center justify-center shrink-0 ${
                     selected ? 'bg-white/20 text-white' : `${t.badgeBg} text-white`
                   }`}
                 >
-                  <Icon className="w-3.5 h-3.5" />
+                  <Icon className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
                 </span>
-                <span className="truncate">{t.title}</span>
+                <span className="whitespace-nowrap sm:truncate">{t.title}</span>
               </button>
             );
           })}
         </nav>
 
-        <div className="p-3 border-t border-[var(--mac-divider)] text-[11px] text-[var(--mac-text-secondary)]">
+        <div className="hidden sm:block p-3 border-t border-[var(--mac-divider)] text-[11px] text-[var(--mac-text-secondary)]">
           第 {activeIdx + 1} / {GUIDE_TOPICS.length} 节
         </div>
       </aside>
 
       {/* Right Content */}
-      <div className="flex-1 min-w-0 mac-window-content flex flex-col">
-        <header className="h-12 shrink-0 px-5 border-b border-[var(--mac-divider)] flex items-center justify-between">
-          <div className="flex items-center gap-2">
+      <div className="flex-1 min-w-0 min-h-0 mac-window-content flex flex-col">
+        <header className="h-11 sm:h-12 shrink-0 px-4 sm:px-5 border-b border-[var(--mac-divider)] flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
             <span
-              className={`w-6 h-6 rounded-md ${topic.badgeBg} text-white flex items-center justify-center`}
+              className={`w-6 h-6 rounded-md ${topic.badgeBg} text-white flex items-center justify-center shrink-0`}
             >
               <TopicIcon className="w-3.5 h-3.5" />
             </span>
-            <h2 className="text-[15px] font-semibold text-[var(--mac-text-primary)]">
+            <h2 className="text-sm sm:text-[15px] font-semibold text-[var(--mac-text-primary)] truncate">
               {topic.title}
             </h2>
           </div>
-          <MacCloseButton onClick={onClose} />
+          <div className="hidden sm:block shrink-0">
+            <MacCloseButton onClick={onClose} />
+          </div>
         </header>
 
         <div className="flex-1 overflow-y-auto mac-scrollbar p-5 space-y-4">
@@ -247,7 +256,7 @@ export const GuideModal: React.FC<GuideModalProps> = ({ open, onClose }) => {
           <div className="space-y-3">
             {topic.highlights.map((h) => (
               <div key={h.title} className="bg-mac p-4 flex items-start gap-3">
-                <CheckCircle2 className="w-4 h-4 text-[#1890ff] shrink-0 mt-0.5" />
+                <CheckCircle2 className="w-4 h-4 text-[var(--p-c)] shrink-0 mt-0.5" />
                 <div className="space-y-1">
                   <div className="text-[13px] font-semibold text-[var(--mac-text-primary)]">
                     {h.title}
@@ -260,10 +269,10 @@ export const GuideModal: React.FC<GuideModalProps> = ({ open, onClose }) => {
             ))}
           </div>
 
-          <div className="rounded-xl p-3.5 bg-[#1890ff]/10 border border-[#1890ff]/25 flex items-start gap-2.5">
-            <Sparkles className="w-4 h-4 text-[#1890ff] shrink-0 mt-0.5" />
+          <div className="rounded-xl p-3.5 bg-[var(--p-c)]/10 border border-[var(--p-c)]/25 flex items-start gap-2.5">
+            <Sparkles className="w-4 h-4 text-[var(--p-c)] shrink-0 mt-0.5" />
             <div className="text-xs text-[var(--mac-text-primary)] leading-relaxed">
-              <span className="font-semibold text-[#1890ff]">小贴士：</span>
+              <span className="font-semibold text-[var(--p-c)]">小贴士：</span>
               {topic.tip}
             </div>
           </div>
@@ -302,7 +311,7 @@ export const GuideModal: React.FC<GuideModalProps> = ({ open, onClose }) => {
                     );
                   }
                 }}
-                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-[#1890ff] hover:bg-[#1677ff] text-white transition-colors cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-[var(--p-c)] hover:brightness-95 text-white transition-colors cursor-pointer"
               >
                 {topic.cta.label}
                 <ArrowRight className="w-3.5 h-3.5" />

@@ -1,0 +1,26 @@
+{
+  "extName": {
+    "message": "WebDesk Cloud Desktop",
+    "description": "Extension display name"
+  },
+  "extShortName": {
+    "message": "WebDesk",
+    "description": "Extension short name"
+  },
+  "extDesc": {
+    "message": "Frosted-glass cloud desktop New Tab: quick bookmarks, window tab saver, text clipper, bookmarks import & extension manager.",
+    "description": "Extension summary description"
+  },
+  "optionalTabsDesc": {
+    "message": "Requested on demand only when using Save Window Tabs to save current-window web tabs into a desktop folder.",
+    "description": "Optional tabs permission description"
+  },
+  "actionTitle": {
+    "message": "WebDesk Cloud Desktop - Quick Bookmark",
+    "description": "Toolbar action button tooltip"
+  },
+  "commandOpenWebDesk": {
+    "message": "Open WebDesk Cloud Desktop",
+    "description": "Global keyboard shortcut description"
+  }
+}

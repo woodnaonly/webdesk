@@ -63,6 +63,14 @@ export function createFallbackWeather(city: string, coords?: WeatherCoords): Wea
     const day = String(d.getDate()).padStart(2, '0');
     return `${y}-${m}-${day}`;
   };
+  const makeHourIso = (offsetHours: number) => {
+    const d = new Date(today.getTime() + offsetHours * 3_600_000);
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    const hh = String(d.getHours()).padStart(2, '0');
+    return `${y}-${m}-${day}T${hh}:00`;
+  };
   return {
     city: city || '北京',
     country: '中国',
@@ -75,6 +83,19 @@ export function createFallbackWeather(city: string, coords?: WeatherCoords): Wea
     weatherCode: 1,
     conditionText: '晴间多云',
     icon: 'partly-cloudy',
+    uvIndex: 4,
+    aqi: 42,
+    aqiLabel: '优',
+    hourly: [
+      { time: makeHourIso(0), temperature: 22, weatherCode: 1, precipProb: 10 },
+      { time: makeHourIso(2), temperature: 24, weatherCode: 0, precipProb: 5 },
+      { time: makeHourIso(4), temperature: 25, weatherCode: 1, precipProb: 10 },
+      { time: makeHourIso(6), temperature: 23, weatherCode: 2, precipProb: 15 },
+      { time: makeHourIso(8), temperature: 19, weatherCode: 2, precipProb: 20 },
+      { time: makeHourIso(10), temperature: 17, weatherCode: 3, precipProb: 20 },
+      { time: makeHourIso(12), temperature: 16, weatherCode: 1, precipProb: 10 },
+      { time: makeHourIso(14), temperature: 18, weatherCode: 0, precipProb: 5 },
+    ],
     daily: [
       {
         date: makeDate(0),
@@ -84,6 +105,8 @@ export function createFallbackWeather(city: string, coords?: WeatherCoords): Wea
         conditionText: '晴间多云',
         sunrise: '06:30',
         sunset: '18:30',
+        precipProb: 15,
+        uvIndexMax: 6,
       },
       {
         date: makeDate(1),
@@ -93,6 +116,8 @@ export function createFallbackWeather(city: string, coords?: WeatherCoords): Wea
         conditionText: '晴朗',
         sunrise: '06:30',
         sunset: '18:30',
+        precipProb: 5,
+        uvIndexMax: 7,
       },
       {
         date: makeDate(2),
@@ -100,6 +125,8 @@ export function createFallbackWeather(city: string, coords?: WeatherCoords): Wea
         tempMin: 14,
         weatherCode: 3,
         conditionText: '多云',
+        precipProb: 30,
+        uvIndexMax: 4,
       },
       {
         date: makeDate(3),
@@ -107,6 +134,8 @@ export function createFallbackWeather(city: string, coords?: WeatherCoords): Wea
         tempMin: 13,
         weatherCode: 61,
         conditionText: '小雨',
+        precipProb: 75,
+        uvIndexMax: 2,
       },
     ],
     updatedAt: new Date().toISOString(),

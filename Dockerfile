@@ -12,6 +12,8 @@ ENV PNPM_HOME="/pnpm" \
     PATH="/pnpm:$PATH" \
     COREPACK_ENABLE_DOWNLOAD_PROMPT=0
 
+RUN corepack enable
+
 # Copy workspace topology manifests first so Corepack auto-reads `packageManager`
 # from package.json (no hardcoded pnpm version drift) and maximizes dependency cache hits
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
@@ -19,7 +21,7 @@ COPY frontend/package.json ./frontend/package.json
 COPY extension/package.json ./extension/package.json
 COPY packages/shared/package.json ./packages/shared/package.json
 RUN --mount=type=cache,id=corepack-cache,target=/root/.cache/node/corepack \
-    corepack enable && corepack install
+    corepack install
 
 RUN --mount=type=cache,id=pnpm-store,target=/pnpm/store \
     pnpm --filter webdesk-frontend... install --frozen-lockfile --store-dir=/pnpm/store
@@ -65,13 +67,56 @@ COPY backend/src ./backend/src
 WORKDIR /workspace/backend
 RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=cargo-git,target=/usr/local/cargo/git \
-    cargo build --release --locked
+    cargo build --release --locked \
+    && mkdir -p /workspace/runtime-data/uploads /workspace/runtime-data/.uploads_tmp /workspace/rootless-etc \
+    && chmod 755 /workspace/runtime-data /workspace/runtime-data/uploads /workspace/runtime-data/.uploads_tmp \
+    && printf 'root:x:0:0:root:/root:/sbin/nologin\nwebdesk:x:1000:1000:WebDesk:/app:/sbin/nologin\nnobody:x:65534:65534:nobody:/nonexistent:/sbin/nologin\n' > /workspace/rootless-etc/passwd \
+    && printf 'root:x:0:\nwebdesk:x:1000:\nnobody:x:65534:\n' > /workspace/rootless-etc/group \
+    && chmod 644 /workspace/rootless-etc/passwd /workspace/rootless-etc/group
 
 # ==============================================================================
-# Stage 3: Shared Minimal Production Base (Debian Bookworm Slim)
+# Stage 3: Strictly Non-Root Distroless Runtime (Kubernetes / Zero-Shell / Hadolint DL3002)
+# Based on gcr.io/distroless/cc-debian12:nonroot (glibc + libgcc_s + CA certs + tzdata, no shell).
+# Pre-create & chown `./data` to `1000:1000` on host or configure fsGroup: 1000 in Kubernetes.
+# Build explicitly with: `docker build --target runtime-rootless .`
+# ==============================================================================
+FROM gcr.io/distroless/cc-debian12:nonroot AS runtime-rootless
+
+WORKDIR /app
+
+COPY --from=backend-builder --chown=0:0 /workspace/rootless-etc/passwd /etc/passwd
+COPY --from=backend-builder --chown=0:0 /workspace/rootless-etc/group /etc/group
+COPY --from=backend-builder --chown=1000:1000 /workspace/runtime-data /app/data
+COPY --from=backend-builder --chown=1000:1000 /workspace/backend/target/release/webdesk-backend /app/webdesk-backend
+COPY --from=frontend-builder --chown=1000:1000 /workspace/frontend/dist /app/frontend-dist
+
+ENV HOME=/app \
+    HOST=0.0.0.0 \
+    PORT=3000 \
+    WEBDESK_ENV=production \
+    DEV_MODE=false \
+    FRONTEND_DIST_DIR=/app/frontend-dist \
+    DATABASE_URL=sqlite:/app/data/webdesk.db?mode=rwc \
+    UPLOAD_DIR=/app/data/uploads \
+    RUST_LOG=info
+
+EXPOSE 3000
+
+USER 1000:1000
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD ["/app/webdesk-backend", "--healthcheck"]
+
+ENTRYPOINT ["/app/webdesk-backend"]
+CMD []
+
+# ==============================================================================
+# Stage 4 (Default): Production Runtime (Debian Bookworm Slim + setpriv drop to 1000:1000)
+# Kept as the final stage so plain `docker build .` works seamlessly with default
+# non-chowned host bind mounts while dropping root privileges before exec.
 # Note: `docs/presets.json` is already embedded inside `webdesk-backend` at compile time.
 # ==============================================================================
-FROM debian:bookworm-slim AS runtime-base
+FROM debian:bookworm-slim AS runtime
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates tzdata \
@@ -106,19 +151,3 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
 
 ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
 CMD ["/app/webdesk-backend"]
-
-# ==============================================================================
-# Stage 4: Strictly Non-Root Runtime Target (Kubernetes / Hadolint DL3002 compliant)
-# Pre-create & chown `./data` to `1000:1000` on host or configure fsGroup: 1000 in K8s.
-# Build explicitly with: `docker build --target runtime-rootless .`
-# ==============================================================================
-FROM runtime-base AS runtime-rootless
-
-USER 1000:1000
-
-# ==============================================================================
-# Stage 5 (Default): Production Runtime (setpriv privilege drop to webdesk 1000:1000)
-# Kept as the final stage so plain `docker build .` works seamlessly with default
-# non-chowned host bind mounts while dropping root privileges before exec.
-# ==============================================================================
-FROM runtime-base AS runtime

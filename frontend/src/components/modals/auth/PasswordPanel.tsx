@@ -1,6 +1,7 @@
 import type React from 'react';
 import { useState } from 'react';
 import { AlertTriangle, Trash2 } from 'lucide-react';
+import { useI18n } from '@/i18n';
 import { validatePasswordChangeInput } from './authValidation';
 
 export interface PasswordPanelProps {
@@ -18,6 +19,7 @@ export const PasswordPanel: React.FC<PasswordPanelProps> = ({
   onError,
   onClearMessages,
 }) => {
+  const { t } = useI18n();
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [pwdBusy, setPwdBusy] = useState(false);
@@ -39,9 +41,9 @@ export const PasswordPanel: React.FC<PasswordPanelProps> = ({
       await onUpdatePassword({ currentPassword, newPassword });
       setCurrentPassword('');
       setNewPassword('');
-      onSuccess('登录密码已修改成功');
+      onSuccess(t('auth.password.updatedSuccess'));
     } catch (err) {
-      onError(err instanceof Error ? err.message : '修改密码失败');
+      onError(err instanceof Error ? err.message : t('auth.password.updateFailed'));
     } finally {
       setPwdBusy(false);
     }
@@ -52,7 +54,7 @@ export const PasswordPanel: React.FC<PasswordPanelProps> = ({
     if (!onDeleteAccount || deleteBusy) return;
     onClearMessages();
     if (!deletePassword.trim()) {
-      onError('请输入当前登录密码以确认注销账号');
+      onError(t('auth.delete.passwordRequired'));
       return;
     }
     setDeleteBusy(true);
@@ -61,7 +63,7 @@ export const PasswordPanel: React.FC<PasswordPanelProps> = ({
       setDeletePassword('');
       setShowDeleteConfirm(false);
     } catch (err) {
-      onError(err instanceof Error ? err.message : '注销账号失败');
+      onError(err instanceof Error ? err.message : t('auth.delete.failed'));
     } finally {
       setDeleteBusy(false);
     }
@@ -70,20 +72,22 @@ export const PasswordPanel: React.FC<PasswordPanelProps> = ({
   return (
     <div className="space-y-3">
       <form onSubmit={(e) => void handleSubmit(e)} className="bg-mac p-4 space-y-3">
-        <div className="text-xs font-semibold text-[var(--mac-text-primary)]">修改密码</div>
+        <div className="text-xs font-semibold text-[var(--mac-text-primary)]">
+          {t('auth.tab.password')}
+        </div>
         <input
           type="password"
           value={currentPassword}
           onChange={(e) => setCurrentPassword(e.target.value)}
-          placeholder="当前密码"
-          className="w-full px-3 py-2 rounded-lg text-xs bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[#1890ff]/50"
+          placeholder={t('auth.password.currentPlaceholder')}
+          className="w-full px-3 py-2 rounded-lg text-xs bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--p-c)]/50"
         />
         <input
           type="password"
           value={newPassword}
           onChange={(e) => setNewPassword(e.target.value)}
-          placeholder="新密码（至少 6 位）"
-          className="w-full px-3 py-2 rounded-lg text-xs bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[#1890ff]/50"
+          placeholder={t('auth.password.newPlaceholder')}
+          className="w-full px-3 py-2 rounded-lg text-xs bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--p-c)]/50"
         />
         <div className="flex justify-end">
           <button
@@ -91,7 +95,7 @@ export const PasswordPanel: React.FC<PasswordPanelProps> = ({
             disabled={pwdBusy}
             className="px-4 py-1.5 rounded-lg text-xs font-medium bg-slate-800 dark:bg-white/20 text-white hover:opacity-90 cursor-pointer disabled:opacity-50"
           >
-            {pwdBusy ? '提交中...' : '确认修改密码'}
+            {pwdBusy ? t('auth.password.submitting') : t('auth.password.submitBtn')}
           </button>
         </div>
       </form>
@@ -101,7 +105,7 @@ export const PasswordPanel: React.FC<PasswordPanelProps> = ({
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 text-xs font-semibold text-red-600 dark:text-red-300">
               <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-              <span>危险操作：永久注销账号</span>
+              <span>{t('auth.delete.title')}</span>
             </div>
             <button
               type="button"
@@ -112,11 +116,11 @@ export const PasswordPanel: React.FC<PasswordPanelProps> = ({
               }}
               className="text-[11px] text-red-600 dark:text-red-300 hover:underline cursor-pointer"
             >
-              {showDeleteConfirm ? '取消' : '展开注销'}
+              {showDeleteConfirm ? t('common.cancel') : t('auth.delete.expand')}
             </button>
           </div>
           <p className="text-[11px] leading-relaxed text-[var(--mac-text-secondary)]">
-            注销后将永久删除云端配置、历史备份快照与上传壁纸，且不可恢复。
+            {t('auth.delete.desc')}
           </p>
           {showDeleteConfirm && (
             <form onSubmit={(e) => void handleDeleteSubmit(e)} className="space-y-2.5 pt-1">
@@ -124,7 +128,7 @@ export const PasswordPanel: React.FC<PasswordPanelProps> = ({
                 type="password"
                 value={deletePassword}
                 onChange={(e) => setDeletePassword(e.target.value)}
-                placeholder="输入当前登录密码以确认永久注销"
+                placeholder={t('auth.delete.passwordPlaceholder')}
                 className="w-full px-3 py-2 rounded-lg text-xs bg-white/80 dark:bg-white/10 border border-red-500/35 text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-red-500/45"
               />
               <div className="flex justify-end">
@@ -134,7 +138,7 @@ export const PasswordPanel: React.FC<PasswordPanelProps> = ({
                   className="inline-flex items-center gap-1 px-3.5 py-1.5 rounded-lg text-xs font-medium bg-red-600 hover:bg-red-700 text-white cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
-                  {deleteBusy ? '正在注销...' : '确认永久注销账号'}
+                  {deleteBusy ? t('auth.delete.submitting') : t('auth.delete.submitBtn')}
                 </button>
               </div>
             </form>

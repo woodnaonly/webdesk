@@ -352,13 +352,13 @@ export const IconifyPicker: React.FC<IconifyPickerProps> = ({
       {/* Header */}
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-1.5">
-          <Sparkles className="w-3.5 h-3.5 text-[#1890ff]" />
+          <Sparkles className="w-3.5 h-3.5 text-[var(--p-c)]" />
           <span className="text-xs font-semibold text-[var(--mac-text-primary)]">
             Iconify 在线矢量图标库 (20万+)
           </span>
         </div>
         {selectedId && (
-          <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-[#1890ff]/12 text-[#1890ff] truncate max-w-[150px]">
+          <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-[var(--p-c)]/12 text-[var(--p-c)] truncate max-w-[150px]">
             {selectedId}
           </span>
         )}
@@ -372,10 +372,10 @@ export const IconifyPicker: React.FC<IconifyPickerProps> = ({
           value={query}
           onChange={(e) => setQuery(e.target.value)}
           placeholder="输入英文关键词搜索（如 github, terminal, code, book...）"
-          className="w-full pl-8 pr-8 py-1.5 rounded-lg text-xs bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] placeholder:text-[var(--mac-text-secondary)] focus:outline-none focus:ring-2 focus:ring-[#1890ff]/50"
+          className="w-full pl-8 pr-8 py-1.5 rounded-lg text-xs bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] placeholder:text-[var(--mac-text-secondary)] focus:outline-none focus:ring-2 focus:ring-[var(--p-c)]/50"
         />
         {searching && (
-          <Loader2 className="w-3.5 h-3.5 text-[#1890ff] animate-spin absolute right-2.5 top-1/2 -translate-y-1/2" />
+          <Loader2 className="w-3.5 h-3.5 text-[var(--p-c)] animate-spin absolute right-2.5 top-1/2 -translate-y-1/2" />
         )}
       </div>
 
@@ -390,7 +390,7 @@ export const IconifyPicker: React.FC<IconifyPickerProps> = ({
               onClick={() => setQuery(kw.query)}
               className={`px-2 py-0.5 rounded-md text-[11px] transition-colors cursor-pointer ${
                 active
-                  ? 'bg-[#1890ff] text-white font-medium'
+                  ? 'bg-[var(--p-c)] text-white font-medium'
                   : 'bg-black/5 dark:bg-white/8 text-[var(--mac-text-secondary)] hover:text-[var(--mac-text-primary)]'
               }`}
             >
@@ -410,7 +410,7 @@ export const IconifyPicker: React.FC<IconifyPickerProps> = ({
             <button
               type="button"
               onClick={() => setShowBgPicker((v) => !v)}
-              className="inline-flex items-center gap-1 text-[11px] text-[#1890ff] hover:underline cursor-pointer"
+              className="inline-flex items-center gap-1 text-[11px] text-[var(--p-c)] hover:underline cursor-pointer"
             >
               <Palette className="w-3 h-3" />
               {showBgPicker ? '收起底色' : '圆角底色'}
@@ -456,7 +456,7 @@ export const IconifyPicker: React.FC<IconifyPickerProps> = ({
       <div className="max-h-[208px] overflow-y-auto mac-scrollbar pr-0.5">
         {searching && icons.length === 0 ? (
           <div className="py-8 flex items-center justify-center gap-2 text-xs text-[var(--mac-text-secondary)]">
-            <Loader2 className="w-4 h-4 animate-spin text-[#1890ff]" />
+            <Loader2 className="w-4 h-4 animate-spin text-[var(--p-c)]" />
             正在检索矢量图标...
           </div>
         ) : icons.length === 0 ? (
@@ -482,7 +482,7 @@ export const IconifyPicker: React.FC<IconifyPickerProps> = ({
                   onClick={() => void applyIconAndColor(id, iconColor)}
                   className={`group relative aspect-square rounded-xl flex items-center justify-center transition-all cursor-pointer border ${
                     isSelected
-                      ? 'ring-2 ring-[#1890ff] border-[#1890ff] scale-[1.03]'
+                      ? 'ring-2 ring-[var(--p-c)] border-[var(--p-c)] scale-[1.03]'
                       : 'border-black/10 dark:border-white/15 hover:scale-105'
                   }`}
                   style={{ backgroundColor: tileBg }}
@@ -498,7 +498,7 @@ export const IconifyPicker: React.FC<IconifyPickerProps> = ({
                     />
                   )}
                   {isSelected && !isBusy && (
-                    <span className="absolute -top-1 -right-1 w-4 h-4 rounded-full bg-[#1890ff] text-white flex items-center justify-center shadow">
+                    <span className="absolute -top-1 -right-1 w-4 h-4 rounded-full bg-[var(--p-c)] text-white flex items-center justify-center shadow">
                       <Check className="w-2.5 h-2.5 stroke-[3]" />
                     </span>
                   )}

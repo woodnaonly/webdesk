@@ -301,7 +301,7 @@ describe('guest-to-cloud desktop config merge & shared constants', () => {
     assert.deepEqual(actions, ['settings', 'json-tool']);
   });
 
-  it('losslessly unions todos by id + normalized text and merges notes by id keeping newer updatedAt', () => {
+  it('losslessly unions todos strictly by id (preserving legitimate same-text todos) and merges notes by id keeping newer updatedAt', () => {
     const remote = makeMinimalConfig();
     const local = makeMinimalConfig();
     local.widgetData.todos = [
@@ -313,7 +313,7 @@ describe('guest-to-cloud desktop config merge & shared constants', () => {
         createdAt: '2026-12-08T00:00:00.000Z',
       },
       {
-        id: 'todo-local-dup-text',
+        id: 'todo-local-same-text',
         text: '  发布   Release  ',
         done: false,
         priority: 'medium',
@@ -401,10 +401,10 @@ describe('guest-to-cloud desktop config merge & shared constants', () => {
 
     const merged = buildMergedDesktopConfig(local, remoteWithData);
 
-    // Todos: todo-1 (dedup by id), todo-remote-release (dedup by normalized text), todo-local-unique (appended)
+    // Todos: todo-1 (dedup by id), todo-remote-release kept, todo-local-same-text NOT swallowed despite matching text, todo-local-unique appended
     assert.deepEqual(
       merged.widgetData.todos.map((t) => t.id),
-      ['todo-1', 'todo-remote-release', 'todo-local-unique'],
+      ['todo-1', 'todo-remote-release', 'todo-local-same-text', 'todo-local-unique'],
     );
     assert.equal(merged.widgetData.todos[0].done, true);
 

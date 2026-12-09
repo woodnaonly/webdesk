@@ -1,38 +1,22 @@
 import type React from 'react';
 import { memo, useEffect } from 'react';
 import { fetchSharedWeather } from '@/components/widgets/weatherCache';
-import { useDesktopStore } from '@/store/useDesktopStore';
-import type { ThemeMode } from '@/types';
-import { applyCustomCssToDom } from '@/utils/cssSafety';
-import { applyCustomFont } from '@/utils/fontLoader';
-import { applyPotatoMode } from '@/utils/potatoMode';
+import { setLocale } from '@/i18n';
 import {
-  applyThemeColorMeta,
-  applyWallpaperCssTokens,
-  computeDotsBottomOffset,
-  resolveDomThemeAttributes,
-  resolveThemeMetaColor,
-  subscribeSystemColorScheme,
-} from '@/utils/themeTokens';
-
-function applyThemeClass(theme: ThemeMode): void {
-  if (typeof document === 'undefined') return;
-  const prefersDark =
-    typeof window !== 'undefined' &&
-    Boolean(window.matchMedia?.('(prefers-color-scheme: dark)').matches);
-  const { isDark, dataTheme } = resolveDomThemeAttributes(theme, prefersDark);
-  const root = document.documentElement;
-  root.classList.toggle('dark', isDark);
-  root.setAttribute('data-theme', dataTheme);
-  applyThemeColorMeta(resolveThemeMetaColor(dataTheme, isDark));
-}
+  syncCustomCssEffect,
+  syncCustomFontEffect,
+  syncDockOffsetEffect,
+  syncPotatoModeEffect,
+  syncThemeEffect,
+  syncWallpaperTokensEffect,
+} from '@/store/desktop/domAppearance';
+import { useDesktopStore } from '@/store/useDesktopStore';
+import { subscribeSystemColorScheme } from '@/utils/themeTokens';
 
 /**
  * Headless DOM side-effect synchronizer.
- * Isolates fine-grained primitive subscriptions for wallpaper/dock CSS tokens,
- * light/dark/auto/sunset theme syncing, potato mode, custom fonts, and sanitized
- * custom CSS so high-frequency slider drags never re-render AppContent or reset
- * sunset weather timers.
+ * Shares the unified per-property signature cache in `domAppearance.ts` so boot-time
+ * `applyAllDomAppearanceEffects` and React mount effects never double-apply or drift out of sync.
  */
 export const DomEffectsSync: React.FC = memo(function DomEffectsSync() {
   const wallpaperBlur = useDesktopStore((s) => s.settings.wallpaper.blur);
@@ -43,6 +27,7 @@ export const DomEffectsSync: React.FC = memo(function DomEffectsSync() {
   const dockIconSize = useDesktopStore((s) => s.settings.dock.iconSize);
 
   const theme = useDesktopStore((s) => s.settings.layout.theme);
+  const locale = useDesktopStore((s) => s.settings.layout.locale);
   const weatherCity = useDesktopStore((s) => s.widgetData.weatherCity);
   const weatherLat = useDesktopStore((s) => s.widgetData.weatherCoords?.lat);
   const weatherLon = useDesktopStore((s) => s.widgetData.weatherCoords?.lon);
@@ -54,40 +39,32 @@ export const DomEffectsSync: React.FC = memo(function DomEffectsSync() {
   const isPreviewMode = useDesktopStore((s) => s.isPreviewMode);
   const previewCustomCssApproved = useDesktopStore((s) => s.previewCustomCssApproved);
 
-  // Synchronize wallpaper blur & mask CSS variables independently
   useEffect(() => {
-    applyWallpaperCssTokens({
-      blur: wallpaperBlur,
-      maskOpacity: wallpaperMaskOpacity,
-    });
+    syncWallpaperTokensEffect(wallpaperBlur, wallpaperMaskOpacity);
   }, [wallpaperBlur, wallpaperMaskOpacity]);
 
-  // Synchronize bottom pagination dots offset from Dock layout primitives independently
   useEffect(() => {
-    if (typeof document === 'undefined') return;
-    document.documentElement.style.setProperty(
-      '--dots-bottom',
-      `${computeDotsBottomOffset({
-        visible: dockVisible,
-        autoHide: dockAutoHide,
-        iconSize: dockIconSize,
-      })}px`,
-    );
+    syncDockOffsetEffect(dockVisible, dockAutoHide, dockIconSize);
   }, [dockVisible, dockAutoHide, dockIconSize]);
 
-  // Synchronize light/dark/auto/sunset DOM class & 60s sunset tick independently
   useEffect(() => {
-    const syncTheme = () => applyThemeClass(theme);
+    if (locale) {
+      setLocale(locale);
+    }
+  }, [locale]);
+
+  useEffect(() => {
+    const syncTheme = (force = false) => syncThemeEffect(theme, force);
     syncTheme();
 
     if (theme === 'auto') {
-      return subscribeSystemColorScheme(syncTheme);
+      return subscribeSystemColorScheme(() => syncTheme(true));
     }
 
     if (theme === 'sunset') {
-      const intervalId = window.setInterval(syncTheme, 60_000);
+      const intervalId = window.setInterval(() => syncTheme(false), 60_000);
       const onVisibility = () => {
-        if (!document.hidden) syncTheme();
+        if (!document.hidden) syncTheme(false);
       };
       document.addEventListener('visibilitychange', onVisibility);
 
@@ -98,7 +75,6 @@ export const DomEffectsSync: React.FC = memo(function DomEffectsSync() {
     }
   }, [theme]);
 
-  // Warm sunrise/sunset astronomical cache asynchronously only when sunset theme is active
   useEffect(() => {
     if (theme !== 'sunset') return;
     let cancelled = false;
@@ -109,7 +85,7 @@ export const DomEffectsSync: React.FC = memo(function DomEffectsSync() {
 
     void fetchSharedWeather(weatherCity || '北京', coords)
       .then(() => {
-        if (!cancelled) applyThemeClass('sunset');
+        if (!cancelled) syncThemeEffect('sunset');
       })
       .catch(() => {
         // Offline: seasonal fallback already applied
@@ -120,21 +96,18 @@ export const DomEffectsSync: React.FC = memo(function DomEffectsSync() {
     };
   }, [theme, weatherCity, weatherLat, weatherLon]);
 
-  // Synchronize low-spec .potato software rasterizer degradation
   useEffect(() => {
-    applyPotatoMode(potatoMode ?? 'auto');
+    syncPotatoModeEffect(potatoMode);
   }, [potatoMode]);
 
-  // Synchronize custom local / HTTPS WebFont (block external font URL in ?preview= sandbox until approved)
   useEffect(() => {
     const allowExternalFont = !isPreviewMode || previewCustomCssApproved;
-    applyCustomFont(customFontFamily, allowExternalFont ? customFontUrl : undefined);
+    syncCustomFontEffect(customFontFamily, customFontUrl, allowExternalFont);
   }, [customFontFamily, customFontUrl, isPreviewMode, previewCustomCssApproved]);
 
-  // Synchronize sanitized custom CSS (blocked by default in ?preview= sandbox until user approves!)
   useEffect(() => {
     const allowCustomCss = !isPreviewMode || previewCustomCssApproved;
-    applyCustomCssToDom(customCss, allowCustomCss);
+    syncCustomCssEffect(customCss, allowCustomCss);
   }, [customCss, isPreviewMode, previewCustomCssApproved]);
 
   return null;

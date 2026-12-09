@@ -11,8 +11,27 @@ pub struct UserRow {
     pub avatar: Option<String>,
     #[sqlx(default)]
     pub token_version: i64,
+    #[sqlx(default)]
+    pub role: String,
+    #[sqlx(default)]
+    pub disabled_at: Option<String>,
+    #[sqlx(default)]
+    pub disabled_reason: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct UserSessionRow {
+    pub id: String,
+    pub user_id: String,
+    pub device_label: String,
+    pub user_agent: String,
+    pub ip_prefix: String,
+    pub created_at: String,
+    pub last_seen_at: String,
+    pub expires_at: String,
+    pub revoked_at: Option<String>,
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -106,5 +125,35 @@ pub struct WallpaperFavoriteRow {
     pub url: String,
     pub thumbnail: Option<String>,
     pub title: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct AdminAuditLogRow {
+    pub id: String,
+    pub actor_user_id: String,
+    pub actor_username: String,
+    pub action: String,
+    pub target_type: String,
+    pub target_id: String,
+    pub detail_json: String,
+    pub client_ip: String,
+    pub request_id: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct InviteCodeRow {
+    pub id: String,
+    pub code: String,
+    pub note: Option<String>,
+    pub created_by_user_id: Option<String>,
+    pub created_by_username: String,
+    pub used_by_user_id: Option<String>,
+    pub used_by_username: Option<String>,
+    pub used_at: Option<String>,
+    pub expires_at: Option<String>,
+    pub revoked_at: Option<String>,
+    pub revoked_by_username: Option<String>,
     pub created_at: String,
 }

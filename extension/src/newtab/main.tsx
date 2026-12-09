@@ -1,52 +1,44 @@
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import '../styles/newtab.css';
-import { hydrateExtensionStorage } from '@/utils/extensionBridge';
+import { hydrateExtensionStorage } from '@/utils/extensionBridge/hydrationAndSync';
+import { healStaleActionFeedbackBadge, syncPendingQueueActionBadge } from '../shared/tabFocus.ts';
 import {
-  healStaleActionFeedbackBadge,
-  syncPendingQueueActionBadge,
-} from '../shared/extensionUx.ts';
+  type DesktopStoreBootModule,
+  HYDRATION_BOOT_TIMEOUT_MS,
+  runNewTabBootstrap,
+} from './bootstrap.ts';
 
-const HYDRATION_BOOT_TIMEOUT_MS = 250;
+export { HYDRATION_BOOT_TIMEOUT_MS };
 
-async function bootstrapNewTab() {
-  // Start evaluating the App chunk graph in parallel with chrome.storage hydration
-  // to eliminate the first-paint serial waterfall.
-  const appModulePromise = import('@/App');
+export function bootstrapNewTab() {
+  // Explicitly set defer flag synchronously before parallel `@/App` evaluation.
+  (globalThis as Record<string, unknown>).__WEBDESK_DEFER_STORE_INIT__ = true;
 
-  // hydrateExtensionStorage() caches its in-flight singleton Promise, so even if the 250ms
-  // first-paint guard resolves early on slow storage I/O, useAuthStore.refreshAuth() joins
-  // the exact same hydration Promise without issuing a duplicate chrome.storage.local.get.
-  let timeoutId: ReturnType<typeof setTimeout> | null = null;
-  try {
-    await Promise.race([
-      hydrateExtensionStorage().catch(() => undefined),
-      new Promise<void>((resolve) => {
-        timeoutId = setTimeout(resolve, HYDRATION_BOOT_TIMEOUT_MS);
-      }),
-    ]);
-  } finally {
-    if (timeoutId !== null) {
-      clearTimeout(timeoutId);
-    }
-  }
+  return runNewTabBootstrap({
+    hydrateStorage: () => hydrateExtensionStorage(),
+    importApp: () => import('@/App'),
+    importDesktopStore: () => import('@/store/useDesktopStore') as Promise<DesktopStoreBootModule>,
+    onPostHydrate: () => {
+      void healStaleActionFeedbackBadge().then((healed) => {
+        if (!healed) {
+          void syncPendingQueueActionBadge();
+        }
+      });
+    },
+    renderApp: (App) => {
+      const rootEl = document.getElementById('root');
+      if (!rootEl) return;
 
-  void healStaleActionFeedbackBadge().then((healed) => {
-    if (!healed) {
-      void syncPendingQueueActionBadge();
-    }
+      createRoot(rootEl).render(
+        <StrictMode>
+          <App />
+        </StrictMode>,
+      );
+    },
   });
-
-  const { default: App } = await appModulePromise;
-
-  const rootEl = document.getElementById('root');
-  if (!rootEl) return;
-
-  createRoot(rootEl).render(
-    <StrictMode>
-      <App />
-    </StrictMode>,
-  );
 }
 
-void bootstrapNewTab();
+if (typeof document !== 'undefined' && document.getElementById('root')) {
+  void bootstrapNewTab();
+}

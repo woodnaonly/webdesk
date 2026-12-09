@@ -1,26 +1,69 @@
 import type React from 'react';
-import { CheckCircle2 } from 'lucide-react';
+import { CheckCircle2, Globe } from 'lucide-react';
+import { type AppLocale, useI18n } from '@/i18n';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import { MacSwitch } from '../ModalShell';
 import { LayoutAdvancedSection } from './LayoutAdvancedSection';
 import { CardGroup, Row } from './SettingsShared';
 
 export const LayoutSettingsPanel: React.FC = () => {
+  const { locale, setLocale, t } = useI18n();
   const layout = useDesktopStore((s) => s.settings.layout);
   const updateSettings = useDesktopStore((s) => s.updateSettings);
   const showAdvanced = Boolean(layout.showAdvancedSettings);
 
+  const handleSelectLocale = (nextLocale: AppLocale) => {
+    setLocale(nextLocale);
+    updateSettings({ layout: { locale: nextLocale } });
+  };
+
   return (
     <div className="space-y-4">
-      <CardGroup title="桌面布局模式">
+      <CardGroup title={t('settings.layout.language')}>
+        <Row label={t('settings.layout.language')} desc={t('settings.layout.languageDesc')}>
+          <div
+            role="radiogroup"
+            aria-label={t('settings.layout.language')}
+            className="inline-flex items-center gap-1 rounded-xl bg-black/6 dark:bg-white/10 p-1"
+          >
+            {(
+              [
+                { id: 'zh-CN', label: t('settings.layout.localeZh') },
+                { id: 'en-US', label: t('settings.layout.localeEn') },
+              ] as const
+            ).map((opt) => {
+              const active = locale === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  onClick={() => handleSelectLocale(opt.id)}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-medium transition-all cursor-pointer ${
+                    active
+                      ? 'bg-[var(--p-c)] text-white shadow-sm'
+                      : 'text-[var(--mac-text-secondary)] hover:text-[var(--mac-text-primary)]'
+                  }`}
+                >
+                  <Globe className="w-3 h-3" />
+                  <span>{opt.label}</span>
+                </button>
+              );
+            })}
+          </div>
+        </Row>
+      </CardGroup>
+
+      <CardGroup title={t('settings.layout.modeTitle')}>
         <div className="p-4 grid grid-cols-1 sm:grid-cols-2 gap-4">
           <button
             type="button"
             onClick={() => updateSettings({ layout: { mode: 'widget' } })}
             className={`text-left rounded-xl p-3 border-2 transition-all cursor-pointer ${
               layout.mode === 'widget'
-                ? 'border-[#1890ff] bg-[#1890ff]/8'
-                : 'border-[var(--mac-card-border)] bg-white/50 dark:bg-white/5 hover:border-[#1890ff]/40'
+                ? 'border-[var(--p-c)] bg-[var(--p-c)]/8'
+                : 'border-[var(--mac-card-border)] bg-white/50 dark:bg-white/5 hover:border-[var(--p-c)]/40'
             }`}
           >
             <div className="h-28 rounded-lg bg-gradient-to-br from-indigo-500/80 via-blue-500/75 to-cyan-400/75 p-3 flex flex-col items-center justify-between mb-2.5 overflow-hidden">
@@ -36,13 +79,15 @@ export const LayoutSettingsPanel: React.FC = () => {
             </div>
             <div className="flex items-center justify-between">
               <div>
-                <div className="text-sm font-semibold text-[var(--mac-text-primary)]">组件模式</div>
+                <div className="text-sm font-semibold text-[var(--mac-text-primary)]">
+                  {t('settings.layout.modeWidget')}
+                </div>
                 <div className="text-[11px] text-[var(--mac-text-secondary)]">
-                  完整展示多页图标、文件夹与桌面小组件
+                  {t('settings.layout.modeWidgetDesc')}
                 </div>
               </div>
               {layout.mode === 'widget' && (
-                <CheckCircle2 className="w-5 h-5 text-[#1890ff] shrink-0" />
+                <CheckCircle2 className="w-5 h-5 text-[var(--p-c)] shrink-0" />
               )}
             </div>
           </button>
@@ -52,8 +97,8 @@ export const LayoutSettingsPanel: React.FC = () => {
             onClick={() => updateSettings({ layout: { mode: 'minimal' } })}
             className={`text-left rounded-xl p-3 border-2 transition-all cursor-pointer ${
               layout.mode === 'minimal'
-                ? 'border-[#1890ff] bg-[#1890ff]/8'
-                : 'border-[var(--mac-card-border)] bg-white/50 dark:bg-white/5 hover:border-[#1890ff]/40'
+                ? 'border-[var(--p-c)] bg-[var(--p-c)]/8'
+                : 'border-[var(--mac-card-border)] bg-white/50 dark:bg-white/5 hover:border-[var(--p-c)]/40'
             }`}
           >
             <div className="h-28 rounded-lg bg-gradient-to-br from-slate-700 via-slate-800 to-indigo-900 p-3 flex flex-col items-center justify-center gap-2 mb-2.5">
@@ -62,40 +107,47 @@ export const LayoutSettingsPanel: React.FC = () => {
             </div>
             <div className="flex items-center justify-between">
               <div>
-                <div className="text-sm font-semibold text-[var(--mac-text-primary)]">极简模式</div>
+                <div className="text-sm font-semibold text-[var(--mac-text-primary)]">
+                  {t('settings.layout.modeMinimal')}
+                </div>
                 <div className="text-[11px] text-[var(--mac-text-secondary)]">
-                  隐藏图标网格，只保留居中的时间与搜索栏
+                  {t('settings.layout.modeMinimalDesc')}
                 </div>
               </div>
               {layout.mode === 'minimal' && (
-                <CheckCircle2 className="w-5 h-5 text-[#1890ff] shrink-0" />
+                <CheckCircle2 className="w-5 h-5 text-[var(--p-c)] shrink-0" />
               )}
             </div>
           </button>
         </div>
       </CardGroup>
 
-      <CardGroup title="分页与渐进式复杂度">
-        <Row label="鼠标滚轮切换桌面分页" desc="在桌面空白区域滚动鼠标滚轮快速翻页">
+      <CardGroup title={t('settings.layout.paginationGroup')}>
+        <Row
+          label={t('settings.layout.scrollSwitchPage')}
+          desc={t('settings.layout.scrollSwitchPageDesc')}
+        >
           <MacSwitch
             checked={layout.scrollSwitchPage}
             onChange={(val) => updateSettings({ layout: { scrollSwitchPage: val } })}
-          />
-        </Row>
-        <Row label="显示底部分页指示器" desc="在 Dock 上方展示多页切换与管理圆点">
-          <MacSwitch
-            checked={layout.showPageIndicator}
-            onChange={(val) => updateSettings({ layout: { showPageIndicator: val } })}
+            ariaLabel={t('settings.layout.scrollSwitchPage')}
           />
         </Row>
         <Row
-          label="显示高级极客设置"
-          desc="展开低配流畅降级、本机与 WebFont 字体定制、安全自定义 CSS 编辑器及自托管服务器配置"
+          label={t('settings.layout.showPageIndicator')}
+          desc={t('settings.layout.showPageIndicatorDesc')}
         >
+          <MacSwitch
+            checked={layout.showPageIndicator}
+            onChange={(val) => updateSettings({ layout: { showPageIndicator: val } })}
+            ariaLabel={t('settings.layout.showPageIndicator')}
+          />
+        </Row>
+        <Row label={t('settings.layout.showAdvanced')} desc={t('settings.layout.showAdvancedDesc')}>
           <MacSwitch
             checked={showAdvanced}
             onChange={(val) => updateSettings({ layout: { showAdvancedSettings: val } })}
-            ariaLabel="显示高级极客设置"
+            ariaLabel={t('settings.layout.showAdvanced')}
           />
         </Row>
       </CardGroup>

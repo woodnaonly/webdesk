@@ -1,37 +1,15 @@
 import type React from 'react';
 import { useEffect, useRef, useState } from 'react';
-import { X, Check, Loader2 } from 'lucide-react';
+import { X, Check } from 'lucide-react';
 import { useIdbAssetUrl } from '@/hooks/useIdbAssetUrl';
+import { t as translateGlobal, useI18n } from '@/i18n';
 import { resolveAssetUrl } from '@/utils/extensionBridge';
 import { getFallbackColor, getFallbackIconText } from '@/utils/layout';
 import { sanitizeHttpUrl } from '@/utils/urlSafety';
 import { useModalStackLayer } from './modalStack';
 import { useFocusTrap } from './useFocusTrap';
 
-export const ModalSuspenseFallback: React.FC = () => {
-  const [visible, setVisible] = useState(false);
-
-  useEffect(() => {
-    const timer = window.setTimeout(() => setVisible(true), 110);
-    return () => window.clearTimeout(timer);
-  }, []);
-
-  return (
-    <div
-      role="status"
-      aria-live="polite"
-      aria-label="正在加载弹窗内容"
-      className={`fixed inset-0 z-50 flex items-center justify-center bg-black/25 backdrop-blur-[2px] transition-opacity duration-200 ${
-        visible ? 'opacity-100' : 'opacity-0 pointer-events-none'
-      }`}
-    >
-      <div className="flex items-center gap-2.5 rounded-2xl border border-white/30 dark:border-white/15 bg-white/80 dark:bg-zinc-900/80 px-4 py-2.5 text-xs font-medium text-[var(--mac-text-primary)] shadow-xl backdrop-blur-xl">
-        <Loader2 className="h-4 w-4 animate-spin text-[#1890ff]" />
-        <span>正在加载...</span>
-      </div>
-    </div>
-  );
-};
+export { ModalSuspenseFallback } from './ModalSuspenseFallback';
 
 export interface ModalShellProps {
   open: boolean;
@@ -46,7 +24,10 @@ export interface ModalShellProps {
   /** Render children directly inside the dialog overlay without the default rounded card wrapper. */
   framelessContent?: boolean;
   zIndexClass?: string;
+  role?: 'dialog' | 'alertdialog';
   ariaLabel?: string;
+  ariaLabelledBy?: string;
+  ariaDescribedBy?: string;
 }
 
 export const ModalShell: React.FC<ModalShellProps> = ({
@@ -60,7 +41,10 @@ export const ModalShell: React.FC<ModalShellProps> = ({
   onEscapeKeyDown,
   framelessContent = false,
   zIndexClass = 'z-50',
+  role = 'dialog',
   ariaLabel,
+  ariaLabelledBy,
+  ariaDescribedBy,
 }) => {
   const dialogRef = useRef<HTMLDivElement>(null);
   const isTopModal = useModalStackLayer(open);
@@ -85,30 +69,43 @@ export const ModalShell: React.FC<ModalShellProps> = ({
 
   if (!open) return null;
 
-  return (
+  const content = framelessContent ? (
+    children
+  ) : (
     <div
-      ref={dialogRef}
-      tabIndex={-1}
-      role="dialog"
-      aria-modal="true"
-      aria-label={ariaLabel}
-      className={`fixed inset-0 ${zIndexClass} flex items-center justify-center p-3 sm:p-4 bg-black/35 backdrop-blur-[3px] outline-none ${backdropClassName}`}
-      onMouseDown={(e) => {
-        if (closeOnBackdrop && e.target === e.currentTarget) {
-          onClose();
-        }
-      }}
+      className={`relative overflow-hidden rounded-[12px] glass-modal-shadow animate-modal-in border border-white/30 dark:border-white/12 ${className}`}
+      onMouseDown={(e) => e.stopPropagation()}
     >
-      {framelessContent ? (
-        children
-      ) : (
-        <div
-          className={`relative overflow-hidden rounded-[12px] glass-modal-shadow animate-modal-in border border-white/30 dark:border-white/12 ${className}`}
-          onMouseDown={(e) => e.stopPropagation()}
-        >
-          {children}
-        </div>
-      )}
+      {children}
+    </div>
+  );
+
+  const sharedBackdropProps = {
+    ref: dialogRef,
+    tabIndex: -1,
+    'aria-modal': true as const,
+    'aria-label': ariaLabel,
+    'aria-labelledby': ariaLabelledBy,
+    'aria-describedby': ariaDescribedBy,
+    className: `fixed inset-0 ${zIndexClass} flex items-center justify-center p-3 sm:p-4 bg-black/35 backdrop-blur-[3px] outline-none ${backdropClassName}`,
+    onMouseDown: (e: React.MouseEvent<HTMLDivElement>) => {
+      if (closeOnBackdrop && e.target === e.currentTarget) {
+        onClose();
+      }
+    },
+  };
+
+  if (role === 'alertdialog') {
+    return (
+      <div role="alertdialog" {...sharedBackdropProps}>
+        {content}
+      </div>
+    );
+  }
+
+  return (
+    <div role="dialog" {...sharedBackdropProps}>
+      {content}
     </div>
   );
 };
@@ -121,19 +118,23 @@ export interface MacCloseButtonProps {
 
 export const MacCloseButton: React.FC<MacCloseButtonProps> = ({
   onClick,
-  title = '关闭 (Esc)',
+  title,
   className = '',
-}) => (
-  <button
-    type="button"
-    onClick={onClick}
-    title={title}
-    aria-label={title}
-    className={`mac-traffic-close shrink-0 ${className}`}
-  >
-    <X className="w-2.5 h-2.5 stroke-[3]" />
-  </button>
-);
+}) => {
+  const { t } = useI18n();
+  const resolvedTitle = title ?? t('modal.closeWithEsc');
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      title={resolvedTitle}
+      aria-label={resolvedTitle}
+      className={`mac-traffic-close shrink-0 ${className}`}
+    >
+      <X className="w-2.5 h-2.5 stroke-[3]" />
+    </button>
+  );
+};
 
 export interface MacSwitchProps {
   id?: string;
@@ -158,9 +159,9 @@ export const MacSwitch: React.FC<MacSwitchProps> = ({
     aria-label={ariaLabel}
     disabled={disabled}
     onClick={() => !disabled && onChange(!checked)}
-    className={`relative inline-flex h-[22px] w-[38px] shrink-0 items-center rounded-full transition-colors duration-200 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#1890ff]/60 ${
+    className={`relative inline-flex h-[22px] w-[38px] shrink-0 items-center rounded-full transition-colors duration-200 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--p-c)]/60 ${
       disabled ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'
-    } ${checked ? 'bg-[#1890ff]' : 'bg-black/20 dark:bg-white/20'}`}
+    } ${checked ? 'bg-[var(--p-c)]' : 'bg-black/20 dark:bg-white/20'}`}
   >
     <span
       className={`inline-block h-[18px] w-[18px] transform rounded-full bg-white shadow-sm transition-transform duration-200 ${
@@ -213,14 +214,14 @@ export const MacSlider: React.FC<MacSliderProps> = ({
           onChange={(e) => onChange(Number(e.target.value))}
           className="peer absolute inset-0 z-10 w-full h-full opacity-0 cursor-pointer"
         />
-        <div className="w-full h-1.5 rounded-full bg-black/12 dark:bg-white/15 overflow-hidden transition-shadow peer-focus-visible:ring-2 peer-focus-visible:ring-[#1890ff] peer-focus-visible:ring-offset-1 peer-focus-visible:ring-offset-transparent">
+        <div className="w-full h-1.5 rounded-full bg-black/12 dark:bg-white/15 overflow-hidden transition-shadow peer-focus-visible:ring-2 peer-focus-visible:ring-[var(--p-c)] peer-focus-visible:ring-offset-1 peer-focus-visible:ring-offset-transparent">
           <div
-            className="h-full bg-[#1890ff] rounded-full transition-[width] duration-75"
+            className="h-full bg-[var(--p-c)] rounded-full transition-[width] duration-75"
             style={{ width: `${pct}%` }}
           />
         </div>
         <div
-          className="pointer-events-none absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-4 h-4 rounded-full bg-white border border-black/15 shadow-md transition-shadow peer-focus-visible:ring-2 peer-focus-visible:ring-[#1890ff]"
+          className="pointer-events-none absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-4 h-4 rounded-full bg-white border border-black/15 shadow-md transition-shadow peer-focus-visible:ring-2 peer-focus-visible:ring-[var(--p-c)]"
           style={{ left: `${pct}%` }}
         />
       </div>
@@ -244,13 +245,21 @@ export const MacColorPicker: React.FC<MacColorPickerProps> = ({
   swatches,
   onChange,
   allowCustom = true,
-  ariaLabel = '颜色选择',
+  ariaLabel,
 }) => {
+  const { t } = useI18n();
+  const resolvedAriaLabel = ariaLabel ?? t('colorPicker.ariaLabel');
+  const transparentLabel = t('colorPicker.transparent');
+  const customColorLabel = t('colorPicker.customColor');
   const normalizedValue = value.toLowerCase();
   const isHexColor = /^#[0-9a-f]{6}$/i.test(value);
 
   return (
-    <div role="radiogroup" aria-label={ariaLabel} className="flex flex-wrap items-center gap-2">
+    <div
+      role="radiogroup"
+      aria-label={resolvedAriaLabel}
+      className="flex flex-wrap items-center gap-2"
+    >
       {swatches.map((swatch) => {
         const isTransparent = swatch === 'transparent';
         const isSelected = normalizedValue === swatch.toLowerCase();
@@ -260,12 +269,14 @@ export const MacColorPicker: React.FC<MacColorPickerProps> = ({
             type="button"
             role="radio"
             aria-checked={isSelected}
-            aria-label={isTransparent ? '透明' : `选择颜色 ${swatch}`}
+            aria-label={
+              isTransparent ? transparentLabel : t('colorPicker.selectColor', { color: swatch })
+            }
             onClick={() => onChange(swatch)}
-            title={isTransparent ? '透明' : swatch}
+            title={isTransparent ? transparentLabel : swatch}
             className={`relative w-6 h-6 rounded-full border transition-transform hover:scale-110 flex items-center justify-center cursor-pointer ${
               isSelected
-                ? 'ring-2 ring-[#1890ff] ring-offset-2 ring-offset-[var(--mac-card-bg)] border-black/20'
+                ? 'ring-2 ring-[var(--p-c)] ring-offset-2 ring-offset-[var(--mac-card-bg)] border-black/20'
                 : 'border-black/20 dark:border-white/25'
             }`}
             style={
@@ -284,7 +295,7 @@ export const MacColorPicker: React.FC<MacColorPickerProps> = ({
               <Check
                 className={`w-3.5 h-3.5 stroke-[3] ${
                   swatch.toLowerCase() === '#ffffff' || isTransparent
-                    ? 'text-[#1890ff]'
+                    ? 'text-[var(--p-c)]'
                     : 'text-white drop-shadow'
                 }`}
               />
@@ -294,7 +305,7 @@ export const MacColorPicker: React.FC<MacColorPickerProps> = ({
       })}
       {allowCustom && (
         <label
-          title="自定义颜色"
+          title={customColorLabel}
           className="relative w-6 h-6 rounded-full overflow-hidden border border-black/20 dark:border-white/25 cursor-pointer hover:scale-110 transition-transform flex items-center justify-center"
           style={{
             background:
@@ -303,7 +314,7 @@ export const MacColorPicker: React.FC<MacColorPickerProps> = ({
         >
           <input
             type="color"
-            aria-label="自定义颜色"
+            aria-label={customColorLabel}
             value={isHexColor ? value : '#1890ff'}
             onChange={(e) => onChange(e.target.value)}
             className="opacity-0 w-full h-full cursor-pointer"
@@ -403,7 +414,7 @@ export function formatBytes(bytes: number): string {
 }
 
 export function formatDateTime(iso: string | null | undefined): string {
-  if (!iso) return '暂无记录';
+  if (!iso) return translateGlobal('common.noRecord');
   try {
     const d = new Date(iso);
     if (Number.isNaN(d.getTime())) return iso;

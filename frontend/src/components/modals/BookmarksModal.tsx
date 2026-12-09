@@ -1,32 +1,36 @@
+import {
+  AlertCircle,
+  Bookmark,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Chrome,
+  Download,
+  FileCode2,
+  FileJson,
+  Filter,
+  Folder,
+  Layers,
+  Link2,
+  Loader2,
+  PlusSquare,
+  Upload,
+} from 'lucide-react';
 import type React from 'react';
 import { useMemo, useRef, useState } from 'react';
-import {
-  Bookmark,
-  Upload,
-  Download,
-  Folder,
-  Link2,
-  FileJson,
-  FileCode2,
-  Check,
-  AlertCircle,
-  PlusSquare,
-  Layers,
-  Chrome,
-  Loader2,
-} from 'lucide-react';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import type { DesktopItem } from '@/types';
 import {
   BOOKMARK_IMPORT_WARN_COUNT,
-  MAX_BOOKMARK_HTML_BYTES,
   downloadTextFile,
   exportConfigToJson,
   exportToNetscapeBookmarks,
+  MAX_BOOKMARK_HTML_BYTES,
   parseNetscapeBookmarks,
 } from '@/utils/bookmarks';
-import { isChromeExtension } from '@/utils/extensionBridge';
+import { canonicalizeExistingUrl, isChromeExtension } from '@/utils/extensionBridge';
 import { readChromeBookmarks, requestExtensionPermission } from '@/utils/extensionOptionalApis';
+import { extractDomain } from '@/utils/layout';
 import { MacCloseButton, ModalShell } from './ModalShell';
 
 export interface BookmarksModalProps {
@@ -34,14 +38,34 @@ export interface BookmarksModalProps {
   onClose: () => void;
 }
 
+function collectAllLinkIds(items: readonly DesktopItem[]): Set<string> {
+  const ids = new Set<string>();
+  for (const item of items) {
+    if (item.type === 'link') {
+      ids.add(item.id);
+    } else if (item.type === 'folder' && item.children) {
+      for (const child of item.children) {
+        if (child.type === 'link') {
+          ids.add(child.id);
+        }
+      }
+    }
+  }
+  return ids;
+}
+
 export const BookmarksModal: React.FC<BookmarksModalProps> = ({ open, onClose }) => {
   const pages = useDesktopStore((s) => s.pages);
+  const dock = useDesktopStore((s) => s.dock);
   const currentPage = useDesktopStore((s) => s.currentPage);
   const addPage = useDesktopStore((s) => s.addPage);
   const addItemsToDesktop = useDesktopStore((s) => s.addItemsToDesktop);
   const getDesktopConfig = useDesktopStore((s) => s.getDesktopConfig);
 
   const [parsedItems, setParsedItems] = useState<DesktopItem[] | null>(null);
+  const [selectedLinkIds, setSelectedLinkIds] = useState<Set<string>>(new Set());
+  const [expandedFolderIds, setExpandedFolderIds] = useState<Set<string>>(new Set());
+  const [skipExisting, setSkipExisting] = useState<boolean>(true);
   const [sourceFilename, setSourceFilename] = useState<string>('');
   const [newPageName, setNewPageName] = useState<string>('导入书签');
   const [dragging, setDragging] = useState(false);
@@ -50,20 +74,154 @@ export const BookmarksModal: React.FC<BookmarksModalProps> = ({ open, onClose })
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const inExtension = isChromeExtension();
 
-  const summary = useMemo(() => {
-    if (!parsedItems) return null;
-    let folderCount = 0;
-    let linkCount = 0;
-    for (const item of parsedItems) {
-      if (item.type === 'folder') {
-        folderCount += 1;
-        linkCount += item.children?.length ?? 0;
-      } else if (item.type === 'link') {
-        linkCount += 1;
+  // Normalized URLs already present across desktop pages, folders, and Dock
+  const existingDesktopUrls = useMemo(() => {
+    const set = new Set<string>();
+    for (const page of pages) {
+      for (const item of page.items) {
+        if (item.type === 'link') {
+          const norm = canonicalizeExistingUrl(item.url);
+          if (norm) set.add(norm);
+        } else if (item.type === 'folder' && item.children) {
+          for (const child of item.children) {
+            if (child.type === 'link') {
+              const norm = canonicalizeExistingUrl(child.url);
+              if (norm) set.add(norm);
+            }
+          }
+        }
       }
     }
-    return { folderCount, linkCount, topLevelCount: parsedItems.length };
-  }, [parsedItems]);
+    for (const dockItem of dock) {
+      if (dockItem.type === 'link') {
+        const norm = canonicalizeExistingUrl(dockItem.url);
+        if (norm) set.add(norm);
+      }
+    }
+    return set;
+  }, [pages, dock]);
+
+  const loadParsedPreview = (items: DesktopItem[], filename: string, suggestedPageName: string) => {
+    setParsedItems(items);
+    setSelectedLinkIds(collectAllLinkIds(items));
+    setExpandedFolderIds(new Set());
+    setSourceFilename(filename);
+    setNewPageName(suggestedPageName);
+  };
+
+  const importStats = useMemo(() => {
+    if (!parsedItems) return null;
+
+    let totalFolderCount = 0;
+    let totalLinkCount = 0;
+    let selectedLinkCount = 0;
+    let selectedDuplicateCount = 0;
+    let effectiveLinkCount = 0;
+    let effectiveFolderCount = 0;
+    const filteredItems: DesktopItem[] = [];
+
+    for (const item of parsedItems) {
+      if (item.type === 'folder') {
+        totalFolderCount += 1;
+        const rawChildren = (item.children ?? []).filter((c) => c.type === 'link');
+        totalLinkCount += rawChildren.length;
+
+        const keptChildren: DesktopItem[] = [];
+        for (const child of rawChildren) {
+          if (!selectedLinkIds.has(child.id)) continue;
+          selectedLinkCount += 1;
+          const norm = canonicalizeExistingUrl(child.url);
+          const isDup = Boolean(norm && existingDesktopUrls.has(norm));
+          if (isDup) {
+            selectedDuplicateCount += 1;
+            if (skipExisting) continue;
+          }
+          keptChildren.push(child);
+        }
+
+        if (keptChildren.length > 0) {
+          effectiveFolderCount += 1;
+          effectiveLinkCount += keptChildren.length;
+          filteredItems.push({
+            ...item,
+            children: keptChildren,
+          });
+        }
+      } else if (item.type === 'link') {
+        totalLinkCount += 1;
+        if (!selectedLinkIds.has(item.id)) continue;
+        selectedLinkCount += 1;
+        const norm = canonicalizeExistingUrl(item.url);
+        const isDup = Boolean(norm && existingDesktopUrls.has(norm));
+        if (isDup) {
+          selectedDuplicateCount += 1;
+          if (skipExisting) continue;
+        }
+        effectiveLinkCount += 1;
+        filteredItems.push(item);
+      }
+    }
+
+    return {
+      totalFolderCount,
+      totalLinkCount,
+      selectedLinkCount,
+      selectedDuplicateCount,
+      effectiveLinkCount,
+      effectiveFolderCount,
+      filteredItems,
+    };
+  }, [parsedItems, selectedLinkIds, existingDesktopUrls, skipExisting]);
+
+  const toggleLinkSelection = (linkId: string) => {
+    setSelectedLinkIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(linkId)) {
+        next.delete(linkId);
+      } else {
+        next.add(linkId);
+      }
+      return next;
+    });
+  };
+
+  const toggleFolderSelection = (folder: DesktopItem) => {
+    const childLinks = (folder.children ?? []).filter((c) => c.type === 'link');
+    if (childLinks.length === 0) return;
+    setSelectedLinkIds((prev) => {
+      const next = new Set(prev);
+      const allSelected = childLinks.every((c) => next.has(c.id));
+      for (const child of childLinks) {
+        if (allSelected) {
+          next.delete(child.id);
+        } else {
+          next.add(child.id);
+        }
+      }
+      return next;
+    });
+  };
+
+  const toggleFolderExpanded = (folderId: string) => {
+    setExpandedFolderIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(folderId)) {
+        next.delete(folderId);
+      } else {
+        next.add(folderId);
+      }
+      return next;
+    });
+  };
+
+  const handleSelectAll = () => {
+    if (!parsedItems) return;
+    setSelectedLinkIds(collectAllLinkIds(parsedItems));
+  };
+
+  const handleSelectNone = () => {
+    setSelectedLinkIds(new Set());
+  };
 
   const handleReadChromeBookmarks = async () => {
     // CRITICAL: Invoke chrome.permissions.request synchronously on the click call stack
@@ -89,9 +247,7 @@ export const BookmarksModal: React.FC<BookmarksModalProps> = ({ open, onClose })
         setParsedItems(null);
         return;
       }
-      setParsedItems(items);
-      setSourceFilename('Chrome 浏览器书签');
-      setNewPageName('Chrome 书签');
+      loadParsedPreview(items, 'Chrome 浏览器书签', 'Chrome 书签');
     } catch (err) {
       setNotice({
         type: 'err',
@@ -128,10 +284,8 @@ export const BookmarksModal: React.FC<BookmarksModalProps> = ({ open, onClose })
         setParsedItems(null);
         return;
       }
-      setParsedItems(items);
-      setSourceFilename(file.name);
       const base = file.name.replace(/\.(html?|htm)$/i, '').slice(0, 16);
-      setNewPageName(base || '导入书签');
+      loadParsedPreview(items, file.name, base || '导入书签');
     } catch {
       setNotice({ type: 'err', text: '解析书签文件失败，请检查文件编码是否为 UTF-8' });
     }
@@ -147,21 +301,28 @@ export const BookmarksModal: React.FC<BookmarksModalProps> = ({ open, onClose })
   };
 
   const handleImport = (mode: 'newPage' | 'mergeCurrent') => {
-    if (!parsedItems || parsedItems.length === 0) return;
+    if (!importStats || importStats.filteredItems.length === 0) return;
 
     const targetPageIndex =
       mode === 'newPage' ? addPage(newPageName.trim() || '导入书签') : currentPage;
 
-    addItemsToDesktop(parsedItems, targetPageIndex);
+    addItemsToDesktop(importStats.filteredItems, targetPageIndex);
+
+    const skippedSuffix =
+      skipExisting && importStats.selectedDuplicateCount > 0
+        ? `（已跳过 ${importStats.selectedDuplicateCount} 条重复网址）`
+        : '';
 
     setNotice({
       type: 'ok',
       text:
         mode === 'newPage'
-          ? `已创建新分页「${newPageName.trim() || '导入书签'}」并导入 ${summary?.linkCount ?? 0} 条书签`
-          : `已成功将 ${summary?.linkCount ?? 0} 条书签合并到当前桌面页`,
+          ? `已创建新分页「${newPageName.trim() || '导入书签'}」并导入 ${importStats.effectiveLinkCount} 条书签${skippedSuffix}`
+          : `已成功将 ${importStats.effectiveLinkCount} 条书签合并到当前桌面页${skippedSuffix}`,
     });
     setParsedItems(null);
+    setSelectedLinkIds(new Set());
+    setExpandedFolderIds(new Set());
     setSourceFilename('');
   };
 
@@ -204,7 +365,7 @@ export const BookmarksModal: React.FC<BookmarksModalProps> = ({ open, onClose })
     >
       <header className="h-12 shrink-0 px-5 border-b border-[var(--mac-divider)] flex items-center justify-between">
         <div className="flex items-center gap-2">
-          <Bookmark className="w-4 h-4 text-[#1890ff]" />
+          <Bookmark className="w-4 h-4 text-[var(--p-c)]" />
           <h2 className="text-[15px] font-semibold text-[var(--mac-text-primary)]">
             浏览器书签导入 / 导出
           </h2>
@@ -232,9 +393,9 @@ export const BookmarksModal: React.FC<BookmarksModalProps> = ({ open, onClose })
 
         {/* Chrome Extension Direct Bookmark Sync Card */}
         {inExtension && (
-          <section className="rounded-xl p-4 bg-gradient-to-r from-[#1890ff]/14 via-indigo-500/10 to-sky-500/12 border border-[#1890ff]/30 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
+          <section className="rounded-xl p-4 bg-gradient-to-r from-[var(--p-c)]/14 via-indigo-500/10 to-sky-500/12 border border-[var(--p-c)]/30 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
             <div className="flex items-start gap-3">
-              <div className="w-10 h-10 rounded-xl bg-[#1890ff] text-white flex items-center justify-center shrink-0 shadow-sm">
+              <div className="w-10 h-10 rounded-xl bg-[var(--p-c)] text-white flex items-center justify-center shrink-0 shadow-sm">
                 <Chrome className="w-5 h-5" />
               </div>
               <div>
@@ -242,7 +403,7 @@ export const BookmarksModal: React.FC<BookmarksModalProps> = ({ open, onClose })
                   一键直接读取 Chrome 书签
                 </div>
                 <p className="text-xs text-[var(--mac-text-secondary)] mt-0.5">
-                  按需授权书签读取权限后，无需导出 HTML 文件，直接读取浏览器书签目录并预览批量导入。
+                  按需授权书签读取权限后，无需导出 HTML 文件，直接读取浏览器书签目录并勾选去重导入。
                 </p>
               </div>
             </div>
@@ -250,7 +411,7 @@ export const BookmarksModal: React.FC<BookmarksModalProps> = ({ open, onClose })
               type="button"
               disabled={readingChrome}
               onClick={() => void handleReadChromeBookmarks()}
-              className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold bg-[#1890ff] hover:bg-[#1677ff] text-white shadow-sm transition-colors cursor-pointer disabled:opacity-60 shrink-0"
+              className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold bg-[var(--p-c)] hover:brightness-95 text-white shadow-sm transition-colors cursor-pointer disabled:opacity-60 shrink-0"
             >
               {readingChrome ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -275,6 +436,8 @@ export const BookmarksModal: React.FC<BookmarksModalProps> = ({ open, onClose })
           </div>
 
           <div
+            role="button"
+            tabIndex={0}
             onDragOver={(e) => {
               e.preventDefault();
               setDragging(true);
@@ -282,13 +445,19 @@ export const BookmarksModal: React.FC<BookmarksModalProps> = ({ open, onClose })
             onDragLeave={() => setDragging(false)}
             onDrop={handleDrop}
             onClick={() => fileInputRef.current?.click()}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                fileInputRef.current?.click();
+              }
+            }}
             className={`border-2 border-dashed rounded-xl p-7 text-center transition-all cursor-pointer flex flex-col items-center gap-2 ${
               dragging
-                ? 'border-[#1890ff] bg-[#1890ff]/10 scale-[1.01]'
-                : 'border-[var(--mac-card-border)] hover:border-[#1890ff]/60 bg-white/45 dark:bg-white/5'
+                ? 'border-[var(--p-c)] bg-[var(--p-c)]/10 scale-[1.01]'
+                : 'border-[var(--mac-card-border)] hover:border-[var(--p-c)]/60 bg-white/45 dark:bg-white/5'
             }`}
           >
-            <div className="w-11 h-11 rounded-2xl bg-[#1890ff]/12 text-[#1890ff] flex items-center justify-center">
+            <div className="w-11 h-11 rounded-2xl bg-[var(--p-c)]/12 text-[var(--p-c)] flex items-center justify-center">
               <Upload className="w-5 h-5" />
             </div>
             <div className="text-xs font-semibold text-[var(--mac-text-primary)]">
@@ -311,61 +480,216 @@ export const BookmarksModal: React.FC<BookmarksModalProps> = ({ open, onClose })
             className="hidden"
           />
 
-          {/* Preview parsed bookmarks */}
-          {parsedItems && summary && (
-            <div className="rounded-xl p-4 bg-white/75 dark:bg-white/8 border border-[#1890ff]/30 space-y-3">
+          {/* Interactive Selective & Deduplicated Preview Tree */}
+          {parsedItems && importStats && (
+            <div className="rounded-xl p-4 bg-white/75 dark:bg-white/8 border border-[var(--p-c)]/30 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="text-xs font-semibold text-[var(--mac-text-primary)]">
                   解析成功：{sourceFilename}
                 </div>
-                <div className="flex items-center gap-3 text-xs">
+                <div className="flex flex-wrap items-center gap-2.5 text-xs">
                   <span className="inline-flex items-center gap-1 text-amber-600 dark:text-amber-300 font-medium">
                     <Folder className="w-3.5 h-3.5" />
-                    {summary.folderCount} 个文件夹
+                    {importStats.totalFolderCount} 个文件夹
                   </span>
-                  <span className="inline-flex items-center gap-1 text-[#1890ff] font-medium">
+                  <span className="inline-flex items-center gap-1 text-[var(--p-c)] font-medium">
                     <Link2 className="w-3.5 h-3.5" />
-                    {summary.linkCount} 条网站链接
+                    已选 {importStats.selectedLinkCount} / {importStats.totalLinkCount} 条
                   </span>
                 </div>
               </div>
 
               {/* Large bookmark volume warning */}
-              {summary.linkCount >= BOOKMARK_IMPORT_WARN_COUNT && (
+              {importStats.totalLinkCount >= BOOKMARK_IMPORT_WARN_COUNT && (
                 <div className="px-3 py-2 rounded-lg text-[11px] bg-amber-500/15 text-amber-800 dark:text-amber-200 border border-amber-500/30 flex items-start gap-2">
                   <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-600 dark:text-amber-300" />
                   <span>
-                    本次解析共包含 {summary.linkCount} 条书签（已自动对超大内嵌图标降级为在线
-                    Favicon 以防超出浏览器存储配额），建议作为新分页导入或分批整理。
+                    本次解析共包含 {importStats.totalLinkCount}{' '}
+                    条书签（已自动对超大内嵌图标降级为在线 Favicon
+                    以防超出浏览器存储配额），建议按需勾选文件夹或作为新分页导入。
                   </span>
                 </div>
               )}
 
-              {/* Sample chips */}
-              <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto mac-scrollbar">
-                {parsedItems.slice(0, 24).map((it) => (
-                  <span
-                    key={it.id}
-                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] bg-black/6 dark:bg-white/10 text-[var(--mac-text-primary)]"
+              {/* Selection Controls & Deduplication Toggle */}
+              <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg bg-black/[0.03] dark:bg-white/[0.06] border border-[var(--mac-divider)]">
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={handleSelectAll}
+                    className="px-2 py-0.5 rounded-md text-[11px] font-medium bg-white dark:bg-white/10 border border-[var(--mac-card-border)] hover:border-[var(--p-c)] text-[var(--mac-text-primary)] cursor-pointer"
                   >
-                    {it.type === 'folder' ? (
-                      <Folder className="w-3 h-3 text-amber-500" />
-                    ) : (
-                      <Link2 className="w-3 h-3 text-[#1890ff]" />
-                    )}
-                    <span className="max-w-[140px] truncate">{it.name}</span>
-                    {it.type === 'folder' && (
-                      <span className="text-[10px] text-[var(--mac-text-secondary)]">
-                        ({it.children?.length ?? 0})
+                    全选
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleSelectNone}
+                    className="px-2 py-0.5 rounded-md text-[11px] font-medium bg-white dark:bg-white/10 border border-[var(--mac-card-border)] hover:border-[var(--p-c)] text-[var(--mac-text-primary)] cursor-pointer"
+                  >
+                    全不选
+                  </button>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <label className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--mac-text-primary)] cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={skipExisting}
+                      onChange={(e) => setSkipExisting(e.target.checked)}
+                      className="rounded accent-[var(--p-c)] cursor-pointer"
+                    />
+                    <Filter className="w-3 h-3 text-[var(--p-c)]" />
+                    <span>自动跳过桌面已存在网址</span>
+                  </label>
+                  {importStats.selectedDuplicateCount > 0 && (
+                    <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30">
+                      {skipExisting
+                        ? `将跳过 ${importStats.selectedDuplicateCount} 条重复`
+                        : `含 ${importStats.selectedDuplicateCount} 条桌面已存在`}
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              {/* Interactive Tree */}
+              <div className="max-h-60 overflow-y-auto mac-scrollbar rounded-lg border border-[var(--mac-divider)] bg-white/60 dark:bg-black/15 divide-y divide-[var(--mac-divider)]">
+                {parsedItems.map((item) => {
+                  if (item.type === 'folder') {
+                    const childLinks = (item.children ?? []).filter((c) => c.type === 'link');
+                    const checkedCount = childLinks.filter((c) => selectedLinkIds.has(c.id)).length;
+                    const allChecked = childLinks.length > 0 && checkedCount === childLinks.length;
+                    const someChecked = checkedCount > 0 && checkedCount < childLinks.length;
+                    const isExpanded = expandedFolderIds.has(item.id);
+                    const folderDupCount = childLinks.filter((c) => {
+                      const norm = canonicalizeExistingUrl(c.url);
+                      return Boolean(norm && existingDesktopUrls.has(norm));
+                    }).length;
+
+                    return (
+                      <div key={item.id}>
+                        <div className="flex items-center gap-2 px-2.5 py-2 hover:bg-black/[0.03] dark:hover:bg-white/[0.04]">
+                          <button
+                            type="button"
+                            onClick={() => toggleFolderExpanded(item.id)}
+                            aria-expanded={isExpanded}
+                            aria-label={`${isExpanded ? '折叠' : '展开'}文件夹 ${item.name}`}
+                            className="p-0.5 rounded hover:bg-black/10 dark:hover:bg-white/10 text-[var(--mac-text-secondary)] cursor-pointer shrink-0"
+                          >
+                            {isExpanded ? (
+                              <ChevronDown className="w-3.5 h-3.5" />
+                            ) : (
+                              <ChevronRight className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+                          <input
+                            type="checkbox"
+                            checked={allChecked}
+                            ref={(el) => {
+                              if (el) el.indeterminate = someChecked;
+                            }}
+                            onChange={() => toggleFolderSelection(item)}
+                            aria-label={`选择文件夹 ${item.name}`}
+                            className="rounded accent-[var(--p-c)] cursor-pointer shrink-0"
+                          />
+                          <Folder className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                          <button
+                            type="button"
+                            onClick={() => toggleFolderExpanded(item.id)}
+                            className="flex-1 min-w-0 text-left text-xs font-medium text-[var(--mac-text-primary)] truncate cursor-pointer"
+                          >
+                            {item.name}
+                          </button>
+                          <span className="text-[10px] text-[var(--mac-text-secondary)] shrink-0">
+                            {checkedCount}/{childLinks.length}
+                          </span>
+                          {folderDupCount > 0 && (
+                            <span className="px-1.5 py-0.5 rounded text-[10px] bg-amber-500/15 text-amber-700 dark:text-amber-300 shrink-0">
+                              {folderDupCount} 已存在
+                            </span>
+                          )}
+                        </div>
+
+                        {isExpanded && (
+                          <div className="pl-8 pr-2.5 pb-1.5 space-y-1 bg-black/[0.015] dark:bg-white/[0.02]">
+                            {childLinks.map((child) => {
+                              const checked = selectedLinkIds.has(child.id);
+                              const norm = canonicalizeExistingUrl(child.url);
+                              const isDup = Boolean(norm && existingDesktopUrls.has(norm));
+                              return (
+                                <label
+                                  key={child.id}
+                                  className="flex items-center gap-2 py-1 px-2 rounded-md hover:bg-black/[0.04] dark:hover:bg-white/[0.05] cursor-pointer"
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    onChange={() => toggleLinkSelection(child.id)}
+                                    aria-label={`选择书签 ${child.name}`}
+                                    className="rounded accent-[var(--p-c)] cursor-pointer shrink-0"
+                                  />
+                                  <Link2 className="w-3 h-3 text-[var(--p-c)] shrink-0" />
+                                  <span
+                                    className={`text-[11px] truncate flex-1 ${
+                                      isDup && skipExisting
+                                        ? 'line-through text-[var(--mac-text-secondary)]'
+                                        : 'text-[var(--mac-text-primary)]'
+                                    }`}
+                                  >
+                                    {child.name}
+                                  </span>
+                                  <span className="text-[10px] font-mono text-[var(--mac-text-secondary)] max-w-[140px] truncate hidden sm:inline">
+                                    {extractDomain(child.url ?? '')}
+                                  </span>
+                                  {isDup && (
+                                    <span className="px-1.5 py-0.5 rounded text-[10px] bg-amber-500/15 text-amber-700 dark:text-amber-300 shrink-0">
+                                      已存在
+                                    </span>
+                                  )}
+                                </label>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  }
+
+                  const checked = selectedLinkIds.has(item.id);
+                  const norm = canonicalizeExistingUrl(item.url);
+                  const isDup = Boolean(norm && existingDesktopUrls.has(norm));
+                  return (
+                    <label
+                      key={item.id}
+                      className="flex items-center gap-2 px-3 py-2 hover:bg-black/[0.03] dark:hover:bg-white/[0.04] cursor-pointer"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => toggleLinkSelection(item.id)}
+                        aria-label={`选择书签 ${item.name}`}
+                        className="rounded accent-[var(--p-c)] cursor-pointer shrink-0"
+                      />
+                      <Link2 className="w-3.5 h-3.5 text-[var(--p-c)] shrink-0" />
+                      <span
+                        className={`text-xs truncate flex-1 ${
+                          isDup && skipExisting
+                            ? 'line-through text-[var(--mac-text-secondary)]'
+                            : 'text-[var(--mac-text-primary)]'
+                        }`}
+                      >
+                        {item.name}
                       </span>
-                    )}
-                  </span>
-                ))}
-                {parsedItems.length > 24 && (
-                  <span className="text-[11px] text-[var(--mac-text-secondary)] px-1">
-                    等共 {parsedItems.length} 项...
-                  </span>
-                )}
+                      <span className="text-[10px] font-mono text-[var(--mac-text-secondary)] max-w-[160px] truncate hidden sm:inline">
+                        {extractDomain(item.url ?? '')}
+                      </span>
+                      {isDup && (
+                        <span className="px-1.5 py-0.5 rounded text-[10px] bg-amber-500/15 text-amber-700 dark:text-amber-300 shrink-0">
+                          已存在
+                        </span>
+                      )}
+                    </label>
+                  );
+                })}
               </div>
 
               <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 pt-2 border-t border-[var(--mac-divider)]">
@@ -374,23 +698,26 @@ export const BookmarksModal: React.FC<BookmarksModalProps> = ({ open, onClose })
                   value={newPageName}
                   onChange={(e) => setNewPageName(e.target.value)}
                   placeholder="新分页名称"
-                  className="flex-1 px-3 py-1.5 rounded-lg text-xs bg-white dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[#1890ff]/50"
+                  aria-label="新分页名称"
+                  className="flex-1 px-3 py-1.5 rounded-lg text-xs bg-white dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--p-c)]/50"
                 />
                 <button
                   type="button"
+                  disabled={importStats.effectiveLinkCount === 0}
                   onClick={() => handleImport('newPage')}
-                  className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-[#1890ff] hover:bg-[#1677ff] text-white cursor-pointer shrink-0"
+                  className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-[var(--p-c)] hover:brightness-95 text-white cursor-pointer shrink-0 disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   <PlusSquare className="w-3.5 h-3.5" />
-                  作为新页面导入
+                  作为新页面导入 ({importStats.effectiveLinkCount})
                 </button>
                 <button
                   type="button"
+                  disabled={importStats.effectiveLinkCount === 0}
                   onClick={() => handleImport('mergeCurrent')}
-                  className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-medium bg-white dark:bg-white/10 border border-[var(--mac-card-border)] hover:border-[#1890ff] text-[var(--mac-text-primary)] cursor-pointer shrink-0"
+                  className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-medium bg-white dark:bg-white/10 border border-[var(--mac-card-border)] hover:border-[var(--p-c)] text-[var(--mac-text-primary)] cursor-pointer shrink-0 disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   <Layers className="w-3.5 h-3.5" />
-                  合并到当前页
+                  合并到当前页 ({importStats.effectiveLinkCount})
                 </button>
               </div>
             </div>
@@ -412,39 +739,39 @@ export const BookmarksModal: React.FC<BookmarksModalProps> = ({ open, onClose })
             <button
               type="button"
               onClick={handleExportHtml}
-              className="flex items-center gap-3 p-3.5 rounded-xl bg-white/75 dark:bg-white/8 border border-[var(--mac-card-border)] hover:border-[#1890ff] transition-all text-left cursor-pointer group"
+              className="flex items-center gap-3 p-3.5 rounded-xl bg-white/75 dark:bg-white/8 border border-[var(--mac-card-border)] hover:border-[var(--p-c)] transition-all text-left cursor-pointer group"
             >
-              <div className="w-10 h-10 rounded-xl bg-blue-500/15 text-[#1890ff] flex items-center justify-center shrink-0">
+              <div className="w-10 h-10 rounded-xl bg-blue-500/15 text-[var(--p-c)] flex items-center justify-center shrink-0">
                 <FileCode2 className="w-5 h-5" />
               </div>
               <div className="min-w-0 flex-1">
-                <div className="text-xs font-semibold text-[var(--mac-text-primary)] group-hover:text-[#1890ff] transition-colors">
+                <div className="text-xs font-semibold text-[var(--mac-text-primary)] group-hover:text-[var(--p-c)] transition-colors">
                   导出为标准 HTML 书签
                 </div>
                 <div className="text-[11px] text-[var(--mac-text-secondary)] mt-0.5">
                   兼容 Chrome / Edge / Firefox / Safari 导入
                 </div>
               </div>
-              <Download className="w-4 h-4 text-[var(--mac-text-secondary)] group-hover:text-[#1890ff]" />
+              <Download className="w-4 h-4 text-[var(--mac-text-secondary)] group-hover:text-[var(--p-c)]" />
             </button>
 
             <button
               type="button"
               onClick={handleExportJson}
-              className="flex items-center gap-3 p-3.5 rounded-xl bg-white/75 dark:bg-white/8 border border-[var(--mac-card-border)] hover:border-[#1890ff] transition-all text-left cursor-pointer group"
+              className="flex items-center gap-3 p-3.5 rounded-xl bg-white/75 dark:bg-white/8 border border-[var(--mac-card-border)] hover:border-[var(--p-c)] transition-all text-left cursor-pointer group"
             >
               <div className="w-10 h-10 rounded-xl bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0">
                 <FileJson className="w-5 h-5" />
               </div>
               <div className="min-w-0 flex-1">
-                <div className="text-xs font-semibold text-[var(--mac-text-primary)] group-hover:text-[#1890ff] transition-colors">
+                <div className="text-xs font-semibold text-[var(--mac-text-primary)] group-hover:text-[var(--p-c)] transition-colors">
                   导出为完整 JSON 备份
                 </div>
                 <div className="text-[11px] text-[var(--mac-text-secondary)] mt-0.5">
                   含壁纸、小组件、搜索引擎与个性化外观配置
                 </div>
               </div>
-              <Download className="w-4 h-4 text-[var(--mac-text-secondary)] group-hover:text-[#1890ff]" />
+              <Download className="w-4 h-4 text-[var(--mac-text-secondary)] group-hover:text-[var(--p-c)]" />
             </button>
           </div>
         </section>

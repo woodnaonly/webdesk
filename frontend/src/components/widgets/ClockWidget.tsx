@@ -3,6 +3,7 @@ import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { ModalErrorBoundary, lazyWithRetry } from '@/components/ErrorBoundary';
 import { toast } from '@/components/desktop/ToastContainer';
 import { usePageVisibility } from '@/hooks/usePageVisibility';
+import { type AppLocale, type I18nKey, type TranslationParams, useI18n } from '@/i18n';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
 import type { WeatherResponse } from '@/types';
@@ -19,37 +20,41 @@ const CalendarTodoPopover = lazyWithRetry(() =>
   import('./CalendarTodoPopover').then((m) => ({ default: m.CalendarTodoPopover })),
 );
 
+type TranslateFn = (key: I18nKey, params?: TranslationParams) => string;
+
 function computeHumanisticGreeting(
   hour: number,
   greetingName: string | undefined,
   lateNightEasterEgg: boolean,
+  locale: AppLocale,
+  t: TranslateFn,
 ): string {
   const cleanName = greetingName?.trim();
-  const suffix = cleanName ? `，${cleanName}` : '';
+  const suffix = cleanName ? (locale === 'en-US' ? `, ${cleanName}` : `，${cleanName}`) : '';
 
   // 03:00 ~ 05:00 20% probability warm dream Easter egg
   if (hour >= 3 && hour < 5 && lateNightEasterEgg) {
-    return '夜深了，好梦 🌙';
+    return t('clock.greeting.dream');
   }
 
   if (hour >= 5 && hour < 9) {
-    return `早安${suffix}，愿今天元气满满`;
+    return t('clock.greeting.earlyMorning', { name: suffix });
   }
   if (hour >= 9 && hour < 12) {
-    return `上午好${suffix}，保持专注与热爱`;
+    return t('clock.greeting.morning', { name: suffix });
   }
   if (hour >= 12 && hour < 18) {
-    return `下午好${suffix}，喝杯茶舒展一下吧`;
+    return t('clock.greeting.afternoon', { name: suffix });
   }
   if (hour >= 18 && hour < 23) {
-    return `晚上好${suffix}，享受属于你的静谧时光`;
+    return t('clock.greeting.evening', { name: suffix });
   }
-  return `夜深了${suffix}，早点休息`;
+  return t('clock.greeting.lateNight', { name: suffix });
 }
 
-function buildNaturalWeatherBrief(weather: WeatherResponse, now: Date): string {
+function buildNaturalWeatherBrief(weather: WeatherResponse, now: Date, t: TranslateFn): string {
   const currentTemp = Math.round(weather.temperature);
-  const currentCond = weather.conditionText || '晴';
+  const currentCond = weather.conditionText || t('clock.weather.defaultCond');
   const today = weather.daily?.[0];
   const tomorrow = weather.daily?.[1];
 
@@ -60,15 +65,52 @@ function buildNaturalWeatherBrief(weather: WeatherResponse, now: Date): string {
   if (isAfterSunset && tomorrow) {
     const tomorrowMax = Math.round(tomorrow.tempMax);
     const tomorrowCond = tomorrow.conditionText || currentCond;
-    return `当前${currentCond} ${currentTemp}°C，明日最高 ${tomorrowMax}°C · ${tomorrowCond}`;
+    return t('clock.weather.afterSunset', {
+      cond: currentCond,
+      temp: currentTemp,
+      tomorrowMax,
+      tomorrowCond,
+    });
   }
 
   if (today) {
     const todayMax = Math.round(today.tempMax);
-    return `当前${currentCond} ${currentTemp}°C，今日最高 ${todayMax}°C`;
+    return t('clock.weather.today', {
+      cond: currentCond,
+      temp: currentTemp,
+      todayMax,
+    });
   }
 
-  return `${weather.city} · 当前${currentCond} ${currentTemp}°C`;
+  return t('clock.weather.fallback', {
+    city: weather.city,
+    cond: currentCond,
+    temp: currentTemp,
+  });
+}
+
+function formatLocalizedMonthDay(date: Date, locale: AppLocale): string {
+  if (locale === 'en-US') {
+    try {
+      return new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric' }).format(date);
+    } catch {
+      return `${date.getMonth() + 1}/${date.getDate()}`;
+    }
+  }
+  return formatMonthDay(date);
+}
+
+function formatLocalizedWeekday(date: Date, locale: AppLocale): string {
+  if (locale === 'en-US') {
+    try {
+      return new Intl.DateTimeFormat('en-US', { weekday: 'long' }).format(date);
+    } catch {
+      return ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'][
+        date.getDay()
+      ];
+    }
+  }
+  return formatWeekday(date);
 }
 
 export function computeResponsiveClockFontSize(fontSize: number, showSeconds: boolean): string {
@@ -77,6 +119,7 @@ export function computeResponsiveClockFontSize(fontSize: number, showSeconds: bo
 }
 
 export const ClockWidget: React.FC = () => {
+  const { t, locale } = useI18n();
   const clock = useDesktopStore((s) => s.settings.clock);
   const layoutMode = useDesktopStore((s) => s.settings.layout.mode);
   const toggleLayoutMode = useDesktopStore((s) => s.toggleLayoutMode);
@@ -87,6 +130,7 @@ export const ClockWidget: React.FC = () => {
 
   const [now, setNow] = useState<Date>(() => new Date());
   const [calendarOpen, setCalendarOpen] = useState(false);
+  const [popoverAnchorEl, setPopoverAnchorEl] = useState<HTMLElement | null>(null);
   const [weather, setWeather] = useState<WeatherResponse | null>(() =>
     getCachedWeather(weatherCity, weatherCoords),
   );
@@ -160,22 +204,32 @@ export const ClockWidget: React.FC = () => {
 
   const { time, period } = formatClockTime(now, clock.format24h, clock.showSeconds);
   const dateParts: string[] = [];
-  if (clock.showDate) dateParts.push(formatMonthDay(now));
-  if (clock.showWeekday) dateParts.push(formatWeekday(now));
-  if (clock.showLunar) dateParts.push(formatLunarShort(now));
+  if (clock.showDate) dateParts.push(formatLocalizedMonthDay(now, locale));
+  if (clock.showWeekday) dateParts.push(formatLocalizedWeekday(now, locale));
+  if (clock.showLunar && locale === 'zh-CN') dateParts.push(formatLunarShort(now));
 
   const showGreeting = clock.showGreeting ?? true;
   const greetingText = showGreeting
-    ? computeHumanisticGreeting(currentHour, clock.greetingName, lateNightEasterEgg)
+    ? computeHumanisticGreeting(currentHour, clock.greetingName, lateNightEasterEgg, locale, t)
     : '';
   const naturalWeatherText =
-    showNaturalWeather && weather ? buildNaturalWeatherBrief(weather, now) : '';
+    showNaturalWeather && weather ? buildNaturalWeatherBrief(weather, now, t) : '';
+
+  const toggleCalendarPopover = () => {
+    setCalendarOpen((prev) => {
+      const next = !prev;
+      if (next) {
+        setPopoverAnchorEl(rootRef.current);
+      }
+      return next;
+    });
+  };
 
   const switchMinimalMode = () => {
     setCalendarOpen(false);
     const nextMinimal = layoutMode === 'widget';
     toggleLayoutMode();
-    toast.info(nextMinimal ? '已进入极简模式' : '已返回组件模式');
+    toast.info(nextMinimal ? t('clock.toastMinimal') : t('clock.toastWidget'));
   };
 
   const handleClick = (e: React.MouseEvent<HTMLDivElement>) => {
@@ -185,7 +239,7 @@ export const ClockWidget: React.FC = () => {
       return;
     }
     if (e.detail > 1) return;
-    setCalendarOpen((prev) => !prev);
+    toggleCalendarPopover();
   };
 
   const handleDoubleClick = () => {
@@ -199,7 +253,7 @@ export const ClockWidget: React.FC = () => {
         switchMinimalMode();
         return;
       }
-      setCalendarOpen((prev) => !prev);
+      toggleCalendarPopover();
     }
   };
 
@@ -219,13 +273,13 @@ export const ClockWidget: React.FC = () => {
         tabIndex={0}
         aria-expanded={calendarOpen}
         aria-haspopup="dialog"
-        aria-label="桌面时钟，按回车或空格展开万年历与今日待办"
+        aria-label={t('clock.ariaLabel')}
         onClick={handleClick}
         onDoubleClick={handleDoubleClick}
         onKeyDown={handleKeyDown}
         onContextMenu={handleContextMenu}
-        title="单击展开万年历与今日待办 · Alt+单击或双击切换极简模式 · 右键时钟设置"
-        className="group flex max-w-full cursor-pointer flex-col items-center justify-center rounded-2xl px-3 py-1 outline-none select-none focus-visible:ring-2 focus-visible:ring-[#1890ff]"
+        title={t('clock.titleHint')}
+        className="group flex max-w-full cursor-pointer flex-col items-center justify-center rounded-2xl px-3 py-1 outline-none select-none focus-visible:ring-2 focus-visible:ring-[var(--p-c)]"
         style={{ color: clock.color || '#ffffff' }}
       >
         <div className="flex max-w-full items-baseline justify-center gap-1.5">
@@ -277,14 +331,14 @@ export const ClockWidget: React.FC = () => {
       {calendarOpen && (
         <ModalErrorBoundary
           modalKey="calendarTodoPopover"
-          modalName="万年历与待办浮层"
+          modalName={t('clock.calendarPopoverName')}
           onClose={() => setCalendarOpen(false)}
         >
           <Suspense fallback={null}>
             <CalendarTodoPopover
               open={calendarOpen}
               onClose={() => setCalendarOpen(false)}
-              anchorEl={rootRef.current}
+              anchorEl={popoverAnchorEl}
             />
           </Suspense>
         </ModalErrorBoundary>

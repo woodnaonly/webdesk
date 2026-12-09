@@ -172,26 +172,44 @@ async fn fetch_suggestions_from_service(
     };
 
     state.upstream_breaker.record_success(service_key);
-    let text = String::from_utf8_lossy(&bytes);
-    Some(parse_opensearch_suggestions(&text))
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        tracing::warn!(
+            event = "search.suggest.invalid_utf8",
+            service = service_key,
+            "Upstream search suggestion response was not valid UTF-8; discarding"
+        );
+        return None;
+    };
+    let items = parse_opensearch_suggestions(text);
+    if items.is_empty() {
+        None
+    } else {
+        Some(items)
+    }
+}
+
+fn build_suggest_endpoint(engine: &str, encoded_query: &str) -> (&'static str, String) {
+    match engine {
+        "bing" => (
+            "search_suggest:bing",
+            format!("https://api.bing.com/qsonhs.aspx?type=cb&q={encoded_query}"),
+        ),
+        "google" => (
+            "search_suggest:google",
+            format!(
+                "https://suggestqueries.google.com/complete/search?client=firefox&ie=utf-8&oe=utf-8&q={encoded_query}"
+            ),
+        ),
+        _ => (
+            "search_suggest:baidu",
+            format!("https://suggestion.baidu.com/su?wd={encoded_query}&action=opensearch&ie=utf-8"),
+        ),
+    }
 }
 
 async fn fetch_suggestions(state: &AppState, engine: &str, query: &str) -> Vec<String> {
     let encoded = encode_uri_component(query);
-    let (primary_service, primary_url) = match engine {
-        "bing" => (
-            "search_suggest:bing",
-            format!("https://api.bing.com/osjson.aspx?query={encoded}"),
-        ),
-        "google" => (
-            "search_suggest:google",
-            format!("https://suggestqueries.google.com/complete/search?client=firefox&q={encoded}"),
-        ),
-        _ => (
-            "search_suggest:baidu",
-            format!("https://suggestion.baidu.com/su?wd={encoded}&action=opensearch"),
-        ),
-    };
+    let (primary_service, primary_url) = build_suggest_endpoint(engine, &encoded);
 
     if let Some(items) = fetch_suggestions_from_service(state, primary_service, &primary_url).await
     {
@@ -200,9 +218,9 @@ async fn fetch_suggestions(state: &AppState, engine: &str, query: &str) -> Vec<S
 
     // If google fails or is circuit-open, try bing as silent fallback
     if engine == "google" {
-        let fallback_url = format!("https://api.bing.com/osjson.aspx?query={encoded}");
+        let (fallback_service, fallback_url) = build_suggest_endpoint("bing", &encoded);
         if let Some(items) =
-            fetch_suggestions_from_service(state, "search_suggest:bing", &fallback_url).await
+            fetch_suggestions_from_service(state, fallback_service, &fallback_url).await
         {
             return items;
         }
@@ -217,19 +235,52 @@ fn parse_opensearch_suggestions(raw: &str) -> Vec<String> {
         Err(_) => return Vec::new(),
     };
 
-    parsed
+    let mut out = Vec::with_capacity(10);
+    let mut push_clean = |raw_item: &str| {
+        if out.len() >= 10 {
+            return;
+        }
+        let cleaned = raw_item.trim();
+        if cleaned.is_empty() || cleaned.contains('\u{FFFD}') {
+            return;
+        }
+        if !out.iter().any(|existing: &String| existing == cleaned) {
+            out.push(cleaned.to_string());
+        }
+    };
+
+    // Standard OpenSearch JSON array format: `["query", ["suggestion1", ...]]` (Baidu, Google)
+    if let Some(items) = parsed
         .as_array()
         .and_then(|arr| arr.get(1))
         .and_then(|v| v.as_array())
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
-                .filter(|s| !s.is_empty())
-                .take(10)
-                .collect()
-        })
-        .unwrap_or_default()
+    {
+        for item in items {
+            if let Some(s) = item.as_str() {
+                push_clean(s);
+            }
+        }
+        return out;
+    }
+
+    // Bing `qsonhs.aspx?type=cb` JSON object format: `{"AS":{"Results":[{"Suggests":[{"Txt":"..."}]}]}}`
+    if let Some(results) = parsed
+        .get("AS")
+        .and_then(|as_obj| as_obj.get("Results"))
+        .and_then(|v| v.as_array())
+    {
+        for group in results {
+            if let Some(suggests) = group.get("Suggests").and_then(|v| v.as_array()) {
+                for item in suggests {
+                    if let Some(s) = item.get("Txt").and_then(|v| v.as_str()) {
+                        push_clean(s);
+                    }
+                }
+            }
+        }
+    }
+
+    out
 }
 
 #[derive(Debug, Deserialize)]
@@ -244,25 +295,44 @@ struct TranslateRequest {
     provider: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-struct TranslateExternalLinks {
-    baidu: String,
-    google: String,
-    deepl: String,
-    youdao: String,
+pub struct TranslateExternalLinks {
+    pub baidu: String,
+    pub google: String,
+    pub deepl: String,
+    pub youdao: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TranslateDictEntry {
+    pub pos: String,
+    pub terms: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct TranslateResponse {
-    text: String,
-    translated_text: String,
-    detected_lang: String,
-    target_lang: String,
-    provider: String,
-    fallback_used: bool,
-    external_links: TranslateExternalLinks,
+pub struct TranslateResponse {
+    pub text: String,
+    pub translated_text: String,
+    pub detected_lang: String,
+    pub target_lang: String,
+    pub provider: String,
+    pub fallback_used: bool,
+    pub external_links: TranslateExternalLinks,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phonetic: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definitions: Option<Vec<TranslateDictEntry>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoogleTranslateResult {
+    pub translated_text: String,
+    pub detected_lang: String,
+    pub phonetic: Option<String>,
+    pub definitions: Option<Vec<TranslateDictEntry>>,
 }
 
 fn translate_lang_code_regex() -> &'static Regex {
@@ -354,30 +424,50 @@ async fn translate_text(
         .get_or_load_mem(&cache_key, false, || async {
             let attempt = if provider == "mymemory" {
                 match translate_via_mymemory(&state, &text, &inferred_from, &to).await {
-                    Some(res) => Some(("mymemory".to_string(), res.0, res.1)),
+                    Some((translated, detected)) => Some((
+                        "mymemory".to_string(),
+                        GoogleTranslateResult {
+                            translated_text: translated,
+                            detected_lang: detected,
+                            phonetic: None,
+                            definitions: None,
+                        },
+                    )),
                     None => translate_via_google(&state, &text, &from, &to)
                         .await
-                        .map(|r| ("google".to_string(), r.0, r.1)),
+                        .map(|r| ("google".to_string(), r)),
                 }
             } else {
                 match translate_via_google(&state, &text, &from, &to).await {
-                    Some(res) => Some(("google".to_string(), res.0, res.1)),
+                    Some(res) => Some(("google".to_string(), res)),
                     None => translate_via_mymemory(&state, &text, &inferred_from, &to)
                         .await
-                        .map(|r| ("mymemory".to_string(), r.0, r.1)),
+                        .map(|(translated, detected)| {
+                            (
+                                "mymemory".to_string(),
+                                GoogleTranslateResult {
+                                    translated_text: translated,
+                                    detected_lang: detected,
+                                    phonetic: None,
+                                    definitions: None,
+                                },
+                            )
+                        }),
                 }
             };
 
-            let (used_provider, translated, detected) = attempt?;
+            let (used_provider, result) = attempt?;
             Some((
                 TranslateResponse {
                     text: text.clone(),
-                    translated_text: translated,
-                    detected_lang: detected,
+                    translated_text: result.translated_text,
+                    detected_lang: result.detected_lang,
                     target_lang: to.clone(),
                     provider: used_provider,
                     fallback_used: false,
                     external_links: external_links.clone(),
+                    phonetic: result.phonetic,
+                    definitions: result.definitions,
                 },
                 TRANSLATE_CACHE_TTL_SECS,
             ))
@@ -391,6 +481,8 @@ async fn translate_text(
             provider: "fallback".to_string(),
             fallback_used: true,
             external_links,
+            phonetic: None,
+            definitions: None,
         });
 
     Ok(ApiResponse::ok(resp))
@@ -399,19 +491,134 @@ async fn translate_text(
 const TRANSLATE_GOOGLE_SERVICE: &str = "translate:google";
 const TRANSLATE_MYMEMORY_SERVICE: &str = "translate:mymemory";
 
+/// Parse Google `translate_a/single` response (`dt=t&dt=bd&dt=rm`) into translated text,
+/// detected language, optional phonetic/transliteration, and up to 4 dictionary entries (5 terms each).
+pub fn parse_google_translate_payload(
+    body: &Value,
+    original_text: &str,
+    fallback_from: &str,
+) -> Option<GoogleTranslateResult> {
+    let arr = body.as_array()?;
+    let segments = arr.first()?.as_array()?;
+    let mut translated = String::new();
+    let mut src_phonetics: Vec<String> = Vec::new();
+    let mut dst_phonetics: Vec<String> = Vec::new();
+
+    for seg in segments {
+        let Some(seg_arr) = seg.as_array() else {
+            continue;
+        };
+        if let Some(part) = seg_arr.first().and_then(|v| v.as_str()) {
+            translated.push_str(part);
+        }
+        if let Some(src_rm) = seg_arr
+            .get(3)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            src_phonetics.push(src_rm.to_string());
+        }
+        if let Some(dst_rm) = seg_arr
+            .get(2)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            dst_phonetics.push(dst_rm.to_string());
+        }
+    }
+
+    if translated.trim().is_empty() {
+        return None;
+    }
+
+    let pick_phonetic = |parts: Vec<String>| -> Option<String> {
+        let joined = parts.join(" ");
+        let trimmed = joined.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case(original_text.trim())
+            || trimmed.eq_ignore_ascii_case(translated.trim())
+        {
+            None
+        } else {
+            Some(trimmed.chars().take(120).collect())
+        }
+    };
+    let phonetic = pick_phonetic(src_phonetics).or_else(|| pick_phonetic(dst_phonetics));
+
+    let mut definitions = Vec::new();
+    if let Some(dict_arr) = arr.get(1).and_then(|v| v.as_array()) {
+        for entry in dict_arr {
+            if definitions.len() >= 4 {
+                break;
+            }
+            let Some(entry_arr) = entry.as_array() else {
+                continue;
+            };
+            let Some(pos) = entry_arr
+                .first()
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let Some(raw_terms) = entry_arr.get(1).and_then(|v| v.as_array()) else {
+                continue;
+            };
+            let mut terms: Vec<String> = Vec::new();
+            for term in raw_terms {
+                if terms.len() >= 5 {
+                    break;
+                }
+                if let Some(cleaned) = term.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    let capped: String = cleaned.chars().take(64).collect();
+                    if !terms.iter().any(|existing| existing == &capped) {
+                        terms.push(capped);
+                    }
+                }
+            }
+            if !terms.is_empty() {
+                definitions.push(TranslateDictEntry {
+                    pos: pos.chars().take(32).collect(),
+                    terms,
+                });
+            }
+        }
+    }
+
+    let detected = arr
+        .get(2)
+        .and_then(|v| v.as_str())
+        .unwrap_or(fallback_from)
+        .to_string();
+
+    Some(GoogleTranslateResult {
+        translated_text: translated,
+        detected_lang: detected,
+        phonetic,
+        definitions: if definitions.is_empty() {
+            None
+        } else {
+            Some(definitions)
+        },
+    })
+}
+
 async fn translate_via_google(
     state: &AppState,
     text: &str,
     from: &str,
     to: &str,
-) -> Option<(String, String)> {
+) -> Option<GoogleTranslateResult> {
     if state.upstream_breaker.is_open(TRANSLATE_GOOGLE_SERVICE) {
         return None;
     }
 
     let encoded = encode_uri_component(text);
     let url = format!(
-        "https://translate.googleapis.com/translate_a/single?client=gtx&sl={}&tl={}&dt=t&q={}",
+        "https://translate.googleapis.com/translate_a/single?client=gtx&sl={}&tl={}&dt=t&dt=bd&dt=rm&q={}",
         encode_uri_component(from),
         encode_uri_component(to),
         encoded
@@ -445,29 +652,7 @@ async fn translate_via_google(
     state
         .upstream_breaker
         .record_success(TRANSLATE_GOOGLE_SERVICE);
-    let segments = body.as_array()?.first()?.as_array()?;
-    let mut translated = String::new();
-    for seg in segments {
-        if let Some(part) = seg
-            .as_array()
-            .and_then(|a| a.first())
-            .and_then(|v| v.as_str())
-        {
-            translated.push_str(part);
-        }
-    }
-    if translated.trim().is_empty() {
-        return None;
-    }
-
-    let detected = body
-        .as_array()
-        .and_then(|arr| arr.get(2))
-        .and_then(|v| v.as_str())
-        .unwrap_or(from)
-        .to_string();
-
-    Some((translated, detected))
+    parse_google_translate_payload(&body, text, from)
 }
 
 async fn translate_via_mymemory(
@@ -557,7 +742,7 @@ fn normalize_mymemory_lang(lang: &str) -> &str {
     }
 }
 
-fn build_translate_links(
+pub fn build_translate_links(
     text: &str,
     from: &str,
     to: &str,
@@ -603,7 +788,7 @@ fn build_translate_links(
             encode_uri_component(deepl_from),
             encode_uri_component(deepl_to)
         ),
-        youdao: "https://fanyi.youdao.com/".to_string(),
+        youdao: format!("https://dict.youdao.com/result?word={encoded}&lang=en"),
     }
 }
 
@@ -613,13 +798,39 @@ mod tests {
 
     #[test]
     fn parse_opensearch_suggestions_trims_filters_and_caps_at_10() {
-        let raw = r#"["rust", [" rust ", "", "axum", "tokio", "sqlx", "5", "6", "7", "8", "9", "10", "11", "12"]]"#;
+        let raw = r#"["rust", [" rust ", "", "axum", "axum", "broken\uFFFDtext", "tokio", "sqlx", "5", "6", "7", "8", "9", "10", "11", "12"]]"#;
         let parsed = parse_opensearch_suggestions(raw);
         assert_eq!(parsed.len(), 10);
         assert_eq!(parsed[0], "rust");
         assert_eq!(parsed[1], "axum");
+        assert_eq!(parsed[2], "tokio");
+        assert!(parsed.iter().all(|item| !item.contains('\u{FFFD}')));
         assert!(parse_opensearch_suggestions("not-json").is_empty());
         assert!(parse_opensearch_suggestions(r#"{"not":"array"}"#).is_empty());
+
+        // Bing qsonhs.aspx JSON structure
+        let bing_raw = r#"{"AS":{"Query":"fsd","Results":[{"Type":"VS","Suggests":[{"Txt":"fsd是什么意思"}]},{"Type":"AS","Suggests":[{"Txt":"fsd是什么意思"},{"Txt":"fsd 特斯拉"}]}]}}"#;
+        assert_eq!(
+            parse_opensearch_suggestions(bing_raw),
+            vec!["fsd是什么意思".to_string(), "fsd 特斯拉".to_string()]
+        );
+    }
+
+    #[test]
+    fn build_suggest_endpoint_requests_utf8_for_baidu_google_and_live_bing_endpoint() {
+        let (baidu_svc, baidu_url) = build_suggest_endpoint("baidu", "fsd");
+        assert_eq!(baidu_svc, "search_suggest:baidu");
+        assert!(baidu_url.contains("ie=utf-8"));
+        assert!(baidu_url.contains("action=opensearch"));
+
+        let (google_svc, google_url) = build_suggest_endpoint("google", "fsd");
+        assert_eq!(google_svc, "search_suggest:google");
+        assert!(google_url.contains("ie=utf-8"));
+        assert!(google_url.contains("oe=utf-8"));
+
+        let (bing_svc, bing_url) = build_suggest_endpoint("bing", "fsd");
+        assert_eq!(bing_svc, "search_suggest:bing");
+        assert!(bing_url.starts_with("https://api.bing.com/qsonhs.aspx?type=cb&q="));
     }
 
     #[test]
@@ -661,6 +872,9 @@ mod tests {
         assert!(links
             .deepl
             .starts_with("https://www.deepl.com/translator#en/zh/"));
-        assert_eq!(links.youdao, "https://fanyi.youdao.com/");
+        assert_eq!(
+            links.youdao,
+            "https://dict.youdao.com/result?word=hello%20world%20%26%20rust&lang=en"
+        );
     }
 }

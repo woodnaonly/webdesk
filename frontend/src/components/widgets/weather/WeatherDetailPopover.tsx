@@ -2,6 +2,7 @@ import type React from 'react';
 import { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
+  CloudRain,
   Crosshair,
   Droplets,
   Globe2,
@@ -9,6 +10,7 @@ import {
   MapPin,
   RefreshCw,
   Search,
+  Sun,
   Sunrise,
   Sunset,
   Thermometer,
@@ -25,7 +27,10 @@ import {
   POPULAR_CITIES,
   formatCandidateSubtext,
   formatDayLabel,
+  formatHourlyTimeLabel,
   formatSunClock,
+  getAqiLevelMeta,
+  getUvLevelMeta,
   getWeatherVisual,
   matchLocalPopularCities,
 } from './weatherHelpers';
@@ -219,8 +224,38 @@ export const WeatherDetailPopover: React.FC<WeatherDetailPopoverProps> = ({
   const sunriseStr = formatSunClock(todayForecast?.sunrise);
   const sunsetStr = formatSunClock(todayForecast?.sunset);
 
+  const uvMeta =
+    typeof data.uvIndex === 'number' && Number.isFinite(data.uvIndex)
+      ? getUvLevelMeta(data.uvIndex)
+      : null;
+  const aqiMeta =
+    typeof data.aqi === 'number' && Number.isFinite(data.aqi)
+      ? getAqiLevelMeta(data.aqi, data.aqiLabel)
+      : null;
+
+  const hourlyList = Array.isArray(data.hourly) ? data.hourly.slice(0, 12) : [];
+  const hourlyChart = (() => {
+    if (hourlyList.length < 2) return null;
+    const width = 340;
+    const height = 56;
+    const padX = 14;
+    const padY = 12;
+    const temps = hourlyList.map((h) => convertTemp(h.temperature, unit));
+    const minT = Math.min(...temps);
+    const maxT = Math.max(...temps);
+    const span = Math.max(1, maxT - minT);
+    const points = temps.map((temp, idx) => {
+      const x = padX + (idx / (temps.length - 1)) * (width - padX * 2);
+      const y = height - padY - ((temp - minT) / span) * (height - padY * 2);
+      return { x: Number(x.toFixed(1)), y: Number(y.toFixed(1)), temp };
+    });
+    const polylinePoints = points.map((pt) => `${pt.x},${pt.y}`).join(' ');
+    const areaPoints = `${points[0].x},${height} ${polylinePoints} ${points[points.length - 1].x},${height}`;
+    return { width, height, points, polylinePoints, areaPoints };
+  })();
+
   return (
-    <ActionPopover open={open} onClose={onClose} anchorEl={anchorEl} width={408} maxHeight={540}>
+    <ActionPopover open={open} onClose={onClose} anchorEl={anchorEl} width={430} maxHeight={600}>
       <div className="flex items-center justify-between px-4 py-3 border-b border-white/12 shrink-0">
         <div className="flex items-center gap-1.5 text-sm font-semibold min-w-0">
           <MapPin className="w-4 h-4 text-sky-400 shrink-0" />
@@ -319,14 +354,119 @@ export const WeatherDetailPopover: React.FC<WeatherDetailPopoverProps> = ({
             )}
           </div>
 
+          {/* UV & AQI Badges */}
+          {(uvMeta || aqiMeta) && (
+            <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+              {uvMeta && typeof data.uvIndex === 'number' && (
+                <span
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[10px] font-medium ${uvMeta.badgeClass}`}
+                >
+                  <Sun className="w-3 h-3" />
+                  <span>
+                    UV {Number.isInteger(data.uvIndex) ? data.uvIndex : data.uvIndex.toFixed(1)} ·{' '}
+                    {uvMeta.label}
+                  </span>
+                </span>
+              )}
+              {aqiMeta && typeof data.aqi === 'number' && (
+                <span
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[10px] font-medium ${aqiMeta.badgeClass}`}
+                >
+                  <Wind className="w-3 h-3" />
+                  <span>
+                    AQI {Math.round(data.aqi)} · {aqiMeta.label}
+                  </span>
+                </span>
+              )}
+            </div>
+          )}
+
+          {/* 24-Hour Temperature Mini Trend Chart */}
+          {hourlyList.length > 0 && (
+            <div className="mt-3 rounded-xl bg-black/18 p-2.5 space-y-2">
+              <div className="flex items-center justify-between text-[10px] text-white/80">
+                <span>未来 24 小时温度趋势</span>
+                <span className="text-white/60">含降水概率</span>
+              </div>
+
+              {hourlyChart && (
+                <svg
+                  viewBox={`0 0 ${hourlyChart.width} ${hourlyChart.height}`}
+                  className="w-full h-12 overflow-visible"
+                  role="img"
+                  aria-label="未来 24 小时温度折线趋势"
+                >
+                  <title>未来 24 小时温度折线趋势</title>
+                  <polygon points={hourlyChart.areaPoints} fill="rgba(255,255,255,0.14)" />
+                  <polyline
+                    points={hourlyChart.polylinePoints}
+                    fill="none"
+                    stroke="rgba(255,255,255,0.92)"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                  {hourlyChart.points.map((pt, idx) => (
+                    <circle
+                      key={`${hourlyList[idx]?.time ?? idx}`}
+                      cx={pt.x}
+                      cy={pt.y}
+                      r="2.4"
+                      fill="#ffffff"
+                    />
+                  ))}
+                </svg>
+              )}
+
+              <div className="flex items-center gap-1.5 overflow-x-auto desktop-scrollbar pb-0.5">
+                {hourlyList.map((hour) => {
+                  const HourIcon = getWeatherVisual(hour.weatherCode).Icon;
+                  const precip =
+                    typeof hour.precipProb === 'number' && Number.isFinite(hour.precipProb)
+                      ? Math.round(hour.precipProb)
+                      : null;
+                  return (
+                    <div
+                      key={hour.time}
+                      className="shrink-0 min-w-[46px] flex flex-col items-center rounded-lg bg-white/10 px-1.5 py-1 gap-0.5"
+                    >
+                      <span className="text-[9px] text-white/75 tabular-nums">
+                        {formatHourlyTimeLabel(hour.time)}
+                      </span>
+                      <HourIcon className="w-3.5 h-3.5" />
+                      <span className="text-[10px] font-semibold tabular-nums">
+                        {fmtT(hour.temperature)}
+                      </span>
+                      {precip !== null && (
+                        <span className="inline-flex items-center gap-0.5 text-[9px] text-sky-200 tabular-nums">
+                          <CloudRain className="w-2.5 h-2.5" />
+                          {precip}%
+                        </span>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {data.daily.length > 0 && (
             <div className="mt-3 grid grid-cols-4 gap-1.5">
               {data.daily.slice(0, 4).map((day, idx) => {
                 const DayIcon = getWeatherVisual(day.weatherCode).Icon;
+                const precip =
+                  typeof day.precipProb === 'number' && Number.isFinite(day.precipProb)
+                    ? Math.round(day.precipProb)
+                    : null;
                 return (
                   <div
                     key={day.date}
                     className="flex flex-col items-center rounded-xl bg-black/18 py-1.5 px-1 gap-0.5"
+                    title={
+                      typeof day.uvIndexMax === 'number'
+                        ? `${day.conditionText} · 最高 UV ${day.uvIndexMax}`
+                        : day.conditionText
+                    }
                   >
                     <span className="text-[10px] text-white/85">
                       {formatDayLabel(day.date, idx)}
@@ -338,6 +478,12 @@ export const WeatherDetailPopover: React.FC<WeatherDetailPopoverProps> = ({
                     <span className="text-[9px] text-white/70 tabular-nums">
                       {fmtT(day.tempMin)}
                     </span>
+                    {precip !== null && (
+                      <span className="inline-flex items-center gap-0.5 text-[9px] text-sky-200 tabular-nums">
+                        <Droplets className="w-2.5 h-2.5" />
+                        {precip}%
+                      </span>
+                    )}
                   </div>
                 );
               })}

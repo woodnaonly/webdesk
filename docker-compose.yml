@@ -7,6 +7,9 @@
 #
 # 如需从本地源码编译构建镜像启动（兼容原本地构建流程）：
 #   docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
+#
+# 如需零 Linux Capabilities 的 Distroless Rootless 运行（宿主机先 chown -R 1000:1000 ./data）：
+#   docker compose -f docker-compose.yml -f docker-compose.rootless.yml up -d
 # ==============================================================================
 
 services:
@@ -25,9 +28,11 @@ services:
       - "no-new-privileges:true"
     cap_drop:
       - "ALL"
-    # 【可选极致非特权加固】若您已在宿主机提前执行 `mkdir -p ./data/uploads && chown -R 1000:1000 ./data`，
-    # 可取消下方 `user: "1000:1000"` 注释并完全移除 `cap_add` 块，实现容器零 Linux Capabilities 纯非 root 启动
-    # （Dockerfile HEALTHCHECK、runtime-rootless 与 docker-entrypoint.sh 均已原生兼容非 root 直接运行）：
+    # 【可选极致非特权加固】若您已在宿主机提前执行 `mkdir -p ./data && chown -R 1000:1000 ./data`，
+    # 推荐直接使用配套的 `docker-compose.rootless.yml`（切换至 Distroless 无 Shell 镜像并通过
+    # `cap_add: !reset []` 彻底清空下方能力项，实现真零 Linux Capabilities 非 root 启动）：
+    #   docker compose -f docker-compose.yml -f docker-compose.rootless.yml up -d
+    # 或手动取消下方 `user: "1000:1000"` 注释并完全移除 `cap_add` 块：
     # user: "1000:1000"
     cap_add:
       - "CHOWN"
@@ -48,13 +53,15 @@ services:
         max-size: "10m"
         max-file: "3"
     environment:
-      HOST: "${HOST:-0.0.0.0}"
+      # 容器内部固定监听 0.0.0.0 以接收端口映射转发；如需限制宿主机监听网卡（如反代场景），请在 .env 中配置 BIND_HOST=127.0.0.1
+      HOST: "0.0.0.0"
       PORT: "3000"
       WEBDESK_ENV: "${WEBDESK_ENV:-production}"
       DEV_MODE: "false"
       DATABASE_URL: "${DATABASE_URL:-sqlite:/app/data/webdesk.db?mode=rwc}"
       UPLOAD_DIR: "${UPLOAD_DIR:-/app/data/uploads}"
       FRONTEND_DIST_DIR: "${FRONTEND_DIST_DIR:-/app/frontend-dist}"
+      PRESETS_PATH: "${PRESETS_PATH:-}"
       # 生产公网部署必填安全密钥（支持直接配置或通过 Docker Secrets `*_FILE` 文件挂载提供；
       # 此处允许留空以便 `*_FILE` 生效，后端 AppConfig::try_from_env 将在启动时统一强制校验非空与强度）
       JWT_SECRET: "${JWT_SECRET:-}"
@@ -78,7 +85,9 @@ services:
       ARGON2_MAX_CONCURRENCY: "${ARGON2_MAX_CONCURRENCY:-6}"
       SHARE_REQUIRE_AUTH: "${SHARE_REQUIRE_AUTH:-false}"
       DIRECTORY_PROXY_RATE_LIMIT_PER_MIN: "${DIRECTORY_PROXY_RATE_LIMIT_PER_MIN:-60}"
+      DIRECTORY_PROXY_REQUIRE_AUTH: "${DIRECTORY_PROXY_REQUIRE_AUTH:-false}"
       DAILY_HOT_API_URL: "${DAILY_HOT_API_URL:-}"
       RUST_LOG: "${RUST_LOG:-info}"
       LOG_FORMAT: "${LOG_FORMAT:-text}"
       METRICS_TOKEN: "${METRICS_TOKEN:-}"
+      METRICS_TOKEN_FILE: "${METRICS_TOKEN_FILE:-}"

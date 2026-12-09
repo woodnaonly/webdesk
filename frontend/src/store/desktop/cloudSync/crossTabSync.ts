@@ -1,22 +1,14 @@
 import { bumpApiSessionEpoch } from '../../../api/client.ts';
-import type {
-  DesktopConfig,
-  DesktopItem,
-  DesktopPage,
-  DockItem,
-  NoteItem,
-  TodoItem,
-} from '../../../types/index.ts';
+import type { DesktopConfig } from '../../../types/index.ts';
 import {
   BOUND_USER_ID_STORAGE_KEY,
+  type BoundUserId,
   getConfigMetaStorageKeyForUser,
   getConfigStorageKeyForUser,
   normalizeBoundUserId,
   readAccountScopedConfigMeta,
-  type BoundUserId,
   type StorageLike,
 } from '../../../utils/accountStorage.ts';
-import { createId } from '../../../utils/layout.ts';
 import { mergeWithDefaults } from '../configSanitizer.ts';
 import {
   bumpMutationSequence,
@@ -28,10 +20,13 @@ import {
   isGuestConfigDirty,
   markSequenceSyncedToCurrent,
   saveLocalConfig,
+  scheduleLocalPersistence,
   setCloudDirtyFlag,
 } from './localPersistence.ts';
 import {
   CLOUD_SYNC_DEBOUNCE_MS,
+  type CloudSyncStoreBridge,
+  type CloudSyncStoreSlice,
   cloudSyncRuntime,
   isBrowserOffline,
   isSameBoundUser,
@@ -51,311 +46,111 @@ interface AuthBroadcastPayload {
   boundUserId: BoundUserId | null;
 }
 
-function canonicalUrl(rawUrl?: string): string {
-  if (!rawUrl) return '';
-  return rawUrl.trim().replace(/\/+$/, '').toLowerCase();
-}
+type MergeDesktopConfigsCoreFn =
+  typeof import('../../../utils/configMergeCore.ts').mergeDesktopConfigsCore;
 
-function normalizeTextKey(text: string): string {
-  return text.trim().replace(/\s+/g, ' ').toLowerCase();
-}
+let cachedMergeDesktopConfigsCore: MergeDesktopConfigsCoreFn | null = null;
+let pendingMergeCoreLoad: Promise<MergeDesktopConfigsCoreFn> | null = null;
+let crossTabMergeSeq = 0;
 
-function stableJson(value: unknown): string {
-  if (value === null || value === undefined) return '';
-  if (typeof value !== 'object') return JSON.stringify(value);
-  if (Array.isArray(value)) {
-    return `[${value.map((entry) => stableJson(entry)).join(',')}]`;
+function loadMergeDesktopConfigsCore(): Promise<MergeDesktopConfigsCoreFn> {
+  if (cachedMergeDesktopConfigsCore) {
+    return Promise.resolve(cachedMergeDesktopConfigsCore);
   }
-  const record = value as Record<string, unknown>;
-  const keys = Object.keys(record)
-    .filter((k) => record[k] !== undefined)
-    .sort();
-  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableJson(record[k])}`).join(',')}}`;
-}
-
-function parseTimestampMs(raw?: string): number {
-  if (!raw) return Number.NaN;
-  return Date.parse(raw);
-}
-
-function collectTopLevelKeys(pages: readonly DesktopPage[]) {
-  const ids = new Set<string>();
-  const urls = new Set<string>();
-  const actions = new Set<string>();
-  const folderNames = new Set<string>();
-  const widgetSigs = new Set<string>();
-
-  const walk = (items: readonly DesktopItem[], isTopLevel: boolean) => {
-    for (const item of items) {
-      ids.add(item.id);
-      const urlKey = canonicalUrl(item.url);
-      if (urlKey) urls.add(urlKey);
-      if (isTopLevel && item.action) actions.add(item.action);
-      if (item.type === 'folder') {
-        const folderKey = item.name.trim().toLowerCase();
-        if (folderKey) folderNames.add(folderKey);
-        if (item.children?.length) walk(item.children, false);
-      } else if (isTopLevel && item.type === 'widget' && item.widgetType) {
-        widgetSigs.add(`${item.widgetType}:${stableJson(item.config)}`);
-      }
-    }
-  };
-
-  for (const page of pages) {
-    ids.add(page.id);
-    walk(page.items, true);
+  if (!pendingMergeCoreLoad) {
+    pendingMergeCoreLoad = import('../../../utils/configMergeCore.ts')
+      .then((mod) => {
+        cachedMergeDesktopConfigsCore = mod.mergeDesktopConfigsCore;
+        return mod.mergeDesktopConfigsCore;
+      })
+      .finally(() => {
+        pendingMergeCoreLoad = null;
+      });
   }
-
-  return { ids, urls, actions, folderNames, widgetSigs };
+  return pendingMergeCoreLoad;
 }
 
-function mergePendingDraftIntoIncoming(
-  localDraft: DesktopConfig,
-  incoming: DesktopConfig,
-  baseConfig: DesktopConfig | null,
-): { merged: DesktopConfig; preservedLocalDraft: boolean } {
-  let preservedLocalDraft = false;
+function applyMergedCrossTabDraft(params: {
+  mergeFn: MergeDesktopConfigsCoreFn;
+  storeBridge: CloudSyncStoreBridge;
+  state: CloudSyncStoreSlice;
+  expectedConfigKey: string;
+  incomingRawValue: string;
+  sanitizedIncoming: DesktopConfig;
+  localDraft: DesktopConfig;
+  baseConfig: DesktopConfig | null;
+  nextVersion: number;
+  nextSyncedAt: string | null;
+}): void {
+  const {
+    mergeFn,
+    storeBridge,
+    state,
+    expectedConfigKey,
+    incomingRawValue,
+    sanitizedIncoming,
+    localDraft,
+    baseConfig,
+    nextVersion,
+    nextSyncedAt,
+  } = params;
 
-  const incomingKeys = collectTopLevelKeys(incoming.pages);
-  const baseKeys = baseConfig ? collectTopLevelKeys(baseConfig.pages) : null;
-
-  const usedIds = new Set(incomingKeys.ids);
-  for (const dockItem of incoming.dock) {
-    usedIds.add(dockItem.id);
-  }
-  const ensureId = (preferredId: string, prefix: string): string => {
-    if (preferredId && !usedIds.has(preferredId)) {
-      usedIds.add(preferredId);
-      return preferredId;
-    }
-    const fresh = createId(prefix);
-    usedIds.add(fresh);
-    return fresh;
-  };
-
-  const cloneItem = (item: DesktopItem): DesktopItem => ({
-    ...item,
-    children: item.children ? item.children.map(cloneItem) : undefined,
+  const { merged, preservedLocalDraft } = mergeFn({
+    local: localDraft,
+    remote: sanitizedIncoming,
+    base: baseConfig,
+    skipUnmodifiedDefaultDock: false,
   });
 
-  const mergedPages: DesktopPage[] =
-    incoming.pages.length > 0
-      ? incoming.pages.map((p) => ({
-          ...p,
-          items: p.items.map(cloneItem),
-        }))
-      : [{ id: ensureId('page-1', 'page'), name: '主页', items: [] }];
+  cancelPendingLocalPersistence();
+  cancelCloudSyncDebounce();
+  cancelCloudSyncReconnect();
 
-  // 1. Rescue newly added local desktop items (links, folders, widgets, system/tool actions)
-  const extraTopItems: DesktopItem[] = [];
-  for (const localPage of localDraft.pages) {
-    for (const item of localPage.items) {
-      if (item.type === 'link' && item.url) {
-        const urlKey = canonicalUrl(item.url);
-        if (!urlKey || incomingKeys.urls.has(urlKey)) continue;
-        if (baseKeys?.urls.has(urlKey)) continue;
-        incomingKeys.urls.add(urlKey);
-        extraTopItems.push({ ...cloneItem(item), id: ensureId(item.id, 'link') });
-        preservedLocalDraft = true;
-      } else if (item.type === 'widget' && item.widgetType) {
-        const sig = `${item.widgetType}:${stableJson(item.config)}`;
-        if (incomingKeys.ids.has(item.id) || incomingKeys.widgetSigs.has(sig)) continue;
-        if (baseKeys && (baseKeys.ids.has(item.id) || baseKeys.widgetSigs.has(sig))) continue;
-        incomingKeys.widgetSigs.add(sig);
-        extraTopItems.push({ ...cloneItem(item), id: ensureId(item.id, 'widget') });
-        preservedLocalDraft = true;
-      } else if ((item.type === 'system' || item.type === 'tool') && item.action) {
-        if (incomingKeys.actions.has(item.action)) continue;
-        if (baseKeys?.actions.has(item.action)) continue;
-        incomingKeys.actions.add(item.action);
-        extraTopItems.push({ ...cloneItem(item), id: ensureId(item.id, item.type) });
-        preservedLocalDraft = true;
-      } else if (item.type === 'folder') {
-        const folderKey = item.name.trim().toLowerCase();
-        if (!folderKey) continue;
-        if (incomingKeys.folderNames.has(folderKey)) {
-          // Rescue new children inside an existing matching folder
-          const targetFolder = mergedPages
-            .flatMap((p) => p.items)
-            .find((it) => it.type === 'folder' && it.name.trim().toLowerCase() === folderKey);
-          if (targetFolder && item.children?.length) {
-            const targetChildren = targetFolder.children ? [...targetFolder.children] : [];
-            for (const child of item.children) {
-              const childUrl = canonicalUrl(child.url);
-              if (childUrl && !incomingKeys.urls.has(childUrl)) {
-                if (baseKeys?.urls.has(childUrl)) continue;
-                incomingKeys.urls.add(childUrl);
-                targetChildren.push({ ...cloneItem(child), id: ensureId(child.id, child.type) });
-                preservedLocalDraft = true;
-              }
-            }
-            targetFolder.children = targetChildren;
-          }
-          continue;
-        }
-        if (baseKeys?.folderNames.has(folderKey)) continue;
-        incomingKeys.folderNames.add(folderKey);
-        extraTopItems.push({ ...cloneItem(item), id: ensureId(item.id, 'folder') });
-        preservedLocalDraft = true;
-      }
-    }
-  }
-
-  if (extraTopItems.length > 0) {
-    mergedPages[0] = {
-      ...mergedPages[0],
-      items: [...mergedPages[0].items, ...extraTopItems],
-    };
-  }
-
-  // 2. Rescue newly added local dock items
-  const incomingDockIds = new Set(incoming.dock.map((d) => d.id));
-  const incomingDockUrls = new Set(incoming.dock.map((d) => canonicalUrl(d.url)).filter(Boolean));
-  const incomingDockActions = new Set(
-    incoming.dock.map((d) => d.action).filter((a): a is NonNullable<typeof a> => Boolean(a)),
-  );
-  const baseDockIds = baseConfig ? new Set(baseConfig.dock.map((d) => d.id)) : null;
-  const baseDockUrls = baseConfig
-    ? new Set(baseConfig.dock.map((d) => canonicalUrl(d.url)).filter(Boolean))
-    : null;
-  const baseDockActions = baseConfig
-    ? new Set(
-        baseConfig.dock.map((d) => d.action).filter((a): a is NonNullable<typeof a> => Boolean(a)),
-      )
-    : null;
-
-  const extraDock: DockItem[] = [];
-  for (const dockItem of localDraft.dock) {
-    const urlKey = canonicalUrl(dockItem.url);
-    if (incomingDockIds.has(dockItem.id)) continue;
-    if (urlKey && incomingDockUrls.has(urlKey)) continue;
-    if (dockItem.action && incomingDockActions.has(dockItem.action)) continue;
-
-    if (
-      baseDockIds &&
-      (baseDockIds.has(dockItem.id) ||
-        (urlKey !== '' && Boolean(baseDockUrls?.has(urlKey))) ||
-        (dockItem.action !== undefined && Boolean(baseDockActions?.has(dockItem.action))))
-    ) {
-      continue;
+  if (preservedLocalDraft) {
+    const markGuestDirty = state.boundUserId === null && !state.cloudSyncEnabled;
+    saveLocalConfig(merged, state.boundUserId, markGuestDirty);
+    bumpMutationSequence();
+    if (state.boundUserId !== null) {
+      setCloudDirtyFlag(state.boundUserId);
     }
 
-    if (urlKey) incomingDockUrls.add(urlKey);
-    if (dockItem.action) incomingDockActions.add(dockItem.action);
-    extraDock.push({ ...dockItem, id: ensureId(dockItem.id, 'dock') });
-    preservedLocalDraft = true;
-  }
-  const mergedDock = extraDock.length > 0 ? [...incoming.dock, ...extraDock] : incoming.dock;
-
-  // 3. Rescue local todos (union by id + normalized text, plus local edits to existing todos)
-  const incomingTodos = Array.isArray(incoming.widgetData?.todos) ? incoming.widgetData.todos : [];
-  const localTodos = Array.isArray(localDraft.widgetData?.todos) ? localDraft.widgetData.todos : [];
-  const baseTodos = Array.isArray(baseConfig?.widgetData?.todos)
-    ? baseConfig.widgetData.todos
-    : null;
-  const baseTodoById = baseTodos ? new Map(baseTodos.map((t) => [t.id, t])) : null;
-  const baseTodoTexts = baseTodos ? new Set(baseTodos.map((t) => normalizeTextKey(t.text))) : null;
-
-  const mergedTodos: TodoItem[] = incomingTodos.map((t) => ({ ...t }));
-  const todoIndexById = new Map(mergedTodos.map((t, idx) => [t.id, idx]));
-  const seenTodoTexts = new Set(mergedTodos.map((t) => normalizeTextKey(t.text)).filter(Boolean));
-
-  for (const localTodo of localTodos) {
-    const textKey = normalizeTextKey(localTodo.text);
-    const existingIdx = todoIndexById.get(localTodo.id);
-    if (existingIdx !== undefined) {
-      if (baseTodoById) {
-        const baseTodo = baseTodoById.get(localTodo.id);
-        const incomingTodo = mergedTodos[existingIdx];
-        const localChanged = !baseTodo || stableJson(localTodo) !== stableJson(baseTodo);
-        const incomingUnchanged = Boolean(
-          baseTodo && stableJson(incomingTodo) === stableJson(baseTodo),
-        );
-        if (localChanged && incomingUnchanged) {
-          mergedTodos[existingIdx] = { ...localTodo };
-          preservedLocalDraft = true;
-        }
-      }
-      continue;
+    if (state.applyCrossTabConfig) {
+      state.applyCrossTabConfig(merged, {
+        configVersion: nextVersion,
+        lastSyncedAt: nextSyncedAt,
+        preserveDirty: true,
+      });
+    } else {
+      storeBridge.setState({
+        configVersion: nextVersion,
+        lastSyncedAt: nextSyncedAt,
+        isDirty: true,
+      });
     }
 
-    if (textKey && seenTodoTexts.has(textKey)) continue;
-    if (
-      baseTodoById &&
-      (baseTodoById.has(localTodo.id) || (textKey && baseTodoTexts?.has(textKey)))
-    ) {
-      continue;
+    if (state.cloudSyncEnabled && !isBrowserOffline()) {
+      cloudSyncRuntime.syncDebounceTimer = setTimeout(() => {
+        cloudSyncRuntime.syncDebounceTimer = null;
+        void cloudSyncRuntime.storeBridge?.getState().syncNow();
+      }, CLOUD_SYNC_DEBOUNCE_MS);
     }
-
-    todoIndexById.set(localTodo.id, mergedTodos.length);
-    if (textKey) seenTodoTexts.add(textKey);
-    mergedTodos.push({ ...localTodo });
-    preservedLocalDraft = true;
+    return;
   }
 
-  // 4. Rescue local notes (merge by id keeping newer updatedAt or unconflicted local draft edits; append new notes)
-  const incomingNotes = Array.isArray(incoming.widgetData?.notes) ? incoming.widgetData.notes : [];
-  const localNotes = Array.isArray(localDraft.widgetData?.notes) ? localDraft.widgetData.notes : [];
-  const baseNotes = Array.isArray(baseConfig?.widgetData?.notes)
-    ? baseConfig.widgetData.notes
-    : null;
-  const baseNoteById = baseNotes ? new Map(baseNotes.map((n) => [n.id, n])) : null;
-
-  const mergedNotes: NoteItem[] = incomingNotes.map((n) => ({ ...n }));
-  const noteIndexById = new Map(mergedNotes.map((n, idx) => [n.id, idx]));
-
-  for (const localNote of localNotes) {
-    const existingIdx = noteIndexById.get(localNote.id);
-    if (existingIdx !== undefined) {
-      const incomingNote = mergedNotes[existingIdx];
-      if (stableJson(localNote) === stableJson(incomingNote)) continue;
-
-      const localTs = parseTimestampMs(localNote.updatedAt);
-      const incomingTs = parseTimestampMs(incomingNote.updatedAt);
-      const localIsNewer =
-        Number.isFinite(localTs) && (!Number.isFinite(incomingTs) || localTs > incomingTs);
-
-      const baseNote = baseNoteById?.get(localNote.id);
-      const incomingUnchangedFromBase = Boolean(
-        baseNote && stableJson(incomingNote) === stableJson(baseNote),
-      );
-      const localChangedFromBase = Boolean(
-        baseNote && stableJson(localNote) !== stableJson(baseNote),
-      );
-
-      if (localIsNewer || (localChangedFromBase && incomingUnchangedFromBase)) {
-        mergedNotes[existingIdx] = { ...localNote };
-        preservedLocalDraft = true;
-      }
-      continue;
-    }
-
-    if (baseNoteById?.has(localNote.id)) {
-      continue;
-    }
-
-    noteIndexById.set(localNote.id, mergedNotes.length);
-    mergedNotes.push({ ...localNote });
-    preservedLocalDraft = true;
+  // No unique local draft changes to rescue: adopt incoming cleanly without writeback
+  cloudSyncRuntime.lastWrittenSerializedByKey.set(expectedConfigKey, incomingRawValue);
+  markSequenceSyncedToCurrent();
+  if (state.applyCrossTabConfig) {
+    state.applyCrossTabConfig(sanitizedIncoming, {
+      configVersion: nextVersion,
+      lastSyncedAt: nextSyncedAt,
+    });
+  } else {
+    storeBridge.setState({
+      configVersion: nextVersion,
+      lastSyncedAt: nextSyncedAt,
+    });
   }
-
-  if (!preservedLocalDraft) {
-    return { merged: incoming, preservedLocalDraft: false };
-  }
-
-  return {
-    merged: {
-      ...incoming,
-      pages: mergedPages,
-      dock: mergedDock,
-      widgetData: {
-        ...incoming.widgetData,
-        todos: mergedTodos,
-        notes: mergedNotes,
-      },
-    },
-    preservedLocalDraft: true,
-  };
 }
 
 /**
@@ -405,6 +200,7 @@ export function handleCrossTabBoundUserChange(nextBoundUserId: BoundUserId | nul
 
   // Immediately invalidate in-flight API requests and freeze all pending cloud sync timers
   // so Account A's in-memory desktop can NEVER overwrite Account B's cloud config via Account B's cookie.
+  crossTabMergeSeq += 1;
   bumpApiSessionEpoch();
   cancelCloudSyncDebounce();
   cancelCloudSyncReconnect();
@@ -558,81 +354,104 @@ export function handleCrossTabStorageEvent(event: CrossTabStorageEventLike): boo
     // When this tab has pending debounced local edits, perform a lossless draft merge
     // instead of unconditionally discarding the user's unsaved keystrokes/items.
     if (hadPendingLocalPersist) {
+      const incomingRawValue = event.newValue;
       const localDraft = state.getDesktopConfig();
-      let baseConfig: DesktopConfig | null = null;
       const baseSerialized = lastWrittenSerializedByKey.get(expectedConfigKey);
+
+      // Fast path: pending persist timer fired without any actual diff against lastWritten baseline.
+      // Adopt incoming synchronously without lazily downloading the merge engine chunk.
+      let matchesBaseline = false;
       if (baseSerialized) {
         try {
-          const parsedBase: unknown = JSON.parse(baseSerialized);
-          if (parsedBase && typeof parsedBase === 'object' && !Array.isArray(parsedBase)) {
-            baseConfig = mergeWithDefaults(parsedBase as Partial<DesktopConfig>);
-          }
+          matchesBaseline = JSON.stringify(localDraft) === baseSerialized;
         } catch {
-          baseConfig = null;
+          matchesBaseline = false;
         }
       }
 
-      const { merged, preservedLocalDraft } = mergePendingDraftIntoIncoming(
-        localDraft,
-        sanitized,
-        baseConfig,
-      );
-
-      cancelPendingLocalPersistence();
-      cancelCloudSyncDebounce();
-      cancelCloudSyncReconnect();
-
-      if (preservedLocalDraft) {
-        const markGuestDirty = state.boundUserId === null && !state.cloudSyncEnabled;
-        saveLocalConfig(merged, state.boundUserId, markGuestDirty);
-        bumpMutationSequence();
-        if (state.boundUserId !== null) {
-          setCloudDirtyFlag(state.boundUserId);
+      if (!matchesBaseline) {
+        let baseConfig: DesktopConfig | null = null;
+        if (baseSerialized) {
+          try {
+            const parsedBase: unknown = JSON.parse(baseSerialized);
+            if (parsedBase && typeof parsedBase === 'object' && !Array.isArray(parsedBase)) {
+              baseConfig = mergeWithDefaults(parsedBase as Partial<DesktopConfig>);
+            }
+          } catch {
+            baseConfig = null;
+          }
         }
 
-        if (state.applyCrossTabConfig) {
-          state.applyCrossTabConfig(merged, {
-            configVersion: nextVersion,
-            lastSyncedAt: nextSyncedAt,
-            preserveDirty: true,
+        const mergeToken = ++crossTabMergeSeq;
+
+        if (cachedMergeDesktopConfigsCore) {
+          applyMergedCrossTabDraft({
+            mergeFn: cachedMergeDesktopConfigsCore,
+            storeBridge,
+            state,
+            expectedConfigKey,
+            incomingRawValue,
+            sanitizedIncoming: sanitized,
+            localDraft,
+            baseConfig,
+            nextVersion,
+            nextSyncedAt,
           });
-        } else {
-          storeBridge.setState({
-            configVersion: nextVersion,
-            lastSyncedAt: nextSyncedAt,
-            isDirty: true,
-          });
+          return true;
         }
 
-        if (state.cloudSyncEnabled && !isBrowserOffline()) {
-          cloudSyncRuntime.syncDebounceTimer = setTimeout(() => {
-            cloudSyncRuntime.syncDebounceTimer = null;
-            void cloudSyncRuntime.storeBridge?.getState().syncNow();
-          }, CLOUD_SYNC_DEBOUNCE_MS);
-        }
+        // Cancel local/cloud timers immediately so stale timers cannot overwrite Tab B
+        // while `configMergeCore.ts` is being dynamically imported on demand.
+        cancelPendingLocalPersistence();
+        cancelCloudSyncDebounce();
+        cancelCloudSyncReconnect();
+        const capturedBoundUserId = state.boundUserId;
+
+        void loadMergeDesktopConfigsCore()
+          .then((mergeFn) => {
+            if (mergeToken !== crossTabMergeSeq) return;
+            const latestBridge = cloudSyncRuntime.storeBridge;
+            if (!latestBridge) return;
+            const latestState = latestBridge.getState();
+            if (
+              latestState.isPreviewMode ||
+              !isSameBoundUser(latestState.boundUserId, capturedBoundUserId)
+            ) {
+              return;
+            }
+            applyMergedCrossTabDraft({
+              mergeFn,
+              storeBridge: latestBridge,
+              state: latestState,
+              expectedConfigKey,
+              incomingRawValue,
+              sanitizedIncoming: sanitized,
+              localDraft: latestState.getDesktopConfig(),
+              baseConfig,
+              nextVersion,
+              nextSyncedAt,
+            });
+          })
+          .catch(() => {
+            if (mergeToken !== crossTabMergeSeq) return;
+            const latestBridge = cloudSyncRuntime.storeBridge;
+            if (!latestBridge) return;
+            const latestState = latestBridge.getState();
+            if (
+              !latestState.isPreviewMode &&
+              isSameBoundUser(latestState.boundUserId, capturedBoundUserId)
+            ) {
+              scheduleLocalPersistence();
+            }
+          });
         return true;
       }
-
-      // No unique local draft changes to rescue: adopt incoming cleanly without writeback
-      lastWrittenSerializedByKey.set(expectedConfigKey, event.newValue);
-      markSequenceSyncedToCurrent();
-      if (state.applyCrossTabConfig) {
-        state.applyCrossTabConfig(sanitized, {
-          configVersion: nextVersion,
-          lastSyncedAt: nextSyncedAt,
-        });
-      } else {
-        storeBridge.setState({
-          configVersion: nextVersion,
-          lastSyncedAt: nextSyncedAt,
-        });
-      }
-      return true;
     }
 
     // Confirmed genuine external write from another browser tab (no local pending draft):
     // Record incoming serialized string, cancel any stale pending local/cloud timers on this tab
     // so this tab will NOT silently overwrite the other tab's newer edits 250ms/800ms later.
+    crossTabMergeSeq += 1;
     lastWrittenSerializedByKey.set(expectedConfigKey, event.newValue);
     cancelPendingLocalPersistence();
     cancelCloudSyncDebounce();

@@ -3,6 +3,13 @@ use serde::{Deserialize, Serialize};
 use super::desktop::DesktopConfig;
 use crate::models::entities::BackupRecord;
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigVersionResponse {
+    pub version: i64,
+    pub updated_at: String,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UserConfigResponse {
@@ -39,6 +46,19 @@ pub struct ResetConfigResponse {
 #[serde(rename_all = "camelCase")]
 pub struct BackupListResponse {
     pub items: Vec<BackupRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupDetailResponse {
+    pub id: String,
+    pub note: String,
+    pub source: String,
+    pub size_bytes: i64,
+    pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_version: Option<i64>,
+    pub config: DesktopConfig,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -90,4 +110,8 @@ pub struct UploadListResponse {
     pub items: Vec<UploadListItem>,
     pub used_bytes: i64,
     pub quota_bytes: i64,
+    pub total: i64,
+    pub limit: i64,
+    pub offset: i64,
+    pub max_files: i64,
 }

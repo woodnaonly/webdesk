@@ -1,3 +1,4 @@
+import { normalizeAppLocale } from '@webdesk/shared';
 import {
   createMinimalDefaultDesktopConfig,
   createMinimalDefaultSettings,
@@ -12,22 +13,33 @@ import type {
   DesktopItem,
   DesktopPage,
   DockItem,
+  ExtensionProfile,
   LayoutMode,
   NoteItem,
   NoteThemeId,
   PomodoroState,
   PotatoModePref,
   SearchEngine,
+  TodoItem,
   TranslateEngine,
   UserSettings,
   WallpaperType,
   WeatherCoords,
 } from '../../types/index.ts';
 import {
+  type BoundUserId,
   readAccountScopedRawConfig,
   readPersistedBoundUserId,
-  type BoundUserId,
 } from '../../utils/accountStorage.ts';
+import {
+  getRegisteredCssSafetyRuntime,
+  sanitizeCustomCssIfLoaded,
+} from '../../utils/cssSafetyBridge.ts';
+import {
+  type PreviewPresetId,
+  parsePreviewQuery,
+  readPreviewSessionRawConfig,
+} from '../../utils/previewQuery.ts';
 import {
   isSafeColorOrGradient,
   isValidNoteTheme,
@@ -36,14 +48,8 @@ import {
   sanitizeNoteItem,
   sanitizePlainRecord,
   sanitizeTileShell,
-  sanitizeTodoItems,
+  sanitizeTodoItem,
 } from '../../utils/tileStyleSafety.ts';
-import { sanitizeCustomCss } from '../../utils/cssSafety.ts';
-import {
-  parsePreviewQuery,
-  readPreviewSessionRawConfig,
-  type PreviewPresetId,
-} from '../../utils/previewQuery.ts';
 import { sanitizeHttpUrl } from '../../utils/urlSafety.ts';
 
 const LEGACY_NOTE_COLORS_KEY = 'webdesk_note_colors_v1';
@@ -62,6 +68,8 @@ export interface BootContext {
   previewShareCodeToFetch: string | null;
   previewPresetIdToLoad?: PreviewPresetId | null;
   needsBootPresetHydration?: boolean;
+  pendingCustomCssToSanitize?: string | null;
+  deferred?: boolean;
 }
 
 interface CachedNormalizedPagesEntry {
@@ -74,6 +82,7 @@ const normalizedPagesCache = new WeakMap<readonly DesktopPage[], CachedNormalize
 
 let lastRawCustomCss = '';
 let lastSanitizedCustomCss: string | undefined;
+let lastSanitizedWithFullRuntime = false;
 
 export function clampInt(value: unknown, min: number, max: number, fallback: number): number {
   const num = typeof value === 'number' ? value : Number(value);
@@ -172,6 +181,103 @@ function isDeprecatedOrUnsupportedItem(raw: unknown): boolean {
   return false;
 }
 
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+export function sanitizeTodoDueDate(val: unknown): string | undefined {
+  if (typeof val !== 'string') return undefined;
+  const trimmed = val.trim();
+  return ISO_DATE_RE.test(trimmed) ? trimmed : undefined;
+}
+
+export function sanitizeTodoItemsWithDueDate(raw: unknown, fallback: TodoItem[] = []): TodoItem[] {
+  if (!Array.isArray(raw)) {
+    return fallback;
+  }
+  const out: TodoItem[] = [];
+  for (const item of raw) {
+    const clean = sanitizeTodoItem(item);
+    if (!clean) continue;
+    const dueDate = sanitizeTodoDueDate((item as Record<string, unknown>)?.dueDate);
+    out.push(dueDate ? { ...clean, dueDate } : clean);
+  }
+  return out;
+}
+
+export function sanitizeSearchEngineBang(val: unknown): string | undefined {
+  if (typeof val !== 'string') return undefined;
+  const cleaned = val
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]/g, '')
+    .slice(0, 12);
+  return cleaned || undefined;
+}
+
+export function sanitizeExtensionProfiles(raw: unknown): ExtensionProfile[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: ExtensionProfile[] = [];
+  const seenIds = new Set<string>();
+  for (const entry of raw) {
+    if (out.length >= 20) break;
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const rec = entry as Record<string, unknown>;
+    const id = typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim().slice(0, 64) : '';
+    const name =
+      typeof rec.name === 'string' && rec.name.trim() ? rec.name.trim().slice(0, 40) : '';
+    if (!id || !name || seenIds.has(id)) continue;
+    seenIds.add(id);
+    const toIdList = (val: unknown): string[] =>
+      Array.isArray(val)
+        ? Array.from(
+            new Set(
+              val
+                .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+                .map((x) => x.trim().slice(0, 128)),
+            ),
+          ).slice(0, 200)
+        : [];
+    const updatedAt =
+      typeof rec.updatedAt === 'string' && rec.updatedAt.trim()
+        ? rec.updatedAt.trim().slice(0, 64)
+        : undefined;
+    out.push({
+      id,
+      name,
+      enabledIds: toIdList(rec.enabledIds),
+      disabledIds: toIdList(rec.disabledIds),
+      ...(updatedAt ? { updatedAt } : {}),
+    });
+  }
+  return out;
+}
+
+function sanitizeHotlistWidgetConfig(
+  config: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+  if (!config) return undefined;
+  const next = { ...config };
+  if ('rssUrl' in next) {
+    if (typeof next.rssUrl === 'string' && next.rssUrl.trim()) {
+      const safe = sanitizeHttpUrl(next.rssUrl, false);
+      if (safe) {
+        next.rssUrl = safe.slice(0, 1024);
+      } else {
+        delete next.rssUrl;
+      }
+    } else {
+      delete next.rssUrl;
+    }
+  }
+  if ('rssTitle' in next) {
+    if (typeof next.rssTitle === 'string' && next.rssTitle.trim()) {
+      next.rssTitle = next.rssTitle.trim().slice(0, 80);
+    } else {
+      delete next.rssTitle;
+    }
+  }
+  return next;
+}
+
 export function normalizeDesktopItemMetadata(item: DesktopItem): DesktopItem {
   const safeBgColor =
     typeof item.bgColor === 'string' && isSafeColorOrGradient(item.bgColor)
@@ -185,21 +291,33 @@ export function normalizeDesktopItemMetadata(item: DesktopItem): DesktopItem {
     typeof item.icon === 'string' && item.icon.trim()
       ? sanitizeHttpUrl(item.icon, true) || undefined
       : undefined;
+  const resolvedType = toItemType(String(item.type ?? 'link'));
+  const resolvedWidgetType =
+    typeof item.widgetType === 'string' ? toWidgetType(item.widgetType) : undefined;
+  const baseConfig = sanitizePlainRecord(item.config);
+  const safeConfig =
+    resolvedType === 'widget' && resolvedWidgetType === 'hotlist'
+      ? sanitizeHotlistWidgetConfig(baseConfig)
+      : baseConfig;
+  const safeDescription =
+    typeof item.description === 'string' && item.description.trim()
+      ? item.description.trim().slice(0, 160)
+      : undefined;
 
   return {
     ...item,
     id: typeof item.id === 'string' && item.id.trim() ? item.id.trim() : `item-${Date.now()}`,
-    type: toItemType(String(item.type ?? 'link')),
+    type: resolvedType,
     name: typeof item.name === 'string' ? item.name : '未命名',
     size: toItemSize(String(item.size ?? '1x1')),
     url: safeUrl,
     icon: safeIcon,
     iconText: typeof item.iconText === 'string' ? item.iconText : undefined,
-    description: typeof item.description === 'string' ? item.description : undefined,
-    widgetType: typeof item.widgetType === 'string' ? toWidgetType(item.widgetType) : undefined,
+    description: safeDescription,
+    widgetType: resolvedWidgetType,
     action: typeof item.action === 'string' ? toSystemAction(item.action) : undefined,
     bgColor: safeBgColor,
-    config: sanitizePlainRecord(item.config),
+    config: safeConfig,
     shell: sanitizeTileShell(item.shell),
     children: Array.isArray(item.children)
       ? item.children
@@ -317,6 +435,8 @@ function sanitizeSearchEngineRuntime(raw: unknown): SearchEngine | null {
       ? sanitizeHttpUrl(e.icon, true) || undefined
       : undefined;
 
+  const safeBang = sanitizeSearchEngineBang(e.bang);
+
   return {
     id: e.id.trim(),
     name: e.name.trim(),
@@ -325,6 +445,7 @@ function sanitizeSearchEngineRuntime(raw: unknown): SearchEngine | null {
     enabled: typeof e.enabled === 'boolean' ? e.enabled : true,
     ...(typeof e.defaultActive === 'boolean' ? { defaultActive: e.defaultActive } : {}),
     ...(typeof e.isCustom === 'boolean' ? { isCustom: e.isCustom } : {}),
+    ...(safeBang ? { bang: safeBang } : {}),
   };
 }
 
@@ -351,12 +472,14 @@ export function sanitizeCustomCssCached(rawCss: string | undefined): string | un
   if (typeof rawCss !== 'string' || !rawCss.trim()) {
     return undefined;
   }
-  if (rawCss === lastRawCustomCss) {
+  const hasFullRuntime = getRegisteredCssSafetyRuntime() !== null;
+  if (rawCss === lastRawCustomCss && lastSanitizedWithFullRuntime === hasFullRuntime) {
     return lastSanitizedCustomCss;
   }
-  const sanitized = sanitizeCustomCss(rawCss) || undefined;
+  const sanitized = sanitizeCustomCssIfLoaded(rawCss) || undefined;
   lastRawCustomCss = rawCss;
   lastSanitizedCustomCss = sanitized;
+  lastSanitizedWithFullRuntime = hasFullRuntime;
   return sanitized;
 }
 
@@ -381,6 +504,11 @@ export function sanitizeSearchBarSettings(
       ? { localSearchFirst: src.localSearchFirst }
       : fallback.localSearchFirst !== undefined
         ? { localSearchFirst: fallback.localSearchFirst }
+        : {}),
+    ...(typeof src.tabSwitchEngine === 'boolean'
+      ? { tabSwitchEngine: src.tabSwitchEngine }
+      : fallback.tabSwitchEngine !== undefined
+        ? { tabSwitchEngine: fallback.tabSwitchEngine }
         : {}),
   };
 }
@@ -502,6 +630,11 @@ export function sanitizeWallpaperSettings(
     blur: clampInt(src.blur, 0, 60, fallback.blur),
     maskOpacity: clampRatio(src.maskOpacity, 0, 1, fallback.maskOpacity),
     autoRotateBing: toBoolean(src.autoRotateBing, fallback.autoRotateBing),
+    ...(typeof src.rotateFavorites === 'boolean'
+      ? { rotateFavorites: src.rotateFavorites }
+      : fallback.rotateFavorites !== undefined
+        ? { rotateFavorites: fallback.rotateFavorites }
+        : {}),
   };
 }
 
@@ -513,13 +646,24 @@ export function sanitizeLayoutSettings(
   const potatoMode = toSafePotatoPref(src.potatoMode);
   const customFontFamily = sanitizeCustomFontFamily(src.customFontFamily);
   const customFontUrl = sanitizeCustomFontUrl(src.customFontUrl);
-  const customCss = sanitizeCustomCssCached(
-    typeof src.customCss === 'string' ? src.customCss : undefined,
-  );
+  const hasCustomCssInput = typeof src.customCss === 'string' && src.customCss.trim().length > 0;
+  const customCss = hasCustomCssInput
+    ? getRegisteredCssSafetyRuntime() !== null
+      ? sanitizeCustomCssCached(src.customCss)
+      : src.customCss === fallback.customCss
+        ? fallback.customCss
+        : sanitizeCustomCssCached(src.customCss)
+    : undefined;
+
+  const locale =
+    typeof src.locale === 'string' && src.locale.trim()
+      ? normalizeAppLocale(src.locale)
+      : fallback.locale;
 
   return {
     mode: toSafeLayoutMode(src.mode, fallback.mode),
     theme: typeof src.theme === 'string' ? toThemeMode(src.theme) : fallback.theme,
+    ...(locale !== undefined ? { locale } : {}),
     scrollSwitchPage: toBoolean(src.scrollSwitchPage, fallback.scrollSwitchPage),
     showPageIndicator: toBoolean(src.showPageIndicator, fallback.showPageIndicator),
     ...(typeof src.showAdvancedSettings === 'boolean'
@@ -564,12 +708,19 @@ export function sanitizePomodoroNumbers(
 ): PomodoroState {
   const src = pomodoro && typeof pomodoro === 'object' ? pomodoro : {};
   const dailyHistory = sanitizeDailyHistory(src.dailyHistory);
+  const boundTodoId =
+    typeof src.boundTodoId === 'string' && src.boundTodoId.trim()
+      ? src.boundTodoId.trim().slice(0, 120)
+      : undefined;
   return {
     focusMinutes: clampInt(src.focusMinutes, 1, 240, 25),
     shortBreakMinutes: clampInt(src.shortBreakMinutes, 1, 120, 5),
     longBreakMinutes: clampInt(src.longBreakMinutes, 1, 180, 15),
     completedCount: clampInt(src.completedCount, 0, 1_000_000, 0),
     ...(dailyHistory ? { dailyHistory } : {}),
+    ...(boundTodoId ? { boundTodoId } : {}),
+    ...(typeof src.autoStartNext === 'boolean' ? { autoStartNext: src.autoStartNext } : {}),
+    ...(typeof src.notifyDesktop === 'boolean' ? { notifyDesktop: src.notifyDesktop } : {}),
   };
 }
 
@@ -582,6 +733,8 @@ export function sanitizeDesktopConfigNumbers(config: DesktopConfig): DesktopConf
   const dock = Array.isArray(config.dock)
     ? config.dock.map((d) => sanitizeDockItemRuntime(d)).filter((d): d is DockItem => d !== null)
     : defaults.dock;
+
+  const extensionProfiles = sanitizeExtensionProfiles(config.widgetData?.extensionProfiles);
 
   return {
     ...config,
@@ -598,13 +751,14 @@ export function sanitizeDesktopConfigNumbers(config: DesktopConfig): DesktopConf
         config.widgetData?.weatherCoords,
         defaults.widgetData.weatherCoords,
       ),
-      todos: sanitizeTodoItems(config.widgetData?.todos),
+      todos: sanitizeTodoItemsWithDueDate(config.widgetData?.todos),
       notes: Array.isArray(config.widgetData?.notes)
         ? config.widgetData.notes
             .map((n) => sanitizeNoteItem(n))
             .filter((n): n is NoteItem => n !== null)
         : [],
       pomodoro: sanitizePomodoroNumbers(config.widgetData?.pomodoro),
+      ...(extensionProfiles !== undefined ? { extensionProfiles } : {}),
     },
     ...(extra ? { extra } : {}),
   };
@@ -728,6 +882,7 @@ export function mergeWithDefaults(
   );
 
   const extra = sanitizePlainRecord(candidate.extra);
+  const extensionProfiles = sanitizeExtensionProfiles(rawWidgetData?.extensionProfiles);
 
   return {
     pages: mergedPages,
@@ -738,11 +893,12 @@ export function mergeWithDefaults(
     settings: sanitizeUserSettingsNumbers(rawSettings, defaults.settings),
     favoriteWallpapers: mergedFavoriteWallpapers,
     widgetData: {
-      todos: sanitizeTodoItems(rawWidgetData?.todos, defaults.widgetData.todos),
+      todos: sanitizeTodoItemsWithDueDate(rawWidgetData?.todos, defaults.widgetData.todos),
       notes: mergedNotes,
       weatherCity,
       weatherCoords,
       pomodoro: sanitizePomodoroNumbers(rawPomodoro),
+      ...(extensionProfiles !== undefined ? { extensionProfiles } : {}),
     },
     ...(extra ? { extra } : {}),
   };
@@ -809,6 +965,12 @@ export function hydrateDefaultBootPresetsIfEmpty(
   });
 }
 
+function extractRawPendingCustomCss(raw: Partial<DesktopConfig> | null | undefined): string | null {
+  if (getRegisteredCssSafetyRuntime() !== null) return null;
+  const rawCss = raw?.settings?.layout?.customCss;
+  return typeof rawCss === 'string' && rawCss.trim().length > 0 ? rawCss : null;
+}
+
 export function resolveInitialBootContext(): BootContext {
   const initialBoundUserId = readPersistedBoundUserId();
   const previewQuery = parsePreviewQuery();
@@ -825,6 +987,7 @@ export function resolveInitialBootContext(): BootContext {
       previewSource: null,
       previewShareCodeToFetch: null,
       needsBootPresetHydration: !hasCachedPages,
+      pendingCustomCssToSanitize: extractRawPendingCustomCss(rawCached),
     };
   }
 
@@ -845,6 +1008,7 @@ export function resolveInitialBootContext(): BootContext {
       previewShareCodeToFetch: null,
       previewPresetIdToLoad: existingSession ? null : previewQuery.presetId,
       needsBootPresetHydration: false,
+      pendingCustomCssToSanitize: extractRawPendingCustomCss(existingSession),
     };
   }
 
@@ -866,6 +1030,7 @@ export function resolveInitialBootContext(): BootContext {
     previewShareCodeToFetch: shareCode,
     previewPresetIdToLoad: null,
     needsBootPresetHydration: false,
+    pendingCustomCssToSanitize: extractRawPendingCustomCss(existingSession),
   };
 }
 

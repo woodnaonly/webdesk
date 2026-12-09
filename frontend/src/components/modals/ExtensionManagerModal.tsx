@@ -1,75 +1,39 @@
+import {
+  AlertCircle,
+  Check,
+  Loader2,
+  Lock,
+  Puzzle,
+  RefreshCw,
+  Search,
+  ShieldCheck,
+} from 'lucide-react';
 import type React from 'react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import {
-  Puzzle,
-  Search,
-  RefreshCw,
-  Settings,
-  Trash2,
-  Loader2,
-  Check,
-  Copy,
-  Sparkles,
-  Bookmark,
-  MousePointerClick,
-  LayoutDashboard,
-  ShieldCheck,
-  AlertCircle,
-  ExternalLink,
-  Download,
-  Lock,
-} from 'lucide-react';
-import { useCopyToClipboard } from '@/hooks/useCopyToClipboard';
+import { persistAndScheduleSync } from '@/store/desktop/cloudSyncEngine';
+import { useDesktopStore } from '@/store/useDesktopStore';
+import type { ExtensionProfile } from '@/types';
 import { isChromeExtension } from '@/utils/extensionBridge';
 import {
   type ChromeExtensionInfo,
   hasExtensionPermission,
-  isSafeExtensionOptionsUrl,
   listChromeExtensions,
-  openExtensionOptionsUrl,
   requestExtensionPermission,
   setChromeExtensionEnabled,
   uninstallChromeExtension,
 } from '@/utils/extensionOptionalApis';
+import { createId } from '@/utils/layout';
 import { sanitizeHttpUrl } from '@/utils/urlSafety';
-import { MacCloseButton, MacSwitch, ModalShell } from './ModalShell';
+import { ExtensionItemCard } from './extension-manager/ExtensionItemCard';
+import {
+  type ApplyingProfileProgress,
+  ExtensionProfilesBar,
+} from './extension-manager/ExtensionProfilesBar';
+import { WebExtensionShowcase } from './extension-manager/WebExtensionShowcase';
+import { MacCloseButton, ModalShell } from './ModalShell';
 
 type FilterMode = 'all' | 'enabled' | 'disabled';
-
-const DEV_EXTENSION_RELATIVE_DIR = 'extension/dist';
-
-const FEATURES = [
-  {
-    icon: LayoutDashboard,
-    title: '新标签页接管',
-    desc: '每次新建浏览器标签页即享 macOS 毛玻璃云桌面、快捷搜索与实时小组件。',
-    accent: 'bg-blue-500/15 text-blue-600 dark:text-blue-400',
-  },
-  {
-    icon: Sparkles,
-    title: '一键收藏网页弹窗',
-    desc: '点击工具栏图标，自动识别当前网页标题与图标，自由存入指定分页、文件夹或 Dock。',
-    accent: 'bg-indigo-500/15 text-indigo-600 dark:text-indigo-400',
-  },
-  {
-    icon: MousePointerClick,
-    title: '浏览器右键收藏',
-    desc: '在任意网页空白处或超链接上右键，一秒直达云桌面，无需切换页面。',
-    accent: 'bg-violet-500/15 text-violet-600 dark:text-violet-400',
-  },
-  {
-    icon: Puzzle,
-    title: '按需授权扩展管理',
-    desc: '遵循最小权限原则，按需授权后可在云桌面内搜索、启用/禁用或卸载浏览器扩展。',
-    accent: 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400',
-  },
-  {
-    icon: Bookmark,
-    title: 'Chrome 书签按需直读',
-    desc: '免去手动导出 .html 文件，授权后直接读取浏览器书签栏目录并批量导入桌面。',
-    accent: 'bg-amber-500/15 text-amber-600 dark:text-amber-400',
-  },
-];
+const MAX_EXTENSION_PROFILES = 20;
 
 export interface ExtensionManagerModalProps {
   open: boolean;
@@ -87,6 +51,8 @@ export const ExtensionManagerModal: React.FC<ExtensionManagerModalProps> = ({ op
     true,
   );
 
+  const extensionProfiles = useDesktopStore((s) => s.widgetData.extensionProfiles) ?? [];
+
   const [extensions, setExtensions] = useState<ChromeExtensionInfo[]>([]);
   const [permissionGranted, setPermissionGranted] = useState<boolean | null>(null);
   const [loading, setLoading] = useState(false);
@@ -95,8 +61,25 @@ export const ExtensionManagerModal: React.FC<ExtensionManagerModalProps> = ({ op
   const [togglingId, setTogglingId] = useState<string | null>(null);
   const [confirmUninstallId, setConfirmUninstallId] = useState<string | null>(null);
   const [uninstallingId, setUninstallingId] = useState<string | null>(null);
+  const [applyingProfile, setApplyingProfile] = useState<ApplyingProfileProgress | null>(null);
   const [notice, setNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
-  const { copied: copiedDevDir, copy: copyDevDir } = useCopyToClipboard(1800);
+
+  const saveExtensionProfiles = useCallback((nextProfiles: ExtensionProfile[]) => {
+    const store = useDesktopStore.getState() as {
+      setExtensionProfiles?: (profiles: ExtensionProfile[]) => void;
+    };
+    if (typeof store.setExtensionProfiles === 'function') {
+      store.setExtensionProfiles(nextProfiles);
+      return;
+    }
+    useDesktopStore.setState((s) => ({
+      widgetData: {
+        ...s.widgetData,
+        extensionProfiles: nextProfiles,
+      },
+    }));
+    persistAndScheduleSync();
+  }, []);
 
   const loadExtensions = useCallback(async () => {
     if (!inExtension) return;
@@ -182,7 +165,6 @@ export const ExtensionManagerModal: React.FC<ExtensionManagerModalProps> = ({ op
 
   const handleToggleEnabled = async (ext: ChromeExtensionInfo, next: boolean) => {
     if (ext.isSelf || !ext.mayDisable) return;
-    // Skip re-requesting optional permission when already granted
     const permissionPromise =
       permissionGranted === true ? null : requestExtensionPermission('management');
     setTogglingId(ext.id);
@@ -220,7 +202,6 @@ export const ExtensionManagerModal: React.FC<ExtensionManagerModalProps> = ({ op
 
   const handleUninstall = async (ext: ChromeExtensionInfo) => {
     if (ext.isSelf || !ext.mayDisable) return;
-    // Skip re-requesting optional permission when already granted
     const permissionPromise =
       permissionGranted === true ? null : requestExtensionPermission('management');
     setUninstallingId(ext.id);
@@ -252,8 +233,143 @@ export const ExtensionManagerModal: React.FC<ExtensionManagerModalProps> = ({ op
     }
   };
 
-  const handleCopyDevDir = async () => {
-    await copyDevDir(DEV_EXTENSION_RELATIVE_DIR);
+  const handleSaveCurrentProfile = (rawName: string) => {
+    const name = rawName.trim().slice(0, 32);
+    if (!name) return;
+
+    const manageable = extensions.filter((ext) => !ext.isSelf && ext.mayDisable);
+    const enabledIds = manageable.filter((ext) => ext.enabled).map((ext) => ext.id);
+    const disabledIds = manageable.filter((ext) => !ext.enabled).map((ext) => ext.id);
+    const nowIso = new Date().toISOString();
+
+    const existingIdx = extensionProfiles.findIndex(
+      (p) => p.name.trim().toLowerCase() === name.toLowerCase(),
+    );
+
+    if (existingIdx >= 0) {
+      const updated = extensionProfiles.map((p, idx) =>
+        idx === existingIdx ? { ...p, name, enabledIds, disabledIds, updatedAt: nowIso } : p,
+      );
+      saveExtensionProfiles(updated);
+      setNotice({
+        type: 'ok',
+        text: `已更新场景预设「${name}」（${enabledIds.length} 个启用，${disabledIds.length} 个禁用）`,
+      });
+      return;
+    }
+
+    if (extensionProfiles.length >= MAX_EXTENSION_PROFILES) {
+      setNotice({
+        type: 'err',
+        text: `最多保存 ${MAX_EXTENSION_PROFILES} 个场景预设，请先删除不需要的预设`,
+      });
+      return;
+    }
+
+    const nextProfile: ExtensionProfile = {
+      id: createId('extprof'),
+      name,
+      enabledIds,
+      disabledIds,
+      updatedAt: nowIso,
+    };
+    saveExtensionProfiles([...extensionProfiles, nextProfile]);
+    setNotice({
+      type: 'ok',
+      text: `已保存场景预设「${name}」（${enabledIds.length} 个启用，${disabledIds.length} 个禁用）`,
+    });
+  };
+
+  const handleDeleteProfile = (profileId: string) => {
+    const target = extensionProfiles.find((p) => p.id === profileId);
+    if (!target) return;
+    saveExtensionProfiles(extensionProfiles.filter((p) => p.id !== profileId));
+    setNotice({
+      type: 'ok',
+      text: `已删除场景预设「${target.name}」`,
+    });
+  };
+
+  const handleApplyProfile = async (profile: ExtensionProfile) => {
+    if (applyingProfile) return;
+    const permissionPromise =
+      permissionGranted === true ? null : requestExtensionPermission('management');
+    setNotice(null);
+
+    try {
+      if (permissionPromise) {
+        const granted = await permissionPromise;
+        setPermissionGranted(granted);
+        if (!granted) {
+          setNotice({ type: 'err', text: '需要授予扩展管理权限后才能应用场景预设' });
+          return;
+        }
+      }
+
+      const enabledSet = new Set(profile.enabledIds);
+      const disabledSet = new Set(profile.disabledIds);
+      const tasks: Array<{ ext: ChromeExtensionInfo; targetEnabled: boolean }> = [];
+
+      for (const ext of extensions) {
+        if (ext.isSelf || !ext.mayDisable) continue;
+        if (enabledSet.has(ext.id) && !ext.enabled) {
+          tasks.push({ ext, targetEnabled: true });
+        } else if (disabledSet.has(ext.id) && ext.enabled) {
+          tasks.push({ ext, targetEnabled: false });
+        }
+      }
+
+      if (tasks.length === 0) {
+        setNotice({
+          type: 'ok',
+          text: `当前扩展状态已符合场景「${profile.name}」，无需变更`,
+        });
+        return;
+      }
+
+      let enabledCount = 0;
+      let disabledCount = 0;
+      let failedCount = 0;
+
+      setApplyingProfile({ id: profile.id, name: profile.name, done: 0, total: tasks.length });
+
+      for (let i = 0; i < tasks.length; i += 1) {
+        const task = tasks[i];
+        try {
+          await setChromeExtensionEnabled(task.ext.id, task.targetEnabled);
+          setExtensions((prev) =>
+            prev.map((item) =>
+              item.id === task.ext.id ? { ...item, enabled: task.targetEnabled } : item,
+            ),
+          );
+          if (task.targetEnabled) {
+            enabledCount += 1;
+          } else {
+            disabledCount += 1;
+          }
+        } catch {
+          failedCount += 1;
+        }
+        setApplyingProfile({
+          id: profile.id,
+          name: profile.name,
+          done: i + 1,
+          total: tasks.length,
+        });
+      }
+
+      const parts: string[] = [];
+      if (enabledCount > 0) parts.push(`启用 ${enabledCount} 个`);
+      if (disabledCount > 0) parts.push(`禁用 ${disabledCount} 个`);
+      if (failedCount > 0) parts.push(`${failedCount} 个失败`);
+
+      setNotice({
+        type: failedCount > 0 && enabledCount + disabledCount === 0 ? 'err' : 'ok',
+        text: `已切换至「${profile.name}」：${parts.join('，')}`,
+      });
+    } finally {
+      setApplyingProfile(null);
+    }
   };
 
   return (
@@ -306,7 +422,7 @@ export const ExtensionManagerModal: React.FC<ExtensionManagerModalProps> = ({ op
                 type="button"
                 disabled={loading}
                 onClick={() => void handleRequestManagementPermission()}
-                className="inline-flex items-center justify-center gap-1.5 px-5 py-2.5 rounded-xl text-xs font-semibold bg-[#1890ff] hover:bg-[#1677ff] text-white shadow-sm transition-colors cursor-pointer disabled:opacity-50"
+                className="inline-flex items-center justify-center gap-1.5 px-5 py-2.5 rounded-xl text-xs font-semibold bg-[var(--p-c)] hover:brightness-95 text-white shadow-sm transition-colors cursor-pointer disabled:opacity-50"
               >
                 {loading ? (
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -328,7 +444,7 @@ export const ExtensionManagerModal: React.FC<ExtensionManagerModalProps> = ({ op
                   value={keyword}
                   onChange={(e) => setKeyword(e.target.value)}
                   placeholder="搜索扩展名称、描述或 ID..."
-                  className="w-full pl-8 pr-3 py-1.5 rounded-lg text-xs bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[#1890ff]/50"
+                  className="w-full pl-8 pr-3 py-1.5 rounded-lg text-xs bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--p-c)]/50"
                 />
               </div>
 
@@ -361,13 +477,24 @@ export const ExtensionManagerModal: React.FC<ExtensionManagerModalProps> = ({ op
                   disabled={loading}
                   onClick={() => void loadExtensions()}
                   title="刷新扩展列表"
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-white/75 dark:bg-white/10 border border-[var(--mac-card-border)] hover:border-[#1890ff] text-[var(--mac-text-primary)] cursor-pointer disabled:opacity-50"
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-white/75 dark:bg-white/10 border border-[var(--mac-card-border)] hover:border-[var(--p-c)] text-[var(--mac-text-primary)] cursor-pointer disabled:opacity-50"
                 >
                   <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
                   刷新
                 </button>
               </div>
             </div>
+
+            {/* Scenario Presets Bar */}
+            <ExtensionProfilesBar
+              profiles={extensionProfiles}
+              maxProfiles={MAX_EXTENSION_PROFILES}
+              applyingProfile={applyingProfile}
+              disabled={loading || togglingId !== null || uninstallingId !== null}
+              onSaveCurrent={handleSaveCurrentProfile}
+              onApplyProfile={(profile) => void handleApplyProfile(profile)}
+              onDeleteProfile={handleDeleteProfile}
+            />
 
             <div className="flex-1 overflow-y-auto mac-scrollbar p-5 space-y-3">
               {notice && (
@@ -413,299 +540,26 @@ export const ExtensionManagerModal: React.FC<ExtensionManagerModalProps> = ({ op
                 </div>
               ) : (
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                  {filteredExtensions.map((ext) => {
-                    const isBusy = togglingId === ext.id || uninstallingId === ext.id;
-                    const confirming = confirmUninstallId === ext.id;
-                    const canOpenExtOptions = isSafeExtensionOptionsUrl(ext.optionsUrl);
-
-                    return (
-                      <div
-                        key={ext.id}
-                        className={`bg-mac p-3.5 flex flex-col justify-between gap-3 transition-opacity ${
-                          ext.enabled ? 'opacity-100' : 'opacity-75'
-                        }`}
-                      >
-                        <div className="flex items-start gap-3">
-                          <div className="w-10 h-10 rounded-xl bg-white/85 dark:bg-white/10 border border-[var(--mac-card-border)] flex items-center justify-center overflow-hidden shrink-0 shadow-sm">
-                            {ext.iconUrl ? (
-                              <img
-                                src={ext.iconUrl}
-                                alt={ext.name}
-                                className="w-7 h-7 object-contain"
-                              />
-                            ) : (
-                              <Puzzle className="w-5 h-5 text-[#1890ff]" />
-                            )}
-                          </div>
-                          <div className="min-w-0 flex-1">
-                            <div className="flex items-center gap-1.5 flex-wrap">
-                              <span className="text-[13px] font-semibold text-[var(--mac-text-primary)] truncate">
-                                {ext.name}
-                              </span>
-                              {ext.version && (
-                                <span className="text-[10px] px-1.5 py-0.5 rounded bg-black/8 dark:bg-white/10 text-[var(--mac-text-secondary)] font-mono">
-                                  v{ext.version}
-                                </span>
-                              )}
-                              <span
-                                className={`text-[10px] px-1.5 py-0.5 rounded font-medium ${
-                                  ext.enabled
-                                    ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                                    : 'bg-black/10 dark:bg-white/10 text-[var(--mac-text-secondary)]'
-                                }`}
-                              >
-                                {ext.enabled ? '已启用' : '已禁用'}
-                              </span>
-                              {ext.isSelf && (
-                                <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#1890ff]/15 text-[#1890ff] font-medium">
-                                  当前扩展
-                                </span>
-                              )}
-                            </div>
-                            <p className="text-[11px] text-[var(--mac-text-secondary)] mt-1 line-clamp-2 leading-relaxed">
-                              {ext.description || '暂无扩展简介'}
-                            </p>
-                          </div>
-                        </div>
-
-                        <div className="pt-2.5 border-t border-[var(--mac-divider)] flex items-center justify-between gap-2">
-                          <div className="flex items-center gap-1.5">
-                            {canOpenExtOptions && ext.optionsUrl && (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  if (ext.optionsUrl) openExtensionOptionsUrl(ext.optionsUrl);
-                                }}
-                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium bg-white/75 dark:bg-white/10 border border-[var(--mac-card-border)] hover:border-[#1890ff] text-[var(--mac-text-primary)] transition-colors cursor-pointer"
-                              >
-                                <Settings className="w-3 h-3" />
-                                选项
-                                <ExternalLink className="w-2.5 h-2.5 opacity-60" />
-                              </button>
-                            )}
-
-                            {!ext.isSelf &&
-                              ext.mayDisable &&
-                              (confirming ? (
-                                <div className="flex items-center gap-1">
-                                  <button
-                                    type="button"
-                                    disabled={isBusy}
-                                    onClick={() => void handleUninstall(ext)}
-                                    className="px-2 py-1 rounded-md text-[11px] font-medium bg-red-500 hover:bg-red-600 text-white cursor-pointer disabled:opacity-50"
-                                  >
-                                    {uninstallingId === ext.id ? '卸载中...' : '确认卸载'}
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => setConfirmUninstallId(null)}
-                                    className="px-2 py-1 rounded-md text-[11px] bg-black/8 dark:bg-white/10 text-[var(--mac-text-primary)] cursor-pointer"
-                                  >
-                                    取消
-                                  </button>
-                                </div>
-                              ) : (
-                                <button
-                                  type="button"
-                                  onClick={() => setConfirmUninstallId(ext.id)}
-                                  className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium text-[var(--mac-text-secondary)] hover:text-red-500 hover:bg-red-500/10 transition-colors cursor-pointer"
-                                >
-                                  <Trash2 className="w-3 h-3" />
-                                  卸载
-                                </button>
-                              ))}
-                          </div>
-
-                          <div className="flex items-center gap-2">
-                            {togglingId === ext.id && (
-                              <Loader2 className="w-3.5 h-3.5 animate-spin text-[#1890ff]" />
-                            )}
-                            <MacSwitch
-                              checked={ext.enabled}
-                              disabled={ext.isSelf || !ext.mayDisable || isBusy}
-                              onChange={(val) => void handleToggleEnabled(ext, val)}
-                              ariaLabel={`切换 ${ext.name} 启用状态`}
-                            />
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  })}
+                  {filteredExtensions.map((ext) => (
+                    <ExtensionItemCard
+                      key={ext.id}
+                      ext={ext}
+                      isToggling={togglingId === ext.id}
+                      isUninstalling={uninstallingId === ext.id}
+                      confirmingUninstall={confirmUninstallId === ext.id}
+                      onRequestConfirmUninstall={setConfirmUninstallId}
+                      onCancelConfirmUninstall={() => setConfirmUninstallId(null)}
+                      onConfirmUninstall={(target) => void handleUninstall(target)}
+                      onToggleEnabled={(target, val) => void handleToggleEnabled(target, val)}
+                    />
+                  ))}
                 </div>
               )}
             </div>
           </div>
         )
       ) : (
-        /* Regular Web Mode: Companion Chrome Extension showcase & install entry */
-        <div className="flex-1 overflow-y-auto mac-scrollbar p-5 space-y-5">
-          {/* Hero Banner */}
-          <div className="rounded-2xl p-5 bg-gradient-to-br from-[#1890ff]/16 via-indigo-500/12 to-emerald-500/12 border border-[#1890ff]/25 flex flex-col sm:flex-row items-start sm:items-center gap-4">
-            <div className="w-14 h-14 rounded-2xl bg-gradient-to-br from-[#1890ff] to-indigo-600 text-white flex items-center justify-center shadow-lg shrink-0">
-              <Puzzle className="w-7 h-7" />
-            </div>
-            <div className="flex-1 space-y-2">
-              <div className="flex items-center gap-2 flex-wrap">
-                <h3 className="text-base font-bold text-[var(--mac-text-primary)]">
-                  WebDesk 配套 Chrome 扩展（Manifest V3）
-                </h3>
-                <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-[#1890ff] text-white">
-                  最小权限安全架构
-                </span>
-              </div>
-              <p className="text-xs text-[var(--mac-text-secondary)] leading-relaxed">
-                当前正在普通网页模式运行。受浏览器安全沙箱限制，接管新标签页、管理浏览器扩展与直读书签需通过配套插件完成。安装后可无缝同步您的云端桌面数据。
-              </p>
-              {(storeUrl || zipUrl) && (
-                <div className="flex flex-wrap items-center gap-2 pt-1">
-                  {storeUrl && (
-                    <a
-                      href={storeUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold bg-[#1890ff] hover:bg-[#1677ff] text-white shadow-sm transition-colors"
-                    >
-                      <ExternalLink className="w-3.5 h-3.5" />
-                      前往 Chrome 应用商店安装
-                    </a>
-                  )}
-                  {zipUrl && (
-                    <a
-                      href={zipUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-medium bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] hover:border-[#1890ff] text-[var(--mac-text-primary)] transition-colors"
-                    >
-                      <Download className="w-3.5 h-3.5" />
-                      下载离线扩展包 (.zip)
-                    </a>
-                  )}
-                </div>
-              )}
-            </div>
-          </div>
-
-          {/* Unlocked Features Grid */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-            {FEATURES.map((f) => {
-              const Icon = f.icon;
-              return (
-                <div key={f.title} className="bg-mac p-3.5 space-y-2">
-                  <div className="flex items-center gap-2.5">
-                    <div
-                      className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${f.accent}`}
-                    >
-                      <Icon className="w-4 h-4" />
-                    </div>
-                    <div className="text-[13px] font-semibold text-[var(--mac-text-primary)]">
-                      {f.title}
-                    </div>
-                  </div>
-                  <p className="text-[11px] text-[var(--mac-text-secondary)] leading-relaxed">
-                    {f.desc}
-                  </p>
-                </div>
-              );
-            })}
-          </div>
-
-          {/* Store / Unpacked Install Guide */}
-          <div className="bg-mac p-4 space-y-3.5">
-            <div className="flex items-center justify-between gap-2 flex-wrap">
-              <div className="flex items-center gap-2">
-                <ShieldCheck className="w-4 h-4 text-[#1890ff]" />
-                <h4 className="text-[13px] font-semibold text-[var(--mac-text-primary)]">
-                  如何安装 WebDesk 浏览器扩展
-                </h4>
-              </div>
-              <span className="text-[11px] text-[var(--mac-text-secondary)]">
-                支持 Chrome / Edge / Brave / Arc 等 Chromium 浏览器
-              </span>
-            </div>
-
-            <ol className="space-y-2.5 text-xs text-[var(--mac-text-primary)]">
-              <li className="flex items-start gap-2.5">
-                <span className="w-5 h-5 rounded-full bg-[#1890ff] text-white text-[11px] font-bold flex items-center justify-center shrink-0 mt-0.5">
-                  1
-                </span>
-                <div className="leading-relaxed">
-                  {storeUrl ? (
-                    <>
-                      推荐直接通过{' '}
-                      <a
-                        href={storeUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="text-[#1890ff] font-medium hover:underline"
-                      >
-                        Chrome 应用商店官方页面
-                      </a>{' '}
-                      一键添加至浏览器；或获取官方离线扩展包并解压到本地文件夹。
-                    </>
-                  ) : (
-                    <>
-                      在 Chrome 应用商店搜索 <strong>WebDesk 云桌面</strong>{' '}
-                      一键安装；若使用离线发行包，请先将扩展压缩包解压到本地目录。
-                    </>
-                  )}
-                </div>
-              </li>
-              <li className="flex items-start gap-2.5">
-                <span className="w-5 h-5 rounded-full bg-[#1890ff] text-white text-[11px] font-bold flex items-center justify-center shrink-0 mt-0.5">
-                  2
-                </span>
-                <div className="leading-relaxed">
-                  若采用离线包手动安装，在浏览器地址栏打开{' '}
-                  <code className="px-1.5 py-0.5 rounded bg-black/8 dark:bg-white/12 font-mono text-[11px]">
-                    chrome://extensions
-                  </code>{' '}
-                  （Edge 为{' '}
-                  <code className="px-1.5 py-0.5 rounded bg-black/8 dark:bg-white/12 font-mono text-[11px]">
-                    edge://extensions
-                  </code>
-                  ），开启右上角「开发者模式」。
-                </div>
-              </li>
-              <li className="flex items-start gap-2.5">
-                <span className="w-5 h-5 rounded-full bg-[#1890ff] text-white text-[11px] font-bold flex items-center justify-center shrink-0 mt-0.5">
-                  3
-                </span>
-                <div className="flex-1 min-w-0 space-y-2">
-                  <div className="leading-relaxed">
-                    点击「加载已解压的扩展程序」，选择解压后的扩展目录即可完成安装。
-                  </div>
-                  {isDev && (
-                    <div className="flex items-center gap-2 p-2 rounded-lg bg-white/75 dark:bg-black/25 border border-[var(--mac-card-border)]">
-                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 font-medium shrink-0">
-                        本地开发构建目录
-                      </span>
-                      <code className="flex-1 min-w-0 truncate font-mono text-[11px] text-[var(--mac-text-primary)]">
-                        {DEV_EXTENSION_RELATIVE_DIR}
-                      </code>
-                      <button
-                        type="button"
-                        onClick={() => void handleCopyDevDir()}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium bg-[#1890ff] hover:bg-[#1677ff] text-white shrink-0 cursor-pointer transition-colors"
-                      >
-                        {copiedDevDir ? (
-                          <>
-                            <Check className="w-3 h-3" />
-                            已复制
-                          </>
-                        ) : (
-                          <>
-                            <Copy className="w-3 h-3" />
-                            复制相对路径
-                          </>
-                        )}
-                      </button>
-                    </div>
-                  )}
-                </div>
-              </li>
-            </ol>
-          </div>
-        </div>
+        <WebExtensionShowcase storeUrl={storeUrl} zipUrl={zipUrl} isDev={isDev} />
       )}
     </ModalShell>
   );

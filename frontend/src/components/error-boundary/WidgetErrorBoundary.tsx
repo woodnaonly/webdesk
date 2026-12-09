@@ -65,6 +65,7 @@ export class WidgetErrorBoundary extends React.Component<
     }
 
     return (
+      // biome-ignore lint/a11y/useKeyWithClickEvents: Pointer-only propagation guard; retry action is a semantic button
       <div
         onPointerDown={(e) => e.stopPropagation()}
         onClick={(e) => e.stopPropagation()}

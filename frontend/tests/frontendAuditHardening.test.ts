@@ -34,6 +34,7 @@ import { createSyncAndPreviewSlice } from '../src/store/desktop/slices/syncAndPr
 import type { DesktopRuntimeRefs, DesktopStoreState } from '../src/store/desktop/slices/types.ts';
 import { createWidgetsSlice } from '../src/store/desktop/slices/widgetsSlice.ts';
 import { parseConfigFromJson } from '../src/utils/bookmarks.ts';
+import { loadCssSafetyModule } from '../src/utils/cssSafetyBridge.ts';
 import {
   PACKAGE_FONT_CDN_PATH_RE,
   isTrustedFontStylesheetUrl,
@@ -245,7 +246,7 @@ afterEach(() => {
 });
 
 describe('Frontend audit P0/P1/P2 hardening regressions', () => {
-  it('1. Tightens PACKAGE_FONT_CDN_PATH_RE (blocks /gh/ & untrusted npm) and gates external font in preview sandbox', () => {
+  it('1. Tightens PACKAGE_FONT_CDN_PATH_RE (blocks /gh/ & untrusted npm) and gates external font in preview sandbox', async () => {
     const { headNodes } = installMockDom();
 
     // /gh/ arbitrary GitHub repos and untrusted npm packages containing "font" MUST be rejected
@@ -308,8 +309,10 @@ describe('Frontend audit P0/P1/P2 hardening regressions', () => {
     assert.equal(headNodes.get('webdesk-custom-font-face'), undefined);
     assert.equal(headNodes.get('webdesk-custom-css'), undefined);
 
-    // Approving sandbox (`allowCustomCss = true`) injects both external font & custom CSS
+    // Approving sandbox (`allowCustomCss = true`) injects both external font & lazy-loaded custom CSS
     applyAllDomAppearanceEffects(settings, true);
+    await loadCssSafetyModule();
+    await Promise.resolve();
     assert.ok(headNodes.get('webdesk-custom-font-link'));
     assert.ok(headNodes.get('webdesk-custom-css'));
   });
@@ -598,5 +601,31 @@ describe('Frontend audit P0/P1/P2 hardening regressions', () => {
 
     removePreviewQueryFromLocation();
     assert.equal(getHref(), 'https://desk.example.com/?foo=1');
+  });
+
+  it('10. Guards index.css backdrop-filter declaration order and high-contrast search popover tokens', () => {
+    const cssText = fs.readFileSync(path.join(frontendSrcDir, 'index.css'), 'utf8');
+
+    // Standard `backdrop-filter` MUST follow `-webkit-backdrop-filter` in every rule block;
+    // otherwise Tailwind v4 / LightningCSS drops the unprefixed property and breaks Chrome/Firefox glass.
+    assert.equal(
+      /(?<!-webkit-)backdrop-filter\s*:[^;]+;[^}]*-webkit-backdrop-filter\s*:/i.test(cssText),
+      false,
+      'index.css must never place -webkit-backdrop-filter after standard backdrop-filter',
+    );
+
+    // Every `--glass-search-suggest-bg` theme token must keep >= 0.90 alpha so underlying desktop widgets stay legible
+    const suggestAlphas = [
+      ...cssText.matchAll(/--glass-search-suggest-bg:\s*rgba\([^)]*,\s*([0-9.]+)\s*\)/g),
+    ].map((m) => Number.parseFloat(m[1]));
+    assert.ok(suggestAlphas.length >= 4, 'Expected light/dark/sunset --glass-search-suggest-bg');
+    for (const alpha of suggestAlphas) {
+      assert.ok(alpha >= 0.9, `Expected --glass-search-suggest-bg alpha >= 0.9, got ${alpha}`);
+    }
+
+    assert.ok(
+      cssText.includes('html[data-search-popover="1"] [data-desktop-grid="1"]'),
+      'index.css must softly de-emphasize desktop grid while a search popover is open',
+    );
   });
 });

@@ -98,14 +98,16 @@ function getOptionalChromeApis(): OptionalChromeApis | null {
 }
 
 // ============================================================================
-// Optional Extension API Permissions (`bookmarks` / `management`)
+// Optional Extension API Permissions (`bookmarks` / `management` / `tabs`)
 // ============================================================================
 
 /**
  * Pure read-only check for optional extension permissions (`chrome.permissions.contains`).
  * Safe to call inside `useEffect` without consuming or requiring a user gesture.
  */
-export function hasExtensionPermission(permission: 'bookmarks' | 'management'): Promise<boolean> {
+export function hasExtensionPermission(
+  permission: 'bookmarks' | 'management' | 'tabs',
+): Promise<boolean> {
   if (!isChromeExtension()) return Promise.resolve(false);
   const api = getOptionalChromeApis();
   if (!api?.permissions?.contains) {
@@ -122,7 +124,7 @@ export function hasExtensionPermission(permission: 'bookmarks' | 'management'): 
  * so the browser's Transient User Activation is strictly preserved.
  */
 export function requestExtensionPermission(
-  permission: 'bookmarks' | 'management',
+  permission: 'bookmarks' | 'management' | 'tabs',
 ): Promise<boolean> {
   if (!isChromeExtension()) return Promise.resolve(false);
   const api = getOptionalChromeApis();
@@ -242,6 +244,15 @@ export async function readChromeBookmarks(): Promise<DesktopItem[]> {
 // ============================================================================
 
 const EXTENSION_OPTIONS_PROTOCOL_RE = /^(?:chrome-extension|extension|moz-extension|edge):\/\//i;
+const SAFE_EXTENSION_ICON_URL_RE =
+  /^(?:(?:chrome|edge):\/\/extension-icon\/|(?:chrome-extension|extension|moz-extension):\/\/|data:image\/(?:png|jpe?g|webp|gif|bmp|x-icon|vnd\.microsoft\.icon);)/i;
+
+export function isSafeExtensionIconUrl(rawUrl?: string | null): boolean {
+  if (typeof rawUrl !== 'string') return false;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || /[\u0000-\u001F\u007F]/.test(trimmed)) return false;
+  return SAFE_EXTENSION_ICON_URL_RE.test(trimmed) || Boolean(sanitizeHttpUrl(trimmed));
+}
 
 export function isSafeExtensionOptionsUrl(rawUrl?: string | null): boolean {
   if (typeof rawUrl !== 'string') return false;
@@ -298,7 +309,10 @@ export async function listChromeExtensions(): Promise<ChromeExtensionInfo[]> {
   return rawList
     .filter((ext) => !ext.type || ext.type === 'extension')
     .map((ext) => {
-      const sortedIcons = [...(ext.icons ?? [])].sort((a, b) => b.size - a.size);
+      const sortedIcons = [...(ext.icons ?? [])]
+        .filter((icon) => isSafeExtensionIconUrl(icon?.url))
+        .sort((a, b) => b.size - a.size);
+      const rawIconUrl = sortedIcons[0]?.url?.trim();
       return {
         id: ext.id,
         name: ext.name,
@@ -311,7 +325,7 @@ export async function listChromeExtensions(): Promise<ChromeExtensionInfo[]> {
         type: ext.type,
         homepageUrl: ext.homepageUrl,
         optionsUrl: ext.optionsUrl,
-        iconUrl: sortedIcons[0]?.url,
+        iconUrl: rawIconUrl || undefined,
         isSelf: ext.id === selfId,
       };
     })

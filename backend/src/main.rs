@@ -1,9 +1,8 @@
-use std::{
-    net::SocketAddr,
-    path::{Path, PathBuf},
-};
+use std::{net::SocketAddr, path::Path, time::Duration};
 
 use webdesk_backend::{build_router, config::AppConfig, init_app_state, ops};
+
+const LOG_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn print_cli_help() {
     eprintln!(
@@ -13,8 +12,11 @@ fn print_cli_help() {
             "  webdesk-backend                                          Start HTTP server\n",
             "  webdesk-backend --healthcheck                            Probe /api/v1/health (exit 0 only on HTTP 200)\n",
             "  webdesk-backend --reset-password <user> [<new_password>] Reset user password & revoke active tokens\n",
+            "  webdesk-backend --grant-admin <user>                     Promote an existing user to admin role\n",
+            "  webdesk-backend --revoke-admin <user>                    Revoke admin role (protects last active admin)\n",
             "  webdesk-backend --backup <output_db_path>                Online SQLite backup via VACUUM INTO\n",
-            "  webdesk-backend --init-env [<output_path>] [--force]     Generate .env with strong random secrets\n",
+            "  webdesk-backend --init-env [<output_path>] [options]     Generate .env with strong random secrets\n",
+            "      Options: --http-local --bind-loopback --port <port> --origin <url> --fill-missing --force\n",
             "  webdesk-backend --version, -V                            Show version information\n",
             "  webdesk-backend --help, -h                               Show this help message\n"
         ),
@@ -71,16 +73,31 @@ fn main() {
                 std::process::exit(if ok { 0 } else { 1 });
             }
             "--init-env" => {
-                let force = args.iter().any(|a| a == "--force");
-                let out_path = args
-                    .iter()
-                    .skip(1)
-                    .find(|a| !a.starts_with('-'))
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| PathBuf::from(".env"));
-                match ops::run_init_env_cli(&out_path, force) {
-                    Ok(()) => {
-                        println!("Generated environment file at {}", out_path.display());
+                let opts = match ops::parse_init_env_args(&args[1..]) {
+                    Ok(o) => o,
+                    Err(err) => {
+                        eprintln!("Error: {err}");
+                        std::process::exit(1);
+                    }
+                };
+                if opts.help {
+                    print_cli_help();
+                    return;
+                }
+                match ops::run_init_env_cli_with_options(&opts) {
+                    Ok(outcome) => {
+                        println!(
+                            "Generated environment file at {} (updated keys: {})",
+                            outcome.output_path.display(),
+                            if outcome.changed_keys.is_empty() {
+                                "none".to_string()
+                            } else {
+                                outcome.changed_keys.join(", ")
+                            }
+                        );
+                        for notice in outcome.notices {
+                            println!("{notice}");
+                        }
                         return;
                     }
                     Err(err) => {
@@ -109,7 +126,45 @@ fn main() {
                 match rt.block_on(ops::run_reset_password_cli(&db_url, account, new_password)) {
                     Ok(()) => {
                         println!(
-                            "Password reset succeeded for account '{account}'; all previous tokens revoked."
+                            "Password reset succeeded for account '{account}'; all previous tokens and sessions revoked."
+                        );
+                        return;
+                    }
+                    Err(err) => {
+                        eprintln!("Error: {err}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            "--grant-admin" => {
+                let Some(account) = args.get(1) else {
+                    eprintln!("Error: --grant-admin requires <username_or_email>");
+                    std::process::exit(1);
+                };
+                let db_url = resolve_database_url_from_env();
+                let rt = build_current_thread_runtime();
+                match rt.block_on(ops::run_grant_admin_cli(&db_url, account)) {
+                    Ok(username) => {
+                        println!("Granted admin role to account '{username}'.");
+                        return;
+                    }
+                    Err(err) => {
+                        eprintln!("Error: {err}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            "--revoke-admin" => {
+                let Some(account) = args.get(1) else {
+                    eprintln!("Error: --revoke-admin requires <username_or_email>");
+                    std::process::exit(1);
+                };
+                let db_url = resolve_database_url_from_env();
+                let rt = build_current_thread_runtime();
+                match rt.block_on(ops::run_revoke_admin_cli(&db_url, account)) {
+                    Ok(username) => {
+                        println!(
+                            "Revoked admin role for account '{username}'; active sessions invalidated."
                         );
                         return;
                     }
@@ -137,12 +192,11 @@ fn main() {
                     }
                 }
             }
-            other if other.starts_with('-') => {
-                eprintln!("Unknown CLI option: {other}");
+            other => {
+                eprintln!("Unknown CLI argument or option: {other}");
                 print_cli_help();
                 std::process::exit(1);
             }
-            _ => {}
         }
     }
 
@@ -153,10 +207,16 @@ fn main() {
             eprintln!("Error: failed to initialize Tokio runtime: {err}");
             std::process::exit(1);
         });
-    rt.block_on(run_server());
+    let exit_code = rt.block_on(run_server());
+    drop(rt);
+    // Flush async log dispatcher on main thread outside Tokio worker pool
+    let _ = ops::flush_logs(LOG_FLUSH_TIMEOUT);
+    if exit_code != 0 {
+        std::process::exit(exit_code);
+    }
 }
 
-async fn run_server() {
+async fn run_server() -> i32 {
     let raw_log_format = std::env::var("LOG_FORMAT").unwrap_or_else(|_| "text".to_string());
     ops::init_tracing(&raw_log_format);
 
@@ -164,25 +224,31 @@ async fn run_server() {
         Ok(cfg) => cfg,
         Err(err) => {
             tracing::error!("{err}");
-            std::process::exit(1);
+            return 1;
         }
     };
 
-    let bind_ip: std::net::IpAddr = config
-        .host
-        .trim()
-        .trim_matches(['[', ']'])
-        .parse()
-        .unwrap_or_else(|err| {
+    if let Err(err) = ops::preflight_storage_permissions(&config) {
+        tracing::error!("{err}");
+        return 1;
+    }
+
+    let bind_ip: std::net::IpAddr = match config.host.trim().trim_matches(['[', ']']).parse() {
+        Ok(ip) => ip,
+        Err(err) => {
             tracing::error!(host = %config.host, port = config.port, error = %err, "Invalid HOST IP address");
-            std::process::exit(1);
-        });
+            return 1;
+        }
+    };
     let bind_addr = SocketAddr::new(bind_ip, config.port);
 
-    let state = init_app_state(config).await.unwrap_or_else(|err| {
-        tracing::error!(error = %err, "Failed to initialize application state");
-        std::process::exit(1);
-    });
+    let state = match init_app_state(config).await {
+        Ok(s) => s,
+        Err(err) => {
+            tracing::error!(error = %err, "Failed to initialize application state");
+            return 1;
+        }
+    };
 
     let app = build_router(state.clone());
 
@@ -191,7 +257,7 @@ async fn run_server() {
         Err(err) => {
             tracing::error!(addr = %bind_addr, error = %err, "Failed to bind TCP listener");
             state.shutdown().await;
-            std::process::exit(1);
+            return 1;
         }
     };
 
@@ -206,12 +272,13 @@ async fn run_server() {
     {
         tracing::error!(error = %err, "HTTP server terminated with error");
         state.shutdown().await;
-        std::process::exit(1);
+        return 1;
     }
 
     tracing::info!("Stopping background maintenance tasks and closing SQLite pools...");
     state.shutdown().await;
     tracing::info!("WebDesk backend shut down cleanly.");
+    0
 }
 
 async fn shutdown_signal() {

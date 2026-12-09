@@ -1,0 +1,253 @@
+# ==============================================================================
+# WebDesk Cloud Desktop — Kubernetes Rootless Distroless Production Manifest
+#
+# Target image: `runtime-rootless` (based on `gcr.io/distroless/cc-debian12:nonroot`,
+# zero shell, zero Linux capabilities, explicit UID/GID 1000:1000).
+#
+# IMPORTANT:
+#   1. Image tag is pinned to an immutable release tag (`:2.0.0-rootless`; you may further pin
+#      an `@sha256:...` digest) before applying to production clusters.
+#   2. Replace placeholder secrets (`<REPLACE_ME>`) in `webdesk-secrets` with strong >= 32-byte
+#      random values (e.g. `openssl rand -hex 32`) via `kubectl create secret` / ExternalSecrets /
+#      SealedSecrets — leaving `<REPLACE_ME>` in place intentionally triggers backend fail-fast
+#      startup rejection (< 32 bytes).
+#   3. SQLite WAL REQUIRES block/local ReadWriteOnce storage (`storageClassName` backed by
+#      local disk / EBS / PD / Ceph RBD). NEVER use NFS / SMB / ReadWriteMany volumes.
+#   4. Keep `replicas: 1` and `strategy.type: Recreate` so two Pods never mount the same
+#      SQLite database simultaneously during rollout.
+# ==============================================================================
+apiVersion: v1
+kind: Secret
+metadata:
+  name: webdesk-secrets
+  labels:
+    app.kubernetes.io/name: webdesk
+    app.kubernetes.io/component: server
+type: Opaque
+stringData:
+  # REQUIRED (>= 32 bytes in production). DO NOT apply `<REPLACE_ME>` as-is — the < 32-byte
+  # placeholder intentionally triggers fail-fast rejection if forgotten.
+  # Provision via `kubectl create secret generic webdesk-secrets --from-literal=jwt_secret="$(openssl rand -hex 32)" ...`
+  # or manage declaratively with ExternalSecrets / SealedSecrets.
+  jwt_secret: "<REPLACE_ME>"
+  # OPTIONAL (>= 32 bytes when enabled).
+  # IMPORTANT: To keep `/metrics` disabled (HTTP 404), you MUST remove or comment out BOTH this
+  # `metrics_token` key AND the `METRICS_TOKEN_FILE` env var below (or mount only `jwt_secret`).
+  # Setting `metrics_token: ""` mounts a 0-byte file at `METRICS_TOKEN_FILE`, which causes
+  # backend startup validation failure and Pod CrashLoopBackOff!
+  metrics_token: "<REPLACE_ME>"
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: webdesk-data
+  labels:
+    app.kubernetes.io/name: webdesk
+    app.kubernetes.io/component: storage
+spec:
+  accessModes:
+    - ReadWriteOnce
+  # storageClassName: standard-rwo # Set your cluster's block/local StorageClass
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: webdesk
+  labels:
+    app.kubernetes.io/name: webdesk
+    app.kubernetes.io/component: server
+spec:
+  replicas: 1
+  strategy:
+    # Mandatory for SQLite WAL + ReadWriteOnce PVC: terminate old Pod before starting new Pod
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: webdesk
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: webdesk
+        app.kubernetes.io/component: server
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 20
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: webdesk
+          image: ghcr.io/woodnaonly/webdesk:2.0.0-rootless
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 3000
+              protocol: TCP
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          env:
+            - name: HOST
+              value: "0.0.0.0"
+            - name: PORT
+              value: "3000"
+            - name: WEBDESK_ENV
+              value: "production"
+            - name: DEV_MODE
+              value: "false"
+            - name: DATABASE_URL
+              value: "sqlite:/app/data/webdesk.db?mode=rwc"
+            - name: UPLOAD_DIR
+              value: "/app/data/uploads"
+            - name: FRONTEND_DIST_DIR
+              value: "/app/frontend-dist"
+            - name: JWT_SECRET_FILE
+              value: "/run/secrets/webdesk/jwt_secret"
+            # To disable /metrics (HTTP 404), remove or comment out METRICS_TOKEN_FILE AND the
+            # `metrics_token` key in Secret/webdesk-secrets above (do NOT mount an empty 0-byte file).
+            - name: METRICS_TOKEN_FILE
+              value: "/run/secrets/webdesk/metrics_token"
+            - name: COOKIE_SECURE
+              value: "true"
+            - name: CORS_ORIGINS
+              value: "https://desk.example.com"
+            - name: ALLOW_REGISTRATION
+              value: "true"
+            - name: TRUST_PROXY_HEADERS
+              value: "true"
+            # Tighten TRUSTED_PROXIES strictly to your Ingress Controller pod/node CIDR
+            # (e.g. `127.0.0.1/32,::1/128,10.244.1.0/24`). Do NOT blindly trust whole RFC1918
+            # private networks (such as `10.0.0.0/8` or `172.16.0.0/12`), and pair with the
+            # NetworkPolicy below so arbitrary cluster Pods cannot spoof X-Forwarded-For directly.
+            - name: TRUSTED_PROXIES
+              value: "127.0.0.1/32,::1/128"
+            - name: SHARE_REQUIRE_AUTH
+              value: "false"
+            - name: DIRECTORY_PROXY_REQUIRE_AUTH
+              value: "false"
+            - name: LOG_FORMAT
+              value: "json"
+            - name: RUST_LOG
+              value: "info"
+          volumeMounts:
+            - name: data
+              mountPath: /app/data
+            - name: tmp
+              mountPath: /tmp
+            - name: secrets
+              mountPath: /run/secrets/webdesk
+              readOnly: true
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          startupProbe:
+            httpGet:
+              path: /api/v1/health
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 12
+          readinessProbe:
+            httpGet:
+              path: /api/v1/health
+              port: http
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            # Zero-I/O process liveness probe; keeps transient disk/DB contention from causing restart loops
+            httpGet:
+              path: /api/v1/livez
+              port: http
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: webdesk-data
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+        - name: secrets
+          secret:
+            secretName: webdesk-secrets
+            defaultMode: 0440
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: webdesk
+  labels:
+    app.kubernetes.io/name: webdesk
+    app.kubernetes.io/component: server
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: webdesk
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+      protocol: TCP
+---
+# ==============================================================================
+# Minimal NetworkPolicy — Restrict TCP/3000 ingress exclusively to your Ingress
+# Controller and (optional) Prometheus monitoring namespaces.
+# Adjust the namespaceSelector / podSelector labels to match your cluster.
+# ==============================================================================
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: webdesk-allow-ingress-and-metrics
+  labels:
+    app.kubernetes.io/name: webdesk
+    app.kubernetes.io/component: network-policy
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: webdesk
+  policyTypes:
+    - Ingress
+  ingress:
+    # Allow HTTP traffic from the Ingress Controller namespace/pods
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-nginx
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: ingress-nginx
+      ports:
+        - protocol: TCP
+          port: 3000
+    # Optional: Allow Prometheus scrapes on /metrics (remove if /metrics is disabled)
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: prometheus
+      ports:
+        - protocol: TCP
+          port: 3000

@@ -1,4 +1,5 @@
 import {
+  buildAccountScopedStorageKey,
   chromeStorageLocalGetByPrefix,
   chromeStorageLocalGetDetailed,
   chromeStorageLocalRemoveAsync,
@@ -14,12 +15,15 @@ import {
   readActionBadgeTextSafe,
   safePendingBookmarkCreatedAt,
   syncActionBadgeForCount,
+  validateAndNormalizeWebUrl,
+  WEB_STORAGE_KEYS,
   withPendingQueueLock,
 } from '@webdesk/shared';
-import type { DesktopPage, UserProfile } from '../../types/index.ts';
+import type { DesktopPage, DockItem, UserProfile } from '../../types/index.ts';
 import {
   type ChromeStorageChange,
   type ExtensionMetadata,
+  type ExtensionMetaExistingUrl,
   type ExtensionMetaPage,
   type ExtensionMetaUser,
   getChromeApi,
@@ -28,6 +32,107 @@ import {
   MAX_PENDING_EXTENSION_BOOKMARKS,
   setLastMirroredUser,
 } from './chromeRuntime.ts';
+
+export const MAX_MIRRORED_EXISTING_URLS = 500;
+
+/**
+ * Normalize a web URL into a canonical comparison key for offline duplicate detection:
+ * lowercases scheme + host, removes default ports via WHATWG URL, strips trailing slashes
+ * on pathname, preserves query string, and drops non-route `#anchor` fragments.
+ */
+export function canonicalizeExistingUrl(rawUrl: string | undefined | null): string {
+  if (typeof rawUrl !== 'string') return '';
+  const valid = validateAndNormalizeWebUrl(rawUrl);
+  if (!valid) return '';
+  try {
+    const parsed = new URL(valid);
+    const cleanPath = parsed.pathname.replace(/\/+$/, '');
+    const cleanHash = parsed.hash.startsWith('#/') ? parsed.hash : '';
+    return `${parsed.origin.toLowerCase()}${cleanPath}${parsed.search}${cleanHash}`;
+  } catch {
+    return valid.trim().replace(/\/+$/, '').toLowerCase();
+  }
+}
+
+function readStoredDockItemsBestEffort(): DockItem[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const ls = window.localStorage;
+    if (!ls || typeof ls.getItem !== 'function') return [];
+    const boundUserId = ls.getItem(WEB_STORAGE_KEYS.BOUND_USER_ID);
+    const configKey = boundUserId?.trim()
+      ? buildAccountScopedStorageKey(WEB_STORAGE_KEYS.USER_CONFIG_PREFIX.slice(0, -1), boundUserId)
+      : WEB_STORAGE_KEYS.GUEST_CONFIG;
+    const rawConfig = ls.getItem(configKey);
+    if (!rawConfig) return [];
+    const parsed = JSON.parse(rawConfig) as { dock?: unknown };
+    return Array.isArray(parsed?.dock) ? (parsed.dock as DockItem[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function collectMirroredExistingUrls(
+  pages: readonly DesktopPage[],
+  dock?: readonly DockItem[],
+): ExtensionMetaExistingUrl[] {
+  const seen = new Set<string>();
+  const out: ExtensionMetaExistingUrl[] = [];
+
+  const pushUrl = (rawUrl: string | undefined, location: string): void => {
+    if (out.length >= MAX_MIRRORED_EXISTING_URLS) return;
+    const normalized = canonicalizeExistingUrl(rawUrl);
+    if (!normalized || seen.has(normalized)) return;
+    seen.add(normalized);
+    out.push({ url: normalized, location });
+  };
+
+  for (const page of pages) {
+    const pageName = page.name?.trim() || '桌面';
+    if (!Array.isArray(page.items)) continue;
+    for (const item of page.items) {
+      if (out.length >= MAX_MIRRORED_EXISTING_URLS) break;
+      if (item.type === 'link') {
+        pushUrl(item.url, pageName);
+      } else if (item.type === 'folder' && Array.isArray(item.children)) {
+        const folderName = item.name?.trim() || '文件夹';
+        const folderLoc = `${pageName} / ${folderName}`;
+        for (const child of item.children) {
+          if (out.length >= MAX_MIRRORED_EXISTING_URLS) break;
+          if (child.type === 'link') {
+            pushUrl(child.url, folderLoc);
+          }
+        }
+      }
+    }
+  }
+
+  if (out.length < MAX_MIRRORED_EXISTING_URLS) {
+    const resolvedDock = Array.isArray(dock) ? dock : readStoredDockItemsBestEffort();
+    for (const dockItem of resolvedDock) {
+      if (out.length >= MAX_MIRRORED_EXISTING_URLS) break;
+      if (dockItem && typeof dockItem === 'object' && dockItem.type === 'link') {
+        pushUrl(dockItem.url, 'Dock');
+      }
+    }
+  }
+
+  return out;
+}
+
+function extractValidExistingUrls(raw: unknown): ExtensionMetaExistingUrl[] {
+  if (!Array.isArray(raw)) return [];
+  const out: ExtensionMetaExistingUrl[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    if (typeof rec.url === 'string' && rec.url && typeof rec.location === 'string') {
+      out.push({ url: rec.url, location: rec.location });
+      if (out.length >= MAX_MIRRORED_EXISTING_URLS) break;
+    }
+  }
+  return out;
+}
 
 function extractValidMetaUser(raw: unknown): ExtensionMetaUser | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -46,6 +151,15 @@ function extractValidMetaUser(raw: unknown): ExtensionMetaUser | null {
 }
 
 let lastAttachedMetaOnChanged: unknown = null;
+const lastWrittenMetaFingerprintByArea = new WeakMap<object, string>();
+
+function computeMetaFingerprint(
+  pages: readonly ExtensionMetaPage[],
+  user: ExtensionMetaUser | null,
+  existingUrls: readonly ExtensionMetaExistingUrl[],
+): string {
+  return JSON.stringify({ pages, user, existingUrls });
+}
 
 function handleMetaStorageChanged(
   changes: Record<string, ChromeStorageChange>,
@@ -54,10 +168,26 @@ function handleMetaStorageChanged(
   if (areaName !== 'local') return;
   if (!(EXTENSION_STORAGE_KEYS.META in changes)) return;
   const nextMeta = changes[EXTENSION_STORAGE_KEYS.META]?.newValue;
+  const localArea = getChromeApi()?.storage?.local;
   if (nextMeta && typeof nextMeta === 'object' && !Array.isArray(nextMeta)) {
-    setLastMirroredUser(extractValidMetaUser((nextMeta as Record<string, unknown>).user));
+    const rec = nextMeta as Record<string, unknown>;
+    const parsedUser = extractValidMetaUser(rec.user);
+    setLastMirroredUser(parsedUser);
+    if (localArea && Array.isArray(rec.pages)) {
+      lastWrittenMetaFingerprintByArea.set(
+        localArea,
+        computeMetaFingerprint(
+          rec.pages as ExtensionMetaPage[],
+          parsedUser,
+          extractValidExistingUrls(rec.existingUrls),
+        ),
+      );
+    }
   } else {
     setLastMirroredUser(null);
+    if (localArea) {
+      lastWrittenMetaFingerprintByArea.delete(localArea);
+    }
   }
 }
 
@@ -94,7 +224,11 @@ export function flushExtensionMetadataWrites(): Promise<void> {
  *   from `chrome.storage.local` before writing so an older logged-out tab never overwrites
  *   a newly logged-in user with `user: null`.
  */
-export function syncExtensionMetadata(pages: DesktopPage[], user?: UserProfile | null): void {
+export function syncExtensionMetadata(
+  pages: DesktopPage[],
+  user?: UserProfile | null,
+  dock?: DockItem[],
+): void {
   const explicitUserProvided = user !== undefined;
   const explicitMetaUser: ExtensionMetaUser | null = user
     ? {
@@ -121,6 +255,8 @@ export function syncExtensionMetadata(pages: DesktopPage[], user?: UserProfile |
       .map((folder) => ({ id: folder.id, name: folder.name })),
   }));
 
+  const existingUrls = collectMirroredExistingUrls(pages, dock);
+
   const runWrite = async (): Promise<void> => {
     let resolvedUser: ExtensionMetaUser | null;
     if (explicitUserProvided) {
@@ -142,15 +278,27 @@ export function syncExtensionMetadata(pages: DesktopPage[], user?: UserProfile |
       }
     }
 
+    const localArea = getChromeApi()?.storage?.local;
+    const nextFingerprint = computeMetaFingerprint(metaPages, resolvedUser, existingUrls);
+    if (localArea && lastWrittenMetaFingerprintByArea.get(localArea) === nextFingerprint) {
+      return;
+    }
+
     const payload: ExtensionMetadata = {
       pages: metaPages,
       user: resolvedUser,
       updatedAt: Date.now(),
+      existingUrls,
     };
 
-    await chromeStorageLocalSetAsync({ [EXTENSION_STORAGE_KEYS.META]: payload }).catch(() => {
+    try {
+      await chromeStorageLocalSetAsync({ [EXTENSION_STORAGE_KEYS.META]: payload });
+      if (localArea) {
+        lastWrittenMetaFingerprintByArea.set(localArea, nextFingerprint);
+      }
+    } catch {
       // Background fire-and-forget storage mirror
-    });
+    }
   };
 
   metaWriteChain = metaWriteChain.then(runWrite, runWrite).catch(() => {});

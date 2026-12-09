@@ -2,6 +2,7 @@ import type React from 'react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  ArrowUpDown,
   Braces,
   Check,
   CheckCircle2,
@@ -12,8 +13,10 @@ import {
   FolderTree,
   Minimize2,
   Quote,
+  Search,
   Sparkles,
   Trash2,
+  X,
   Zap,
 } from 'lucide-react';
 import { MacCloseButton, ModalShell } from '@/components/modals/ModalShell';
@@ -23,7 +26,11 @@ import {
   LARGE_JSON_TREE_NODE_THRESHOLD,
   LARGE_TREE_MAX_AUTO_EXPAND_DEPTH,
   SAMPLE_JSON,
+  countTextMatches,
   parseJsonWithDetails,
+  readSessionJsonInput,
+  sortJsonKeysRecursively,
+  writeSessionJsonInput,
 } from './json-formatter/jsonParser';
 import { HighlightedJsonCode, JsonTreeNode } from './json-formatter/JsonPreviewViews';
 
@@ -37,12 +44,20 @@ export const JsonFormatterModal: React.FC<JsonFormatterModalProps> = ({ onClose 
   const tipTimerRef = useRef<number | null>(null);
   const { copied, copy: copyToClipboard } = useCopyToClipboard(1600);
 
-  const [input, setInput] = useState(SAMPLE_JSON);
+  const [input, setInput] = useState<string>(() => {
+    const saved = readSessionJsonInput();
+    return saved !== null ? saved : SAMPLE_JSON;
+  });
   const [indent, setIndent] = useState<2 | 4>(2);
   const [view, setView] = useState<OutputView>('code');
   const [customOutput, setCustomOutput] = useState<string | null>(null);
   const [statusTip, setStatusTip] = useState<string | null>(null);
   const [expandAllSignal, setExpandAllSignal] = useState(0);
+  const [searchQuery, setSearchQuery] = useState('');
+
+  useEffect(() => {
+    writeSessionJsonInput(input);
+  }, [input]);
 
   useEffect(() => {
     return () => {
@@ -62,6 +77,11 @@ export const JsonFormatterModal: React.FC<JsonFormatterModalProps> = ({ onClose 
     return JSON.stringify(parsed.value, null, indent);
   }, [customOutput, parsed, indent]);
 
+  const searchMatchCount = useMemo(
+    () => (searchQuery.trim() ? countTextMatches(formattedOutput, searchQuery) : 0),
+    [formattedOutput, searchQuery],
+  );
+
   const flashTip = (msg: string) => {
     setStatusTip(msg);
     if (tipTimerRef.current !== null) window.clearTimeout(tipTimerRef.current);
@@ -77,6 +97,15 @@ export const JsonFormatterModal: React.FC<JsonFormatterModalProps> = ({ onClose 
     setInput(formatted);
     setCustomOutput(null);
     flashTip(`已按 ${indent} 空格格式化`);
+  };
+
+  const handleSortKeys = () => {
+    if (!parsed.valid) return;
+    const sorted = sortJsonKeysRecursively(parsed.value);
+    const formatted = JSON.stringify(sorted, null, indent);
+    setInput(formatted);
+    setCustomOutput(null);
+    flashTip('已按 Key 递归排序');
   };
 
   const handleMinify = () => {
@@ -177,10 +206,18 @@ export const JsonFormatterModal: React.FC<JsonFormatterModalProps> = ({ onClose 
             type="button"
             onClick={handleFormat}
             disabled={!parsed.valid}
-            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#1890ff] hover:bg-[#1677ff] disabled:opacity-45 text-white text-xs font-medium transition cursor-pointer"
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[var(--p-c)] hover:brightness-95 disabled:opacity-45 text-white text-xs font-medium transition cursor-pointer"
           >
             <Sparkles className="w-3.5 h-3.5" />
             格式化
+          </button>
+          <button
+            type="button"
+            onClick={handleSortKeys}
+            disabled={!parsed.valid}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-mac hover:brightness-95 dark:hover:brightness-110 disabled:opacity-45 text-xs font-medium transition cursor-pointer"
+          >
+            <ArrowUpDown className="w-3.5 h-3.5" />按 Key 排序
           </button>
           <button
             type="button"
@@ -220,7 +257,7 @@ export const JsonFormatterModal: React.FC<JsonFormatterModalProps> = ({ onClose 
                 }}
                 className={`px-2 py-1 rounded-md transition cursor-pointer ${
                   indent === sp
-                    ? 'bg-[#1890ff] text-white font-medium'
+                    ? 'bg-[var(--p-c)] text-white font-medium'
                     : 'text-[var(--mac-text-secondary)] hover:text-[var(--mac-text-primary)]'
                 }`}
               >
@@ -261,7 +298,7 @@ export const JsonFormatterModal: React.FC<JsonFormatterModalProps> = ({ onClose 
               onClick={() => setView('code')}
               className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md transition cursor-pointer ${
                 view === 'code'
-                  ? 'bg-[#1890ff] text-white font-medium'
+                  ? 'bg-[var(--p-c)] text-white font-medium'
                   : 'text-[var(--mac-text-secondary)]'
               }`}
             >
@@ -276,7 +313,7 @@ export const JsonFormatterModal: React.FC<JsonFormatterModalProps> = ({ onClose 
               }}
               className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md transition cursor-pointer ${
                 view === 'tree'
-                  ? 'bg-[#1890ff] text-white font-medium'
+                  ? 'bg-[var(--p-c)] text-white font-medium'
                   : 'text-[var(--mac-text-secondary)]'
               }`}
             >
@@ -324,13 +361,13 @@ export const JsonFormatterModal: React.FC<JsonFormatterModalProps> = ({ onClose 
             }}
             spellCheck={false}
             placeholder='粘贴或输入 JSON，例如 {"name": "WebDesk"}'
-            className="flex-1 w-full resize-none rounded-xl bg-mac p-3 font-mono text-xs leading-relaxed text-[var(--mac-text-primary)] placeholder:text-[var(--mac-text-secondary)] focus:outline-none focus:ring-2 focus:ring-[#1890ff]/40 mac-scrollbar"
+            className="flex-1 w-full resize-none rounded-xl bg-mac p-3 font-mono text-xs leading-relaxed text-[var(--mac-text-primary)] placeholder:text-[var(--mac-text-secondary)] focus:outline-none focus:ring-2 focus:ring-[var(--p-c)]/40 mac-scrollbar"
           />
         </div>
 
         {/* Right Formatted / Tree Preview */}
         <div className="flex flex-col min-h-0 p-3">
-          <div className="flex items-center justify-between text-[11px] text-[var(--mac-text-secondary)] mb-1.5 px-1">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--mac-text-secondary)] mb-1.5 px-1">
             <span>
               {view === 'tree'
                 ? '交互式树形视图（点击节点可折叠或复制）'
@@ -338,38 +375,64 @@ export const JsonFormatterModal: React.FC<JsonFormatterModalProps> = ({ onClose 
                   ? '转换结果预览'
                   : '高亮格式化预览'}
             </span>
-            {view === 'tree' && parsed.valid && (
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setExpandAllSignal((s) => (s > 0 ? s + 1 : 1));
-                    if (isLargeTree) {
-                      flashTip(
-                        `节点较多 (${parsed.nodeCount} 个)，已自动展开前 ${LARGE_TREE_MAX_AUTO_EXPAND_DEPTH} 层，可点击分支继续展开`,
-                      );
-                    }
-                  }}
-                  className="hover:text-[#1890ff] cursor-pointer"
-                >
-                  {isLargeTree ? `展开前 ${LARGE_TREE_MAX_AUTO_EXPAND_DEPTH} 层` : '全部展开'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setExpandAllSignal((s) => (s < 0 ? s - 1 : -1))}
-                  className="hover:text-[#1890ff] cursor-pointer"
-                >
-                  全部折叠
-                </button>
+            <div className="flex items-center gap-2">
+              {view === 'tree' && parsed.valid && (
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setExpandAllSignal((s) => (s > 0 ? s + 1 : 1));
+                      if (isLargeTree) {
+                        flashTip(
+                          `节点较多 (${parsed.nodeCount} 个)，已自动展开前 ${LARGE_TREE_MAX_AUTO_EXPAND_DEPTH} 层，可点击分支继续展开`,
+                        );
+                      }
+                    }}
+                    className="hover:text-[var(--p-c)] cursor-pointer"
+                  >
+                    {isLargeTree ? `展开前 ${LARGE_TREE_MAX_AUTO_EXPAND_DEPTH} 层` : '全部展开'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setExpandAllSignal((s) => (s < 0 ? s - 1 : -1))}
+                    className="hover:text-[var(--p-c)] cursor-pointer"
+                  >
+                    全部折叠
+                  </button>
+                </div>
+              )}
+              <div className="relative flex items-center">
+                <Search className="w-3 h-3 text-[var(--mac-text-secondary)] absolute left-2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="搜索高亮..."
+                  aria-label="搜索 JSON 内容"
+                  className="w-32 sm:w-40 rounded-lg bg-mac border border-[var(--mac-divider)] pl-6 pr-6 py-0.5 text-[11px] text-[var(--mac-text-primary)] placeholder:text-[var(--mac-text-secondary)] focus:outline-none focus:ring-1 focus:ring-[var(--p-c)]"
+                />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setSearchQuery('')}
+                    className="absolute right-1.5 text-[var(--mac-text-secondary)] hover:text-[var(--mac-text-primary)] cursor-pointer"
+                    aria-label="清除 JSON 搜索"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                )}
               </div>
-            )}
+              {searchQuery.trim() && (
+                <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 tabular-nums">
+                  {searchMatchCount} 处匹配
+                </span>
+              )}
+            </div>
           </div>
 
           <div className="flex-1 min-h-0 overflow-auto rounded-xl bg-mac p-3 mac-scrollbar">
             {customOutput !== null && view === 'code' ? (
-              <pre className="font-mono text-xs leading-relaxed whitespace-pre-wrap break-all text-[var(--mac-text-primary)] select-text">
-                {customOutput}
-              </pre>
+              <HighlightedJsonCode code={customOutput} searchQuery={searchQuery} />
             ) : !parsed.valid ? (
               <div className="h-full flex flex-col items-center justify-center text-center gap-2 px-6 text-[var(--mac-text-secondary)]">
                 <AlertCircle className="w-8 h-8 text-rose-500/80" />
@@ -383,7 +446,7 @@ export const JsonFormatterModal: React.FC<JsonFormatterModalProps> = ({ onClose 
                 )}
               </div>
             ) : view === 'code' ? (
-              <HighlightedJsonCode code={formattedOutput} />
+              <HighlightedJsonCode code={formattedOutput} searchQuery={searchQuery} />
             ) : (
               <div className="space-y-2">
                 {isLargeTree && (
@@ -401,6 +464,7 @@ export const JsonFormatterModal: React.FC<JsonFormatterModalProps> = ({ onClose 
                   expandAllSignal={expandAllSignal}
                   maxAutoExpandDepth={maxAutoExpandDepth}
                   defaultExpanded={false}
+                  searchQuery={searchQuery}
                   onCopyValue={(val) => void handleCopy(val)}
                 />
               </div>

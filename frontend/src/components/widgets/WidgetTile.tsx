@@ -1,5 +1,5 @@
 import type React from 'react';
-import { Suspense, useMemo } from 'react';
+import { memo, Suspense, useMemo } from 'react';
 import { WidgetErrorBoundary, lazyWithRetry } from '@/components/ErrorBoundary';
 import { getWidgetRegistryEntry } from '@/registry/widgetRegistry';
 import { useDesktopStore } from '@/store/useDesktopStore';
@@ -50,7 +50,7 @@ const WidgetChunkFallback: React.FC<{ compact?: boolean }> = ({ compact }) => (
   </div>
 );
 
-export const WidgetTile: React.FC<WidgetTileProps> = ({ item, width, height }) => {
+export const WidgetTile: React.FC<WidgetTileProps> = memo(({ item, width, height }) => {
   const defaultBorderRadius = useDesktopStore((s) => s.settings.icon.borderRadius);
   const defaultOpacity = useDesktopStore((s) => s.settings.icon.opacity);
 
@@ -147,4 +147,6 @@ export const WidgetTile: React.FC<WidgetTileProps> = ({ item, width, height }) =
       </WidgetErrorBoundary>
     </div>
   );
-};
+});
+
+WidgetTile.displayName = 'WidgetTile';

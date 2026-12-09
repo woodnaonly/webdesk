@@ -1,6 +1,7 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { CountdownWidget } from '@/components/widgets/CountdownWidget';
 import { NotesWidget } from '@/components/widgets/NotesWidget';
 import { TodoWidget } from '@/components/widgets/TodoWidget';
 import { createDefaultDesktopConfig } from '@/data/defaultPresets';
@@ -238,5 +239,64 @@ describe('TodoWidget & NotesWidget real DOM interactions and persistence', () =>
     await user.click(screen.getByRole('button', { name: '删除便签' }));
     expect(useDesktopStore.getState().widgetData.notes).toHaveLength(1);
     expect((screen.getByPlaceholderText('标题...') as HTMLInputElement).value).toBe('第二条灵感');
+  });
+
+  it('CountdownWidget allows clearing title to "" while editing and falls back to default title on card and blur', async () => {
+    const user = userEvent.setup();
+    const countdownId = 'widget-countdown-edit';
+    useDesktopStore.setState({
+      pages: [
+        {
+          id: 'test-page-countdown',
+          name: '主桌面',
+          items: [
+            {
+              id: countdownId,
+              type: 'widget',
+              widgetType: 'countdown',
+              name: '倒数日',
+              size: '2x2',
+              config: { title: '考研冲刺', targetDate: '2027-01-01' },
+            },
+          ],
+        },
+      ],
+    });
+
+    const ConnectedCountdown = () => {
+      const liveItem = useDesktopStore((s) =>
+        s.pages[0]?.items.find((it) => it.id === countdownId),
+      );
+      if (!liveItem) return null;
+      return <CountdownWidget item={liveItem} width={180} height={180} />;
+    };
+
+    render(<ConnectedCountdown />);
+
+    await user.click(screen.getByRole('button', { name: /考研冲刺/ }));
+    const titleInput = screen.getByPlaceholderText(
+      '例如：考研 / 发版日 / 恋爱纪念日 / 妈妈生日',
+    ) as HTMLInputElement;
+    expect(titleInput.value).toBe('考研冲刺');
+
+    // User can clear title completely to "" without it snapping back mid-edit
+    await user.clear(titleInput);
+    expect(titleInput.value).toBe('');
+    // Card & preview safely fall back to default title while input stays empty
+    expect(screen.getAllByText('新年倒计时').length).toBeGreaterThanOrEqual(1);
+
+    // Blurring empty title falls back and saves default title
+    fireEvent.blur(titleInput);
+    await waitFor(() => {
+      expect(titleInput.value).toBe('新年倒计时');
+    });
+
+    // Clearing again and typing a custom title works smoothly
+    await user.clear(titleInput);
+    await user.type(titleInput, '产品发版日');
+    expect(titleInput.value).toBe('产品发版日');
+    expect(
+      useDesktopStore.getState().pages[0]?.items.find((it) => it.id === countdownId)?.config?.title,
+    ).toBe('产品发版日');
   });
 });

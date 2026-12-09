@@ -1,13 +1,14 @@
 import type React from 'react';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Check, Copy, Quote, RefreshCw, X } from 'lucide-react';
+import { Check, Copy, Maximize2, Quote, RefreshCw, X } from 'lucide-react';
 import { widgetsApi } from '@/api/endpoints';
 import { toast } from '@/components/desktop/ToastContainer';
 import { useCopyToClipboard } from '@/hooks/useCopyToClipboard';
 import { usePageVisibility } from '@/hooks/usePageVisibility';
+import { useDesktopStore } from '@/store/useDesktopStore';
 import type { DesktopItem, QuoteResponse } from '@/types';
 import { ActionPopover } from './ActionPopover';
-import { stopPointer } from './widgetShared';
+import { handleRoleButtonKeyDown, stopPointer } from './widgetShared';
 
 export interface QuotesWidgetProps {
   item: DesktopItem;
@@ -22,6 +23,15 @@ const OFFLINE_QUOTES_POOL: readonly QuoteResponse[] = [
   { text: '流水不争先，争的是滔滔不绝。', from: '道德经感悟', author: '老子' },
   { text: '山高路远，看世界，也找自己。', from: '人间词话随笔', author: '佚名' },
   { text: '知不足而奋进，望远山而前行。', from: '人民日报寄语', author: null },
+];
+
+const QUOTE_CATEGORIES: ReadonlyArray<{ id: string; label: string }> = [
+  { id: '', label: '综合' },
+  { id: 'i', label: '诗词' },
+  { id: 'd', label: '文学' },
+  { id: 'k', label: '哲学' },
+  { id: 'a', label: '影视' },
+  { id: 'j', label: '音乐' },
 ];
 
 const QUOTE_MEM_CACHE = new Map<string, QuoteResponse>();
@@ -44,8 +54,16 @@ function formatQuoteSource(quote: QuoteResponse): string {
 
 export const QuotesWidget: React.FC<QuotesWidgetProps> = ({ item }) => {
   const isPageVisible = usePageVisibility();
+  const updateItem = useDesktopStore((s) => s.updateItem);
 
-  const category = typeof item.config?.category === 'string' ? item.config.category.trim() : '';
+  const configCategory =
+    typeof item.config?.category === 'string' ? item.config.category.trim() : '';
+  const [selectedCategory, setSelectedCategory] = useState(configCategory);
+  useEffect(() => {
+    setSelectedCategory(configCategory);
+  }, [configCategory]);
+
+  const category = selectedCategory;
   const showAuthor = item.config?.showAuthor !== false;
   const autoRefreshMinutes =
     typeof item.config?.autoRefreshMinutes === 'number' &&
@@ -67,8 +85,10 @@ export const QuotesWidget: React.FC<QuotesWidgetProps> = ({ item }) => {
   const reqSeqRef = useRef(0);
 
   const fetchNextQuote = useCallback(
-    async (forceRefresh: boolean) => {
-      const cached = QUOTE_MEM_CACHE.get(cacheKey);
+    async (forceRefresh: boolean, categoryOverride?: string) => {
+      const activeCat = categoryOverride !== undefined ? categoryOverride : category;
+      const targetCacheKey = `${item.id}:${activeCat}`;
+      const cached = QUOTE_MEM_CACHE.get(targetCacheKey);
       if (!forceRefresh && cached) {
         setQuote(cached);
         return;
@@ -81,16 +101,16 @@ export const QuotesWidget: React.FC<QuotesWidgetProps> = ({ item }) => {
       }
 
       try {
-        const res = await widgetsApi.quote(category || undefined, forceRefresh);
+        const res = await widgetsApi.quote(activeCat || undefined, forceRefresh);
         if (seq !== reqSeqRef.current) return;
         if (res?.text?.trim()) {
-          QUOTE_MEM_CACHE.set(cacheKey, res);
+          QUOTE_MEM_CACHE.set(targetCacheKey, res);
           setQuote(res);
         }
       } catch {
         if (seq !== reqSeqRef.current) return;
         const fallback = pickFallbackQuote();
-        QUOTE_MEM_CACHE.set(cacheKey, fallback);
+        QUOTE_MEM_CACHE.set(targetCacheKey, fallback);
         setQuote(fallback);
       } finally {
         if (seq === reqSeqRef.current) {
@@ -99,8 +119,19 @@ export const QuotesWidget: React.FC<QuotesWidgetProps> = ({ item }) => {
         }
       }
     },
-    [cacheKey, category],
+    [item.id, category],
   );
+
+  const handleSelectCategory = (nextCat: string) => {
+    setSelectedCategory(nextCat);
+    updateItem(item.id, {
+      config: {
+        ...(item.config ?? {}),
+        category: nextCat,
+      },
+    });
+    void fetchNextQuote(true, nextCat);
+  };
 
   useEffect(() => {
     void fetchNextQuote(false);
@@ -185,6 +216,23 @@ export const QuotesWidget: React.FC<QuotesWidgetProps> = ({ item }) => {
         </div>
       </div>
 
+      <div className="px-4 py-2 border-b border-white/10 bg-black/15 flex flex-wrap items-center gap-1.5">
+        {QUOTE_CATEGORIES.map((cat) => (
+          <button
+            key={cat.id || 'all'}
+            type="button"
+            onClick={() => handleSelectCategory(cat.id)}
+            className={`px-2 py-0.5 rounded-full text-[11px] transition cursor-pointer ${
+              category === cat.id
+                ? 'bg-violet-500 text-white font-medium shadow-xs'
+                : 'bg-white/8 text-white/70 hover:bg-white/16 hover:text-white'
+            }`}
+          >
+            {cat.label}
+          </button>
+        ))}
+      </div>
+
       <div className="p-6 flex flex-col justify-center gap-4 bg-gradient-to-br from-indigo-950/60 via-slate-900/70 to-purple-950/60">
         <p
           className={`text-base leading-relaxed text-white/95 tracking-wide transition-all duration-200 ${
@@ -208,6 +256,7 @@ export const QuotesWidget: React.FC<QuotesWidgetProps> = ({ item }) => {
           tabIndex={0}
           onPointerDown={stopPointer}
           onClick={() => setPopoverOpen(true)}
+          onKeyDown={(e) => handleRoleButtonKeyDown(e, () => setPopoverOpen(true))}
           className="w-full h-full flex flex-col items-center justify-center gap-0.5 bg-gradient-to-br from-indigo-500/80 via-purple-600/78 to-slate-900/85 text-white p-1.5 select-none hover:brightness-110 transition cursor-pointer"
           title={`${quote.text}（点击展开）`}
         >
@@ -228,9 +277,16 @@ export const QuotesWidget: React.FC<QuotesWidgetProps> = ({ item }) => {
     <>
       <div
         ref={cardRef}
+        role={isCompactStrip || isVertical ? 'button' : undefined}
+        tabIndex={isCompactStrip || isVertical ? 0 : undefined}
         onClick={() => {
           if (isCompactStrip || isVertical) {
             setPopoverOpen(true);
+          }
+        }}
+        onKeyDown={(e) => {
+          if (isCompactStrip || isVertical) {
+            handleRoleButtonKeyDown(e, () => setPopoverOpen(true));
           }
         }}
         className={`group relative w-full h-full flex flex-col justify-between ${
@@ -261,9 +317,24 @@ export const QuotesWidget: React.FC<QuotesWidgetProps> = ({ item }) => {
             disabled={loading}
             className="p-1 rounded-md bg-black/35 hover:bg-black/55 text-white/85 hover:text-white backdrop-blur-md transition cursor-pointer"
             title="换一条"
+            aria-label="换一条语录"
           >
             <RefreshCw className={`w-3 h-3 ${loading ? 'animate-spin' : ''}`} />
           </button>
+          {!isCompactStrip && !isVertical && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setPopoverOpen(true);
+              }}
+              className="p-1 rounded-md bg-black/35 hover:bg-black/55 text-white/85 hover:text-white backdrop-blur-md transition cursor-pointer"
+              title="展开并切换语录分类"
+              aria-label="展开语录分类"
+            >
+              <Maximize2 className="w-3 h-3" />
+            </button>
+          )}
         </div>
 
         {/* Quote Text */}

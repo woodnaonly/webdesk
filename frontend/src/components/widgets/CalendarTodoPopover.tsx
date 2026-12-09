@@ -2,21 +2,26 @@ import type React from 'react';
 import { useEffect, useMemo, useState } from 'react';
 import {
   Calendar as CalendarIcon,
-  CheckCircle2,
   ChevronLeft,
   ChevronRight,
-  Circle,
+  Eraser,
   ListTodo,
   Plus,
   RotateCcw,
   Sparkles,
-  Trash2,
   X,
 } from 'lucide-react';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import type { TodoItem } from '@/types';
 import { formatWeekday, getLunarDate, type LunarDateInfo } from '@/utils/lunar';
 import { ActionPopover } from './ActionPopover';
+import {
+  PRIORITY_META,
+  addTodoWithDueDate,
+  clearCompletedTodosCompat,
+  formatLocalDateYmd,
+} from './todo/todoConstants';
+import { TodoItemRow } from './todo/TodoItemRow';
 
 export interface CalendarTodoPopoverProps {
   open: boolean;
@@ -197,38 +202,14 @@ function buildMonthGrid(viewYear: number, viewMonth0: number, today: Date): Cale
   return cells;
 }
 
-const PRIORITY_CYCLE: Record<
-  NonNullable<TodoItem['priority']>,
-  { label: string; dot: string; badge: string; next: NonNullable<TodoItem['priority']> }
-> = {
-  high: {
-    label: '高',
-    dot: 'bg-rose-400',
-    badge: 'bg-rose-500/25 text-rose-200 border-rose-400/35',
-    next: 'low',
-  },
-  medium: {
-    label: '中',
-    dot: 'bg-amber-400',
-    badge: 'bg-amber-500/25 text-amber-200 border-amber-400/35',
-    next: 'high',
-  },
-  low: {
-    label: '低',
-    dot: 'bg-sky-400',
-    badge: 'bg-sky-500/25 text-sky-200 border-sky-400/35',
-    next: 'medium',
-  },
-};
-
 export const CalendarTodoPopover: React.FC<CalendarTodoPopoverProps> = ({
   open,
   onClose,
   anchorEl,
 }) => {
   const todos = useDesktopStore((s) => s.widgetData.todos);
-  const addTodo = useDesktopStore((s) => s.addTodo);
   const toggleTodo = useDesktopStore((s) => s.toggleTodo);
+  const updateTodo = useDesktopStore((s) => s.updateTodo);
   const deleteTodo = useDesktopStore((s) => s.deleteTodo);
 
   const [today, setToday] = useState(() => new Date());
@@ -240,13 +221,34 @@ export const CalendarTodoPopover: React.FC<CalendarTodoPopoverProps> = ({
   const [viewYear, setViewYear] = useState(() => today.getFullYear());
   const [viewMonth, setViewMonth] = useState(() => today.getMonth());
   const [selectedDate, setSelectedDate] = useState<Date>(() => today);
+  const [filterBySelectedDate, setFilterBySelectedDate] = useState(false);
   const [todoInput, setTodoInput] = useState('');
   const [priority, setPriority] = useState<NonNullable<TodoItem['priority']>>('medium');
+
+  const todayYmd = useMemo(() => formatLocalDateYmd(today), [today]);
+  const selectedYmd = useMemo(() => formatLocalDateYmd(selectedDate), [selectedDate]);
 
   const cells = useMemo(
     () => buildMonthGrid(viewYear, viewMonth, today),
     [viewYear, viewMonth, today],
   );
+
+  const todosByDate = useMemo(() => {
+    const map = new Map<string, { total: number; pending: number; hasHigh: boolean }>();
+    for (const todo of todos) {
+      if (!todo.dueDate) continue;
+      const prev = map.get(todo.dueDate) ?? { total: 0, pending: 0, hasHigh: false };
+      prev.total += 1;
+      if (!todo.done) {
+        prev.pending += 1;
+        if (todo.priority === 'high') {
+          prev.hasHigh = true;
+        }
+      }
+      map.set(todo.dueDate, prev);
+    }
+    return map;
+  }, [todos]);
 
   const selectedCell = useMemo(
     () =>
@@ -287,11 +289,17 @@ export const CalendarTodoPopover: React.FC<CalendarTodoPopoverProps> = ({
     e.preventDefault();
     const trimmed = todoInput.trim();
     if (!trimmed) return;
-    addTodo(trimmed, priority);
+    addTodoWithDueDate(trimmed, priority, filterBySelectedDate ? selectedYmd : undefined);
     setTodoInput('');
   };
 
-  const pendingCount = useMemo(() => todos.filter((t) => !t.done).length, [todos]);
+  const visibleTodos = useMemo(() => {
+    if (!filterBySelectedDate) return todos;
+    return todos.filter((todo) => todo.dueDate === selectedYmd);
+  }, [todos, filterBySelectedDate, selectedYmd]);
+
+  const pendingCount = useMemo(() => visibleTodos.filter((t) => !t.done).length, [visibleTodos]);
+  const completedCount = useMemo(() => todos.filter((t) => t.done).length, [todos]);
 
   return (
     <ActionPopover
@@ -387,6 +395,7 @@ export const CalendarTodoPopover: React.FC<CalendarTodoPopoverProps> = ({
           <div className="grid grid-cols-7 gap-1">
             {cells.map((cell) => {
               const isSelected = isSameDay(cell.date, selectedDate);
+              const todoStat = todosByDate.get(cell.key);
               let subColor = 'text-white/50';
               if (cell.subHighlight === 'festival') {
                 subColor = 'text-rose-300 font-medium';
@@ -400,18 +409,27 @@ export const CalendarTodoPopover: React.FC<CalendarTodoPopoverProps> = ({
                 <button
                   key={cell.key}
                   type="button"
+                  data-calendar-date={cell.key}
+                  data-has-todos={todoStat ? 'true' : undefined}
+                  aria-pressed={isSelected && filterBySelectedDate}
+                  title={
+                    todoStat
+                      ? `${cell.key} · ${todoStat.total} 项待办（${todoStat.pending} 项未完成）`
+                      : cell.key
+                  }
                   onClick={() => {
                     setSelectedDate(cell.date);
+                    setFilterBySelectedDate(true);
                     if (!cell.inCurrentMonth) {
                       setViewYear(cell.date.getFullYear());
                       setViewMonth(cell.date.getMonth());
                     }
                   }}
                   className={`relative flex flex-col items-center justify-center rounded-xl py-1 px-0.5 transition cursor-pointer ${
-                    cell.isToday
+                    cell.isToday && !(isSelected && filterBySelectedDate)
                       ? 'bg-sky-500 text-white shadow-sm shadow-sky-500/40'
                       : isSelected
-                        ? 'bg-white/18 text-white ring-1 ring-sky-400/60'
+                        ? 'bg-sky-500/35 text-white ring-1 ring-sky-300/80 shadow-xs'
                         : cell.inCurrentMonth
                           ? 'hover:bg-white/10 text-white/95'
                           : 'opacity-35 hover:opacity-65 text-white/70'
@@ -431,6 +449,20 @@ export const CalendarTodoPopover: React.FC<CalendarTodoPopoverProps> = ({
                   >
                     {cell.subLabel}
                   </span>
+                  {todoStat && (
+                    <span
+                      data-testid={`calendar-dot-${cell.key}`}
+                      className={`mt-0.5 w-1.5 h-1.5 rounded-full ${
+                        todoStat.hasHigh
+                          ? 'bg-rose-400'
+                          : todoStat.pending > 0
+                            ? cell.isToday
+                              ? 'bg-amber-200'
+                              : 'bg-sky-300'
+                            : 'bg-emerald-400/80'
+                      }`}
+                    />
+                  )}
                 </button>
               );
             })}
@@ -453,95 +485,109 @@ export const CalendarTodoPopover: React.FC<CalendarTodoPopoverProps> = ({
           )}
         </div>
 
-        {/* Right Linked Today Todos */}
+        {/* Right Linked Todos */}
         <div className="flex-1 min-w-0 p-3 flex flex-col bg-black/15 min-h-[210px]">
-          <div className="flex items-center justify-between mb-2 shrink-0">
-            <div className="flex items-center gap-1.5">
-              <ListTodo className="w-3.5 h-3.5 text-emerald-400" />
-              <span className="text-xs font-semibold">今日待办</span>
+          <div className="flex items-center justify-between gap-1.5 mb-2 shrink-0">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <ListTodo className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+              <span className="text-xs font-semibold truncate">
+                {filterBySelectedDate
+                  ? `${selectedDate.getMonth() + 1}月${selectedDate.getDate()}日待办`
+                  : '全部待办'}
+              </span>
             </div>
-            <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-white/10 text-white/75">
-              {pendingCount > 0 ? `待完成 ${pendingCount}` : '全部完成'}
-            </span>
+            <div className="flex items-center gap-1 shrink-0">
+              {filterBySelectedDate ? (
+                <button
+                  type="button"
+                  onClick={() => setFilterBySelectedDate(false)}
+                  className="px-1.5 py-0.5 rounded-md bg-sky-500/20 hover:bg-sky-500/35 text-sky-200 text-[10px] transition cursor-pointer"
+                >
+                  全部待办
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setFilterBySelectedDate(true)}
+                  className="px-1.5 py-0.5 rounded-md bg-white/10 hover:bg-white/20 text-white/75 text-[10px] transition cursor-pointer"
+                >
+                  仅看当日
+                </button>
+              )}
+              {completedCount > 0 && (
+                <button
+                  type="button"
+                  onClick={clearCompletedTodosCompat}
+                  className="p-1 rounded-md bg-white/8 hover:bg-rose-500/25 text-white/70 hover:text-rose-200 transition cursor-pointer"
+                  title="清除已完成"
+                  aria-label="清除已完成"
+                >
+                  <Eraser className="w-3 h-3" />
+                </button>
+              )}
+              <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-white/10 text-white/75">
+                {pendingCount > 0 ? `待完成 ${pendingCount}` : '全部完成'}
+              </span>
+            </div>
           </div>
 
-          <form onSubmit={handleAddTodo} className="flex items-center gap-1.5 mb-2.5 shrink-0">
-            <button
-              type="button"
-              onClick={() => setPriority((p) => PRIORITY_CYCLE[p].next)}
-              title={`优先级：${PRIORITY_CYCLE[priority].label}（点击切换）`}
-              className={`px-1.5 py-1 rounded-lg text-[10px] border transition cursor-pointer shrink-0 ${PRIORITY_CYCLE[priority].badge}`}
-            >
-              {PRIORITY_CYCLE[priority].label}
-            </button>
-            <input
-              type="text"
-              value={todoInput}
-              onChange={(e) => setTodoInput(e.target.value)}
-              placeholder="新增今日待办，回车添加..."
-              className="flex-1 min-w-0 bg-white/10 border border-white/15 rounded-lg px-2.5 py-1 text-xs text-white placeholder:text-white/45 focus:outline-none focus:border-sky-400"
-            />
-            <button
-              type="submit"
-              disabled={!todoInput.trim()}
-              className="p-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 disabled:opacity-45 text-white transition cursor-pointer shrink-0"
-              aria-label="添加待办"
-            >
-              <Plus className="w-3.5 h-3.5" />
-            </button>
+          <form onSubmit={handleAddTodo} className="space-y-1 mb-2.5 shrink-0">
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setPriority((p) => PRIORITY_META[p].next)}
+                title={`优先级：${PRIORITY_META[priority].label}（点击切换）`}
+                className={`px-1.5 py-1 rounded-lg text-[10px] border transition cursor-pointer shrink-0 ${PRIORITY_META[priority].badgeClass}`}
+              >
+                {PRIORITY_META[priority].label}
+              </button>
+              <input
+                type="text"
+                value={todoInput}
+                onChange={(e) => setTodoInput(e.target.value)}
+                placeholder={
+                  filterBySelectedDate
+                    ? `添加到 ${selectedYmd}，回车确认...`
+                    : '新增待办，回车添加...'
+                }
+                className="flex-1 min-w-0 bg-white/10 border border-white/15 rounded-lg px-2.5 py-1 text-xs text-white placeholder:text-white/45 focus:outline-none focus:border-sky-400"
+              />
+              <button
+                type="submit"
+                disabled={!todoInput.trim()}
+                className="p-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 disabled:opacity-45 text-white transition cursor-pointer shrink-0"
+                aria-label="添加待办"
+              >
+                <Plus className="w-3.5 h-3.5" />
+              </button>
+            </div>
+            {filterBySelectedDate && (
+              <div className="text-[10px] text-sky-200/80 pl-1">
+                新建待办将自动绑定截止日期：{selectedYmd}
+              </div>
+            )}
           </form>
 
           <div className="flex-1 min-h-0 overflow-y-auto mac-scrollbar space-y-1.5 pr-0.5">
-            {todos.length === 0 ? (
+            {visibleTodos.length === 0 ? (
               <div className="h-full flex flex-col items-center justify-center text-center py-6 text-[11px] text-white/45">
-                <span>今日暂无待办事项</span>
+                <span>{filterBySelectedDate ? `${selectedYmd} 暂无到期任务` : '暂无待办事项'}</span>
                 <span className="text-[10px] text-white/35 mt-0.5">
                   在上方输入框快速记下一件事吧
                 </span>
               </div>
             ) : (
-              todos.map((todo) => {
-                const p = todo.priority ?? 'medium';
-                return (
-                  <div
-                    key={todo.id}
-                    className="group flex items-start gap-2 rounded-xl px-2.5 py-1.5 bg-white/6 hover:bg-white/12 transition"
-                  >
-                    <button
-                      type="button"
-                      onClick={() => toggleTodo(todo.id)}
-                      className="mt-0.5 shrink-0 text-white/75 hover:text-emerald-300 transition cursor-pointer"
-                      aria-label={todo.done ? '标记未完成' : '标记已完成'}
-                    >
-                      {todo.done ? (
-                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
-                      ) : (
-                        <Circle className="w-3.5 h-3.5" />
-                      )}
-                    </button>
-                    <span
-                      onClick={() => toggleTodo(todo.id)}
-                      className={`flex-1 text-xs leading-snug cursor-pointer select-none break-words ${
-                        todo.done ? 'line-through text-white/40' : 'text-white/92'
-                      }`}
-                    >
-                      {todo.text}
-                    </span>
-                    <span
-                      className={`mt-1.5 w-1.5 h-1.5 rounded-full shrink-0 ${PRIORITY_CYCLE[p].dot}`}
-                      title={`优先级：${PRIORITY_CYCLE[p].label}`}
-                    />
-                    <button
-                      type="button"
-                      onClick={() => deleteTodo(todo.id)}
-                      className="opacity-0 group-hover:opacity-100 text-white/45 hover:text-rose-400 transition cursor-pointer shrink-0"
-                      aria-label="删除待办"
-                    >
-                      <Trash2 className="w-3 h-3" />
-                    </button>
-                  </div>
-                );
-              })
+              visibleTodos.map((todo) => (
+                <TodoItemRow
+                  key={todo.id}
+                  todo={todo}
+                  todayYmd={todayYmd}
+                  variant="popover"
+                  onToggle={toggleTodo}
+                  onUpdate={updateTodo}
+                  onDelete={deleteTodo}
+                />
+              ))
             )}
           </div>
         </div>

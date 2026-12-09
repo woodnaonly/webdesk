@@ -396,11 +396,18 @@ describe('Service Worker (frontend/public/sw.js) runtime policy', () => {
       return { responded, response };
     };
 
+    const dispatchMessage = (data: unknown) => {
+      for (const cb of listeners.get('message') ?? []) {
+        cb({ data });
+      }
+    };
+
     return {
       store,
       fetchCalls,
       dispatchLifecycle,
       dispatchFetch,
+      dispatchMessage,
       get skipWaitingCalled() {
         return skipWaitingCalled;
       },
@@ -410,7 +417,7 @@ describe('Service Worker (frontend/public/sw.js) runtime policy', () => {
     };
   }
 
-  it('precaches shell on install and purges stale webdesk-pwa caches on activate', async () => {
+  it('precaches shell into dedicated core cache without unconditional skipWaiting and purges stale webdesk-pwa caches on activate', async () => {
     const harness = createSwHarness({
       initialCaches: {
         'webdesk-pwa-v0': { '/index.html': makeResponse('old') },
@@ -419,23 +426,37 @@ describe('Service Worker (frontend/public/sw.js) runtime policy', () => {
     });
 
     await harness.dispatchLifecycle('install');
+    assert.equal(
+      harness.skipWaitingCalled,
+      false,
+      'SW must NOT unconditionally skipWaiting() during install',
+    );
+    assert.ok(harness.store.get('webdesk-pwa-dev-core')?.has('/index.html'));
+    assert.ok(harness.store.get('webdesk-pwa-dev-core')?.has('/manifest.webmanifest'));
+
+    // Explicit SKIP_WAITING message triggers skipWaiting()
+    harness.dispatchMessage({ type: 'SKIP_WAITING' });
     assert.equal(harness.skipWaitingCalled, true);
-    assert.ok(harness.store.get('webdesk-pwa-dev')?.has('/index.html'));
-    assert.ok(harness.store.get('webdesk-pwa-dev')?.has('/manifest.webmanifest'));
 
     await harness.dispatchLifecycle('activate');
     assert.equal(harness.clientsClaimCalled, true);
     assert.equal(harness.store.has('webdesk-pwa-v0'), false, 'Old SW cache must be deleted');
-    assert.equal(harness.store.has('webdesk-pwa-dev'), true, 'Active SW cache must remain');
+    assert.equal(harness.store.has('webdesk-pwa-dev-core'), true, 'Active core cache must remain');
     assert.equal(harness.store.has('other-app-cache'), true, 'Unrelated caches must be untouched');
   });
 
-  it('strictly bypasses /api/*, /uploads/*, non-GET, Authorization, and cross-origin requests (NetworkOnly)', async () => {
+  it('strictly bypasses /api/*, /uploads/*, /metrics, /sw.js, non-GET, Authorization, and cross-origin requests (NetworkOnly)', async () => {
     const harness = createSwHarness();
     const networkOnlyRequests = [
       { url: 'https://desk.example.com/api/config', method: 'GET' },
       { url: 'https://desk.example.com/api', method: 'GET' },
       { url: 'https://desk.example.com/uploads/user-avatar.png', method: 'GET' },
+      { url: 'https://desk.example.com/metrics', method: 'GET' },
+      { url: 'https://desk.example.com/metrics/prometheus', method: 'GET' },
+      { url: 'https://desk.example.com/admin', method: 'GET', mode: 'navigate' },
+      { url: 'https://desk.example.com/admin/users', method: 'GET', mode: 'navigate' },
+      { url: 'https://desk.example.com/admin.html', method: 'GET', mode: 'navigate' },
+      { url: 'https://desk.example.com/sw.js', method: 'GET' },
       { url: 'https://desk.example.com/index.html', method: 'POST' },
       { url: 'https://desk.example.com/assets/app.js', method: 'PUT' },
       {
@@ -457,7 +478,7 @@ describe('Service Worker (frontend/public/sw.js) runtime policy', () => {
     assert.equal(harness.store.size, 0, 'NetworkOnly requests must never populate SW cache');
   });
 
-  it('falls back to cached /index.html on offline navigation and respects Cache-First / SWR / no-store', async () => {
+  it('falls back to cached /index.html on offline navigation, guards root shell overwrite, enforces mode=navigate, and blocks no-store/Set-Cookie/Vary:Cookie', async () => {
     let offline = false;
     const harness = createSwHarness({
       fetchImpl: async (req) => {
@@ -470,19 +491,50 @@ describe('Service Worker (frontend/public/sw.js) runtime policy', () => {
             headers: { 'cache-control': 'no-store' },
           });
         }
+        if (urlStr.includes('/assets/set-cookie.js')) {
+          return makeResponse('cookie-js', {
+            headers: { 'set-cookie': 'sid=123; HttpOnly' },
+          });
+        }
+        if (urlStr.includes('/assets/vary-cookie.js')) {
+          return makeResponse('vary-js', {
+            headers: { vary: 'Accept-Encoding, Cookie' },
+          });
+        }
         return makeResponse(`live:${new URL(urlStr).pathname}`, {
           headers: { 'content-type': 'text/html; charset=utf-8' },
         });
       },
     });
 
-    // Online navigation caches /index.html
+    // Online root navigation caches /index.html & /
     const navOnline = await harness.dispatchFetch({
       url: 'https://desk.example.com/',
       mode: 'navigate',
     });
     assert.equal(navOnline.responded, true);
     assert.equal(navOnline.response?.body, 'live:/');
+
+    // Non-root navigation MUST NOT overwrite the cached root shell (prevents error page pollution)
+    const nonRootNav = await harness.dispatchFetch({
+      url: 'https://desk.example.com/unexpected-error-page',
+      mode: 'navigate',
+    });
+    assert.equal(nonRootNav.responded, true);
+    assert.equal(nonRootNav.response?.body, 'live:/unexpected-error-page');
+    assert.equal(
+      harness.store.get('webdesk-pwa-dev-core')?.get('/')?.body,
+      'live:/',
+      'Non-root navigation must not poison cached / shell',
+    );
+
+    // Non-navigate fetch with Accept: text/html must NOT be intercepted as navigation
+    const xhrHtml = await harness.dispatchFetch({
+      url: 'https://desk.example.com/fragment',
+      mode: 'cors',
+      headers: { accept: 'text/html' },
+    });
+    assert.equal(xhrHtml.responded, false, 'Only mode === "navigate" counts as navigation');
 
     // Offline navigation falls back to cached SPA shell instead of white-screen failure
     offline = true;
@@ -507,19 +559,25 @@ describe('Service Worker (frontend/public/sw.js) runtime policy', () => {
     assert.equal(asset2.response?.body, 'live:/assets/main-1234.js');
     assert.equal(harness.fetchCalls.length, callsBeforeHit, 'Cache-First hit should skip network');
 
-    // no-store responses must never be cached
-    await harness.dispatchFetch({
-      url: 'https://desk.example.com/assets/no-store.js',
-    });
-    assert.equal(
-      harness.store.get('webdesk-pwa-dev')?.has('/assets/no-store.js'),
-      false,
-      'Cache-Control: no-store must not be cached',
-    );
+    // no-store, Set-Cookie, and Vary: Cookie responses must never be cached
+    await harness.dispatchFetch({ url: 'https://desk.example.com/assets/no-store.js' });
+    await harness.dispatchFetch({ url: 'https://desk.example.com/assets/set-cookie.js' });
+    await harness.dispatchFetch({ url: 'https://desk.example.com/assets/vary-cookie.js' });
+    const runtimeBucket = harness.store.get('webdesk-pwa-dev-runtime');
+    assert.equal(runtimeBucket?.has('/assets/no-store.js'), false);
+    assert.equal(runtimeBucket?.has('/assets/set-cookie.js'), false);
+    assert.equal(runtimeBucket?.has('/assets/vary-cookie.js'), false);
   });
 
-  it('evicts oldest /assets/* cache entries using LRU cap while preserving recently accessed assets', async () => {
+  it('bounds runtime /assets/* cache to 160 entries without evicting core precache or writing on reads', async () => {
     const harness = createSwHarness({
+      initialCaches: {
+        'webdesk-pwa-dev-core': {
+          '/assets/core-entry.js': makeResponse('core-entry-bundle', {
+            headers: { 'content-type': 'application/javascript; charset=utf-8' },
+          }),
+        },
+      },
       fetchImpl: async (req) => {
         const urlStr = typeof req === 'string' ? req : req.url;
         return makeResponse(`asset:${new URL(urlStr).pathname}`, {
@@ -528,41 +586,33 @@ describe('Service Worker (frontend/public/sw.js) runtime policy', () => {
       },
     });
 
-    // Populate 80 hashed assets (0..79)
-    for (let i = 0; i < 80; i += 1) {
+    // Populate 165 hashed assets (0..164) -> runtime cache capped at 160
+    for (let i = 0; i < 165; i += 1) {
       await harness.dispatchFetch({
         url: `https://desk.example.com/assets/chunk-${i}.js`,
       });
     }
 
-    // Touch chunk-0 so it moves to the MRU tail and survives eviction
-    const hitChunk0 = await harness.dispatchFetch({
-      url: 'https://desk.example.com/assets/chunk-0.js',
-    });
-    assert.equal(hitChunk0.response?.body, 'asset:/assets/chunk-0.js');
-
-    // Fetch 5 more hashed assets (80..84) -> should evict oldest untouched entries (chunk-1..chunk-5)
-    for (let i = 80; i < 85; i += 1) {
-      await harness.dispatchFetch({
-        url: `https://desk.example.com/assets/chunk-${i}.js`,
-      });
-    }
-
-    const bucket = harness.store.get('webdesk-pwa-dev');
-    assert.ok(bucket, 'Active SW cache bucket must exist');
-    const assetKeys = Array.from(bucket.keys()).filter((k) => k.startsWith('/assets/'));
-    assert.equal(assetKeys.length, 80, 'Hashed /assets/* cache must be bounded to LRU cap (80)');
+    const runtimeBucket = harness.store.get('webdesk-pwa-dev-runtime');
+    assert.ok(runtimeBucket, 'Active runtime SW cache bucket must exist');
+    const assetKeys = Array.from(runtimeBucket.keys()).filter((k) => k.startsWith('/assets/'));
+    assert.equal(assetKeys.length, 160, 'Hashed /assets/* runtime cache must be bounded to 160');
+    assert.equal(runtimeBucket.has('/assets/chunk-0.js'), false, 'Oldest chunk-0 must be evicted');
     assert.equal(
-      bucket.has('/assets/chunk-0.js'),
+      runtimeBucket.has('/assets/chunk-164.js'),
       true,
-      'Recently touched chunk-0 must survive LRU',
+      'Newest chunk-164 must be retained',
     );
-    assert.equal(
-      bucket.has('/assets/chunk-1.js'),
-      false,
-      'Oldest untouched chunk-1 must be evicted',
-    );
-    assert.equal(bucket.has('/assets/chunk-84.js'), true, 'Newest chunk-84 must be retained');
+
+    // Core precache entry is completely untouched by runtime eviction and served without network
+    const coreBucket = harness.store.get('webdesk-pwa-dev-core');
+    assert.equal(coreBucket?.has('/assets/core-entry.js'), true);
+    const fetchesBefore = harness.fetchCalls.length;
+    const coreHit = await harness.dispatchFetch({
+      url: 'https://desk.example.com/assets/core-entry.js',
+    });
+    assert.equal(coreHit.response?.body, 'core-entry-bundle');
+    assert.equal(harness.fetchCalls.length, fetchesBefore);
   });
 });
 

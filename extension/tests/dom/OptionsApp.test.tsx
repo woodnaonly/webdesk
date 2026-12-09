@@ -1,13 +1,21 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { DEFAULT_OFFICIAL_SERVER_URL, EXTENSION_STORAGE_KEYS } from '@webdesk/shared';
+import {
+  DEFAULT_OFFICIAL_SERVER_URL,
+  EXTENSION_STORAGE_KEYS,
+  WEB_STORAGE_KEYS,
+} from '@webdesk/shared';
+import type { ServerConnectionTestResult } from '@webdesk/shared/server-probe';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ServerConnectionTestResult } from '@/api/client';
 
 const testServerConnectionMock = vi.fn<(url: string) => Promise<ServerConnectionTestResult>>();
 
-vi.mock('@/api/client', () => ({
-  testServerConnection: (url: string) => testServerConnectionMock(url),
-}));
+vi.mock('@webdesk/shared/server-probe', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@webdesk/shared/server-probe')>();
+  return {
+    ...actual,
+    testServerConnection: (url: string) => testServerConnectionMock(url),
+  };
+});
 
 import OptionsApp from '../../src/options/OptionsApp.tsx';
 
@@ -27,11 +35,25 @@ function installOptionsChromeMock(options?: {
   localInitial?: Record<string, unknown>;
   grantedPermissions?: string[];
   grantedOrigins?: string[];
+  containsHostPermission?: boolean;
+  requestHostPermission?: boolean;
 }) {
   const localStore = new Map<string, unknown>(Object.entries(options?.localInitial ?? {}));
   const sessionStore = new Map<string, unknown>();
   const perms = new Set<string>(options?.grantedPermissions ?? ['storage']);
   const origins = new Set<string>(options?.grantedOrigins ?? [`${DEFAULT_OFFICIAL_SERVER_URL}/*`]);
+
+  const containsPermMock = vi.fn((_req: unknown, cb?: (ok: boolean) => void) => {
+    const ok = options?.containsHostPermission ?? true;
+    cb?.(ok);
+    return Promise.resolve(ok);
+  });
+
+  const requestPermMock = vi.fn((_req: unknown, cb?: (ok: boolean) => void) => {
+    const ok = options?.requestHostPermission ?? true;
+    cb?.(ok);
+    return Promise.resolve(ok);
+  });
 
   const removePermMock = vi.fn(
     (req: { permissions?: string[]; origins?: string[] }, cb?: (removed: boolean) => void) => {
@@ -49,14 +71,8 @@ function installOptionsChromeMock(options?: {
       getManifest: () => ({ version: '1.0.0' }),
     },
     permissions: {
-      contains: vi.fn((_req: unknown, cb?: (ok: boolean) => void) => {
-        cb?.(true);
-        return Promise.resolve(true);
-      }),
-      request: vi.fn((_req: unknown, cb?: (ok: boolean) => void) => {
-        cb?.(true);
-        return Promise.resolve(true);
-      }),
+      contains: containsPermMock,
+      request: requestPermMock,
       remove: removePermMock,
       getAll: vi.fn((cb?: (res: { permissions: string[]; origins: string[] }) => void) => {
         const out = {
@@ -128,7 +144,7 @@ function installOptionsChromeMock(options?: {
   };
 
   (globalThis as unknown as { chrome?: unknown }).chrome = chromeObj;
-  return { localStore, sessionStore, removePermMock };
+  return { localStore, sessionStore, containsPermMock, requestPermMock, removePermMock };
 }
 
 describe('Extension OptionsApp DOM interactions & A11y', () => {
@@ -138,8 +154,12 @@ describe('Extension OptionsApp DOM interactions & A11y', () => {
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     delete (globalThis as unknown as { chrome?: unknown }).chrome;
     localStorage.clear();
+    document.documentElement.removeAttribute('data-theme');
+    document.documentElement.classList.remove('dark');
+    document.documentElement.lang = '';
   });
 
   it('exposes accessible server input label and contains zero AI copy even in insecure HTTP warning', async () => {
@@ -240,5 +260,120 @@ describe('Extension OptionsApp DOM interactions & A11y', () => {
       );
     });
     await screen.findByText(/已撤销自定义域名权限：https:\/\/selfhosted\.example\.com\/\*/);
+  });
+
+  it('switches Options UI between Chinese and English with generic browser bookmark/extension copy', async () => {
+    const { localStore } = installOptionsChromeMock({
+      localInitial: {
+        [EXTENSION_STORAGE_KEYS.SERVER_URL]: DEFAULT_OFFICIAL_SERVER_URL,
+      },
+    });
+
+    const { container } = render(<OptionsApp />);
+
+    expect(screen.getByText('浏览器书签直读')).toBeTruthy();
+    expect(container.textContent).not.toMatch(/Chrome 书签|Chrome 扩展/);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Switch to English' }));
+
+    await screen.findByText('WebDesk Rust Backend URL');
+    expect(screen.getByText('Browser Bookmarks Import')).toBeTruthy();
+    expect(screen.getByText('Browser Extensions Manager')).toBeTruthy();
+    expect(localStorage.getItem(EXTENSION_STORAGE_KEYS.LOCALE)).toBe('en-US');
+    await waitFor(() => {
+      expect(localStore.get(EXTENSION_STORAGE_KEYS.LOCALE)).toBe('en-US');
+    });
+  });
+
+  it('requests host permission for DEFAULT_OFFICIAL_SERVER_URL on save/reset (Firefox MV3), prevents stale passive probe from overwriting manual test, and avoids false guest logout notice', async () => {
+    localStorage.setItem(
+      WEB_STORAGE_KEYS.GUEST_CONFIG,
+      JSON.stringify({
+        settings: {
+          layout: { theme: 'light' },
+        },
+      }),
+    );
+
+    const { containsPermMock, requestPermMock } = installOptionsChromeMock({
+      localInitial: {
+        [EXTENSION_STORAGE_KEYS.SERVER_URL]: DEFAULT_OFFICIAL_SERVER_URL,
+      },
+      containsHostPermission: false,
+      requestHostPermission: true,
+    });
+
+    render(<OptionsApp />);
+
+    // Theme synced on mount
+    expect(document.documentElement.getAttribute('data-theme')).toBe('light');
+    expect(document.documentElement.classList.contains('dark')).toBe(false);
+
+    // 1. Passive probe checks actual runtime permission even for DEFAULT_OFFICIAL_SERVER_URL
+    await screen.findByText(/尚未授予该服务器地址访问权限/);
+    expect(containsPermMock).toHaveBeenCalledWith(
+      { origins: [`${DEFAULT_OFFICIAL_SERVER_URL}/*`] },
+      expect.any(Function),
+    );
+
+    // 2. Restore Default requests DEFAULT_OFFICIAL_SERVER_URL host permission synchronously
+    fireEvent.click(screen.getByRole('button', { name: /恢复默认/ }));
+    await waitFor(() => {
+      expect(requestPermMock).toHaveBeenCalledWith(
+        { origins: [`${DEFAULT_OFFICIAL_SERVER_URL}/*`] },
+        expect.any(Function),
+      );
+    });
+
+    // 3. Guest switching to a custom server must NOT falsely claim previous account session signed out
+    const serverInput = screen.getByLabelText('WebDesk Rust 后端服务器地址') as HTMLInputElement;
+    fireEvent.change(serverInput, { target: { value: 'https://custom.example.com' } });
+    fireEvent.click(screen.getByRole('button', { name: /保存修改/ }));
+
+    const notice = await screen.findByText(/后端服务器地址已切换并同步至所有 WebDesk 标签页/);
+    expect(notice.textContent).not.toMatch(/原账号会话已安全退出/);
+  });
+
+  it('guards Options manual Test Connection against late-resolving passive probe and warns on HTTP 500 logout', async () => {
+    const token = makeValidJwt();
+    installOptionsChromeMock({
+      localInitial: {
+        [EXTENSION_STORAGE_KEYS.SERVER_URL]: DEFAULT_OFFICIAL_SERVER_URL,
+        [EXTENSION_STORAGE_KEYS.AUTH_TOKEN]: token,
+      },
+      containsHostPermission: true,
+      requestHostPermission: true,
+    });
+
+    let resolvePassive!: (val: ServerConnectionTestResult) => void;
+    const passivePromise = new Promise<ServerConnectionTestResult>((resolve) => {
+      resolvePassive = resolve;
+    });
+
+    testServerConnectionMock
+      .mockImplementationOnce(() => passivePromise)
+      .mockResolvedValueOnce({ ok: true, latencyMs: 19, version: '2.0.0' });
+
+    render(<OptionsApp />);
+
+    await waitFor(() => {
+      expect(testServerConnectionMock).toHaveBeenCalledTimes(1);
+    });
+
+    // User clicks manual Test Connection while initial passive probe is still pending
+    fireEvent.click(screen.getByRole('button', { name: /测试连接/ }));
+    await screen.findByText(/19 ms/);
+
+    // Late passive probe fails -> MUST NOT overwrite newer manual test result
+    resolvePassive({ ok: false, latencyMs: 999, error: 'stale passive failure' });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.getByText(/19 ms/)).toBeTruthy();
+    expect(screen.queryByText(/stale passive failure/)).toBeNull();
+
+    // HTTP 500 on remote logout must show warning banner (not falsely claim success)
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(null, { status: 500 }));
+    fireEvent.click(screen.getByRole('button', { name: /清除登录凭证/ }));
+    fireEvent.click(screen.getByRole('button', { name: /确认清除/ }));
+    await screen.findByText(/远端会话撤销请求未成功/);
   });
 });

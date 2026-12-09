@@ -1,6 +1,7 @@
 import type React from 'react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertCircle, AlertTriangle, CheckCircle2, Info, X } from 'lucide-react';
+import { useI18n } from '@/i18n';
 import {
   subscribeToast,
   type ToastAction,
@@ -15,6 +16,7 @@ export { toast };
 export type { ToastAction, ToastItem, ToastOptions, ToastType };
 
 export const ToastContainer: React.FC = () => {
+  const { t } = useI18n();
   const [items, setItems] = useState<ToastItem[]>([]);
   const timersRef = useRef<Map<string, number>>(new Map());
 
@@ -44,11 +46,13 @@ export const ToastContainer: React.FC = () => {
         }
         return [...prev.slice(-4), item];
       });
-      const timer = window.setTimeout(() => {
-        timers.delete(item.id);
-        setItems((prev) => prev.filter((t) => t.id !== item.id));
-      }, item.duration);
-      timers.set(item.id, timer);
+      if (item.duration > 0) {
+        const timer = window.setTimeout(() => {
+          timers.delete(item.id);
+          setItems((prev) => prev.filter((t) => t.id !== item.id));
+        }, item.duration);
+        timers.set(item.id, timer);
+      }
     };
     const unsubscribe = subscribeToast(onToast);
     return () => {
@@ -60,12 +64,11 @@ export const ToastContainer: React.FC = () => {
     };
   }, []);
 
-  if (items.length === 0) return null;
-
   return (
     <div
       className="pointer-events-none fixed top-5 left-1/2 z-[120] flex -translate-x-1/2 flex-col items-center gap-2"
       aria-live="polite"
+      aria-atomic="false"
     >
       {items.map((item) => {
         const Icon =
@@ -99,7 +102,7 @@ export const ToastContainer: React.FC = () => {
                   item.action?.onClick();
                   dismissToast(item.id);
                 }}
-                className="ml-1 shrink-0 rounded-full bg-[#1890ff] px-2.5 py-0.5 text-xs font-semibold text-white shadow-sm transition-colors hover:bg-[#1677ff] cursor-pointer"
+                className="ml-1 shrink-0 rounded-full bg-[var(--p-c)] px-2.5 py-0.5 text-xs font-semibold text-white shadow-sm transition-opacity hover:opacity-90 cursor-pointer"
               >
                 {item.action.label}
               </button>
@@ -108,7 +111,7 @@ export const ToastContainer: React.FC = () => {
               type="button"
               onClick={() => dismissToast(item.id)}
               className="ml-1 rounded-full p-0.5 text-slate-400 transition-colors hover:bg-black/5 hover:text-slate-600 dark:hover:bg-white/10 dark:hover:text-zinc-200 cursor-pointer"
-              aria-label="关闭提示"
+              aria-label={t('common.close')}
             >
               <X className="h-3.5 w-3.5" />
             </button>

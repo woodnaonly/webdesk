@@ -76,7 +76,7 @@ export const SystemToolsPanel: React.FC<SystemToolsPanelProps> = ({
                             </span>
                           )}
                           {inDock && (
-                            <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-[#1890ff]/12 text-[#1890ff]">
+                            <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-[var(--p-c)]/12 text-[var(--p-c)]">
                               已在 Dock
                             </span>
                           )}
@@ -91,7 +91,7 @@ export const SystemToolsPanel: React.FC<SystemToolsPanelProps> = ({
                       <button
                         type="button"
                         onClick={() => tool.triggerAction()}
-                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-medium bg-white/75 dark:bg-white/10 border border-[var(--mac-card-border)] hover:border-[#1890ff] text-[var(--mac-text-primary)] cursor-pointer"
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-medium bg-white/75 dark:bg-white/10 border border-[var(--mac-card-border)] hover:border-[var(--p-c)] text-[var(--mac-text-primary)] cursor-pointer"
                       >
                         <ExternalLink className="w-3 h-3" />
                         立即打开
@@ -107,7 +107,7 @@ export const SystemToolsPanel: React.FC<SystemToolsPanelProps> = ({
                               ? 'bg-emerald-500 text-white'
                               : inDock
                                 ? 'bg-black/6 dark:bg-white/8 text-[var(--mac-text-secondary)] cursor-default'
-                                : 'bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] hover:border-[#1890ff] text-[var(--mac-text-primary)] cursor-pointer'
+                                : 'bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] hover:border-[var(--p-c)] text-[var(--mac-text-primary)] cursor-pointer'
                           }`}
                         >
                           {justAddedDock || inDock ? (
@@ -132,7 +132,7 @@ export const SystemToolsPanel: React.FC<SystemToolsPanelProps> = ({
                               ? 'bg-emerald-500 text-white'
                               : inCurrentPage
                                 ? 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-300 border border-emerald-500/25 cursor-default'
-                                : 'bg-[#1890ff] hover:bg-[#1677ff] text-white shadow-sm cursor-pointer'
+                                : 'bg-[var(--p-c)] hover:brightness-95 text-white shadow-sm cursor-pointer'
                           }`}
                         >
                           {justAddedDesk ? (

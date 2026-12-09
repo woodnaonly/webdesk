@@ -1,5 +1,6 @@
 import React from 'react';
 import { AlertTriangle, Download, RefreshCw, RotateCcw } from 'lucide-react';
+import { type AppLocale, getLocale, subscribeLocale, t } from '@/i18n';
 import {
   clearLocalCacheAndReload,
   downloadEmergencyBackup,
@@ -28,12 +29,15 @@ interface AppErrorBoundaryState {
   error: Error | null;
   confirmingReset: boolean;
   backupExported: boolean;
+  locale: AppLocale;
 }
 
 export class AppErrorBoundary extends React.Component<
   AppErrorBoundaryProps,
   AppErrorBoundaryState
 > {
+  private unsubscribeLocale: (() => void) | null = null;
+
   constructor(props: AppErrorBoundaryProps) {
     super(props);
     this.state = {
@@ -41,7 +45,22 @@ export class AppErrorBoundary extends React.Component<
       error: null,
       confirmingReset: false,
       backupExported: false,
+      locale: getLocale(),
     };
+  }
+
+  componentDidMount(): void {
+    this.unsubscribeLocale = subscribeLocale(() => {
+      const next = getLocale();
+      if (next !== this.state.locale) {
+        this.setState({ locale: next });
+      }
+    });
+  }
+
+  componentWillUnmount(): void {
+    this.unsubscribeLocale?.();
+    this.unsubscribeLocale = null;
   }
 
   static getDerivedStateFromError(error: Error): Partial<AppErrorBoundaryState> {
@@ -80,7 +99,8 @@ export class AppErrorBoundary extends React.Component<
       return this.props.children;
     }
 
-    const errMsg = this.state.error?.message || '未知界面渲染异常';
+    const locale = this.state.locale;
+    const errMsg = this.state.error?.message || t('error.unknownRender', undefined, locale);
 
     return (
       <div
@@ -95,9 +115,11 @@ export class AppErrorBoundary extends React.Component<
               <AlertTriangle className="w-6 h-6" />
             </div>
             <div className="min-w-0 flex-1 space-y-1">
-              <h1 className="text-base font-bold tracking-tight">桌面遇到异常，已启动安全保护</h1>
+              <h1 className="text-base font-bold tracking-tight">
+                {t('error.appTitle', undefined, locale)}
+              </h1>
               <p className="text-xs text-white/75 leading-relaxed">
-                部分本地配置数据或组件渲染出现问题。您可以先尝试重新加载界面，或先下载本地配置备份后再重置缓存恢复桌面。
+                {t('error.appDesc', undefined, locale)}
               </p>
             </div>
           </div>
@@ -108,7 +130,7 @@ export class AppErrorBoundary extends React.Component<
 
           {this.state.backupExported && (
             <div className="rounded-xl bg-emerald-500/20 border border-emerald-400/30 px-3 py-2 text-xs text-emerald-200">
-              已导出本地配置备份 JSON 文件，请妥善保存。
+              {t('error.backupExportedHint', undefined, locale)}
             </div>
           )}
 
@@ -120,24 +142,23 @@ export class AppErrorBoundary extends React.Component<
                 className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-white/15 hover:bg-white/25 border border-white/20 px-4 py-2.5 text-xs font-semibold text-white transition cursor-pointer"
               >
                 <RefreshCw className="w-3.5 h-3.5" />
-                尝试恢复渲染
+                {t('error.tryRecover', undefined, locale)}
               </button>
 
               <button
                 type="button"
                 onClick={this.handleDownloadBackup}
-                className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#1890ff] hover:bg-[#1677ff] px-4 py-2.5 text-xs font-semibold text-white shadow-sm transition cursor-pointer"
+                className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[var(--p-c)] hover:brightness-95 px-4 py-2.5 text-xs font-semibold text-white shadow-sm transition cursor-pointer"
               >
                 <Download className="w-3.5 h-3.5" />
-                下载当前本地配置备份 JSON
+                {t('error.exportBackup', undefined, locale)}
               </button>
             </div>
 
             {this.state.confirmingReset ? (
               <div className="rounded-xl bg-rose-500/20 border border-rose-400/35 p-3 space-y-2">
                 <p className="text-xs text-rose-100 leading-relaxed">
-                  确认清空本地桌面缓存并刷新页面？（已登录账号的云端快照不会受影响；未登录建议先点击上方按钮下载备份
-                  JSON）
+                  {t('error.confirmResetDesc', undefined, locale)}
                 </p>
                 <div className="flex items-center justify-end gap-2">
                   <button
@@ -145,7 +166,7 @@ export class AppErrorBoundary extends React.Component<
                     onClick={() => this.setState({ confirmingReset: false })}
                     className="px-3 py-1.5 rounded-lg bg-white/15 hover:bg-white/25 text-xs text-white transition cursor-pointer"
                   >
-                    取消
+                    {t('common.cancel', undefined, locale)}
                   </button>
                   <button
                     type="button"
@@ -153,7 +174,7 @@ export class AppErrorBoundary extends React.Component<
                     className="inline-flex items-center gap-1 px-3.5 py-1.5 rounded-lg bg-rose-500 hover:bg-rose-600 text-xs font-semibold text-white transition cursor-pointer"
                   >
                     <RotateCcw className="w-3.5 h-3.5" />
-                    确认重置并刷新
+                    {t('error.confirmResetBtn', undefined, locale)}
                   </button>
                 </div>
               </div>
@@ -164,7 +185,7 @@ export class AppErrorBoundary extends React.Component<
                 className="w-full inline-flex items-center justify-center gap-1.5 rounded-xl bg-rose-500/20 hover:bg-rose-500/30 border border-rose-400/30 px-4 py-2 text-xs font-medium text-rose-200 transition cursor-pointer"
               >
                 <RotateCcw className="w-3.5 h-3.5" />
-                重置本地缓存并刷新
+                {t('error.clearCacheReload', undefined, locale)}
               </button>
             )}
           </div>

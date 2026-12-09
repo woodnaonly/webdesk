@@ -1,5 +1,8 @@
 use url::Url;
 
+/// Maximum byte length permitted for HTTP/HTTPS URLs across validators and favorites.
+pub const MAX_URL_LENGTH: usize = 2048;
+
 /// Check whether `raw` is a valid frontend IndexedDB asset handle (`idb://wp-...` or `idb://icon-...`).
 pub fn is_safe_idb_asset_url(raw: &str) -> bool {
     let trimmed = raw.trim();
@@ -48,7 +51,9 @@ pub fn is_safe_relative_asset_path(raw: &str) -> bool {
 }
 
 /// Check whether `raw` is a safe raster `data:image/(png|jpeg|jpg|webp|gif|ico|x-icon);base64,...` URI.
-/// Explicitly rejects `data:image/svg+xml`, `data:text/html`, and any non-raster media type.
+/// Explicitly rejects `data:image/svg+xml`, `data:text/html`, any whitespace inside the header
+/// before `,` (preventing `"data: image/png;base64,"` prefix bypasses), and any non-raster media type.
+/// Only ASCII whitespace inside the base64 payload is ignored.
 pub fn is_safe_raster_data_image_url(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty()
@@ -58,19 +63,14 @@ pub fn is_safe_raster_data_image_url(raw: &str) -> bool {
         return false;
     }
 
-    let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
-    let Some((header, payload)) = compact.split_once(',') else {
+    let Some((header, raw_payload)) = trimmed.split_once(',') else {
         return false;
     };
-    if payload.is_empty()
-        || !payload
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
-    {
+    if header.chars().any(|c| c.is_whitespace()) {
         return false;
     }
 
-    matches!(
+    if !matches!(
         header.to_ascii_lowercase().as_str(),
         "data:image/png;base64"
             | "data:image/jpeg;base64"
@@ -80,13 +80,31 @@ pub fn is_safe_raster_data_image_url(raw: &str) -> bool {
             | "data:image/ico;base64"
             | "data:image/x-icon;base64"
             | "data:image/vnd.microsoft.icon;base64"
-    )
+    ) {
+        return false;
+    }
+
+    let mut has_payload_byte = false;
+    for b in raw_payload.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if !(b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')) {
+            return false;
+        }
+        has_payload_byte = true;
+    }
+    has_payload_byte
 }
 
-/// Check whether `raw` is a safe `http://` or `https://` URL (supporting `{query}` search templates).
+/// Check whether `raw` is a safe `http://` or `https://` URL (supporting `{query}` search templates)
+/// bounded by `MAX_URL_LENGTH` (2048 bytes).
 pub fn is_safe_http_or_https_url(raw: &str) -> bool {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_URL_LENGTH
+        || trimmed.chars().any(|c| c.is_control())
+    {
         return false;
     }
 
@@ -202,13 +220,21 @@ pub fn is_safe_css_color_or_gradient(raw: &str) -> bool {
     depth == 0
 }
 
-/// Check whether `raw` is a safe `https://` URL.
+/// Check whether `raw` is a safe `https://` URL bounded by `MAX_URL_LENGTH` (2048 bytes).
 pub fn is_safe_https_url(raw: &str) -> bool {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_URL_LENGTH
+        || trimmed.chars().any(|c| c.is_control())
+    {
         return false;
     }
-    if trimmed.len() <= 8 || !trimmed[..8].eq_ignore_ascii_case("https://") {
+    if trimmed.len() <= 8
+        || !trimmed
+            .as_bytes()
+            .get(..8)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"https://"))
+    {
         return false;
     }
     match Url::parse(trimmed) {
@@ -225,8 +251,8 @@ pub fn validate_safe_font_url(raw: &str, field_label: &str) -> Result<(), String
     if trimmed.is_empty() {
         return Ok(());
     }
-    if trimmed.len() > 2048 {
-        return Err(format!("{field_label}长度不能超过 2048 个字符"));
+    if trimmed.len() > MAX_URL_LENGTH {
+        return Err(format!("{field_label}长度不能超过 {MAX_URL_LENGTH} 个字符"));
     }
     if is_safe_https_url(trimmed) || is_safe_relative_asset_path(trimmed) {
         Ok(())
@@ -243,8 +269,8 @@ pub fn validate_safe_link_or_font_url(raw: &str, field_label: &str) -> Result<()
     if trimmed.is_empty() {
         return Ok(());
     }
-    if trimmed.len() > 2048 {
-        return Err(format!("{field_label}长度不能超过 2048 个字符"));
+    if trimmed.len() > MAX_URL_LENGTH {
+        return Err(format!("{field_label}长度不能超过 {MAX_URL_LENGTH} 个字符"));
     }
     if is_safe_http_or_https_url(trimmed) || is_safe_relative_asset_path(trimmed) {
         Ok(())
@@ -391,7 +417,10 @@ pub fn is_safe_blob_asset_url_for_origins(raw: &str, allowed_origins: &[String])
     let trimmed = raw.trim();
     if trimmed.len() <= 5
         || trimmed.len() > 2048
-        || !trimmed[..5].eq_ignore_ascii_case("blob:")
+        || !trimmed
+            .as_bytes()
+            .get(..5)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"blob:"))
         || trimmed.contains("..")
         || trimmed.contains('\\')
         || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())

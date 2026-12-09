@@ -423,7 +423,10 @@ fn validate_image_set_body(body: &str, allowed_origins: &[String]) -> Result<(),
                 || bytes[i - 1] == b'_'
                 || bytes[i - 1] == b'-'))
             && rest.len() >= 5
-            && rest[..4].eq_ignore_ascii_case("type")
+            && rest
+                .as_bytes()
+                .get(..4)
+                .is_some_and(|b| b.eq_ignore_ascii_case(b"type"))
         {
             if let Some(caps) = css_type_fn_prefix_regex().captures(rest) {
                 let mime = caps.get(1).map(|m| m.as_str().trim()).unwrap_or("");
@@ -441,7 +444,10 @@ fn validate_image_set_body(body: &str, allowed_origins: &[String]) -> Result<(),
                 || bytes[i - 1] == b'_'
                 || bytes[i - 1] == b'-'))
             && rest.len() >= 4
-            && rest[..3].eq_ignore_ascii_case("url")
+            && rest
+                .as_bytes()
+                .get(..3)
+                .is_some_and(|b| b.eq_ignore_ascii_case(b"url"))
         {
             if let Some(mat) = css_url_fn_regex().find(rest) {
                 if mat.start() == 0 {

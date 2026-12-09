@@ -1,7 +1,44 @@
 import type React from 'react';
 import { Fragment, useEffect, useMemo, useState } from 'react';
 import { ChevronDown, ChevronRight, Zap } from 'lucide-react';
-import { LARGE_JSON_HIGHLIGHT_CHAR_LIMIT, TREE_BRANCH_PAGE_SIZE } from './jsonParser';
+import {
+  LARGE_JSON_HIGHLIGHT_CHAR_LIMIT,
+  TREE_BRANCH_PAGE_SIZE,
+  jsonSubtreeMatchesQuery,
+} from './jsonParser';
+
+/** Pure React substring highlighter (zero `dangerouslySetInnerHTML`). */
+function renderHighlightedText(text: string, query: string): React.ReactNode {
+  const needle = query.trim();
+  if (!needle) return text;
+  const lowerText = text.toLowerCase();
+  const lowerNeedle = needle.toLowerCase();
+  const nodes: React.ReactNode[] = [];
+  let cursor = 0;
+  let hitIdx = lowerText.indexOf(lowerNeedle, cursor);
+  if (hitIdx === -1) return text;
+
+  let keyNum = 0;
+  while (hitIdx !== -1) {
+    if (hitIdx > cursor) {
+      nodes.push(<Fragment key={`s-${keyNum++}`}>{text.slice(cursor, hitIdx)}</Fragment>);
+    }
+    nodes.push(
+      <mark
+        key={`m-${keyNum++}`}
+        className="rounded bg-amber-400/55 dark:bg-amber-400/40 text-inherit px-0.5"
+      >
+        {text.slice(hitIdx, hitIdx + needle.length)}
+      </mark>,
+    );
+    cursor = hitIdx + needle.length;
+    hitIdx = lowerText.indexOf(lowerNeedle, cursor);
+  }
+  if (cursor < text.length) {
+    nodes.push(<Fragment key={`e-${keyNum++}`}>{text.slice(cursor)}</Fragment>);
+  }
+  return nodes;
+}
 
 export interface JsonTreeNodeProps {
   name?: string;
@@ -10,6 +47,7 @@ export interface JsonTreeNodeProps {
   expandAllSignal: number;
   maxAutoExpandDepth: number;
   defaultExpanded: boolean;
+  searchQuery?: string;
   onCopyValue: (val: string) => void;
 }
 
@@ -20,8 +58,10 @@ export const JsonTreeNode: React.FC<JsonTreeNodeProps> = ({
   expandAllSignal,
   maxAutoExpandDepth,
   defaultExpanded,
+  searchQuery = '',
   onCopyValue,
 }) => {
+  const cleanNeedle = searchQuery.trim().toLowerCase();
   const initialOpenDepth = Number.isFinite(maxAutoExpandDepth)
     ? Math.min(1, maxAutoExpandDepth)
     : 2;
@@ -37,13 +77,34 @@ export const JsonTreeNode: React.FC<JsonTreeNodeProps> = ({
     }
   }, [expandAllSignal, depth, maxAutoExpandDepth]);
 
+  useEffect(() => {
+    if (cleanNeedle) {
+      setExpanded(true);
+    }
+  }, [cleanNeedle]);
+
   const isArray = Array.isArray(value);
   const isObject = value !== null && typeof value === 'object' && !isArray;
 
   if (isArray || isObject) {
-    const entries = isArray
+    const allEntries = isArray
       ? (value as unknown[]).map((v, i) => [String(i), v] as const)
       : Object.entries(value as Record<string, unknown>);
+
+    const selfKeyMatches =
+      Boolean(cleanNeedle) && Boolean(name?.toLowerCase().includes(cleanNeedle));
+
+    const entries =
+      cleanNeedle && !selfKeyMatches
+        ? allEntries.filter(([k, v]) =>
+            jsonSubtreeMatchesQuery(isArray ? undefined : k, v, cleanNeedle),
+          )
+        : allEntries;
+
+    if (cleanNeedle && !selfKeyMatches && entries.length === 0 && depth > 0) {
+      return null;
+    }
+
     const openBracket = isArray ? '[' : '{';
     const closeBracket = isArray ? ']' : '}';
     const visibleEntries = entries.length > childLimit ? entries.slice(0, childLimit) : entries;
@@ -52,8 +113,16 @@ export const JsonTreeNode: React.FC<JsonTreeNodeProps> = ({
     return (
       <div className="font-mono text-xs leading-6">
         <div
+          role="button"
+          tabIndex={0}
           className="group flex items-center gap-1 rounded px-1 hover:bg-black/5 dark:hover:bg-white/8 cursor-pointer select-none"
           onClick={() => setExpanded((v) => !v)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              setExpanded((v) => !v);
+            }
+          }}
         >
           {expanded ? (
             <ChevronDown className="w-3.5 h-3.5 text-[var(--mac-text-secondary)] shrink-0" />
@@ -62,7 +131,7 @@ export const JsonTreeNode: React.FC<JsonTreeNodeProps> = ({
           )}
           {name !== undefined && (
             <span className="text-sky-600 dark:text-sky-400">
-              {isArray ? name : `"${name}"`}
+              {isArray ? name : <>"{renderHighlightedText(name, searchQuery)}"</>}
               <span className="text-[var(--mac-text-secondary)]">: </span>
             </span>
           )}
@@ -87,23 +156,30 @@ export const JsonTreeNode: React.FC<JsonTreeNodeProps> = ({
 
         {expanded && (
           <div className="pl-4 border-l border-black/10 dark:border-white/10 ml-2">
-            {visibleEntries.map(([k, v]) => (
-              <JsonTreeNode
-                key={k}
-                name={k}
-                value={v}
-                depth={depth + 1}
-                expandAllSignal={expandAllSignal}
-                maxAutoExpandDepth={maxAutoExpandDepth}
-                defaultExpanded={defaultExpanded}
-                onCopyValue={onCopyValue}
-              />
-            ))}
+            {cleanNeedle && entries.length === 0 ? (
+              <div className="py-2 text-[11px] font-sans text-[var(--mac-text-secondary)]">
+                无匹配节点
+              </div>
+            ) : (
+              visibleEntries.map(([k, v]) => (
+                <JsonTreeNode
+                  key={k}
+                  name={k}
+                  value={v}
+                  depth={depth + 1}
+                  expandAllSignal={expandAllSignal}
+                  maxAutoExpandDepth={maxAutoExpandDepth}
+                  defaultExpanded={defaultExpanded}
+                  searchQuery={searchQuery}
+                  onCopyValue={onCopyValue}
+                />
+              ))
+            )}
             {remainingEntriesCount > 0 && (
               <button
                 type="button"
                 onClick={() => setChildLimit((prev) => prev + TREE_BRANCH_PAGE_SIZE)}
-                className="my-1 ml-1 inline-flex items-center gap-1 rounded-md bg-[#1890ff]/12 px-2.5 py-0.5 text-[11px] font-sans font-medium text-[#1890ff] hover:bg-[#1890ff]/20 transition cursor-pointer"
+                className="my-1 ml-1 inline-flex items-center gap-1 rounded-md bg-[var(--p-c)]/12 px-2.5 py-0.5 text-[11px] font-sans font-medium text-[var(--p-c)] hover:bg-[var(--p-c)]/20 transition cursor-pointer"
               >
                 展开更多子节点（剩余 {remainingEntriesCount} {isArray ? '项' : '键'}）
               </button>
@@ -117,20 +193,37 @@ export const JsonTreeNode: React.FC<JsonTreeNodeProps> = ({
 
   let valueNode: React.ReactNode;
   if (typeof value === 'string') {
-    valueNode = <span className="text-emerald-600 dark:text-emerald-400 break-all">"{value}"</span>;
+    valueNode = (
+      <span className="text-emerald-600 dark:text-emerald-400 break-all">
+        "{renderHighlightedText(value, searchQuery)}"
+      </span>
+    );
   } else if (typeof value === 'number') {
-    valueNode = <span className="text-amber-600 dark:text-amber-400">{String(value)}</span>;
+    valueNode = (
+      <span className="text-amber-600 dark:text-amber-400">
+        {renderHighlightedText(String(value), searchQuery)}
+      </span>
+    );
   } else if (typeof value === 'boolean') {
-    valueNode = <span className="text-purple-600 dark:text-purple-400">{String(value)}</span>;
+    valueNode = (
+      <span className="text-purple-600 dark:text-purple-400">
+        {renderHighlightedText(String(value), searchQuery)}
+      </span>
+    );
   } else {
-    valueNode = <span className="text-rose-500 dark:text-rose-400 italic">null</span>;
+    valueNode = (
+      <span className="text-rose-500 dark:text-rose-400 italic">
+        {renderHighlightedText('null', searchQuery)}
+      </span>
+    );
   }
 
   return (
     <div className="group flex items-start gap-1 font-mono text-xs leading-6 rounded px-1 pl-5 hover:bg-black/5 dark:hover:bg-white/8">
       {name !== undefined && (
         <span className="text-sky-600 dark:text-sky-400 shrink-0">
-          "{name}"<span className="text-[var(--mac-text-secondary)]">: </span>
+          "{renderHighlightedText(name, searchQuery)}"
+          <span className="text-[var(--mac-text-secondary)]">: </span>
         </span>
       )}
       <span className="flex-1 min-w-0">{valueNode}</span>
@@ -145,8 +238,11 @@ export const JsonTreeNode: React.FC<JsonTreeNodeProps> = ({
   );
 };
 
-/** Lightweight token highlighter for formatted JSON string with >100KB fast-render circuit breaker */
-export const HighlightedJsonCode: React.FC<{ code: string }> = ({ code }) => {
+/** Lightweight token highlighter for formatted JSON string with search highlight & >100KB fast-render circuit breaker */
+export const HighlightedJsonCode: React.FC<{ code: string; searchQuery?: string }> = ({
+  code,
+  searchQuery = '',
+}) => {
   const isFastPlainMode = code.length > LARGE_JSON_HIGHLIGHT_CHAR_LIMIT;
 
   const parts = useMemo(() => {
@@ -193,7 +289,7 @@ export const HighlightedJsonCode: React.FC<{ code: string }> = ({ code }) => {
           </span>
         </div>
         <pre className="font-mono text-xs leading-relaxed whitespace-pre-wrap break-words text-[var(--mac-text-primary)] select-text">
-          {code}
+          {renderHighlightedText(code, searchQuery)}
         </pre>
       </div>
     );
@@ -204,10 +300,10 @@ export const HighlightedJsonCode: React.FC<{ code: string }> = ({ code }) => {
       {parts.map((part, idx) =>
         part.cls ? (
           <span key={idx} className={part.cls}>
-            {part.text}
+            {renderHighlightedText(part.text, searchQuery)}
           </span>
         ) : (
-          <Fragment key={idx}>{part.text}</Fragment>
+          <Fragment key={idx}>{renderHighlightedText(part.text, searchQuery)}</Fragment>
         ),
       )}
     </pre>

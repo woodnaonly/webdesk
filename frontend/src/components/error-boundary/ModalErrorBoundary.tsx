@@ -1,5 +1,7 @@
-import React from 'react';
+import React, { useRef } from 'react';
 import { AlertTriangle, RefreshCw, RotateCcw, X } from 'lucide-react';
+import { useFocusTrap } from '@/components/modals/useFocusTrap';
+import { type AppLocale, getLocale, subscribeLocale, t as translateGlobal, useI18n } from '@/i18n';
 
 /**
  * Wraps dynamic `import()` for `React.lazy` so that if a chunk fetch fails
@@ -41,6 +43,102 @@ function isChunkLoadFailure(error: Error | null): boolean {
   );
 }
 
+interface ModalErrorFallbackDialogProps {
+  title: string;
+  description: string;
+  errMsg: string;
+  onClose: () => void;
+  onRetry: () => void;
+  onReloadPage: () => void;
+}
+
+const ModalErrorFallbackDialog: React.FC<ModalErrorFallbackDialogProps> = ({
+  title,
+  description,
+  errMsg,
+  onClose,
+  onRetry,
+  onReloadPage,
+}) => {
+  const { t } = useI18n();
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useFocusTrap(dialogRef, true);
+
+  return (
+    <div
+      ref={dialogRef}
+      tabIndex={-1}
+      role="alertdialog"
+      aria-modal="true"
+      aria-label={title}
+      className="fixed inset-0 z-[70] flex items-center justify-center bg-black/35 backdrop-blur-[3px] p-4 outline-none select-none"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) {
+          onClose();
+        }
+      }}
+    >
+      <div
+        className="w-[460px] max-w-[94vw] rounded-2xl border border-white/30 dark:border-white/14 bg-white/86 dark:bg-zinc-900/88 p-5 text-[var(--mac-text-primary)] glass-modal-shadow animate-modal-in backdrop-blur-2xl space-y-4"
+        onMouseDown={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-start justify-between gap-3">
+          <div className="flex items-start gap-3 min-w-0">
+            <div className="w-10 h-10 rounded-xl bg-amber-500/15 border border-amber-500/30 text-amber-600 dark:text-amber-400 flex items-center justify-center shrink-0">
+              <AlertTriangle className="w-5 h-5" />
+            </div>
+            <div className="min-w-0 space-y-1">
+              <h2 className="text-sm font-bold tracking-tight">{title}</h2>
+              <p className="text-xs text-[var(--mac-text-secondary)] leading-relaxed">
+                {description}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            title={t('error.modalCloseTitle')}
+            aria-label={t('error.modalCloseAria')}
+            className="mac-traffic-close shrink-0 mt-0.5"
+          >
+            <X className="w-2.5 h-2.5 stroke-[3]" />
+          </button>
+        </div>
+
+        <div className="rounded-xl bg-black/6 dark:bg-black/35 border border-black/10 dark:border-white/10 px-3 py-2 font-mono text-[11px] text-rose-600 dark:text-rose-300 break-words max-h-24 overflow-y-auto mac-scrollbar select-text">
+          {errMsg}
+        </div>
+
+        <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+          <button
+            type="button"
+            onClick={onClose}
+            className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-mac hover:brightness-95 dark:hover:brightness-110 px-3.5 py-2 text-xs font-medium text-[var(--mac-text-primary)] transition cursor-pointer"
+          >
+            {t('error.modalClose')}
+          </button>
+          <button
+            type="button"
+            onClick={onRetry}
+            className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-mac hover:brightness-95 dark:hover:brightness-110 px-3.5 py-2 text-xs font-medium text-[var(--mac-text-primary)] transition cursor-pointer"
+          >
+            <RefreshCw className="w-3.5 h-3.5 text-[var(--p-c)]" />
+            {t('error.modalRetry')}
+          </button>
+          <button
+            type="button"
+            onClick={onReloadPage}
+            className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[var(--p-c)] hover:brightness-95 px-3.5 py-2 text-xs font-semibold text-white shadow-sm transition cursor-pointer"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            {t('error.reload')}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
+
 export interface ModalErrorBoundaryProps {
   modalKey?: string | null;
   modalName?: string;
@@ -52,19 +150,32 @@ interface ModalErrorBoundaryState {
   hasError: boolean;
   error: Error | null;
   retryCount: number;
+  locale: AppLocale;
 }
 
 export class ModalErrorBoundary extends React.Component<
   ModalErrorBoundaryProps,
   ModalErrorBoundaryState
 > {
+  private unsubscribeLocale: (() => void) | null = null;
+
   constructor(props: ModalErrorBoundaryProps) {
     super(props);
     this.state = {
       hasError: false,
       error: null,
       retryCount: 0,
+      locale: getLocale(),
     };
+  }
+
+  componentDidMount(): void {
+    this.unsubscribeLocale = subscribeLocale(() => {
+      const next = getLocale();
+      if (next !== this.state.locale) {
+        this.setState({ locale: next });
+      }
+    });
   }
 
   static getDerivedStateFromError(error: Error): Partial<ModalErrorBoundaryState> {
@@ -91,6 +202,8 @@ export class ModalErrorBoundary extends React.Component<
   }
 
   componentWillUnmount(): void {
+    this.unsubscribeLocale?.();
+    this.unsubscribeLocale = null;
     this.syncEscapeListener(false);
   }
 
@@ -138,85 +251,29 @@ export class ModalErrorBoundary extends React.Component<
       return <React.Fragment key={this.state.retryCount}>{this.props.children}</React.Fragment>;
     }
 
+    const locale = this.state.locale;
     const chunkFailed = isChunkLoadFailure(this.state.error);
-    const errMsg = this.state.error?.message || '弹窗模块加载或渲染出现异常';
+    const errMsg =
+      this.state.error?.message || translateGlobal('error.unknownRender', undefined, locale);
+    const fallbackName = chunkFailed
+      ? (this.props.modalName ?? translateGlobal('error.modalDefaultModuleName', undefined, locale))
+      : (this.props.modalName ?? translateGlobal('error.modalDefaultName', undefined, locale));
     const title = chunkFailed
-      ? `${this.props.modalName ?? '弹窗模块'}加载失败`
-      : `${this.props.modalName ?? '弹窗'}遇到渲染异常`;
+      ? translateGlobal('error.modalChunkTitle', { name: fallbackName }, locale)
+      : translateGlobal('error.modalTitle', { name: fallbackName }, locale);
     const description = chunkFailed
-      ? '可能是网络暂时断开，或云桌面已发布新版本导致旧资源失效。您可以重试加载、刷新页面获取最新版本，或先关闭返回桌面（您的桌面数据完好无损）。'
-      : '当前弹窗内部渲染发生局部错误，已被安全隔离，不会影响您的云桌面主界面与本地数据。';
+      ? translateGlobal('error.modalChunkDesc', undefined, locale)
+      : translateGlobal('error.modalRenderDesc', undefined, locale);
 
     return (
-      <div
-        role="alertdialog"
-        aria-modal="true"
-        aria-label={title}
-        className="fixed inset-0 z-[70] flex items-center justify-center bg-black/35 backdrop-blur-[3px] p-4 select-none"
-        onMouseDown={(e) => {
-          if (e.target === e.currentTarget) {
-            this.handleClose();
-          }
-        }}
-      >
-        <div
-          className="w-[460px] max-w-[94vw] rounded-2xl border border-white/30 dark:border-white/14 bg-white/86 dark:bg-zinc-900/88 p-5 text-[var(--mac-text-primary)] glass-modal-shadow animate-modal-in backdrop-blur-2xl space-y-4"
-          onMouseDown={(e) => e.stopPropagation()}
-        >
-          <div className="flex items-start justify-between gap-3">
-            <div className="flex items-start gap-3 min-w-0">
-              <div className="w-10 h-10 rounded-xl bg-amber-500/15 border border-amber-500/30 text-amber-600 dark:text-amber-400 flex items-center justify-center shrink-0">
-                <AlertTriangle className="w-5 h-5" />
-              </div>
-              <div className="min-w-0 space-y-1">
-                <h2 className="text-sm font-bold tracking-tight">{title}</h2>
-                <p className="text-xs text-[var(--mac-text-secondary)] leading-relaxed">
-                  {description}
-                </p>
-              </div>
-            </div>
-            <button
-              type="button"
-              onClick={this.handleClose}
-              title="关闭返回桌面 (Esc)"
-              aria-label="关闭返回桌面"
-              className="mac-traffic-close shrink-0 mt-0.5"
-            >
-              <X className="w-2.5 h-2.5 stroke-[3]" />
-            </button>
-          </div>
-
-          <div className="rounded-xl bg-black/6 dark:bg-black/35 border border-black/10 dark:border-white/10 px-3 py-2 font-mono text-[11px] text-rose-600 dark:text-rose-300 break-words max-h-24 overflow-y-auto mac-scrollbar select-text">
-            {errMsg}
-          </div>
-
-          <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
-            <button
-              type="button"
-              onClick={this.handleClose}
-              className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-mac hover:brightness-95 dark:hover:brightness-110 px-3.5 py-2 text-xs font-medium text-[var(--mac-text-primary)] transition cursor-pointer"
-            >
-              关闭返回桌面
-            </button>
-            <button
-              type="button"
-              onClick={this.handleRetry}
-              className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-mac hover:brightness-95 dark:hover:brightness-110 px-3.5 py-2 text-xs font-medium text-[var(--mac-text-primary)] transition cursor-pointer"
-            >
-              <RefreshCw className="w-3.5 h-3.5 text-[#1890ff]" />
-              重试加载
-            </button>
-            <button
-              type="button"
-              onClick={this.handleReloadPage}
-              className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#1890ff] hover:bg-[#1677ff] px-3.5 py-2 text-xs font-semibold text-white shadow-sm transition cursor-pointer"
-            >
-              <RotateCcw className="w-3.5 h-3.5" />
-              刷新页面获取最新版本
-            </button>
-          </div>
-        </div>
-      </div>
+      <ModalErrorFallbackDialog
+        title={title}
+        description={description}
+        errMsg={errMsg}
+        onClose={this.handleClose}
+        onRetry={this.handleRetry}
+        onReloadPage={this.handleReloadPage}
+      />
     );
   }
 }

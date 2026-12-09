@@ -1,10 +1,12 @@
 import { ApiError } from '../../api/client.ts';
-import { configApi } from '../../api/endpoints.ts';
+import { backupApi, configApi } from '../../api/endpoints.ts';
+import type { DesktopConfig } from '../../types/index.ts';
 import {
   GUEST_DIRTY_STORAGE_KEY,
   saveAccountScopedConfigMeta,
   type BoundUserId,
 } from '../../utils/accountStorage.ts';
+import { createDefaultDesktopConfig } from '../../data/defaultPresets.ts';
 import {
   bindAuthBroadcastChannel,
   broadcastAuthAccountChange,
@@ -26,6 +28,7 @@ import {
   computeReconnectBackoffDelayMs,
   configureReconnectBackoffForTests,
   flushLocalPersistence,
+  getCloudSyncMutationSeq,
   hasPendingInitialHydration,
   hasPendingLocalPersistence,
   isCloudConfigDirty,
@@ -37,13 +40,18 @@ import {
   setCloudDirtyFlag,
 } from './cloudSync/localPersistence.ts';
 import {
+  AUTO_BACKUP_TIMESTAMP_PREFIX,
   CLOUD_SYNC_DEBOUNCE_MS,
+  DAILY_AUTO_BACKUP_INTERVAL_MS,
   LOCAL_PERSIST_DEBOUNCE_MS,
   MAX_RECONNECT_ATTEMPTS,
+  PASSIVE_VERSION_PROBE_THROTTLE_MS,
   RECONNECT_BASE_DELAY_MS,
   RECONNECT_MAX_DELAY_MS,
+  clearLastSyncedSnapshot,
   cloudSyncRuntime,
   getConfigConflictHandler,
+  getLastSyncedSnapshot,
   hasActiveAuthSession,
   isBrowserOffline,
   isSameBoundUser,
@@ -54,12 +62,14 @@ import {
   registerConfigConflictHandler,
   registerCrossTabBoundUserChangeHandler,
   registerInitialHydrationHandler,
+  setLastSyncedSnapshot,
   type ApplyRemoteConfigOptions,
   type CloudSyncNotifier,
   type CloudSyncStoreBridge,
   type CloudSyncStoreSlice,
   type ConfigConflictHandler,
   type ConfigConflictPayload,
+  type ConfigMergeReason,
   type CrossTabBoundUserChangeHandler,
   type CrossTabHydrationMeta,
   type InitialHydrationRecoveryHandler,
@@ -69,8 +79,10 @@ import {
 
 export {
   CLOUD_SYNC_DEBOUNCE_MS,
+  DAILY_AUTO_BACKUP_INTERVAL_MS,
   LOCAL_PERSIST_DEBOUNCE_MS,
   MAX_RECONNECT_ATTEMPTS,
+  PASSIVE_VERSION_PROBE_THROTTLE_MS,
   RECONNECT_BASE_DELAY_MS,
   RECONNECT_MAX_DELAY_MS,
   broadcastAuthAccountChange,
@@ -80,11 +92,14 @@ export {
   cancelPendingLocalPersistence,
   clearCloudDirtyFlag,
   clearGuestDirtyFlag,
+  clearLastSyncedSnapshot,
   clearLastWrittenConfigCacheForTests,
   computeReconnectBackoffDelayMs,
   configureReconnectBackoffForTests,
   flushLocalPersistence,
+  getCloudSyncMutationSeq,
   getConfigConflictHandler,
+  getLastSyncedSnapshot,
   handleCrossTabBoundUserChange,
   handleCrossTabStorageEvent,
   hasPendingInitialHydration,
@@ -103,12 +118,14 @@ export {
   saveLocalConfig,
   scheduleLocalPersistence,
   setCloudDirtyFlag,
+  setLastSyncedSnapshot,
   type ApplyRemoteConfigOptions,
   type CloudSyncNotifier,
   type CloudSyncStoreBridge,
   type CloudSyncStoreSlice,
   type ConfigConflictHandler,
   type ConfigConflictPayload,
+  type ConfigMergeReason,
   type CrossTabBoundUserChangeHandler,
   type CrossTabHydrationMeta,
   type CrossTabStorageEventLike,
@@ -116,6 +133,160 @@ export {
   type InitialHydrationResult,
   type SyncStatus,
 };
+
+function getAutoBackupStorageKey(boundUserId: BoundUserId | null): string {
+  return `${AUTO_BACKUP_TIMESTAMP_PREFIX}${boundUserId === null ? 'guest' : String(boundUserId)}`;
+}
+
+let defaultSubstantialFingerprintCache: string | null = null;
+
+function computeSubstantialConfigFingerprint(config: DesktopConfig): string {
+  try {
+    return JSON.stringify({
+      pages: config.pages,
+      dock: config.dock,
+      settings: config.settings,
+      favoriteWallpapers: config.favoriteWallpapers,
+      searchEngines: config.searchEngines,
+      widgetData: {
+        todos: config.widgetData?.todos,
+        notes: config.widgetData?.notes,
+        extensionProfiles: config.widgetData?.extensionProfiles,
+      },
+    });
+  } catch {
+    return '';
+  }
+}
+
+function hasSubstantialConfigChange(prev: DesktopConfig | null, next: DesktopConfig): boolean {
+  const nextFp = computeSubstantialConfigFingerprint(next);
+  if (!nextFp) return false;
+  if (prev) {
+    return computeSubstantialConfigFingerprint(prev) !== nextFp;
+  }
+  if (defaultSubstantialFingerprintCache === null) {
+    defaultSubstantialFingerprintCache = computeSubstantialConfigFingerprint(
+      createDefaultDesktopConfig(),
+    );
+  }
+  return nextFp !== defaultSubstantialFingerprintCache;
+}
+
+function maybeTriggerDailyAutoBackup(boundUserId: BoundUserId | null): void {
+  if (typeof window === 'undefined' || !hasActiveAuthSession() || isBrowserOffline()) return;
+  if (cloudSyncRuntime.inFlightAutoBackup) return;
+  const key = getAutoBackupStorageKey(boundUserId);
+  const now = Date.now();
+  try {
+    const rawLast = window.localStorage?.getItem(key);
+    const lastTs = rawLast ? Number(rawLast) : 0;
+    if (Number.isFinite(lastTs) && lastTs > 0 && now - lastTs < DAILY_AUTO_BACKUP_INTERVAL_MS) {
+      return;
+    }
+  } catch {
+    return;
+  }
+
+  cloudSyncRuntime.inFlightAutoBackup = true;
+  const today = new Date(now);
+  const dateTag = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
+  void backupApi
+    .create({
+      source: 'auto',
+      note: `每日自动备份 (${dateTag})`,
+    })
+    .then(() => {
+      try {
+        window.localStorage?.setItem(key, String(Date.now()));
+      } catch {
+        // ignore storage write failures
+      }
+    })
+    .catch(() => {
+      // Best-effort auto-backup must never disturb sync state
+    })
+    .finally(() => {
+      cloudSyncRuntime.inFlightAutoBackup = false;
+    });
+}
+
+export function resetVersionProbeThrottleForTests(): void {
+  cloudSyncRuntime.lastVersionProbeAt = 0;
+  cloudSyncRuntime.inFlightVersionProbe = null;
+  cloudSyncRuntime.inFlightAutoBackup = false;
+}
+
+export function maybePullRemoteVersionOnVisible(): Promise<void> | null {
+  if (isBrowserOffline()) return null;
+  const { storeBridge } = cloudSyncRuntime;
+  if (!storeBridge) return null;
+  const state = storeBridge.getState();
+  if (
+    state.isPreviewMode ||
+    !state.cloudSyncEnabled ||
+    !hasActiveAuthSession() ||
+    cloudSyncRuntime.pendingInitialHydration ||
+    cloudSyncRuntime.inFlightSyncPromise ||
+    hasUnsyncedLocalWork(state)
+  ) {
+    return null;
+  }
+
+  const now = Date.now();
+  if (now - cloudSyncRuntime.lastVersionProbeAt < PASSIVE_VERSION_PROBE_THROTTLE_MS) {
+    return null;
+  }
+  if (cloudSyncRuntime.inFlightVersionProbe) {
+    return cloudSyncRuntime.inFlightVersionProbe;
+  }
+
+  const expectedBoundUserId = state.boundUserId;
+  cloudSyncRuntime.lastVersionProbeAt = now;
+
+  const task = (async () => {
+    try {
+      const remoteMeta = await configApi.getVersion();
+      const bridgeAfterProbe = cloudSyncRuntime.storeBridge;
+      if (!bridgeAfterProbe) return;
+      const latestState = bridgeAfterProbe.getState();
+      if (
+        latestState.isPreviewMode ||
+        !latestState.cloudSyncEnabled ||
+        !isSameBoundUser(latestState.boundUserId, expectedBoundUserId) ||
+        hasUnsyncedLocalWork(latestState)
+      ) {
+        return;
+      }
+      if (remoteMeta.version > latestState.configVersion) {
+        const remoteFull = await configApi.get();
+        const bridgeAfterPull = cloudSyncRuntime.storeBridge;
+        if (!bridgeAfterPull) return;
+        const stateBeforeApply = bridgeAfterPull.getState();
+        if (
+          stateBeforeApply.isPreviewMode ||
+          !stateBeforeApply.cloudSyncEnabled ||
+          !isSameBoundUser(stateBeforeApply.boundUserId, expectedBoundUserId) ||
+          hasUnsyncedLocalWork(stateBeforeApply)
+        ) {
+          return;
+        }
+        stateBeforeApply.applyRemoteConfig(
+          remoteFull.config,
+          remoteFull.version,
+          remoteFull.updatedAt,
+        );
+      }
+    } catch {
+      // Passive version probe fails silently to avoid disrupting foreground work
+    } finally {
+      cloudSyncRuntime.inFlightVersionProbe = null;
+    }
+  })();
+
+  cloudSyncRuntime.inFlightVersionProbe = task;
+  return task;
+}
 
 function hasUnsyncedLocalWork(state: CloudSyncStoreSlice): boolean {
   return (
@@ -228,6 +399,7 @@ async function handleVersionConflict(expectedBoundUserId?: BoundUserId | null): 
         remoteConfig: latest.config,
         remoteVersion: latest.version,
         remoteUpdatedAt: latest.updatedAt,
+        reason: 'version_conflict',
       });
     } else {
       currentBridge.getState().applyRemoteConfig(latest.config, latest.version, latest.updatedAt);
@@ -445,6 +617,9 @@ export async function executeCloudSyncNow(): Promise<void> {
         }
 
         resetReconnectBackoff();
+        const prevSyncedSnapshot = getLastSyncedSnapshot(requestBoundUserId);
+        const substantialChange = hasSubstantialConfigChange(prevSyncedSnapshot, config);
+        setLastSyncedSnapshot(requestBoundUserId, config);
         cloudSyncRuntime.syncedSeq = Math.max(cloudSyncRuntime.syncedSeq, targetSeq);
         const caughtUp = cloudSyncRuntime.syncedSeq >= cloudSyncRuntime.mutationSeq;
 
@@ -463,6 +638,9 @@ export async function executeCloudSyncNow(): Promise<void> {
             syncError: null,
             isDirty: false,
           });
+          if (substantialChange) {
+            maybeTriggerDailyAutoBackup(requestBoundUserId);
+          }
           break;
         } else {
           saveAccountScopedConfigMeta(
@@ -575,6 +753,9 @@ export function handleDocumentVisible(): void {
       syncStatus: state.lastSyncedAt ? 'synced' : 'idle',
       syncError: null,
     });
+    void maybePullRemoteVersionOnVisible();
+  } else if (state.cloudSyncEnabled && !hasUnsyncedLocalWork(state)) {
+    void maybePullRemoteVersionOnVisible();
   }
 }
 

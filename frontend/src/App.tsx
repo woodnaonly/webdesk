@@ -2,6 +2,7 @@ import type React from 'react';
 import { Suspense, useEffect } from 'react';
 import { AppErrorBoundary, ModalErrorBoundary, lazyWithRetry } from '@/components/ErrorBoundary';
 import { ClockWidget } from '@/components/desktop/ClockWidget';
+import { DesktopDndCoordinator } from '@/components/desktop/DesktopDndCoordinator';
 import { DesktopGrid } from '@/components/desktop/DesktopGrid';
 import { DockBar } from '@/components/desktop/DockBar';
 import { DomEffectsSync } from '@/components/desktop/DomEffectsSync';
@@ -12,17 +13,15 @@ import { TopBar } from '@/components/desktop/TopBar';
 import { WallpaperLayer } from '@/components/desktop/WallpaperLayer';
 import { isEditableElement } from '@/components/desktop/desktopHelpers';
 import { ModalHost } from '@/components/modals/ModalHost';
+import { getTopModalLayerId } from '@/components/modals/modalStack';
 import { ToolsHost } from '@/components/tools/ToolsHost';
+import { t } from '@/i18n';
 import { useAuthStore } from '@/store/useAuthStore';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
 import { consumePendingExtensionAdds } from '@/utils/extensionBridge';
+import { extractInviteCodeFromSearch, stripInviteParamFromCurrentUrl } from '@/utils/inviteLink';
 
-const DesktopDndCoordinator = lazyWithRetry(() =>
-  import('@/components/desktop/DesktopDndCoordinator').then((m) => ({
-    default: m.DesktopDndCoordinator,
-  })),
-);
 const PreviewBanner = lazyWithRetry(() =>
   import('@/components/desktop/PreviewBanner').then((m) => ({ default: m.PreviewBanner })),
 );
@@ -51,6 +50,25 @@ function AppContent() {
     void useAuthStore.getState().initAuth();
   }, []);
 
+  // Direct invite link handoff (`/?invite=XXXX`): wait until auth state is resolved,
+  // clean the query parameter via replaceState, and either open register modal or show toast.
+  useEffect(() => {
+    if (isPreviewMode || !isAuthInitialized || typeof window === 'undefined') return;
+    const inviteCode = extractInviteCodeFromSearch(window.location.search);
+    if (!inviteCode) return;
+
+    stripInviteParamFromCurrentUrl();
+    if (useAuthStore.getState().isAuthenticated) {
+      toast.info(t('auth.invite.alreadySignedInToast'));
+      return;
+    }
+
+    useModalStore.getState().openModal('auth', {
+      authTab: 'register',
+      inviteCode,
+    });
+  }, [isAuthInitialized, isPreviewMode]);
+
   // Consume pending bookmarks queued by the companion Chrome Extension Popup / Context Menu.
   // Wait for auth initialization (to avoid guest-vs-user startup race) and pause in preview sandbox mode.
   useEffect(() => {
@@ -59,9 +77,23 @@ function AppContent() {
       (entry) => {
         const applied = useDesktopStore.getState().applyPendingExtensionBookmark(entry);
         if (!applied) return false;
-        const dest =
-          entry.targetType === 'dock' ? 'Dock' : entry.targetType === 'folder' ? '文件夹' : '桌面';
-        toast.success(`已收藏「${entry.title || entry.url}」到${dest}`);
+        if (entry.targetType === 'note') {
+          toast.success(`已剪藏便签「${entry.title || '网页剪藏'}」`);
+        } else if (entry.targetType === 'todo') {
+          const text = (entry.content || entry.title || '').trim();
+          toast.success(`已添加待办「${text.slice(0, 20)}${text.length > 20 ? '…' : ''}」`);
+        } else if (entry.targetType === 'folder_batch') {
+          const count = entry.batchItems?.length ?? 0;
+          toast.success(`已收纳 ${count} 个标签页为文件夹「${entry.title || '标签页收纳'}」`);
+        } else {
+          const dest =
+            entry.targetType === 'dock'
+              ? 'Dock'
+              : entry.targetType === 'folder'
+                ? '文件夹'
+                : '桌面';
+          toast.success(`已收藏「${entry.title || entry.url}」到${dest}`);
+        }
         return true;
       },
       {
@@ -75,6 +107,19 @@ function AppContent() {
     const onKeyDown = (e: KeyboardEvent) => {
       const modalState = useModalStore.getState();
       const desktopState = useDesktopStore.getState();
+      const hasPendingConfigMerge = useAuthStore.getState().pendingMerge !== null;
+      const hasTopModalLayer = getTopModalLayerId() !== null;
+      const hasIframePreview = Boolean(
+        modalState.iframePreview || (modalState as { iframeUrl?: string | null }).iframeUrl,
+      );
+      const hasBlockingOverlay = Boolean(
+        modalState.activeModal ||
+          modalState.confirmDialog ||
+          hasIframePreview ||
+          modalState.rescueModalOpen ||
+          hasPendingConfigMerge ||
+          hasTopModalLayer,
+      );
 
       // Emergency Rescue Cabin (`Ctrl/Cmd + Shift + ?`) — always reachable even inside inputs/modals
       if (
@@ -87,47 +132,64 @@ function AppContent() {
         return;
       }
 
-      // Ctrl+K / Cmd+K focuses search bar anywhere
+      // Ctrl+K / Cmd+K focuses search bar only when no blocking modal/confirm/iframe/merge dialog is active
       if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'k') {
+        if (hasBlockingOverlay || modalState.openFolderId) {
+          return;
+        }
         e.preventDefault();
-        if (modalState.rescueModalOpen) modalState.setRescueModalOpen(false);
-        if (modalState.activeModal) modalState.closeModal();
-        if (modalState.openFolderId) modalState.closeFolder();
         if (modalState.contextMenu) modalState.closeContextMenu();
         window.dispatchEvent(new CustomEvent('webdesk:focus-search'));
         return;
       }
 
-      // Escape closes rescue modal, context menu, folder overlay, or desktop edit mode
+      // Escape closes context menu first; when any modal/confirm/iframe/merge/stack layer is open,
+      // yield strictly to the top-most modal layer so Escape never leaks to underlying folder/edit mode.
       if (e.key === 'Escape') {
         if (e.defaultPrevented) return;
-        if (modalState.rescueModalOpen) {
-          modalState.setRescueModalOpen(false);
-          return;
-        }
         if (modalState.contextMenu) {
           modalState.closeContextMenu();
           return;
         }
-        if (modalState.openFolderId && !modalState.activeModal) {
+        if (
+          modalState.confirmDialog ||
+          hasIframePreview ||
+          hasPendingConfigMerge ||
+          modalState.activeModal ||
+          hasTopModalLayer
+        ) {
+          return;
+        }
+        if (modalState.rescueModalOpen) {
+          modalState.setRescueModalOpen(false);
+          return;
+        }
+        if (modalState.openFolderId) {
           modalState.closeFolder();
           return;
         }
-        if (desktopState.isEditMode && !modalState.activeModal) {
+        if (desktopState.isEditMode) {
           desktopState.setEditMode(false);
           return;
         }
         return;
       }
 
-      // Skip navigation shortcuts while typing or while a modal/overlay is open
+      // Skip navigation / undo shortcuts while typing or while any modal/confirm/iframe/merge/folder/menu is open
       if (isEditableElement(e.target)) return;
-      if (
-        modalState.activeModal ||
-        modalState.openFolderId ||
-        modalState.rescueModalOpen ||
-        modalState.iframePreview
-      ) {
+      if (hasBlockingOverlay || modalState.openFolderId || modalState.contextMenu) {
+        return;
+      }
+
+      // Global Undo (`Ctrl/Cmd + Z`)
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'z') {
+        if (desktopState.canUndo) {
+          e.preventDefault();
+          const undone = desktopState.undoLastAction();
+          if (undone) {
+            toast.success(`已撤销：${undone}`);
+          }
+        }
         return;
       }
 
@@ -176,7 +238,7 @@ function AppContent() {
   return (
     <div
       onContextMenu={handleRootContextMenu}
-      className="relative h-screen supports-[height:100dvh]:h-dvh w-screen overflow-hidden select-none"
+      className="relative isolate h-screen supports-[height:100dvh]:h-dvh w-screen overflow-hidden select-none"
     >
       {/* Dynamic Dual-Resolution Wallpaper Layer */}
       <WallpaperLayer />
@@ -207,45 +269,31 @@ function AppContent() {
           <DockBar />
         </>
       ) : (
-        <Suspense
-          fallback={
-            <>
-              <main className="flex h-full w-full flex-col items-center pt-10 transition-all duration-300 sm:pt-12">
-                <ClockWidget />
-                <SearchBar />
-                <DesktopGrid />
-              </main>
-              <PageDots />
-              <DockBar />
-            </>
-          }
-        >
-          <DesktopDndCoordinator>
-            {/* Main Desktop Stage */}
-            <main className="flex h-full w-full flex-col items-center pt-10 transition-all duration-300 sm:pt-12">
-              <ClockWidget />
-              <SearchBar />
-              <DesktopGrid />
-            </main>
+        <DesktopDndCoordinator>
+          {/* Main Desktop Stage */}
+          <main className="flex h-full w-full flex-col items-center pt-10 transition-all duration-300 sm:pt-12">
+            <ClockWidget />
+            <SearchBar />
+            <DesktopGrid />
+          </main>
 
-            {/* Bottom Pagination Dots & Floating macOS Dock */}
-            <PageDots />
-            <DockBar />
+          {/* Bottom Pagination Dots & Floating macOS Dock */}
+          <PageDots />
+          <DockBar />
 
-            {/* Folder Overlay (lazy-mounted on demand only when openFolderId is active) */}
-            {openFolderId && (
-              <ModalErrorBoundary
-                modalKey={`folder:${openFolderId}`}
-                modalName="文件夹弹窗"
-                onClose={() => useModalStore.getState().closeFolder()}
-              >
-                <Suspense fallback={null}>
-                  <FolderModal />
-                </Suspense>
-              </ModalErrorBoundary>
-            )}
-          </DesktopDndCoordinator>
-        </Suspense>
+          {/* Folder Overlay (lazy-mounted on demand only when openFolderId is active) */}
+          {openFolderId && (
+            <ModalErrorBoundary
+              modalKey={`folder:${openFolderId}`}
+              modalName="文件夹弹窗"
+              onClose={() => useModalStore.getState().closeFolder()}
+            >
+              <Suspense fallback={null}>
+                <FolderModal />
+              </Suspense>
+            </ModalErrorBoundary>
+          )}
+        </DesktopDndCoordinator>
       )}
 
       {/* Context Menu, Modals, Built-in Tools, Emergency Rescue Cabin & Toasts */}

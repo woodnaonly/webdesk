@@ -50,7 +50,19 @@ export {
 const PENDING_QUEUE_LOCK_NAME = 'webdesk_pending_consumer';
 
 export type PendingBookmarkItemSize = ItemSize;
-export type PendingBookmarkTargetType = 'page' | 'folder' | 'dock';
+export type PendingBookmarkTargetType =
+  | 'page'
+  | 'folder'
+  | 'dock'
+  | 'note'
+  | 'todo'
+  | 'folder_batch';
+
+export interface PendingBatchTabItem {
+  title: string;
+  url: string;
+  icon?: string;
+}
 
 export interface PendingExtensionBookmark {
   id: string;
@@ -58,10 +70,15 @@ export interface PendingExtensionBookmark {
   url: string;
   icon?: string;
   bgColor?: string;
+  description?: string;
   size?: PendingBookmarkItemSize;
   targetType: PendingBookmarkTargetType;
   targetPageId?: string;
   targetFolderId?: string;
+  /** Clipped text body for `note` / `todo` targets */
+  content?: string;
+  /** Batch tab URLs for `folder_batch` (OneTab) targets (capped at 50) */
+  batchItems?: PendingBatchTabItem[];
   createdAt: number;
 }
 
@@ -106,15 +123,48 @@ export function isValidPendingExtensionBookmark(entry: unknown): entry is Pendin
   if (typeof candidate.title !== 'string') {
     return false;
   }
-  if (typeof candidate.url !== 'string' || candidate.url.trim().length === 0) {
-    return false;
-  }
   if (
     candidate.targetType !== 'page' &&
     candidate.targetType !== 'folder' &&
-    candidate.targetType !== 'dock'
+    candidate.targetType !== 'dock' &&
+    candidate.targetType !== 'note' &&
+    candidate.targetType !== 'todo' &&
+    candidate.targetType !== 'folder_batch'
   ) {
     return false;
+  }
+  if (typeof candidate.url !== 'string') {
+    return false;
+  }
+  if (
+    (candidate.targetType === 'page' ||
+      candidate.targetType === 'folder' ||
+      candidate.targetType === 'dock') &&
+    candidate.url.trim().length === 0
+  ) {
+    return false;
+  }
+  if (candidate.targetType === 'note' || candidate.targetType === 'todo') {
+    const content = typeof candidate.content === 'string' ? candidate.content.trim() : '';
+    if (!content && candidate.title.trim().length === 0) {
+      return false;
+    }
+  }
+  if (candidate.targetType === 'folder_batch') {
+    if (!Array.isArray(candidate.batchItems) || candidate.batchItems.length === 0) {
+      return false;
+    }
+    if (candidate.batchItems.length > 50) {
+      return false;
+    }
+    for (const item of candidate.batchItems) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
+      const rec = item as Record<string, unknown>;
+      if (typeof rec.title !== 'string' || typeof rec.url !== 'string' || !rec.url.trim()) {
+        return false;
+      }
+      if (rec.icon !== undefined && typeof rec.icon !== 'string') return false;
+    }
   }
   if (typeof candidate.createdAt !== 'number' || !Number.isFinite(candidate.createdAt)) {
     return false;
@@ -126,6 +176,12 @@ export function isValidPendingExtensionBookmark(entry: unknown): entry is Pendin
     return false;
   }
   if (candidate.bgColor !== undefined && typeof candidate.bgColor !== 'string') {
+    return false;
+  }
+  if (candidate.description !== undefined && typeof candidate.description !== 'string') {
+    return false;
+  }
+  if (candidate.content !== undefined && typeof candidate.content !== 'string') {
     return false;
   }
   if (candidate.targetPageId !== undefined && typeof candidate.targetPageId !== 'string') {

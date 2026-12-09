@@ -11,7 +11,11 @@ import {
  * into a same-origin `blob:` ObjectURL with automatic reference-counted cleanup on unmount.
  * Non-`idb://` URLs are returned synchronously without overhead.
  */
-export function useIdbAssetUrl(url: string | undefined | null, preferSmall = false): string {
+export function useIdbAssetUrl(
+  url: string | undefined | null,
+  preferSmall = false,
+  updateTinyPoster = false,
+): string {
   const normalized = typeof url === 'string' ? url.trim() : '';
   const isIdb = isIdbAssetUrl(normalized);
 
@@ -38,7 +42,7 @@ export function useIdbAssetUrl(url: string | undefined | null, preferSmall = fal
     let cancelled = false;
     let acquired = false;
 
-    void acquireIdbObjectUrl(normalized, preferSmall).then((objectUrl) => {
+    void acquireIdbObjectUrl(normalized, preferSmall, { updateTinyPoster }).then((objectUrl) => {
       if (cancelled) {
         if (objectUrl) {
           releaseIdbObjectUrl(normalized, preferSmall);
@@ -60,7 +64,7 @@ export function useIdbAssetUrl(url: string | undefined | null, preferSmall = fal
         releaseIdbObjectUrl(normalized, preferSmall);
       }
     };
-  }, [isIdb, normalized, preferSmall]);
+  }, [isIdb, normalized, preferSmall, updateTinyPoster]);
 
   if (!normalized) return '';
   if (!isIdb) return normalized;

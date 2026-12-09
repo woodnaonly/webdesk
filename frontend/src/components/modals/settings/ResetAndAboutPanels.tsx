@@ -1,12 +1,21 @@
 import type React from 'react';
 import { useState } from 'react';
 import { AlertTriangle, BookOpen, Check, CheckCircle2, Puzzle, Sparkles } from 'lucide-react';
+import { useI18n } from '@/i18n';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
 import { isChromeExtension } from '@/utils/extensionBridge';
 import { CardGroup } from './SettingsShared';
 
+declare const __WEBDESK_APP_VERSION__: string | undefined;
+
+const APP_VERSION =
+  typeof __WEBDESK_APP_VERSION__ === 'string' && __WEBDESK_APP_VERSION__.trim()
+    ? __WEBDESK_APP_VERSION__.trim()
+    : '1.0.0';
+
 export const ResetSettingsPanel: React.FC = () => {
+  const { t } = useI18n();
   const resetSettings = useDesktopStore((s) => s.resetSettings);
   const resetIcons = useDesktopStore((s) => s.resetIcons);
 
@@ -111,7 +120,7 @@ export const ResetSettingsPanel: React.FC = () => {
               onClick={() => setConfirmResetTarget(null)}
               className="px-3 py-1.5 rounded-lg text-xs font-medium bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] cursor-pointer"
             >
-              取消
+              {t('common.cancel')}
             </button>
             <button
               type="button"
@@ -119,7 +128,9 @@ export const ResetSettingsPanel: React.FC = () => {
               onClick={() => void handleConfirmReset()}
               className="px-3.5 py-1.5 rounded-lg text-xs font-medium bg-red-500 hover:bg-red-600 text-white cursor-pointer disabled:opacity-60"
             >
-              {resetBusy ? '处理中...' : '确认执行重置'}
+              {resetBusy
+                ? t('auth.sessions.revoking')
+                : `${t('common.confirm')}${t('common.reset')}`}
             </button>
           </div>
         </div>
@@ -129,26 +140,29 @@ export const ResetSettingsPanel: React.FC = () => {
 };
 
 export const AboutSettingsPanel: React.FC = () => {
+  const { t } = useI18n();
   const openModal = useModalStore((s) => s.openModal);
   const inExtension = isChromeExtension();
 
   return (
     <div className="space-y-4">
       <div className="bg-mac p-5 flex flex-col sm:flex-row items-start sm:items-center gap-4">
-        <div className="w-14 h-14 rounded-2xl bg-gradient-to-br from-[#1890ff] via-indigo-500 to-cyan-400 flex items-center justify-center text-white shadow-md shrink-0">
+        <div className="w-14 h-14 rounded-2xl bg-gradient-to-br from-[var(--p-c)] via-indigo-500 to-cyan-400 flex items-center justify-center text-white shadow-md shrink-0">
           <Sparkles className="w-7 h-7" />
         </div>
         <div className="flex-1 min-w-0">
           <div className="flex items-center gap-2">
             <h3 className="text-base font-bold text-[var(--mac-text-primary)]">WebDesk Cloud</h3>
-            <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-[#1890ff]/15 text-[#1890ff]">
-              v1.2.0
+            <span
+              data-testid="app-version-badge"
+              title={t('settings.about.version')}
+              className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-[var(--p-c)]/15 text-[var(--p-c)]"
+            >
+              v{APP_VERSION}
             </span>
           </div>
           <p className="text-xs text-[var(--mac-text-secondary)] mt-1 leading-relaxed">
-            高质感 macOS 毛玻璃风格云端桌面起始页，基于 Rust (Axum + SQLite) 与 React 19 +
-            TypeScript 构建，融合多实例小组件生态、同屏混合检索、6
-            位短码免登录快传与零白屏离线缓存。
+            {t('settings.about.subtitle')}
           </p>
         </div>
       </div>
@@ -164,7 +178,7 @@ export const AboutSettingsPanel: React.FC = () => {
             '本机字体零权限嗅探 + MV3 合规安全自定义 CSS',
           ].map((feat) => (
             <div key={feat} className="flex items-center gap-2">
-              <CheckCircle2 className="w-3.5 h-3.5 text-[#1890ff] shrink-0" />
+              <CheckCircle2 className="w-3.5 h-3.5 text-[var(--p-c)] shrink-0" />
               <span>{feat}</span>
             </div>
           ))}
@@ -175,7 +189,7 @@ export const AboutSettingsPanel: React.FC = () => {
         <div className="divide-y divide-[var(--mac-divider)] text-xs">
           {[
             { key: '单击 / 双击时钟', desc: '单击呼出月历待办浮层；双击切换「极简模式」' },
-            { key: '/ · Tab / Shift+Tab', desc: '聚焦主搜索框，正反向循环切换搜索引擎' },
+            { key: '/ · Alt+↑/↓ · Ctrl+[/]', desc: '聚焦主搜索框，正反向循环切换搜索引擎' },
             { key: 'Alt + 1 ~ 9', desc: '秒开当前桌面页前 9 个常用网站磁贴' },
             {
               key: '右键桌面 / 时钟 / 图标',
@@ -200,18 +214,18 @@ export const AboutSettingsPanel: React.FC = () => {
         <button
           type="button"
           onClick={() => openModal('extensions')}
-          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-medium bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] hover:border-[#1890ff] text-[var(--mac-text-primary)] transition-colors cursor-pointer"
+          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-medium bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] hover:border-[var(--p-c)] text-[var(--mac-text-primary)] transition-colors cursor-pointer"
         >
           <Puzzle className="w-3.5 h-3.5 text-emerald-500" />
-          {inExtension ? '打开扩展管理' : '配套 Chrome 插件'}
+          {inExtension ? t('topBar.extensionsManage') : t('topBar.extensionsTitle')}
         </button>
         <button
           type="button"
           onClick={() => openModal('guide')}
-          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-medium bg-[#1890ff] hover:bg-[#1677ff] text-white transition-colors cursor-pointer"
+          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-medium bg-[var(--p-c)] hover:brightness-95 text-white transition-all cursor-pointer"
         >
           <BookOpen className="w-3.5 h-3.5" />
-          打开交互式使用指南
+          {t('topBar.guide')}
         </button>
       </div>
     </div>

@@ -5,14 +5,16 @@ import {
   type ValidateServerUrlInputOptions,
   validateServerUrlInput,
 } from '@webdesk/shared';
+import {
+  type ServerConnectionTestResult,
+  testServerConnection,
+} from '@webdesk/shared/server-probe';
 import type React from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { type ServerConnectionTestResult, testServerConnection } from '@/api/client';
 import {
   type ExtensionMetadata,
   getServerBaseUrl,
   hasExtensionHostPermission,
-  isDefaultPermittedServer,
   isNonLoopbackHttpServerUrl,
   requestServerHostPermission,
   runWithTemporaryHostPermission,
@@ -221,7 +223,7 @@ export function useServerEndpointForm(
       }
 
       const clean = validated.url;
-      if (inExtension && clean && !isDefaultPermittedServer(clean)) {
+      if (inExtension && clean) {
         const hasPerm = await hasExtensionHostPermission(clean);
         if (!hasPerm) {
           setTestResult({
@@ -346,8 +348,9 @@ export function useServerEndpointForm(
       }
 
       // CRITICAL: Request host permission synchronously on click/submit stack before any `await`
+      // Never exempt default official server origin (Firefox users may revoke host permissions at any time).
       const permissionPromise =
-        inExtension && targetUrl && !isDefaultPermittedServer(targetUrl)
+        inExtension && targetUrl
           ? requestServerHostPermission(targetUrl)
           : Promise.resolve({ granted: true } as { granted: boolean; error?: string });
 
@@ -408,8 +411,24 @@ export function useServerEndpointForm(
     const prevUrl = savedServerUrlRef.current || getServerBaseUrl();
     const defaultUrl = inExtension ? DEFAULT_OFFICIAL_SERVER_URL : '';
 
+    // CRITICAL: Re-request default official server host permission synchronously on the click stack
+    // before any `await` so Firefox users who revoked default origin access can re-grant it cleanly.
+    const permissionPromise =
+      inExtension && defaultUrl
+        ? requestServerHostPermission(defaultUrl)
+        : Promise.resolve({ granted: true } as { granted: boolean; error?: string });
+
     setSaving(true);
     try {
+      const permResult = await permissionPromise;
+      if (!permResult.granted) {
+        setErrorMsg(
+          permResult.error ||
+            '未获得默认服务器域名的访问权限，请在浏览器授权弹窗中点击「允许」后再试。',
+        );
+        return;
+      }
+
       const switched = await switchServerEndpointWithCleanup(defaultUrl, {
         previousServerUrl: prevUrl,
         currentAuthToken: callbacksRef.current.getCurrentAuthToken?.(),

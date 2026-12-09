@@ -246,8 +246,8 @@ async fn test_http_proxy_no_bypass_fqdn_trailing_dot_and_url_credentials_blocked
     std::env::set_var("HTTP_PROXY", &proxy_url);
     std::env::set_var("http_proxy", &proxy_url);
 
-    let general = build_general_http_client();
-    let icon = build_icon_http_client(3);
+    let general = build_general_http_client().expect("build general client");
+    let icon = build_icon_http_client(3).expect("build icon client");
 
     for client in [&general, &icon] {
         let res = client.get("http://metadata.google.internal./").send().await;

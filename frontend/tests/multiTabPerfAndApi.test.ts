@@ -373,6 +373,13 @@ describe('1. Multi-tab storage synchronization & anti-overwrite loop prevention'
     });
 
     assert.equal(applied, true);
+    // crossTabSync lazily imports `configMergeCore.ts` on first draft conflict; wait for async merge settlement
+    for (let attempt = 0; attempt < 25; attempt += 1) {
+      if (store.getState().widgetData.weatherCity === '成都') {
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
     const mergedState = store.getState();
     // Both Tab B's changes AND Tab A's pending draft must be preserved!
     assert.equal(mergedState.widgetData.weatherCity, '成都');

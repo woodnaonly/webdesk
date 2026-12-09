@@ -294,6 +294,197 @@ pub fn parse_jpeg_dimensions_from_file(path: &Path) -> Option<(u32, u32)> {
     None
 }
 
+const PNG_MAGIC: &[u8; 8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+
+/// Parse width & height from a traditional ICO DIB/BMP frame (`BITMAPINFOHEADER` >= 40 bytes or
+/// legacy `BITMAPCOREHEADER` == 12 bytes). In ICO DIBs, `biHeight` encodes `2 * height` (XOR + AND mask).
+fn parse_ico_dib_dimensions(frame_head: &[u8], bytes_in_res: u64) -> Option<(u32, u32)> {
+    if frame_head.len() < 12 {
+        return None;
+    }
+    let header_size =
+        u32::from_le_bytes([frame_head[0], frame_head[1], frame_head[2], frame_head[3]]);
+    if header_size >= 40 {
+        if (header_size as u64) > bytes_in_res || frame_head.len() < 40 {
+            return None;
+        }
+        let bi_width =
+            i32::from_le_bytes([frame_head[4], frame_head[5], frame_head[6], frame_head[7]]);
+        let bi_height =
+            i32::from_le_bytes([frame_head[8], frame_head[9], frame_head[10], frame_head[11]]);
+        if bi_width <= 0 || bi_height == 0 {
+            return None;
+        }
+        let width = bi_width as u32;
+        let height = bi_height.unsigned_abs() / 2;
+        if height == 0 {
+            return None;
+        }
+        Some((width, height))
+    } else if header_size == 12 {
+        if bytes_in_res < 12 {
+            return None;
+        }
+        let width = u16::from_le_bytes([frame_head[4], frame_head[5]]) as u32;
+        let height = (u16::from_le_bytes([frame_head[6], frame_head[7]]) as u32) / 2;
+        if width == 0 || height == 0 {
+            return None;
+        }
+        Some((width, height))
+    } else {
+        None
+    }
+}
+
+fn validate_ico_directory_bytes(bytes: &[u8]) -> AppResult<()> {
+    if bytes.len() < 6 || !bytes.starts_with(&[0x00, 0x00, 0x01, 0x00]) {
+        return Err(AppError::UnprocessableEntity(
+            "无法解析 ICO 图标元数据".to_string(),
+        ));
+    }
+    let frame_count = u16::from_le_bytes([bytes[4], bytes[5]]);
+    if frame_count == 0 {
+        return Err(AppError::UnprocessableEntity(
+            "ICO 图标元数据无效（帧数为 0）".to_string(),
+        ));
+    }
+    if frame_count > MAX_ICO_FRAME_COUNT {
+        return Err(AppError::UnprocessableEntity(format!(
+            "ICO 图标帧数量超出安全上限（最多 {MAX_ICO_FRAME_COUNT} 帧）"
+        )));
+    }
+    let dir_end = 6usize + (frame_count as usize) * 16;
+    if bytes.len() < dir_end {
+        return Err(AppError::UnprocessableEntity(
+            "ICO 图标目录元数据不完整".to_string(),
+        ));
+    }
+    for idx in 0..(frame_count as usize) {
+        let entry_start = 6 + idx * 16;
+        let bytes_in_res = u32::from_le_bytes([
+            bytes[entry_start + 8],
+            bytes[entry_start + 9],
+            bytes[entry_start + 10],
+            bytes[entry_start + 11],
+        ]) as usize;
+        let image_offset = u32::from_le_bytes([
+            bytes[entry_start + 12],
+            bytes[entry_start + 13],
+            bytes[entry_start + 14],
+            bytes[entry_start + 15],
+        ]) as usize;
+        if bytes_in_res == 0 || image_offset < dir_end {
+            return Err(AppError::UnprocessableEntity(
+                "ICO 图标帧偏移或长度元数据无效".to_string(),
+            ));
+        }
+        if image_offset.saturating_add(8) <= bytes.len() {
+            let frame_slice = &bytes[image_offset..];
+            if frame_slice.starts_with(PNG_MAGIC) {
+                let (w, h) = parse_png_dimensions(frame_slice).ok_or_else(|| {
+                    AppError::UnprocessableEntity("无法解析 ICO 内嵌 PNG 帧尺寸元数据".to_string())
+                })?;
+                check_dimension_bounds(w, h)?;
+            } else if frame_slice.len() >= 12 {
+                let (w, h) = parse_ico_dib_dimensions(frame_slice, bytes_in_res as u64)
+                    .ok_or_else(|| {
+                        AppError::UnprocessableEntity(
+                            "无法解析 ICO 内嵌 BMP/DIB 帧尺寸元数据".to_string(),
+                        )
+                    })?;
+                check_dimension_bounds(w, h)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Inspect every `ICONDIRENTRY` in a staged `.ico` file on disk, seeking directly to each frame's
+/// `image_offset` and verifying embedded PNG frames against `check_dimension_bounds` (blocks PNG-in-ICO
+/// decompression bombs even when hidden past the initial 64KB inspect buffer).
+pub fn validate_ico_file_dimensions(path: &Path) -> AppResult<()> {
+    let mut file = File::open(path)
+        .map_err(|e| AppError::Internal(format!("open staged ico file failed: {e}")))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| AppError::Internal(format!("stat staged ico file failed: {e}")))?
+        .len();
+
+    let mut header = [0u8; 6];
+    file.read_exact(&mut header)
+        .map_err(|_| AppError::UnprocessableEntity("无法解析 ICO 图标元数据".to_string()))?;
+    if !header.starts_with(&[0x00, 0x00, 0x01, 0x00]) {
+        return Err(AppError::UnprocessableEntity(
+            "无法解析 ICO 图标元数据".to_string(),
+        ));
+    }
+
+    let frame_count = u16::from_le_bytes([header[4], header[5]]);
+    if frame_count == 0 {
+        return Err(AppError::UnprocessableEntity(
+            "ICO 图标元数据无效（帧数为 0）".to_string(),
+        ));
+    }
+    if frame_count > MAX_ICO_FRAME_COUNT {
+        return Err(AppError::UnprocessableEntity(format!(
+            "ICO 图标帧数量超出安全上限（最多 {MAX_ICO_FRAME_COUNT} 帧）"
+        )));
+    }
+
+    let dir_bytes_len = (frame_count as usize) * 16;
+    let dir_end = 6u64 + dir_bytes_len as u64;
+    if file_len < dir_end {
+        return Err(AppError::UnprocessableEntity(
+            "ICO 图标目录元数据不完整".to_string(),
+        ));
+    }
+
+    let mut dir_buf = vec![0u8; dir_bytes_len];
+    file.read_exact(&mut dir_buf)
+        .map_err(|_| AppError::UnprocessableEntity("ICO 图标目录元数据不完整".to_string()))?;
+
+    for idx in 0..(frame_count as usize) {
+        let entry = &dir_buf[idx * 16..(idx + 1) * 16];
+        let bytes_in_res = u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]) as u64;
+        let image_offset = u32::from_le_bytes([entry[12], entry[13], entry[14], entry[15]]) as u64;
+        if bytes_in_res == 0
+            || image_offset < dir_end
+            || image_offset
+                .checked_add(bytes_in_res)
+                .is_none_or(|end| end > file_len)
+        {
+            return Err(AppError::UnprocessableEntity(
+                "ICO 图标帧偏移或长度元数据无效".to_string(),
+            ));
+        }
+
+        file.seek(SeekFrom::Start(image_offset))
+            .map_err(|_| AppError::UnprocessableEntity("ICO 图标帧偏移元数据无效".to_string()))?;
+        let to_read = bytes_in_res.min(40) as usize;
+        let mut frame_head = [0u8; 40];
+        file.read_exact(&mut frame_head[..to_read]).map_err(|_| {
+            AppError::UnprocessableEntity("无法读取 ICO 图标帧头部数据".to_string())
+        })?;
+
+        if to_read >= 8 && &frame_head[..8] == PNG_MAGIC {
+            let (w, h) = parse_png_dimensions(&frame_head[..to_read]).ok_or_else(|| {
+                AppError::UnprocessableEntity("无法解析 ICO 内嵌 PNG 帧尺寸元数据".to_string())
+            })?;
+            check_dimension_bounds(w, h)?;
+        } else {
+            let (w, h) = parse_ico_dib_dimensions(&frame_head[..to_read], bytes_in_res)
+                .ok_or_else(|| {
+                    AppError::UnprocessableEntity(
+                        "无法解析 ICO 内嵌 BMP/DIB 帧尺寸元数据".to_string(),
+                    )
+                })?;
+            check_dimension_bounds(w, h)?;
+        }
+    }
+
+    Ok(())
+}
+
 /// Fail-closed inspection of raster image header dimensions to reject pixel-flood / decompression-bomb
 /// uploads as well as truncated or malformed headers lacking parseable dimensions.
 pub fn validate_raster_dimensions(ext: &str, header_bytes: &[u8]) -> AppResult<()> {
@@ -323,30 +514,15 @@ pub fn validate_raster_dimensions(ext: &str, header_bytes: &[u8]) -> AppResult<(
             check_dimension_bounds(w, h)?;
         }
         "ico" => {
-            if header_bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+            if header_bytes.starts_with(PNG_MAGIC) {
                 let (w, h) = parse_png_dimensions(header_bytes).ok_or_else(|| {
                     AppError::UnprocessableEntity(
                         "无法解析 PNG 格式 ICO 图标尺寸元数据".to_string(),
                     )
                 })?;
                 check_dimension_bounds(w, h)?;
-            } else if header_bytes.len() >= 6 && header_bytes.starts_with(&[0x00, 0x00, 0x01, 0x00])
-            {
-                let frame_count = u16::from_le_bytes([header_bytes[4], header_bytes[5]]);
-                if frame_count == 0 {
-                    return Err(AppError::UnprocessableEntity(
-                        "ICO 图标元数据无效（帧数为 0）".to_string(),
-                    ));
-                }
-                if frame_count > MAX_ICO_FRAME_COUNT {
-                    return Err(AppError::UnprocessableEntity(format!(
-                        "ICO 图标帧数量超出安全上限（最多 {MAX_ICO_FRAME_COUNT} 帧）"
-                    )));
-                }
             } else {
-                return Err(AppError::UnprocessableEntity(
-                    "无法解析 ICO 图标元数据".to_string(),
-                ));
+                validate_ico_directory_bytes(header_bytes)?;
             }
         }
         _ => {
@@ -361,6 +537,7 @@ pub fn validate_raster_dimensions(ext: &str, header_bytes: &[u8]) -> AppResult<(
 /// Validate raster dimensions for a staged file on disk (fail-closed).
 /// For JPEG files whose SOF lies beyond the initial 64KB inspect buffer (e.g. >64KB EXIF/ICC APPn
 /// segments), seeks segment-by-segment directly through the staged file on disk.
+/// For ICO files, seeks directly to each `ICONDIRENTRY` offset to verify embedded PNG frames.
 pub async fn validate_raster_file_dimensions(
     ext: &str,
     staged_path: &Path,
@@ -379,6 +556,13 @@ pub async fn validate_raster_file_dimensions(
             AppError::UnprocessableEntity("无法解析 JPEG 图片尺寸元数据".to_string())
         })?;
         return check_dimension_bounds(w, h);
+    }
+
+    if ext == "ico" && !header_bytes.starts_with(PNG_MAGIC) {
+        let path_owned = staged_path.to_path_buf();
+        return tokio::task::spawn_blocking(move || validate_ico_file_dimensions(&path_owned))
+            .await
+            .map_err(|e| AppError::Internal(format!("ICO dimension scan task failed: {e}")))?;
     }
 
     validate_raster_dimensions(ext, header_bytes)

@@ -15,22 +15,29 @@ use serde_json::Value;
 use webdesk_backend::{
     config::{
         default_trusted_proxies, AppConfig, DEFAULT_DIRECTORY_PROXY_RATE_LIMIT_PER_MIN,
-        DEFAULT_EXTENSION_ID, DEFAULT_MAX_UPLOAD_QUOTA_MB,
+        DEFAULT_EXTENSION_ID, DEFAULT_MAX_UPLOAD_QUOTA_MB, DEFAULT_UPLOAD_RATE_LIMIT_PER_MIN,
+        MIN_METRICS_TOKEN_BYTES,
     },
-    error::AppError,
+    error::{reason_codes, AppError},
     middleware::{auth::AUTH_COOKIE_NAME, request_id::REQUEST_ID_HEADER},
     models::{
         default_desktop_config_from_presets, load_presets_file, ApiResponse, AuthRateLimiter,
         DesktopConfig, DesktopItem, DesktopPage, DockItem, ShardedRateLimiter,
-        MAX_LOGIN_FAILURES_PER_WINDOW, MAX_LOGIN_IP_FAILURES_PER_WINDOW, MAX_SHARES_PER_WINDOW,
-        SHARE_WINDOW,
+        AUTH_LOGIN_SUCCESS_RATE_LIMIT_PER_MIN, MAX_LOGIN_FAILURES_PER_WINDOW,
+        MAX_LOGIN_IP_FAILURES_PER_WINDOW, MAX_SHARES_PER_WINDOW, MAX_URL_LENGTH, SHARE_WINDOW,
     },
     routes::{
+        auth::{MAX_ACTIVE_SESSIONS_PER_USER, MAX_SESSIONS_LIST_LIMIT},
         share::{parse_share_ttl, MAX_SHARE_CONFIG_BYTES},
-        upload::{MAX_SVG_UPLOAD_BYTES, UPLOAD_BODY_LIMIT_BYTES},
+        upload::{MAX_SVG_UPLOAD_BYTES, MAX_UPLOAD_FILES_PER_USER, UPLOAD_BODY_LIMIT_BYTES},
+        wallpaper::{
+            MAX_WALLPAPER_FAVORITES_PER_USER, MAX_WALLPAPER_FAVORITES_TOTAL_BYTES,
+            MAX_WALLPAPER_FAVORITE_DATA_IMAGE_BYTES, MAX_WALLPAPER_FAVORITE_ID_CHARS,
+        },
         widgets::hotlist::resolve_hot_source,
     },
 };
+use zeroize::Zeroizing;
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -695,7 +702,7 @@ fn shared_quota_limits_and_rate_limit_defaults_match_rust_backend() {
         .expect("missing MIN_PROD_JWT_SECRET_BYTES") as usize;
 
     let mut prod_cfg = AppConfig {
-        jwt_secret: "J".repeat(min_jwt_len - 1),
+        jwt_secret: Zeroizing::new("J".repeat(min_jwt_len - 1)),
         ..AppConfig::default()
     };
     assert!(
@@ -703,7 +710,7 @@ fn shared_quota_limits_and_rate_limit_defaults_match_rust_backend() {
         "JWT_SECRET shorter than MIN_PROD_JWT_SECRET_BYTES ({min_jwt_len}) must fail production validation"
     );
 
-    prod_cfg.jwt_secret = "J".repeat(min_jwt_len);
+    prod_cfg.jwt_secret = Zeroizing::new("J".repeat(min_jwt_len));
     assert!(
         prod_cfg.validate_security(true).is_ok(),
         "JWT_SECRET meeting MIN_PROD_JWT_SECRET_BYTES ({min_jwt_len}) must pass"
@@ -874,4 +881,334 @@ fn boot_presets_ts_remains_synced_with_presets_json_subset() {
         boot_val.get("curatedWallpapers").is_none(),
         "bootPresets.ts must never inline heavy curatedWallpapers"
     );
+}
+
+#[test]
+fn shared_constants_json_and_error_reason_codes_match_rust_backend() {
+    let raw_json = read_repo_file("packages/shared/constants.json");
+    let constants: Value =
+        serde_json::from_str(&raw_json).expect("packages/shared/constants.json must be valid JSON");
+
+    // 1. Protocol & Defaults parity
+    assert_eq!(constants["protocol"]["API_BASE_PATH"], "/api/v1");
+    assert_eq!(constants["protocol"]["UPLOADS_BASE_PATH"], "/uploads");
+    assert_eq!(constants["protocol"]["AUTH_COOKIE_NAME"], AUTH_COOKIE_NAME);
+    assert_eq!(
+        constants["protocol"]["REQUEST_ID_HEADER"],
+        REQUEST_ID_HEADER.as_str()
+    );
+    assert_eq!(
+        constants["protocol"]["API_SUCCESS_CODE"].as_i64(),
+        Some(ApiResponse::ok(()).0.code as i64)
+    );
+    assert_eq!(
+        constants["defaults"]["DEFAULT_EXTENSION_ID"],
+        DEFAULT_EXTENSION_ID
+    );
+    let json_proxies: Vec<String> = constants["defaults"]["DEFAULT_TRUSTED_PROXIES"]
+        .as_array()
+        .expect("DEFAULT_TRUSTED_PROXIES array")
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    let rust_proxies: Vec<String> = default_trusted_proxies()
+        .into_iter()
+        .map(|n| n.to_string())
+        .collect();
+    assert_eq!(json_proxies, rust_proxies);
+
+    // 2. Quotas parity (including all Wave 2A hardening limits)
+    let lib_rs = read_repo_file("backend/src/lib.rs");
+    let upload_rs = read_repo_file("backend/src/routes/upload.rs");
+    let config_route_rs = read_repo_file("backend/src/routes/config.rs");
+    let wallpaper_rs = read_repo_file("backend/src/routes/wallpaper.rs");
+    let share_rs = read_repo_file("backend/src/routes/share.rs");
+    let search_rs = read_repo_file("backend/src/routes/search.rs");
+    let weather_rs = read_repo_file("backend/src/routes/widgets/weather.rs");
+    let state_rs = read_repo_file("backend/src/models/state.rs");
+
+    let quotas = constants["quotas"]
+        .as_object()
+        .expect("constants.json quotas object");
+
+    assert_eq!(
+        quotas["DEFAULT_MAX_UPLOAD_QUOTA_MB"].as_u64(),
+        Some(DEFAULT_MAX_UPLOAD_QUOTA_MB)
+    );
+    assert_eq!(
+        quotas["MAX_SINGLE_UPLOAD_BYTES"].as_u64(),
+        Some(parse_rust_uint_const(
+            &upload_rs,
+            "MAX_UPLOAD_BYTES",
+            "backend/src/routes/upload.rs"
+        ))
+    );
+    assert_eq!(
+        quotas["MAX_SVG_UPLOAD_BYTES"].as_u64(),
+        Some(MAX_SVG_UPLOAD_BYTES as u64)
+    );
+    assert_eq!(
+        quotas["UPLOAD_ROUTE_BODY_LIMIT_BYTES"].as_u64(),
+        Some(UPLOAD_BODY_LIMIT_BYTES as u64)
+    );
+    assert_eq!(
+        quotas["JSON_BODY_LIMIT_BYTES"].as_u64(),
+        Some(parse_rust_uint_const(
+            &lib_rs,
+            "JSON_API_BODY_LIMIT_BYTES",
+            "backend/src/lib.rs"
+        ))
+    );
+    assert_eq!(
+        quotas["MAX_SHARE_PAYLOAD_BYTES"].as_u64(),
+        Some(MAX_SHARE_CONFIG_BYTES as u64)
+    );
+    assert_eq!(
+        quotas["MAX_MANUAL_BACKUPS"].as_u64(),
+        Some(parse_rust_uint_const(
+            &config_route_rs,
+            "MAX_MANUAL_BACKUPS_PER_USER",
+            "backend/src/routes/config.rs"
+        ))
+    );
+    assert_eq!(
+        quotas["MAX_AUTO_BACKUPS"].as_u64(),
+        Some(parse_rust_uint_const(
+            &config_route_rs,
+            "MAX_AUTO_BACKUPS_PER_USER",
+            "backend/src/routes/config.rs"
+        ))
+    );
+    assert_eq!(quotas["MIN_PROD_JWT_SECRET_BYTES"].as_u64(), Some(32));
+    assert_eq!(
+        quotas["MIN_METRICS_TOKEN_BYTES"].as_u64(),
+        Some(MIN_METRICS_TOKEN_BYTES as u64)
+    );
+    assert_eq!(
+        quotas["MAX_URL_LENGTH"].as_u64(),
+        Some(MAX_URL_LENGTH as u64)
+    );
+    assert_eq!(
+        quotas["MAX_WALLPAPER_FAVORITE_ID_CHARS"].as_u64(),
+        Some(MAX_WALLPAPER_FAVORITE_ID_CHARS as u64)
+    );
+    assert_eq!(
+        quotas["MAX_WALLPAPER_FAVORITE_DATA_IMAGE_BYTES"].as_u64(),
+        Some(MAX_WALLPAPER_FAVORITE_DATA_IMAGE_BYTES as u64)
+    );
+    assert_eq!(
+        quotas["MAX_WALLPAPER_FAVORITES_PER_USER"].as_u64(),
+        Some(MAX_WALLPAPER_FAVORITES_PER_USER as u64)
+    );
+    assert_eq!(
+        quotas["MAX_WALLPAPER_FAVORITES_TOTAL_BYTES"].as_u64(),
+        Some(MAX_WALLPAPER_FAVORITES_TOTAL_BYTES as u64)
+    );
+    assert_eq!(
+        quotas["MAX_UPLOAD_FILES_PER_USER"].as_u64(),
+        Some(MAX_UPLOAD_FILES_PER_USER as u64)
+    );
+    assert_eq!(
+        quotas["MAX_ACTIVE_SESSIONS_PER_USER"].as_u64(),
+        Some(MAX_ACTIVE_SESSIONS_PER_USER as u64)
+    );
+    assert_eq!(
+        quotas["MAX_SESSIONS_LIST_LIMIT"].as_u64(),
+        Some(MAX_SESSIONS_LIST_LIMIT as u64)
+    );
+
+    // 3. Rate limits parity
+    let rates = constants["rateLimits"]
+        .as_object()
+        .expect("constants.json rateLimits object");
+    assert_eq!(
+        rates["DIRECTORY_PROXY_PER_MIN"].as_u64(),
+        Some(DEFAULT_DIRECTORY_PROXY_RATE_LIMIT_PER_MIN as u64)
+    );
+    assert_eq!(
+        rates["UPLOAD_PER_MIN"].as_u64(),
+        Some(DEFAULT_UPLOAD_RATE_LIMIT_PER_MIN as u64)
+    );
+    assert_eq!(
+        rates["CONFIG_WRITE_PER_MIN"].as_u64(),
+        Some(parse_rust_uint_const(
+            &config_route_rs,
+            "CONFIG_WRITE_RATE_LIMIT_PER_MIN",
+            "backend/src/routes/config.rs"
+        ))
+    );
+    assert_eq!(
+        rates["BACKUP_WRITE_PER_MIN"].as_u64(),
+        Some(parse_rust_uint_const(
+            &config_route_rs,
+            "BACKUP_WRITE_RATE_LIMIT_PER_MIN",
+            "backend/src/routes/config.rs"
+        ))
+    );
+    assert_eq!(
+        rates["WALLPAPER_FAV_WRITE_PER_MIN"].as_u64(),
+        Some(parse_rust_uint_const(
+            &wallpaper_rs,
+            "WALLPAPER_FAV_WRITE_RATE_LIMIT_PER_MIN",
+            "backend/src/routes/wallpaper.rs"
+        ))
+    );
+    assert_eq!(
+        rates["AUTH_REGISTER_PER_MIN"].as_u64(),
+        Some(parse_rust_uint_const(
+            &state_rs,
+            "MAX_REGISTERS_PER_WINDOW",
+            "backend/src/models/state.rs"
+        ))
+    );
+    assert_eq!(
+        rates["AUTH_LOGIN_SUCCESS_PER_MIN"].as_u64(),
+        Some(AUTH_LOGIN_SUCCESS_RATE_LIMIT_PER_MIN as u64)
+    );
+    assert_eq!(
+        rates["AUTH_LOGIN_ACCOUNT_FAILURES_5M"].as_u64(),
+        Some(MAX_LOGIN_FAILURES_PER_WINDOW as u64)
+    );
+    assert_eq!(
+        rates["AUTH_LOGIN_IP_FAILURES_5M"].as_u64(),
+        Some(MAX_LOGIN_IP_FAILURES_PER_WINDOW as u64)
+    );
+    assert_eq!(
+        rates["SHARE_CREATE_PER_HOUR"].as_u64(),
+        Some(MAX_SHARES_PER_WINDOW as u64)
+    );
+    assert_eq!(
+        rates["SHARE_READ_PER_MIN"].as_u64(),
+        Some(parse_rust_uint_const(
+            &share_rs,
+            "SHARE_GET_RATE_LIMIT_PER_MIN",
+            "backend/src/routes/share.rs"
+        ))
+    );
+    assert_eq!(
+        rates["SEARCH_TRANSLATE_PER_MIN"].as_u64(),
+        Some(parse_rust_uint_const(
+            &search_rs,
+            "TRANSLATE_RATE_LIMIT_PER_MIN",
+            "backend/src/routes/search.rs"
+        ))
+    );
+    assert_eq!(
+        rates["SEARCH_SUGGEST_PER_MIN"].as_u64(),
+        Some(parse_rust_uint_const(
+            &search_rs,
+            "SUGGEST_RATE_LIMIT_PER_MIN",
+            "backend/src/routes/search.rs"
+        ))
+    );
+    assert_eq!(
+        rates["WEATHER_ANON_PER_MIN"].as_u64(),
+        Some(parse_rust_uint_const(
+            &weather_rs,
+            "WEATHER_ANON_RATE_LIMIT_PER_MIN",
+            "backend/src/routes/widgets/weather.rs"
+        ))
+    );
+    assert_eq!(
+        rates["WEATHER_USER_PER_MIN"].as_u64(),
+        Some(parse_rust_uint_const(
+            &weather_rs,
+            "WEATHER_USER_RATE_LIMIT_PER_MIN",
+            "backend/src/routes/widgets/weather.rs"
+        ))
+    );
+    assert_eq!(
+        rates["WEATHER_CITY_SEARCH_PER_MIN"].as_u64(),
+        Some(parse_rust_uint_const(
+            &weather_rs,
+            "WEATHER_CITY_SEARCH_RATE_LIMIT_PER_MIN",
+            "backend/src/routes/widgets/weather.rs"
+        ))
+    );
+    assert_eq!(
+        rates["WEATHER_FORCE_REFRESH_PER_MIN"].as_u64(),
+        Some(parse_rust_uint_const(
+            &weather_rs,
+            "WEATHER_FORCE_REFRESH_RATE_LIMIT_PER_MIN",
+            "backend/src/routes/widgets/weather.rs"
+        ))
+    );
+
+    // 4. API_ERROR_REASON_CODES parity between `packages/shared/src/constants.ts` and `error::reason_codes`
+    let shared_ts = read_shared_contracts_ts();
+    let reason_block_re =
+        Regex::new(r"(?s)export\s+const\s+API_ERROR_REASON_CODES\s*=\s*\{(.*?)\}\s*as\s+const\s*;")
+            .expect("valid reason codes regex");
+    let reason_body = reason_block_re
+        .captures(&shared_ts)
+        .and_then(|c| c.get(1))
+        .expect("API_ERROR_REASON_CODES block in constants.ts")
+        .as_str();
+    let pair_re =
+        Regex::new(r#"(?m)^\s*([A-Z0-9_]+)\s*:\s*['"]([A-Z0-9_]+)['"]\s*,?\s*$"#).unwrap();
+    let ts_reason_codes: BTreeMap<String, String> = pair_re
+        .captures_iter(reason_body)
+        .map(|c| (c[1].to_string(), c[2].to_string()))
+        .collect();
+
+    let rust_reason_codes: BTreeMap<&str, &str> = BTreeMap::from([
+        ("BAD_REQUEST", reason_codes::BAD_REQUEST),
+        ("VALIDATION_FAILED", reason_codes::VALIDATION_FAILED),
+        ("UNAUTHORIZED", reason_codes::UNAUTHORIZED),
+        ("INVALID_CREDENTIALS", reason_codes::INVALID_CREDENTIALS),
+        ("SESSION_REVOKED", reason_codes::SESSION_REVOKED),
+        ("FORBIDDEN", reason_codes::FORBIDDEN),
+        ("ADMIN_REQUIRED", reason_codes::ADMIN_REQUIRED),
+        ("ACCOUNT_DISABLED", reason_codes::ACCOUNT_DISABLED),
+        (
+            "ADMIN_SELF_ACTION_FORBIDDEN",
+            reason_codes::ADMIN_SELF_ACTION_FORBIDDEN,
+        ),
+        ("LAST_ADMIN_PROTECTED", reason_codes::LAST_ADMIN_PROTECTED),
+        ("REGISTRATION_DISABLED", reason_codes::REGISTRATION_DISABLED),
+        ("INVITE_CODE_REQUIRED", reason_codes::INVITE_CODE_REQUIRED),
+        ("INVITE_CODE_INVALID", reason_codes::INVITE_CODE_INVALID),
+        ("MAX_USERS_REACHED", reason_codes::MAX_USERS_REACHED),
+        ("NOT_FOUND", reason_codes::NOT_FOUND),
+        ("CONFLICT", reason_codes::CONFLICT),
+        ("USER_ALREADY_EXISTS", reason_codes::USER_ALREADY_EXISTS),
+        (
+            "CONFIG_VERSION_CONFLICT",
+            reason_codes::CONFIG_VERSION_CONFLICT,
+        ),
+        ("PAYLOAD_TOO_LARGE", reason_codes::PAYLOAD_TOO_LARGE),
+        ("QUOTA_EXCEEDED", reason_codes::QUOTA_EXCEEDED),
+        ("UNPROCESSABLE_ENTITY", reason_codes::UNPROCESSABLE_ENTITY),
+        ("TOO_MANY_REQUESTS", reason_codes::TOO_MANY_REQUESTS),
+        ("INTERNAL_SERVER_ERROR", reason_codes::INTERNAL_SERVER_ERROR),
+        ("BAD_GATEWAY", reason_codes::BAD_GATEWAY),
+        ("SERVICE_UNAVAILABLE", reason_codes::SERVICE_UNAVAILABLE),
+        ("DATABASE_BUSY", reason_codes::DATABASE_BUSY),
+    ]);
+
+    assert_eq!(
+        ts_reason_codes.len(),
+        rust_reason_codes.len(),
+        "API_ERROR_REASON_CODES count drifted from Rust error::reason_codes"
+    );
+    let json_reason_codes = constants["protocol"]["API_ERROR_REASON_CODES"]
+        .as_object()
+        .expect("constants.json protocol.API_ERROR_REASON_CODES object");
+    assert_eq!(
+        json_reason_codes.len(),
+        rust_reason_codes.len(),
+        "constants.json API_ERROR_REASON_CODES count drifted from Rust error::reason_codes"
+    );
+    for (k, rust_val) in rust_reason_codes {
+        assert_eq!(
+            ts_reason_codes.get(k).map(String::as_str),
+            Some(rust_val),
+            "API_ERROR_REASON_CODES.{k} drifted from Rust reason_codes::{k}"
+        );
+        assert_eq!(
+            json_reason_codes.get(k).and_then(|v| v.as_str()),
+            Some(rust_val),
+            "constants.json API_ERROR_REASON_CODES.{k} drifted from Rust reason_codes::{k}"
+        );
+    }
 }

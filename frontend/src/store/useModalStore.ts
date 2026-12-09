@@ -20,6 +20,7 @@ export type ModalId =
 export type ModalType = ModalId;
 
 export type AddIconTabId = 'directory' | 'widgets' | 'tools' | 'custom';
+export type AuthModalInitialTab = 'login' | 'register';
 
 export interface EditingItemTarget {
   item: DesktopItem;
@@ -30,6 +31,16 @@ export interface EditingItemTarget {
 export interface IframePreviewTarget {
   url: string;
   title: string;
+}
+
+export interface ConfirmDialogRequest {
+  title: string;
+  description: string;
+  confirmLabel?: string;
+  cancelLabel?: string;
+  danger?: boolean;
+  onConfirm: () => void;
+  onCancel?: () => void;
 }
 
 export type ContextMenuTarget =
@@ -51,12 +62,16 @@ export interface ModalStoreState {
   settingsTab: SettingsTabId;
   wallpaperTab: string;
   addIconTab: AddIconTabId;
+  authInitialTab: AuthModalInitialTab;
+  authPrefillInviteCode: string;
   openFolderId: string | null;
   editingItem: EditingItemTarget | null;
   contextMenu: ContextMenuState | null;
 
   /** In-page iframe quick preview modal state */
   iframePreview: IframePreviewTarget | null;
+  /** Non-blocking in-app confirmation dialog (replaces blocking window.confirm) */
+  confirmDialog: ConfirmDialogRequest | null;
   /** Emergency custom CSS / config rescue modal (`Ctrl/Cmd + Shift + ?`) */
   rescueModalOpen: boolean;
   /** Transient item ID highlighted after Omni-Search `Ctrl+Enter` jump */
@@ -68,6 +83,8 @@ export interface ModalStoreState {
       settingsTab?: SettingsTabId;
       wallpaperTab?: string;
       addIconTab?: AddIconTabId;
+      authTab?: AuthModalInitialTab;
+      inviteCode?: string;
     },
   ) => void;
   closeModal: () => void;
@@ -84,22 +101,28 @@ export interface ModalStoreState {
   openIframePreview: (urlOrTarget: string | IframePreviewTarget, title?: string) => void;
   closeIframePreview: () => void;
 
+  openConfirmDialog: (request: ConfirmDialogRequest) => void;
+  closeConfirmDialog: () => void;
+
   setRescueModalOpen: (open: boolean) => void;
   flashHighlightItem: (id: string | null, durationMs?: number) => void;
 }
 
 let highlightClearTimer: ReturnType<typeof setTimeout> | null = null;
 
-export const useModalStore = create<ModalStoreState>((set) => ({
+export const useModalStore = create<ModalStoreState>((set, get) => ({
   activeModal: null,
   settingsTab: 'openMode',
   wallpaperTab: 'bing',
   addIconTab: 'directory',
+  authInitialTab: 'login',
+  authPrefillInviteCode: '',
   openFolderId: null,
   editingItem: null,
   contextMenu: null,
 
   iframePreview: null,
+  confirmDialog: null,
   rescueModalOpen: false,
   highlightedItemId: null,
 
@@ -110,12 +133,17 @@ export const useModalStore = create<ModalStoreState>((set) => ({
       settingsTab: options?.settingsTab ?? state.settingsTab,
       wallpaperTab: options?.wallpaperTab ?? state.wallpaperTab,
       addIconTab: options?.addIconTab ?? state.addIconTab,
+      authInitialTab: modal === 'auth' ? (options?.authTab ?? 'login') : state.authInitialTab,
+      authPrefillInviteCode:
+        modal === 'auth' ? (options?.inviteCode ?? '') : state.authPrefillInviteCode,
     })),
 
   closeModal: () =>
     set({
       activeModal: null,
       editingItem: null,
+      authInitialTab: 'login',
+      authPrefillInviteCode: '',
     }),
 
   setSettingsTab: (settingsTab) => set({ settingsTab }),
@@ -162,6 +190,21 @@ export const useModalStore = create<ModalStoreState>((set) => ({
   },
 
   closeIframePreview: () => set({ iframePreview: null }),
+
+  openConfirmDialog: (confirmDialog) => {
+    const previous = get().confirmDialog;
+    if (previous && previous !== confirmDialog && typeof previous.onCancel === 'function') {
+      set({ confirmDialog: null });
+      try {
+        previous.onCancel();
+      } catch {
+        // Isolate previous dialog cancel callback errors
+      }
+    }
+    set({ confirmDialog, contextMenu: null });
+  },
+
+  closeConfirmDialog: () => set({ confirmDialog: null }),
 
   setRescueModalOpen: (rescueModalOpen) => set({ rescueModalOpen }),
 

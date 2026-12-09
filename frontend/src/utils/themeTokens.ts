@@ -1,6 +1,7 @@
+import { WEB_STORAGE_KEYS } from '@webdesk/shared';
 import type { DockSettings, ThemeMode, UserSettings, WallpaperSettings } from '../types/index.ts';
 
-export const SUN_TIMES_STORAGE_KEY = 'webdesk_sun_times_v1';
+export const SUN_TIMES_STORAGE_KEY = WEB_STORAGE_KEYS.SUN_TIMES;
 
 export interface CachedSunTimes {
   sunrise: string;
@@ -173,6 +174,9 @@ export function applyDomThemeTokens(input: DomThemeTokenInput, now = new Date())
 
   root.classList.toggle('dark', isDark);
   root.setAttribute('data-theme', dataTheme);
+  if (root.style) {
+    root.style.colorScheme = isDark ? 'dark' : 'light';
+  }
   applyThemeColorMeta(resolveThemeMetaColor(dataTheme, isDark));
 }
 

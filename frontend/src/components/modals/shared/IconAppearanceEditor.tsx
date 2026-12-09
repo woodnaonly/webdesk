@@ -44,8 +44,8 @@ export const TileSizeSelector: React.FC<TileSizeSelectorProps> = ({
             onClick={() => onChange(sz)}
             className={`${compact ? 'px-2.5 py-1' : 'px-3 py-1.5'} rounded-lg text-xs font-medium border transition-colors cursor-pointer ${
               value === sz
-                ? 'bg-[#1890ff] text-white border-[#1890ff] shadow-sm'
-                : 'bg-white/70 dark:bg-white/10 text-[var(--mac-text-primary)] border-[var(--mac-card-border)] hover:border-[#1890ff]/50'
+                ? 'bg-[var(--p-c)] text-white border-[var(--p-c)] shadow-sm'
+                : 'bg-white/70 dark:bg-white/10 text-[var(--mac-text-primary)] border-[var(--mac-card-border)] hover:border-[var(--p-c)]/50'
             }`}
           >
             {sz}
@@ -127,7 +127,7 @@ export interface IconAppearanceEditorProps {
 }
 
 const INPUT_CLASS =
-  'w-full px-3 py-2 rounded-lg text-xs bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[#1890ff]/50';
+  'w-full px-3 py-2 rounded-lg text-xs bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--p-c)]/50';
 
 /**
  * Shared icon appearance form fields used by both `EditItemModal` and `CustomIconFormPanel`.
@@ -189,7 +189,7 @@ export const IconAppearanceEditor: React.FC<IconAppearanceEditorProps> = ({
           value={url}
           onChange={(e) => onUrlChange(e.target.value)}
           placeholder="https://example.com"
-          className="flex-1 px-3 py-2 rounded-lg text-xs bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[#1890ff]/50"
+          className="flex-1 px-3 py-2 rounded-lg text-xs bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--p-c)]/50"
         />
         <button
           type="button"
@@ -197,8 +197,8 @@ export const IconAppearanceEditor: React.FC<IconAppearanceEditorProps> = ({
           onClick={onFetchIcon}
           className={
             layout === 'custom'
-              ? 'inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-medium bg-[#1890ff] hover:bg-[#1677ff] text-white transition-colors cursor-pointer disabled:opacity-60 shrink-0'
-              : 'inline-flex items-center gap-1 px-3 py-2 rounded-lg text-xs font-medium bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] hover:border-[#1890ff] text-[var(--mac-text-primary)] cursor-pointer shrink-0'
+              ? 'inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-medium bg-[var(--p-c)] hover:brightness-95 text-white transition-colors cursor-pointer disabled:opacity-60 shrink-0'
+              : 'inline-flex items-center gap-1 px-3 py-2 rounded-lg text-xs font-medium bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] hover:border-[var(--p-c)] text-[var(--mac-text-primary)] cursor-pointer shrink-0'
           }
         >
           {fetchingIcon ? (
@@ -228,7 +228,7 @@ export const IconAppearanceEditor: React.FC<IconAppearanceEditorProps> = ({
           readOnly={isCompactIcon}
           onChange={(e) => onIconUrlChange(e.target.value)}
           placeholder={iconSourcePlaceholder}
-          className="flex-1 px-3 py-2 rounded-lg text-xs bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[#1890ff]/50"
+          className="flex-1 px-3 py-2 rounded-lg text-xs bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--p-c)]/50"
         />
         {showClearIconButton && icon.trim() && onClearIcon && (
           <button
@@ -244,7 +244,7 @@ export const IconAppearanceEditor: React.FC<IconAppearanceEditorProps> = ({
           type="button"
           disabled={uploadingIcon}
           onClick={() => fileInputRef.current?.click()}
-          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] hover:border-[#1890ff] text-[var(--mac-text-primary)] cursor-pointer shrink-0"
+          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] hover:border-[var(--p-c)] text-[var(--mac-text-primary)] cursor-pointer shrink-0"
         >
           {uploadingIcon ? (
             <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -373,7 +373,7 @@ export const IconAppearanceEditor: React.FC<IconAppearanceEditorProps> = ({
         {showIconifyHint && (
           <div className="space-y-1 flex flex-col justify-end">
             <div className="text-[11px] text-[var(--mac-text-secondary)] flex items-center gap-1">
-              <Sparkles className="w-3 h-3 text-[#1890ff] shrink-0" />
+              <Sparkles className="w-3 h-3 text-[var(--p-c)] shrink-0" />
               右侧可搜索 20万+ 矢量图标并自由着色
             </div>
           </div>

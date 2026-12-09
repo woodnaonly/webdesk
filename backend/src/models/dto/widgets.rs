@@ -12,6 +12,8 @@ pub struct TodoItem {
     pub done: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priority: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due_date: Option<String>,
     pub created_at: String,
 }
 
@@ -59,6 +61,12 @@ pub struct PomodoroState {
         deserialize_with = "deserialize_optional_daily_history"
     )]
     pub daily_history: Option<HashMap<String, u32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_todo_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_start_next: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify_desktop: Option<bool>,
 }
 
 impl Default for PomodoroState {
@@ -69,8 +77,24 @@ impl Default for PomodoroState {
             long_break_minutes: 15,
             completed_count: 0,
             daily_history: None,
+            bound_todo_id: None,
+            auto_start_next: None,
+            notify_desktop: None,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtensionProfile {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub enabled_ids: Vec<String>,
+    #[serde(default)]
+    pub disabled_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -93,6 +117,8 @@ pub struct WidgetData {
     pub weather_coords: Option<WeatherCoords>,
     #[serde(default)]
     pub pomodoro: PomodoroState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension_profiles: Option<Vec<ExtensionProfile>>,
 }
 
 fn default_weather_city() -> String {
@@ -107,6 +133,7 @@ impl Default for WidgetData {
             weather_city: default_weather_city(),
             weather_coords: None,
             pomodoro: PomodoroState::default(),
+            extension_profiles: None,
         }
     }
 }

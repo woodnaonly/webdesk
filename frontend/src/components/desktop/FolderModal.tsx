@@ -1,12 +1,14 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { SortableContext, rectSortingStrategy, useSortable } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
-import { Plus, X, ArrowUpRight, ExternalLink, Search } from 'lucide-react';
+import { ArrowDownAZ, ArrowUpRight, ExternalLink, Layers, Plus, Search, X } from 'lucide-react';
 import { ModalShell } from '@/components/modals/ModalShell';
 import { useProgressiveList } from '@/hooks/useProgressiveList';
+import { useI18n } from '@/i18n';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
 import type { DesktopItem } from '@/types';
+import { isImeComposing } from '@/utils/keyboard';
 import { normalizeUrl, openUrl } from '@/utils/layout';
 import { sanitizeHttpUrl } from '@/utils/urlSafety';
 import {
@@ -91,7 +93,7 @@ const SortableFolderChild: React.FC<SortableFolderChildProps> = React.memo(
             }
           }}
           title={child.description ? `${child.name} — ${child.description}` : child.name}
-          className="group relative flex cursor-pointer flex-col items-center rounded-2xl outline-none focus-visible:ring-2 focus-visible:ring-[#1890ff]"
+          className="group relative flex cursor-pointer flex-col items-center rounded-2xl outline-none focus-visible:ring-2 focus-visible:ring-[var(--p-c)]"
         >
           <div
             className={`relative rounded-[inherit] transition-transform duration-150 group-hover:scale-[1.07] group-active:scale-95 ${
@@ -118,7 +120,7 @@ const SortableFolderChild: React.FC<SortableFolderChildProps> = React.memo(
             {shortcutBadge !== undefined && (
               <span
                 aria-hidden="true"
-                className="animate-modal-in pointer-events-none absolute -top-2 -right-2 z-20 flex h-5 min-w-5 items-center justify-center rounded-full border border-white/65 bg-[#1890ff] px-1 text-[11px] font-bold text-white shadow-md"
+                className="animate-modal-in pointer-events-none absolute -top-2 -right-2 z-20 flex h-5 min-w-5 items-center justify-center rounded-full border border-white/65 bg-[var(--p-c)] px-1 text-[11px] font-bold text-white shadow-md"
               >
                 {shortcutBadge}
               </span>
@@ -136,6 +138,7 @@ const SortableFolderChild: React.FC<SortableFolderChildProps> = React.memo(
 SortableFolderChild.displayName = 'SortableFolderChild';
 
 export const FolderModal: React.FC = () => {
+  const { t } = useI18n();
   const openFolderId = useModalStore((s) => s.openFolderId);
   const closeFolder = useModalStore((s) => s.closeFolder);
   const openContextMenu = useModalStore((s) => s.openContextMenu);
@@ -145,6 +148,7 @@ export const FolderModal: React.FC = () => {
   const openInNewTab = useDesktopStore((s) => s.settings.openMode.iconOpenInNewTab);
   const renameFolder = useDesktopStore((s) => s.renameFolder);
   const addItemToFolder = useDesktopStore((s) => s.addItemToFolder);
+  const updateItem = useDesktopStore((s) => s.updateItem);
 
   const activeDrag = useActiveDrag();
   const { altBadgesVisible } = useDesktopGridDnd();
@@ -276,6 +280,26 @@ export const FolderModal: React.FC = () => {
     openFolderUrlsInBackground(folder.name, children);
   };
 
+  const handleSortFolderChildren = (by: 'name' | 'type') => {
+    if (children.length < 2) return;
+    const typeOrder: Record<DesktopItem['type'], number> = {
+      link: 0,
+      tool: 1,
+      system: 2,
+      folder: 3,
+      widget: 4,
+    };
+    const sorted = [...children].sort((a, b) => {
+      if (by === 'type') {
+        const diff = (typeOrder[a.type] ?? 9) - (typeOrder[b.type] ?? 9);
+        if (diff !== 0) return diff;
+      }
+      return a.name.localeCompare(b.name, 'zh-Hans-CN', { numeric: true, sensitivity: 'base' });
+    });
+    updateItem(folder.id, { children: sorted }, pageIndex);
+    toast.success(by === 'name' ? '已按名称排序文件夹内图标' : '已按类型排序文件夹内图标');
+  };
+
   const handleQuickAdd = (e: React.FormEvent) => {
     e.preventDefault();
     const url = normalizeUrl(newUrl);
@@ -318,6 +342,7 @@ export const FolderModal: React.FC = () => {
       }`}
     >
       {/* Floating Editable Folder Title */}
+      {/* biome-ignore lint/a11y/useKeyWithClickEvents: Pointer-only propagation guard; Escape is handled at dialog level */}
       <div
         onMouseDown={(e) => e.stopPropagation()}
         onClick={(e) => e.stopPropagation()}
@@ -329,6 +354,7 @@ export const FolderModal: React.FC = () => {
           onChange={(e) => setTitle(e.target.value)}
           onBlur={commitTitle}
           onKeyDown={(e) => {
+            if (isImeComposing(e)) return;
             if (e.key === 'Enter') {
               e.currentTarget.blur();
             } else if (e.key === 'Escape') {
@@ -338,12 +364,14 @@ export const FolderModal: React.FC = () => {
               e.currentTarget.blur();
             }
           }}
-          aria-label="文件夹名称"
+          placeholder={t('folder.renamePlaceholder')}
+          aria-label={t('folder.renamePlaceholder')}
           className="tile-label-shadow w-full max-w-[340px] rounded-xl bg-transparent px-3 py-1 text-center text-[24px] font-medium text-white outline-none transition-colors hover:bg-white/10 focus:bg-white/18"
         />
       </div>
 
       {/* Frosted Folder Container */}
+      {/* biome-ignore lint/a11y/useKeyWithClickEvents: Pointer-only propagation guard; Escape is handled at dialog level */}
       <div
         ref={registerFolderPanelElement}
         data-progressive-scroll-root="1"
@@ -353,35 +381,55 @@ export const FolderModal: React.FC = () => {
           isDraggingOutOfFolder ? 'scale-[0.985] ring-2 ring-sky-400/75' : ''
         }`}
       >
-        {/* Top-Right Action Controls (Search for large folders, Open All Links & Close) */}
+        {/* Top-Right Action Controls (Search & Sort when >= 6 items, Open All Links & Close) */}
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-          {children.length > 24 ? (
-            <div className="relative min-w-[180px] max-w-[260px] flex-1">
-              <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-white/60" />
-              <input
-                type="text"
-                value={searchKeyword}
-                onChange={(e) => setSearchKeyword(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Escape' && searchKeyword) {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    setSearchKeyword('');
-                  }
-                }}
-                placeholder={`检索文件夹内全部 ${children.length} 项...`}
-                className="h-7 w-full rounded-full border border-white/20 bg-black/20 pr-7 pl-8 text-xs text-white placeholder:text-white/55 outline-none focus:border-white/55 focus:bg-black/30"
-              />
-              {searchKeyword && (
-                <button
-                  type="button"
-                  onClick={() => setSearchKeyword('')}
-                  aria-label="清空文件夹搜索"
-                  className="absolute top-1/2 right-2 -translate-y-1/2 text-white/65 hover:text-white cursor-pointer"
-                >
-                  <X className="h-3 w-3" />
-                </button>
-              )}
+          {children.length >= 6 ? (
+            <div className="flex flex-wrap items-center gap-1.5 min-w-0 flex-1">
+              <div className="relative min-w-[160px] max-w-[240px] flex-1">
+                <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-white/60" />
+                <input
+                  type="text"
+                  value={searchKeyword}
+                  onChange={(e) => setSearchKeyword(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape' && searchKeyword) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setSearchKeyword('');
+                    }
+                  }}
+                  placeholder={`检索文件夹内全部 ${children.length} 项...`}
+                  className="h-7 w-full rounded-full border border-white/20 bg-black/20 pr-7 pl-8 text-xs text-white placeholder:text-white/55 outline-none focus:border-white/55 focus:bg-black/30"
+                />
+                {searchKeyword && (
+                  <button
+                    type="button"
+                    onClick={() => setSearchKeyword('')}
+                    aria-label="清空文件夹搜索"
+                    className="absolute top-1/2 right-2 -translate-y-1/2 text-white/65 hover:text-white cursor-pointer"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => handleSortFolderChildren('name')}
+                title="按名称 A-Z 排序"
+                className="flex h-7 cursor-pointer items-center gap-1 rounded-full bg-black/18 px-2.5 text-[11px] font-medium text-white/85 transition-colors hover:bg-black/32 hover:text-white"
+              >
+                <ArrowDownAZ className="h-3 w-3" />
+                <span>名称</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSortFolderChildren('type')}
+                title="按类型排序"
+                className="flex h-7 cursor-pointer items-center gap-1 rounded-full bg-black/18 px-2.5 text-[11px] font-medium text-white/85 transition-colors hover:bg-black/32 hover:text-white"
+              >
+                <Layers className="h-3 w-3" />
+                <span>类型</span>
+              </button>
             </div>
           ) : (
             <div />
@@ -417,48 +465,55 @@ export const FolderModal: React.FC = () => {
               未在此文件夹中找到匹配「{searchKeyword.trim()}」的图标
             </div>
           ) : (
-            <div
-              className="mt-1 grid justify-items-center gap-x-6 gap-y-6"
-              style={{
-                gridTemplateColumns: `repeat(auto-fill, minmax(${tileSize + 24}px, 1fr))`,
-              }}
-            >
-              {visibleChildren.map((child, idx) => (
-                <SortableFolderChild
-                  key={child.id}
-                  child={child}
-                  folderId={folder.id}
-                  pageIndex={pageIndex}
-                  tileSize={tileSize}
-                  borderRadius={iconSettings.borderRadius}
-                  dragDisabled={Boolean(trimmedSearch)}
-                  shortcutBadge={altBadgesVisible && idx < 9 ? idx + 1 : undefined}
-                  onClick={handleChildClick}
-                  onContextMenu={handleChildContextMenu}
-                />
-              ))}
-
-              {/* Quick "+ 添加" tile inside folder */}
-              {!trimmedSearch && (
-                <button
-                  type="button"
-                  onClick={() => setAdding((v) => !v)}
-                  className="group flex cursor-pointer flex-col items-center outline-none select-none"
-                >
-                  <div
-                    className="flex items-center justify-center border border-dashed border-white/45 bg-white/15 text-white/90 transition-all duration-150 group-hover:scale-[1.06] group-hover:border-white/80 group-hover:bg-white/25"
-                    style={{
-                      width: tileSize,
-                      height: tileSize,
-                      borderRadius: Math.min(iconSettings.borderRadius, Math.round(tileSize / 2)),
-                    }}
-                  >
-                    <Plus className="h-6 w-6" />
-                  </div>
-                  <span className="tile-label-shadow mt-1.5 text-[12px] text-white/90">添加</span>
-                </button>
+            <>
+              {!trimmedSearch && children.length === 0 && (
+                <div className="mb-3 text-center text-xs text-white/70">{t('folder.empty')}</div>
               )}
-            </div>
+              <div
+                className="mt-1 grid justify-items-center gap-x-6 gap-y-6"
+                style={{
+                  gridTemplateColumns: `repeat(auto-fill, minmax(${tileSize + 24}px, 1fr))`,
+                }}
+              >
+                {visibleChildren.map((child, idx) => (
+                  <SortableFolderChild
+                    key={child.id}
+                    child={child}
+                    folderId={folder.id}
+                    pageIndex={pageIndex}
+                    tileSize={tileSize}
+                    borderRadius={iconSettings.borderRadius}
+                    dragDisabled={Boolean(trimmedSearch)}
+                    shortcutBadge={altBadgesVisible && idx < 9 ? idx + 1 : undefined}
+                    onClick={handleChildClick}
+                    onContextMenu={handleChildContextMenu}
+                  />
+                ))}
+
+                {/* Quick "+ 添加" tile inside folder */}
+                {!trimmedSearch && (
+                  <button
+                    type="button"
+                    onClick={() => setAdding((v) => !v)}
+                    className="group flex cursor-pointer flex-col items-center outline-none select-none"
+                  >
+                    <div
+                      className="flex items-center justify-center border border-dashed border-white/45 bg-white/15 text-white/90 transition-all duration-150 group-hover:scale-[1.06] group-hover:border-white/80 group-hover:bg-white/25"
+                      style={{
+                        width: tileSize,
+                        height: tileSize,
+                        borderRadius: Math.min(iconSettings.borderRadius, Math.round(tileSize / 2)),
+                      }}
+                    >
+                      <Plus className="h-6 w-6" />
+                    </div>
+                    <span className="tile-label-shadow mt-1.5 text-[12px] text-white/90">
+                      {t('common.add')}
+                    </span>
+                  </button>
+                )}
+              </div>
+            </>
           )}
         </SortableContext>
 
@@ -497,7 +552,7 @@ export const FolderModal: React.FC = () => {
             />
             <button
               type="submit"
-              className="flex items-center gap-1 rounded-lg bg-[#1890ff] px-4 py-1.5 text-xs font-medium text-white transition-colors hover:bg-[#1677ff]"
+              className="flex items-center gap-1 rounded-lg bg-[var(--p-c)] px-4 py-1.5 text-xs font-medium text-white transition-all hover:brightness-95"
             >
               <ArrowUpRight className="h-3.5 w-3.5" />
               <span>添加到此文件夹</span>
@@ -507,7 +562,7 @@ export const FolderModal: React.FC = () => {
               onClick={() => setAdding(false)}
               className="rounded-lg bg-white/15 px-3 py-1.5 text-xs text-white/85 transition-colors hover:bg-white/25"
             >
-              取消
+              {t('common.cancel')}
             </button>
           </form>
         )}

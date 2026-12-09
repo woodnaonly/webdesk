@@ -15,7 +15,9 @@ import {
   Plus,
   Image as ImageIcon,
   Settings,
+  Shield,
 } from 'lucide-react';
+import { useI18n } from '@/i18n';
 import { useAuthStore } from '@/store/useAuthStore';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
@@ -46,6 +48,7 @@ export function shouldShowExtensionEntry(options?: {
 }
 
 export const TopBar: React.FC = () => {
+  const { t, locale } = useI18n();
   const user = useAuthStore((s) => s.user);
   const isAuthenticated = useAuthStore((s) => s.isAuthenticated);
 
@@ -63,11 +66,22 @@ export const TopBar: React.FC = () => {
 
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const mobileMenuRef = useRef<HTMLDivElement | null>(null);
+  const mobileMenuTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const mobileMenuListRef = useRef<HTMLDivElement | null>(null);
 
   const showExtensionsButton = useMemo(() => shouldShowExtensionEntry(), []);
+  const showAdminEntry = isAuthenticated && user?.role === 'admin' && !isChromeExtension();
 
   useEffect(() => {
     if (!mobileMenuOpen) return;
+
+    const rafId = window.requestAnimationFrame(() => {
+      const firstItem = mobileMenuListRef.current?.querySelector<HTMLButtonElement>(
+        '[role="menuitem"]:not(:disabled)',
+      );
+      firstItem?.focus();
+    });
+
     const onPointerDown = (e: PointerEvent) => {
       if (mobileMenuRef.current && !mobileMenuRef.current.contains(e.target as Node)) {
         setMobileMenuOpen(false);
@@ -77,15 +91,55 @@ export const TopBar: React.FC = () => {
       if (e.key === 'Escape') {
         e.preventDefault();
         setMobileMenuOpen(false);
+        mobileMenuTriggerRef.current?.focus();
       }
     };
     document.addEventListener('pointerdown', onPointerDown);
     window.addEventListener('keydown', onKeyDown);
     return () => {
+      window.cancelAnimationFrame(rafId);
       document.removeEventListener('pointerdown', onPointerDown);
       window.removeEventListener('keydown', onKeyDown);
     };
   }, [mobileMenuOpen]);
+
+  const handleMobileMenuKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      setMobileMenuOpen(false);
+      mobileMenuTriggerRef.current?.focus();
+      return;
+    }
+
+    if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp' && e.key !== 'Home' && e.key !== 'End') {
+      return;
+    }
+
+    const menuEl = mobileMenuListRef.current;
+    if (!menuEl) return;
+    const items = Array.from(
+      menuEl.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)'),
+    );
+    if (items.length === 0) return;
+
+    e.preventDefault();
+    e.stopPropagation();
+
+    const currentIdx = items.indexOf(document.activeElement as HTMLButtonElement);
+    let nextIdx = 0;
+    if (e.key === 'Home') {
+      nextIdx = 0;
+    } else if (e.key === 'End') {
+      nextIdx = items.length - 1;
+    } else if (e.key === 'ArrowDown') {
+      nextIdx = currentIdx < 0 ? 0 : (currentIdx + 1) % items.length;
+    } else {
+      nextIdx = currentIdx <= 0 ? items.length - 1 : currentIdx - 1;
+    }
+
+    items[nextIdx]?.focus();
+  };
 
   const handleManualSync = async () => {
     if (!isAuthenticated) {
@@ -95,36 +149,36 @@ export const TopBar: React.FC = () => {
     await syncNow();
     const latestStatus = useDesktopStore.getState().syncStatus;
     if (latestStatus === 'synced') {
-      toast.success('已同步到云端');
+      toast.success(t('topBar.toastSynced'));
     } else if (latestStatus === 'error') {
-      toast.error(useDesktopStore.getState().syncError || '云同步失败，请稍后重试');
+      toast.error(useDesktopStore.getState().syncError || t('topBar.toastSyncFailed'));
     }
   };
 
   const handleToggleMode = () => {
     const nextIsMinimal = layoutMode === 'widget';
     toggleLayoutMode();
-    toast.info(nextIsMinimal ? '已切换至极简模式（双击时钟可切回）' : '已切换至组件模式');
+    toast.info(nextIsMinimal ? t('topBar.toastMinimalMode') : t('topBar.toastWidgetMode'));
   };
 
   const handleToggleIconName = () => {
     const next = !showIconName;
     updateSettings({ icon: { showName: next } });
-    toast.info(next ? '已显示桌面图标名称' : '已隐藏桌面图标名称');
+    toast.info(next ? t('topBar.toastShowIconName') : t('topBar.toastHideIconName'));
   };
 
   const avatarLetter = (user?.nickname || user?.username || 'U').slice(0, 1).toUpperCase();
 
   const syncTitle =
     syncStatus === 'syncing'
-      ? '正在同步配置到云端...'
+      ? t('topBar.syncing')
       : syncStatus === 'offline'
-        ? '离线待同步：网络恢复后将自动同步（点击重试）'
+        ? t('topBar.syncOffline')
         : syncStatus === 'error'
-          ? `同步失败：${syncError || '网络异常'}（点击重试）`
+          ? `${t('topBar.syncError')}${syncError ? `: ${syncError}` : ''}`
           : lastSyncedAt
-            ? `云端已同步（${new Date(lastSyncedAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}），点击立即同步`
-            : '点击立即云端同步';
+            ? `${t('topBar.synced')} (${new Date(lastSyncedAt).toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit' })})`
+            : t('topBar.syncClickNow');
 
   return (
     <header
@@ -163,14 +217,27 @@ export const TopBar: React.FC = () => {
           )}
           <span className="hidden sm:inline">
             {syncStatus === 'syncing'
-              ? '同步中'
+              ? t('topBar.syncingShort')
               : syncStatus === 'offline'
-                ? '离线待同步'
+                ? t('topBar.syncOfflineShort')
                 : syncStatus === 'error'
-                  ? '同步失败'
-                  : '云同步'}
+                  ? t('topBar.syncErrorShort')
+                  : t('topBar.cloudSyncShort')}
           </span>
         </button>
+      )}
+
+      {/* Admin Console Entry (visible only for admin role in Web mode; zero admin bundle coupling) */}
+      {showAdminEntry && (
+        <a
+          href="/admin"
+          title={t('topBar.adminConsoleTitle')}
+          aria-label={t('topBar.adminConsoleTitle')}
+          className="hidden h-8 items-center gap-1.5 rounded-full border border-white/25 bg-black/22 px-3 text-xs font-medium text-white/95 backdrop-blur-md transition-all duration-150 hover:bg-black/38 active:scale-95 sm:flex"
+        >
+          <Shield className="h-3.5 w-3.5 text-amber-300" />
+          <span className="hidden md:inline">{t('topBar.adminConsole')}</span>
+        </a>
       )}
 
       {/* Chrome Extensions Manager Button (Chromium desktop only, hidden on < 640px narrow viewports) */}
@@ -178,12 +245,12 @@ export const TopBar: React.FC = () => {
         <button
           type="button"
           onClick={() => openModal('extensions')}
-          title="扩展管理 / 配套 Chrome 插件"
-          aria-label="扩展管理"
+          title={t('topBar.extensionsTitle')}
+          aria-label={t('topBar.extensionsManage')}
           className="hidden h-8 items-center gap-1.5 rounded-full border border-white/25 bg-black/22 px-3 text-xs font-medium text-white/95 backdrop-blur-md transition-all duration-150 hover:bg-black/38 active:scale-95 sm:flex"
         >
           <Puzzle className="h-3.5 w-3.5 text-emerald-300" />
-          <span className="hidden sm:inline">扩展</span>
+          <span className="hidden sm:inline">{t('topBar.extensions')}</span>
         </button>
       )}
 
@@ -193,8 +260,8 @@ export const TopBar: React.FC = () => {
           type="button"
           onClick={handleToggleIconName}
           aria-pressed={showIconName}
-          aria-label={showIconName ? '隐藏桌面图标名称' : '显示桌面图标名称'}
-          title={showIconName ? '隐藏桌面图标名称' : '显示桌面图标名称'}
+          aria-label={showIconName ? t('topBar.hideIconName') : t('topBar.showIconName')}
+          title={showIconName ? t('topBar.hideIconName') : t('topBar.showIconName')}
           className={`hidden h-8 items-center gap-1.5 rounded-full border px-3 text-xs font-medium backdrop-blur-md transition-all duration-150 active:scale-95 sm:flex ${
             showIconName
               ? 'border-white/35 bg-white/20 text-white hover:bg-white/30'
@@ -206,7 +273,7 @@ export const TopBar: React.FC = () => {
           ) : (
             <EyeOff className="h-3.5 w-3.5 text-white/75" />
           )}
-          <span className="hidden md:inline">名称</span>
+          <span className="hidden md:inline">{t('topBar.iconNameShort')}</span>
         </button>
       )}
 
@@ -214,19 +281,19 @@ export const TopBar: React.FC = () => {
       <button
         type="button"
         onClick={handleToggleMode}
-        aria-label={layoutMode === 'widget' ? '切换到极简模式' : '切换到组件模式'}
-        title={layoutMode === 'widget' ? '切换到极简模式' : '切换到组件模式'}
+        aria-label={layoutMode === 'widget' ? t('topBar.minimalMode') : t('topBar.widgetMode')}
+        title={layoutMode === 'widget' ? t('topBar.minimalMode') : t('topBar.widgetMode')}
         className="hidden h-8 items-center gap-1.5 rounded-full border border-white/25 bg-black/22 px-3 text-xs font-medium text-white/95 backdrop-blur-md transition-all duration-150 hover:bg-black/38 active:scale-95 sm:flex"
       >
         {layoutMode === 'widget' ? (
           <>
             <Minimize2 className="h-3.5 w-3.5 text-white/85" />
-            <span className="hidden md:inline">极简</span>
+            <span className="hidden md:inline">{t('topBar.minimalShort')}</span>
           </>
         ) : (
           <>
             <LayoutGrid className="h-3.5 w-3.5 text-sky-300" />
-            <span className="hidden md:inline">组件</span>
+            <span className="hidden md:inline">{t('topBar.widgetShort')}</span>
           </>
         )}
       </button>
@@ -234,12 +301,13 @@ export const TopBar: React.FC = () => {
       {/* Narrow-screen (< 640px) compact secondary actions menu */}
       <div ref={mobileMenuRef} className="relative sm:hidden">
         <button
+          ref={mobileMenuTriggerRef}
           type="button"
           onClick={() => setMobileMenuOpen((prev) => !prev)}
           aria-haspopup="menu"
           aria-expanded={mobileMenuOpen}
-          aria-label="更多快捷操作"
-          title="更多快捷操作"
+          aria-label={t('topBar.moreActions')}
+          title={t('topBar.moreActions')}
           className="flex h-8 items-center justify-center rounded-full border border-white/25 bg-black/22 px-2 text-xs font-medium text-white/95 backdrop-blur-md transition-all duration-150 hover:bg-black/38 active:scale-95"
         >
           <MoreHorizontal className="h-3.5 w-3.5" />
@@ -247,8 +315,10 @@ export const TopBar: React.FC = () => {
 
         {mobileMenuOpen && (
           <div
+            ref={mobileMenuListRef}
             role="menu"
-            aria-label="更多快捷操作"
+            aria-label={t('topBar.moreActions')}
+            onKeyDown={handleMobileMenuKeyDown}
             className="glass-context-menu absolute top-10 right-0 z-50 min-w-[148px] rounded-xl p-1.5 text-xs shadow-xl"
           >
             {layoutMode === 'widget' && (
@@ -266,7 +336,9 @@ export const TopBar: React.FC = () => {
                 ) : (
                   <EyeOff className="h-3.5 w-3.5 opacity-75" />
                 )}
-                <span>{showIconName ? '隐藏图标名称' : '显示图标名称'}</span>
+                <span>
+                  {showIconName ? t('topBar.hideIconNameShort') : t('topBar.showIconNameShort')}
+                </span>
               </button>
             )}
 
@@ -282,15 +354,27 @@ export const TopBar: React.FC = () => {
               {layoutMode === 'widget' ? (
                 <>
                   <Minimize2 className="h-3.5 w-3.5 opacity-85" />
-                  <span>切换到极简模式</span>
+                  <span>{t('topBar.minimalMode')}</span>
                 </>
               ) : (
                 <>
                   <LayoutGrid className="h-3.5 w-3.5 text-sky-500 dark:text-sky-300" />
-                  <span>切换到组件模式</span>
+                  <span>{t('topBar.widgetMode')}</span>
                 </>
               )}
             </button>
+
+            {showAdminEntry && (
+              <a
+                href="/admin"
+                role="menuitem"
+                onClick={() => setMobileMenuOpen(false)}
+                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-black/8 dark:hover:bg-white/12"
+              >
+                <Shield className="h-3.5 w-3.5 text-amber-500 dark:text-amber-300" />
+                <span>{t('topBar.adminConsole')}</span>
+              </a>
+            )}
 
             {showExtensionsButton && (
               <button
@@ -303,7 +387,7 @@ export const TopBar: React.FC = () => {
                 className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-black/8 dark:hover:bg-white/12"
               >
                 <Puzzle className="h-3.5 w-3.5 text-emerald-500 dark:text-emerald-300" />
-                <span>扩展管理</span>
+                <span>{t('topBar.extensionsManage')}</span>
               </button>
             )}
 
@@ -319,7 +403,7 @@ export const TopBar: React.FC = () => {
               className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-black/8 dark:hover:bg-white/12"
             >
               <Plus className="h-3.5 w-3.5 text-sky-500 dark:text-sky-300" />
-              <span>添加图标</span>
+              <span>{t('topBar.addIcon')}</span>
             </button>
 
             <button
@@ -332,7 +416,7 @@ export const TopBar: React.FC = () => {
               className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-black/8 dark:hover:bg-white/12"
             >
               <ImageIcon className="h-3.5 w-3.5 text-pink-500 dark:text-pink-300" />
-              <span>更换壁纸</span>
+              <span>{t('topBar.wallpaper')}</span>
             </button>
 
             <button
@@ -345,19 +429,19 @@ export const TopBar: React.FC = () => {
               className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-black/8 dark:hover:bg-white/12"
             >
               <Settings className="h-3.5 w-3.5 text-slate-500 dark:text-slate-300" />
-              <span>系统设置</span>
+              <span>{t('topBar.settings')}</span>
             </button>
           </div>
         )}
       </div>
 
-      {/* Signature Blue Login Button OR User Avatar Chip */}
+      {/* Signature Accent Login Button OR User Avatar Chip */}
       {isAuthenticated && user ? (
         <button
           type="button"
           onClick={() => openModal('auth')}
-          title={`${user.nickname || user.username} — 账号与云端资料`}
-          aria-label={`${user.nickname || user.username} — 账号与云端资料`}
+          title={`${user.nickname || user.username} — ${t('topBar.accountCenter')}`}
+          aria-label={`${user.nickname || user.username} — ${t('topBar.accountCenter')}`}
           className="flex h-8 items-center gap-1.5 rounded-full border border-white/30 bg-white/22 py-0.5 pr-1 pl-1 text-xs font-medium text-white shadow-sm backdrop-blur-md transition-all duration-150 hover:bg-white/32 active:scale-95 sm:gap-2 sm:pr-3"
         >
           {user.avatar && sanitizeHttpUrl(resolveAssetUrl(user.avatar), true) ? (
@@ -367,7 +451,7 @@ export const TopBar: React.FC = () => {
               className="h-6 w-6 rounded-full object-cover"
             />
           ) : (
-            <span className="flex h-6 w-6 items-center justify-center rounded-full bg-[#1890ff] text-[11px] font-semibold text-white shadow-inner">
+            <span className="flex h-6 w-6 items-center justify-center rounded-full bg-[var(--p-c)] text-[11px] font-semibold text-white shadow-inner">
               {avatarLetter}
             </span>
           )}
@@ -379,10 +463,10 @@ export const TopBar: React.FC = () => {
         <button
           type="button"
           onClick={() => openModal('auth')}
-          className="flex h-8 items-center gap-1.5 rounded-full bg-[#1890ff] px-3 text-xs font-medium text-white shadow-[0_2px_10px_rgba(24,144,255,0.42)] transition-all duration-150 hover:bg-[#1677ff] hover:shadow-[0_4px_14px_rgba(24,144,255,0.55)] active:scale-95 sm:px-4"
+          className="flex h-8 items-center gap-1.5 rounded-full bg-[var(--p-c)] px-3 text-xs font-medium text-white shadow-[0_2px_10px_color-mix(in_srgb,var(--p-c)_42%,transparent)] transition-all duration-150 hover:brightness-95 active:scale-95 sm:px-4"
         >
           <User className="h-3.5 w-3.5" />
-          <span>登录</span>
+          <span>{t('topBar.account')}</span>
         </button>
       )}
     </header>

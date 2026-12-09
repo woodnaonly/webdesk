@@ -1,7 +1,9 @@
 import type React from 'react';
+import { useState } from 'react';
 import {
   AlertTriangle,
   Check,
+  ChevronDown,
   Code2,
   FlaskConical,
   Loader2,
@@ -11,6 +13,7 @@ import {
 import { useDesktopStore } from '@/store/useDesktopStore';
 
 export const PreviewBanner: React.FC = () => {
+  const [applyMenuOpen, setApplyMenuOpen] = useState(false);
   const isPreviewMode = useDesktopStore((s) => s.isPreviewMode);
   const previewSource = useDesktopStore((s) => s.previewSource);
   const previewLoading = useDesktopStore((s) => s.previewLoading);
@@ -97,15 +100,62 @@ export const PreviewBanner: React.FC = () => {
           </span>
         )}
 
-        <button
-          type="button"
-          disabled={previewLoading || Boolean(previewError)}
-          onClick={applyPreviewToMyDesktop}
-          className="flex items-center gap-1 rounded-full bg-[#1890ff] px-3 py-1 text-[11px] font-semibold text-white shadow transition-colors hover:bg-[#1677ff] disabled:cursor-not-allowed disabled:opacity-45"
-        >
-          <Check className="h-3 w-3" />
-          <span>应用到我的桌面</span>
-        </button>
+        <div className="relative flex items-center">
+          <button
+            type="button"
+            disabled={previewLoading || Boolean(previewError)}
+            onClick={() => applyPreviewToMyDesktop('replace')}
+            className="flex items-center gap-1 rounded-l-full bg-[var(--p-c)] py-1 pr-2 pl-3 text-[11px] font-semibold text-white shadow transition-colors hover:brightness-95 disabled:cursor-not-allowed disabled:opacity-45"
+          >
+            <Check className="h-3 w-3" />
+            <span>应用到我的桌面</span>
+          </button>
+          <button
+            type="button"
+            disabled={previewLoading || Boolean(previewError)}
+            onClick={() => setApplyMenuOpen((v) => !v)}
+            aria-label="选择应用方式"
+            aria-expanded={applyMenuOpen}
+            className="flex items-center justify-center rounded-r-full border-l border-white/25 bg-[var(--p-c)] py-1 pr-2 pl-1.5 text-white shadow transition-colors hover:brightness-95 disabled:cursor-not-allowed disabled:opacity-45"
+          >
+            <ChevronDown className="h-3 w-3" />
+          </button>
+
+          {applyMenuOpen && (
+            <div className="absolute top-full right-0 mt-1.5 w-44 rounded-xl border border-white/20 bg-zinc-900/95 p-1 text-left shadow-xl backdrop-blur-xl">
+              <button
+                type="button"
+                onClick={() => {
+                  setApplyMenuOpen(false);
+                  applyPreviewToMyDesktop('replace');
+                }}
+                className="w-full rounded-lg px-2.5 py-1.5 text-left text-[11px] font-medium text-white hover:bg-white/12 cursor-pointer"
+              >
+                全量替换当前桌面
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setApplyMenuOpen(false);
+                  applyPreviewToMyDesktop('newPage');
+                }}
+                className="w-full rounded-lg px-2.5 py-1.5 text-left text-[11px] font-medium text-sky-200 hover:bg-white/12 cursor-pointer"
+              >
+                导入为新分页（无损）
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setApplyMenuOpen(false);
+                  applyPreviewToMyDesktop('themeOnly');
+                }}
+                className="w-full rounded-lg px-2.5 py-1.5 text-left text-[11px] font-medium text-emerald-200 hover:bg-white/12 cursor-pointer"
+              >
+                仅应用主题与外观
+              </button>
+            </div>
+          )}
+        </div>
 
         <button
           type="button"

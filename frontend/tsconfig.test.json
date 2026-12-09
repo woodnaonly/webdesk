@@ -4,7 +4,7 @@
     "target": "ES2022",
     "useDefineForClassFields": true,
     "lib": ["ES2023", "DOM", "DOM.Iterable"],
-    "types": ["node"],
+    "types": ["node", "vite/client"],
     "module": "ESNext",
     "skipLibCheck": true,
     "moduleResolution": "bundler",
@@ -25,5 +25,5 @@
       "@presets/*": ["../docs/*"]
     }
   },
-  "include": ["vitest.config.ts", "tests/dom/**/*.ts", "tests/dom/**/*.tsx"]
+  "include": ["src/vite-env.d.ts", "vitest.config.ts", "tests/dom/**/*.ts", "tests/dom/**/*.tsx"]
 }

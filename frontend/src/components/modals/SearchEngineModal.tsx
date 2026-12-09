@@ -1,9 +1,24 @@
 import type React from 'react';
 import { useId, useMemo, useState } from 'react';
-import { Search, Check, Plus, Trash2, Wand2, Loader2, AlertCircle } from 'lucide-react';
+import {
+  AlertCircle,
+  ArrowDown,
+  ArrowUp,
+  Check,
+  GripVertical,
+  Loader2,
+  Pencil,
+  Plus,
+  Search,
+  Trash2,
+  Wand2,
+  X,
+} from 'lucide-react';
 import { directoryApi } from '@/api/endpoints';
 import { useDesktopStore } from '@/store/useDesktopStore';
+import type { SearchEngine } from '@/types';
 import { getFaviconUrl, normalizeUrl } from '@/utils/layout';
+import { getEffectiveEngineBang } from '@/utils/omniCommands';
 import { sanitizeHttpUrl } from '@/utils/urlSafety';
 import { FaviconBadge, MacCloseButton, ModalShell } from './ModalShell';
 
@@ -18,16 +33,40 @@ export const SearchEngineModal: React.FC<SearchEngineModalProps> = ({ open, onCl
   const searchEngines = useDesktopStore((s) => s.searchEngines);
   const toggleSearchEngine = useDesktopStore((s) => s.toggleSearchEngine);
   const addCustomSearchEngine = useDesktopStore((s) => s.addCustomSearchEngine);
+  const updateSearchEngine = useDesktopStore((s) => s.updateSearchEngine);
+  const reorderSearchEngines = useDesktopStore((s) => s.reorderSearchEngines);
   const removeCustomSearchEngine = useDesktopStore((s) => s.removeCustomSearchEngine);
 
+  const [editingEngineId, setEditingEngineId] = useState<string | null>(null);
+  const [draggingIndex, setDraggingIndex] = useState<number | null>(null);
+  const [dragOverIndex, setDragOverIndex] = useState<number | null>(null);
   const [name, setName] = useState('');
   const [url, setUrl] = useState('');
   const [icon, setIcon] = useState('');
+  const [bang, setBang] = useState('');
   const [fetching, setFetching] = useState(false);
   const [notice, setNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const engineNameInputId = useId();
   const engineUrlInputId = useId();
   const engineIconInputId = useId();
+  const engineBangInputId = useId();
+
+  const resetForm = () => {
+    setEditingEngineId(null);
+    setName('');
+    setUrl('');
+    setIcon('');
+    setBang('');
+  };
+
+  const startEditEngine = (engine: SearchEngine) => {
+    setEditingEngineId(engine.id);
+    setName(engine.name);
+    setUrl(engine.url);
+    setIcon(engine.icon ?? '');
+    setBang(engine.bang ?? '');
+    setNotice(null);
+  };
 
   const enabledCount = useMemo(
     () => searchEngines.filter((e) => e.enabled).length,
@@ -113,10 +152,29 @@ export const SearchEngineModal: React.FC<SearchEngineModalProps> = ({ open, onCl
       return;
     }
 
+    const trimmedBang = bang
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]/g, '')
+      .slice(0, 12);
+
+    if (editingEngineId) {
+      updateSearchEngine(editingEngineId, {
+        name: trimmedName,
+        url: normalized,
+        icon: safeIcon || undefined,
+        bang: trimmedBang,
+      });
+      setNotice({ type: 'ok', text: `已保存搜索引擎「${trimmedName}」的修改` });
+      resetForm();
+      return;
+    }
+
     const created = addCustomSearchEngine({
       name: trimmedName,
       url: normalized,
       icon: safeIcon || undefined,
+      bang: trimmedBang || undefined,
     });
 
     if (enabledCount >= MAX_ENABLED_ENGINES) {
@@ -130,9 +188,7 @@ export const SearchEngineModal: React.FC<SearchEngineModalProps> = ({ open, onCl
       setNotice({ type: 'ok', text: `已添加并启用自定义搜索引擎「${trimmedName}」` });
     }
 
-    setName('');
-    setUrl('');
-    setIcon('');
+    resetForm();
   };
 
   return (
@@ -145,9 +201,9 @@ export const SearchEngineModal: React.FC<SearchEngineModalProps> = ({ open, onCl
       {/* Header */}
       <header className="h-12 shrink-0 px-5 border-b border-[var(--mac-divider)] flex items-center justify-between gap-3">
         <div className="flex items-center gap-2.5">
-          <Search className="w-4 h-4 text-[#1890ff]" />
+          <Search className="w-4 h-4 text-[var(--p-c)]" />
           <h2 className="text-[15px] font-semibold text-[var(--mac-text-primary)]">搜索引擎管理</h2>
-          <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-[#1890ff]/12 text-[#1890ff]">
+          <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-[var(--p-c)]/12 text-[var(--p-c)]">
             已启用 {enabledCount} / {MAX_ENABLED_ENGINES}
           </span>
           <span className="hidden sm:inline text-xs text-[var(--mac-text-secondary)]">
@@ -171,20 +227,63 @@ export const SearchEngineModal: React.FC<SearchEngineModalProps> = ({ open, onCl
           </div>
         )}
 
-        {/* Preset & Custom Engine Grid */}
-        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2.5">
-          {searchEngines.map((engine) => {
+        {/* Preset & Custom Engine Grid (supports drag reorder, up/down reorder & inline edit) */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2.5">
+          {searchEngines.map((engine, index) => {
             const active = engine.enabled;
+            const effectiveBang = getEffectiveEngineBang(engine);
+            const isEditing = editingEngineId === engine.id;
             return (
               <div
                 key={engine.id}
+                draggable
+                onDragStart={(e) => {
+                  setDraggingIndex(index);
+                  e.dataTransfer.effectAllowed = 'move';
+                  e.dataTransfer.setData('text/plain', String(index));
+                }}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = 'move';
+                  if (dragOverIndex !== index) setDragOverIndex(index);
+                }}
+                onDragLeave={() => {
+                  if (dragOverIndex === index) setDragOverIndex(null);
+                }}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  const fromIdx =
+                    draggingIndex ?? Number.parseInt(e.dataTransfer.getData('text/plain'), 10);
+                  if (Number.isInteger(fromIdx) && fromIdx >= 0 && fromIdx !== index) {
+                    reorderSearchEngines(fromIdx, index);
+                  }
+                  setDraggingIndex(null);
+                  setDragOverIndex(null);
+                }}
+                onDragEnd={() => {
+                  setDraggingIndex(null);
+                  setDragOverIndex(null);
+                }}
+                role="button"
+                tabIndex={0}
                 onClick={() => handleToggle(engine.id, active)}
-                className={`group relative flex items-center gap-2.5 px-3 py-2.5 rounded-xl border transition-all cursor-pointer select-none ${
-                  active
-                    ? 'border-[#1890ff] bg-[#1890ff]/10 shadow-sm'
-                    : 'border-[var(--mac-card-border)] bg-mac hover:border-[#1890ff]/50'
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    handleToggle(engine.id, active);
+                  }
+                }}
+                className={`group relative flex items-center gap-2 px-2.5 py-2.5 rounded-xl border transition-all cursor-pointer select-none ${
+                  isEditing
+                    ? 'border-amber-500 bg-amber-500/10 ring-1 ring-amber-500/40'
+                    : dragOverIndex === index && draggingIndex !== index
+                      ? 'border-[var(--p-c)] bg-[var(--p-c)]/20 scale-[1.01]'
+                      : active
+                        ? 'border-[var(--p-c)] bg-[var(--p-c)]/10 shadow-sm'
+                        : 'border-[var(--mac-card-border)] bg-mac hover:border-[var(--p-c)]/50'
                 }`}
               >
+                <GripVertical className="w-3.5 h-3.5 shrink-0 text-[var(--mac-text-secondary)]/55 cursor-grab" />
                 <FaviconBadge
                   src={engine.icon}
                   name={engine.name}
@@ -194,30 +293,82 @@ export const SearchEngineModal: React.FC<SearchEngineModalProps> = ({ open, onCl
                   textClass="text-[10px] font-bold"
                 />
                 <div className="min-w-0 flex-1">
-                  <div className="text-xs font-semibold text-[var(--mac-text-primary)] truncate">
-                    {engine.name}
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-xs font-semibold text-[var(--mac-text-primary)] truncate">
+                      {engine.name}
+                    </span>
+                    {effectiveBang && (
+                      <span
+                        title={`在搜索栏输入「${effectiveBang} 关键词」快速切换`}
+                        className="shrink-0 rounded bg-black/8 px-1.5 py-0.2 font-mono text-[10px] font-semibold text-[var(--p-c)] dark:bg-white/12"
+                      >
+                        {effectiveBang}
+                      </span>
+                    )}
                   </div>
-                  {engine.isCustom && <div className="text-[10px] text-[#1890ff]">自定义</div>}
+                  {engine.isCustom && <div className="text-[10px] text-[var(--p-c)]">自定义</div>}
                 </div>
 
-                {engine.isCustom && (
+                <div className="flex items-center gap-0.5 shrink-0">
                   <button
                     type="button"
-                    title="删除自定义搜索引擎"
+                    title="上移"
+                    aria-label={`上移 ${engine.name}`}
+                    disabled={index === 0}
                     onClick={(e) => {
                       e.stopPropagation();
-                      removeCustomSearchEngine(engine.id);
+                      reorderSearchEngines(index, index - 1);
                     }}
-                    className="p-1 rounded-md text-[var(--mac-text-secondary)] hover:text-red-500 hover:bg-red-500/10 opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer"
+                    className="p-1 rounded-md text-[var(--mac-text-secondary)] hover:bg-black/8 dark:hover:bg-white/10 disabled:opacity-30 cursor-pointer"
                   >
-                    <Trash2 className="w-3.5 h-3.5" />
+                    <ArrowUp className="w-3 h-3" />
                   </button>
-                )}
+                  <button
+                    type="button"
+                    title="下移"
+                    aria-label={`下移 ${engine.name}`}
+                    disabled={index === searchEngines.length - 1}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      reorderSearchEngines(index, index + 1);
+                    }}
+                    className="p-1 rounded-md text-[var(--mac-text-secondary)] hover:bg-black/8 dark:hover:bg-white/10 disabled:opacity-30 cursor-pointer"
+                  >
+                    <ArrowDown className="w-3 h-3" />
+                  </button>
+                  <button
+                    type="button"
+                    title="编辑搜索引擎"
+                    aria-label={`编辑 ${engine.name}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      startEditEngine(engine);
+                    }}
+                    className="p-1 rounded-md text-[var(--mac-text-secondary)] hover:text-[var(--p-c)] hover:bg-[var(--p-c)]/10 cursor-pointer"
+                  >
+                    <Pencil className="w-3 h-3" />
+                  </button>
+                  {engine.isCustom && (
+                    <button
+                      type="button"
+                      title="删除自定义搜索引擎"
+                      aria-label={`删除 ${engine.name}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (editingEngineId === engine.id) resetForm();
+                        removeCustomSearchEngine(engine.id);
+                      }}
+                      className="p-1 rounded-md text-[var(--mac-text-secondary)] hover:text-red-500 hover:bg-red-500/10 cursor-pointer"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                    </button>
+                  )}
+                </div>
 
                 <div
                   className={`w-5 h-5 rounded-full flex items-center justify-center shrink-0 transition-colors ${
                     active
-                      ? 'bg-[#1890ff] text-white'
+                      ? 'bg-[var(--p-c)] text-white'
                       : 'border border-black/20 dark:border-white/25 bg-white/50 dark:bg-white/5'
                   }`}
                 >
@@ -228,16 +379,32 @@ export const SearchEngineModal: React.FC<SearchEngineModalProps> = ({ open, onCl
           })}
         </div>
 
-        {/* Add Custom Search Engine Form */}
+        {/* Add / Edit Search Engine Form */}
         <form onSubmit={handleAddCustom} className="bg-mac p-4 space-y-3">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <div className="text-[13px] font-semibold text-[var(--mac-text-primary)]">
-              添加自定义搜索引擎
+              {editingEngineId ? '编辑搜索引擎' : '添加自定义搜索引擎'}
             </div>
-            <span className="text-[11px] text-[var(--mac-text-secondary)]">
-              搜索关键词占位符请使用{' '}
-              <code className="px-1 py-0.5 rounded bg-black/10 dark:bg-white/10">{'{query}'}</code>
-            </span>
+            <div className="flex items-center gap-2">
+              <span className="text-[11px] text-[var(--mac-text-secondary)]">
+                占位符{' '}
+                <code className="px-1 py-0.5 rounded bg-black/10 dark:bg-white/10">
+                  {'{query}'}
+                </code>
+                {' · '}短前缀如{' '}
+                <code className="px-1 py-0.5 rounded bg-black/10 dark:bg-white/10">g 关键词</code>
+              </span>
+              {editingEngineId && (
+                <button
+                  type="button"
+                  onClick={resetForm}
+                  className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] text-[var(--mac-text-secondary)] hover:bg-black/8 dark:hover:bg-white/10 cursor-pointer"
+                >
+                  <X className="w-3 h-3" />
+                  <span>取消编辑</span>
+                </button>
+              )}
+            </div>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
@@ -254,11 +421,11 @@ export const SearchEngineModal: React.FC<SearchEngineModalProps> = ({ open, onCl
                 value={name}
                 onChange={(e) => setName(e.target.value)}
                 placeholder="例如：NPM"
-                className="w-full px-3 py-2 rounded-lg text-xs bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[#1890ff]/50"
+                className="w-full px-3 py-2 rounded-lg text-xs bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--p-c)]/50"
               />
             </div>
 
-            <div className="sm:col-span-5 space-y-1">
+            <div className="sm:col-span-4 space-y-1">
               <label
                 htmlFor={engineUrlInputId}
                 className="text-[11px] font-medium text-[var(--mac-text-secondary)]"
@@ -271,11 +438,29 @@ export const SearchEngineModal: React.FC<SearchEngineModalProps> = ({ open, onCl
                 value={url}
                 onChange={(e) => setUrl(e.target.value)}
                 placeholder="https://www.npmjs.com/search?q={query}"
-                className="w-full px-3 py-2 rounded-lg text-xs bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[#1890ff]/50"
+                className="w-full px-3 py-2 rounded-lg text-xs bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--p-c)]/50"
               />
             </div>
 
-            <div className="sm:col-span-4 space-y-1">
+            <div className="sm:col-span-2 space-y-1">
+              <label
+                htmlFor={engineBangInputId}
+                className="text-[11px] font-medium text-[var(--mac-text-secondary)]"
+              >
+                Bang 前缀（可选）
+              </label>
+              <input
+                id={engineBangInputId}
+                type="text"
+                maxLength={12}
+                value={bang}
+                onChange={(e) => setBang(e.target.value)}
+                placeholder="如 npm / g"
+                className="w-full px-2.5 py-2 rounded-lg text-xs font-mono bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--p-c)]/50"
+              />
+            </div>
+
+            <div className="sm:col-span-3 space-y-1">
               <label
                 htmlFor={engineIconInputId}
                 className="text-[11px] font-medium text-[var(--mac-text-secondary)]"
@@ -289,20 +474,20 @@ export const SearchEngineModal: React.FC<SearchEngineModalProps> = ({ open, onCl
                   value={icon}
                   onChange={(e) => setIcon(e.target.value)}
                   placeholder="图标 URL"
-                  className="flex-1 min-w-0 px-2.5 py-2 rounded-lg text-xs bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[#1890ff]/50"
+                  className="flex-1 min-w-0 px-2.5 py-2 rounded-lg text-xs bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--p-c)]/50"
                 />
                 <button
                   type="button"
                   disabled={fetching}
                   onClick={() => void handleFetchIcon()}
-                  className="px-2.5 py-2 rounded-lg text-xs font-medium bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] hover:border-[#1890ff] text-[var(--mac-text-primary)] inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                  className="px-2.5 py-2 rounded-lg text-xs font-medium bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] hover:border-[var(--p-c)] text-[var(--mac-text-primary)] inline-flex items-center gap-1 shrink-0 cursor-pointer"
                 >
                   {fetching ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
                   ) : (
                     <Wand2 className="w-3.5 h-3.5" />
                   )}
-                  获取图标
+                  获取
                 </button>
               </div>
             </div>
@@ -311,10 +496,14 @@ export const SearchEngineModal: React.FC<SearchEngineModalProps> = ({ open, onCl
           <div className="flex justify-end pt-1">
             <button
               type="submit"
-              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold bg-[#1890ff] hover:bg-[#1677ff] text-white transition-colors cursor-pointer shadow-sm"
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold bg-[var(--p-c)] hover:brightness-95 text-white transition-colors cursor-pointer shadow-sm"
             >
-              <Plus className="w-3.5 h-3.5" />
-              添加搜索引擎
+              {editingEngineId ? (
+                <Check className="w-3.5 h-3.5" />
+              ) : (
+                <Plus className="w-3.5 h-3.5" />
+              )}
+              {editingEngineId ? '保存修改' : '添加搜索引擎'}
             </button>
           </div>
         </form>

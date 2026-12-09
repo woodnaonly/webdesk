@@ -2,6 +2,8 @@ import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import './index.css';
 import App from './App';
+import { t } from './i18n/core';
+import { toast } from './utils/toastBus';
 
 export function shouldRegisterServiceWorker(
   loc: Pick<Location, 'protocol' | 'hostname'>,
@@ -29,10 +31,51 @@ function registerPwaServiceWorker(): void {
     return;
   }
 
-  const register = () => {
-    void navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => {
-      // Ignore SW registration failures in restricted / private browsing contexts
+  let activationRequested = false;
+  let reloading = false;
+  let promptedWorker: ServiceWorker | null = null;
+
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!activationRequested || reloading) return;
+    reloading = true;
+    window.location.reload();
+  });
+
+  const promptUpdateForWaitingWorker = (worker: ServiceWorker | null) => {
+    if (!worker || !navigator.serviceWorker.controller || promptedWorker === worker) return;
+    promptedWorker = worker;
+    toast.info(t('pwa.updateAvailable'), {
+      duration: 0,
+      action: {
+        label: t('pwa.updateNow'),
+        onClick: () => {
+          activationRequested = true;
+          worker.postMessage({ type: 'SKIP_WAITING' });
+        },
+      },
     });
+  };
+
+  const register = () => {
+    void navigator.serviceWorker
+      .register('/sw.js', { scope: '/' })
+      .then((registration) => {
+        if (registration.waiting) {
+          promptUpdateForWaitingWorker(registration.waiting);
+        }
+        registration.addEventListener('updatefound', () => {
+          const installing = registration.installing;
+          if (!installing) return;
+          installing.addEventListener('statechange', () => {
+            if (installing.state === 'installed' && navigator.serviceWorker.controller) {
+              promptUpdateForWaitingWorker(registration.waiting ?? installing);
+            }
+          });
+        });
+      })
+      .catch(() => {
+        // Ignore SW registration failures in restricted / private browsing contexts
+      });
   };
 
   if (document.readyState === 'complete') {

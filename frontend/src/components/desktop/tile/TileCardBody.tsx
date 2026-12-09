@@ -1,7 +1,7 @@
 import type React from 'react';
 import { memo } from 'react';
 import { WidgetTile } from '@/components/widgets';
-import type { DesktopItem, IconSettings, ItemSize } from '@/types';
+import type { DesktopItem, ItemSize } from '@/types';
 import { extractDomain, getFolderPreviewLayout } from '@/utils/layout';
 import { isSafeColorOrGradient } from '@/utils/tileStyleSafety';
 import { TileIconVisual } from '../TileVisual';
@@ -9,8 +9,11 @@ import { TileIconVisual } from '../TileVisual';
 export interface TileCardBodyProps {
   item: DesktopItem;
   effectiveSize: ItemSize;
-  dims: { width: number; height: number };
-  iconSettings: IconSettings;
+  width: number;
+  height: number;
+  iconSize: number;
+  iconBorderRadius: number;
+  iconOpacity: number;
   toolId?: string;
   isFrameless: boolean;
   widgetRadius: number;
@@ -21,8 +24,11 @@ export const TileCardBody: React.FC<TileCardBodyProps> = memo(
   ({
     item,
     effectiveSize,
-    dims,
-    iconSettings,
+    width,
+    height,
+    iconSize,
+    iconBorderRadius,
+    iconOpacity,
     toolId,
     isFrameless,
     widgetRadius,
@@ -39,12 +45,12 @@ export const TileCardBody: React.FC<TileCardBodyProps> = memo(
         <div
           className="relative overflow-hidden transition-transform duration-150"
           style={{
-            width: dims.width,
-            height: dims.height,
+            width,
+            height,
             borderRadius: widgetRadius,
           }}
         >
-          <WidgetTile item={previewWidgetItem} width={dims.width} height={dims.height} />
+          <WidgetTile item={previewWidgetItem} width={width} height={height} />
         </div>
       );
     }
@@ -53,12 +59,12 @@ export const TileCardBody: React.FC<TileCardBodyProps> = memo(
     if (item.type === 'folder') {
       const layout = getFolderPreviewLayout(effectiveSize);
       const children = (item.children ?? []).slice(0, layout.maxCount);
-      const miniRadius = Math.max(4, Math.round(iconSettings.borderRadius / 2));
+      const miniRadius = Math.max(4, Math.round(iconBorderRadius / 2));
 
       const padPx = effectiveSize === '1x1' ? 12 : effectiveSize === '4x2' ? 32 : 20;
       const gapPx = effectiveSize === '1x1' ? 4 : effectiveSize === '4x2' ? 12 : 8;
-      const availW = dims.width - padPx - gapPx * (layout.cols - 1);
-      const availH = dims.height - padPx - gapPx * (layout.rows - 1);
+      const availW = width - padPx - gapPx * (layout.cols - 1);
+      const availH = height - padPx - gapPx * (layout.rows - 1);
       const miniSize = Math.max(
         12,
         Math.floor(Math.min(availW / layout.cols, availH / layout.rows)),
@@ -67,7 +73,7 @@ export const TileCardBody: React.FC<TileCardBodyProps> = memo(
       const folderOpacity =
         typeof shell?.opacity === 'number' && Number.isFinite(shell.opacity)
           ? Math.max(0.05, Math.min(1, shell.opacity))
-          : iconSettings.opacity;
+          : iconOpacity;
       const folderUseGlass = shell?.glass !== false;
       const folderSafeBgTint =
         !isFrameless &&
@@ -87,8 +93,8 @@ export const TileCardBody: React.FC<TileCardBodyProps> = memo(
         <div
           className={`${folderSurfaceClass} grid place-items-center overflow-hidden ${layout.gridClass} ${layout.paddingClass} ${layout.gapClass}`}
           style={{
-            width: dims.width,
-            height: dims.height,
+            width,
+            height,
             borderRadius: folderRadius,
             opacity: folderOpacity,
             ...(folderSafeBgTint ? { background: folderSafeBgTint } : {}),
@@ -125,10 +131,10 @@ export const TileCardBody: React.FC<TileCardBodyProps> = memo(
     if (isMultiSize) {
       const innerIconSize =
         effectiveSize === '1x2'
-          ? Math.min(48, Math.round(iconSettings.size * 0.72))
+          ? Math.min(48, Math.round(iconSize * 0.72))
           : effectiveSize === '2x1'
-            ? Math.min(44, Math.round(dims.height * 0.68))
-            : Math.min(56, Math.round(iconSettings.size * 0.85));
+            ? Math.min(44, Math.round(height * 0.68))
+            : Math.min(56, Math.round(iconSize * 0.85));
 
       return (
         <div
@@ -140,10 +146,10 @@ export const TileCardBody: React.FC<TileCardBodyProps> = memo(
                 : 'flex-col justify-between p-4 text-left'
           }`}
           style={{
-            width: dims.width,
-            height: dims.height,
-            borderRadius: Math.min(iconSettings.borderRadius, 24),
-            opacity: iconSettings.opacity,
+            width,
+            height,
+            borderRadius: Math.min(iconBorderRadius, 24),
+            opacity: iconOpacity,
           }}
         >
           <TileIconVisual
@@ -157,7 +163,7 @@ export const TileCardBody: React.FC<TileCardBodyProps> = memo(
             action={item.action}
             toolId={toolId}
             size={innerIconSize}
-            borderRadius={Math.max(10, Math.round(iconSettings.borderRadius * 0.75))}
+            borderRadius={Math.max(10, Math.round(iconBorderRadius * 0.75))}
           />
           <div className="min-w-0 flex-1">
             <div className="tile-label-shadow truncate text-[13px] font-semibold text-white">
@@ -177,7 +183,7 @@ export const TileCardBody: React.FC<TileCardBodyProps> = memo(
     return (
       <div
         className="transition-transform duration-150 group-hover:scale-[1.06] group-active:scale-95"
-        style={{ opacity: iconSettings.opacity }}
+        style={{ opacity: iconOpacity }}
       >
         <TileIconVisual
           id={item.id}
@@ -189,8 +195,8 @@ export const TileCardBody: React.FC<TileCardBodyProps> = memo(
           bgColor={item.bgColor}
           action={item.action}
           toolId={toolId}
-          size={iconSettings.size}
-          borderRadius={iconSettings.borderRadius}
+          size={iconSize}
+          borderRadius={iconBorderRadius}
         />
       </div>
     );

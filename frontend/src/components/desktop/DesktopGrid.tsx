@@ -3,7 +3,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useDroppable } from '@dnd-kit/core';
 import { SortableContext, rectSortingStrategy, useSortable } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
-import { Plus } from 'lucide-react';
+import { ArrowDownAZ, FolderPlus, Layers, MoveRight, Plus, Trash2, X } from 'lucide-react';
 import { useProgressiveList } from '@/hooks/useProgressiveList';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
@@ -11,18 +11,30 @@ import type { DesktopItem } from '@/types';
 import { getEffectiveRowGap, parseItemSize } from '@/utils/layout';
 import { useActiveDrag, useDesktopGridDnd } from './dnd/dndContexts';
 import { DesktopTile, isInteractiveKeyboardTarget } from './DesktopTile';
+import { toast } from './ToastContainer';
 
 interface SortableTileWrapperProps {
   item: DesktopItem;
   pageIndex: number;
   isMergeTarget: boolean;
   isEditMode: boolean;
+  isSelected: boolean;
+  onToggleSelect?: (itemId: string) => void;
   shortcutBadge?: number;
   maxCols: number;
 }
 
 const SortableTileWrapper: React.FC<SortableTileWrapperProps> = memo(
-  ({ item, pageIndex, isMergeTarget, isEditMode, shortcutBadge, maxCols }) => {
+  ({
+    item,
+    pageIndex,
+    isMergeTarget,
+    isEditMode,
+    isSelected,
+    onToggleSelect,
+    shortcutBadge,
+    maxCols,
+  }) => {
     const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
       id: `grid:${item.id}`,
       data: {
@@ -80,10 +92,16 @@ const SortableTileWrapper: React.FC<SortableTileWrapperProps> = memo(
         pageIndex={pageIndex}
         isDragging={isDragging}
         isMergeTarget={isMergeTarget}
+        isSelected={isSelected}
+        onToggleSelect={onToggleSelect}
         shortcutBadge={shortcutBadge}
         maxCols={maxCols}
       />
     );
+
+    const wrapperClassName = `relative flex items-start justify-center rounded-2xl outline-none focus-visible:ring-2 focus-visible:ring-[var(--p-c)] focus-visible:ring-offset-2 focus-visible:ring-offset-transparent hover:z-30${
+      isEditMode ? ' touch-none' : ''
+    }`;
 
     if (isGroupWrapper) {
       return (
@@ -97,7 +115,7 @@ const SortableTileWrapper: React.FC<SortableTileWrapperProps> = memo(
           {...listeners}
           aria-label={item.name}
           onKeyDown={handleWrapperKeyDown}
-          className="relative flex items-start justify-center rounded-2xl outline-none focus-visible:ring-2 focus-visible:ring-[#1890ff] focus-visible:ring-offset-2 focus-visible:ring-offset-transparent hover:z-30"
+          className={wrapperClassName}
         >
           {tileNode}
         </div>
@@ -115,7 +133,7 @@ const SortableTileWrapper: React.FC<SortableTileWrapperProps> = memo(
         {...listeners}
         aria-label={item.name}
         onKeyDown={handleWrapperKeyDown}
-        className="relative flex items-start justify-center rounded-2xl outline-none focus-visible:ring-2 focus-visible:ring-[#1890ff] focus-visible:ring-offset-2 focus-visible:ring-offset-transparent hover:z-30"
+        className={wrapperClassName}
       >
         {tileNode}
       </div>
@@ -157,10 +175,9 @@ export function resolveSwipePageDelta(input: TouchSwipeInput): -1 | 0 | 1 {
 
 export const DesktopGrid: React.FC = () => {
   const currentPage = useDesktopStore((s) => s.currentPage);
-  const pagesLength = useDesktopStore((s) => s.pages.length);
-  const page = useDesktopStore(
-    (s) => s.pages[Math.max(0, Math.min(s.currentPage, Math.max(0, s.pages.length - 1)))],
-  );
+  const pages = useDesktopStore((s) => s.pages);
+  const pagesLength = pages.length;
+  const page = pages[Math.max(0, Math.min(currentPage, Math.max(0, pagesLength - 1)))];
   const iconSize = useDesktopStore((s) => s.settings.icon.size);
   const iconGapX = useDesktopStore((s) => s.settings.icon.gapX);
   const iconGapY = useDesktopStore((s) => s.settings.icon.gapY);
@@ -172,6 +189,17 @@ export const DesktopGrid: React.FC = () => {
   const isEditMode = useDesktopStore((s) => s.isEditMode);
   const setEditMode = useDesktopStore((s) => s.setEditMode);
   const setCurrentPage = useDesktopStore((s) => s.setCurrentPage);
+  const addPage = useDesktopStore((s) => s.addPage);
+  const batchMoveItems = useDesktopStore((s) => s.batchMoveItems);
+  const batchGroupIntoFolder = useDesktopStore((s) => s.batchGroupIntoFolder);
+  const batchRemoveItems = useDesktopStore((s) => s.batchRemoveItems);
+  const sortCurrentPageItems = useDesktopStore((s) => s.sortCurrentPageItems);
+
+  const [selectionState, setSelectionState] = useState<{ pageIndex: number; ids: string[] }>({
+    pageIndex: 0,
+    ids: [],
+  });
+  const [moveMenuOpen, setMoveMenuOpen] = useState(false);
 
   const openFolderId = useModalStore((s) => s.openFolderId);
   const highlightedItemId = useModalStore((s) => s.highlightedItemId);
@@ -221,6 +249,45 @@ export const DesktopGrid: React.FC = () => {
 
   const safePageIndex = Math.max(0, Math.min(currentPage, Math.max(0, pagesLength - 1)));
   const items = page?.items ?? [];
+
+  useEffect(() => {
+    if (!isEditMode) {
+      setSelectionState((prev) => (prev.ids.length === 0 ? prev : { pageIndex: 0, ids: [] }));
+      setMoveMenuOpen(false);
+    }
+  }, [isEditMode]);
+
+  const clearSelection = useCallback(() => {
+    setSelectionState({ pageIndex: safePageIndex, ids: [] });
+    setMoveMenuOpen(false);
+  }, [safePageIndex]);
+
+  const selectedIdSet = useMemo(() => {
+    if (selectionState.pageIndex !== safePageIndex || selectionState.ids.length === 0) {
+      return new Set<string>();
+    }
+    const validIds = new Set(items.map((it) => it.id));
+    return new Set(selectionState.ids.filter((id) => validIds.has(id)));
+  }, [items, safePageIndex, selectionState]);
+
+  const activeSelectedIds = useMemo(() => Array.from(selectedIdSet), [selectedIdSet]);
+  const selectedGroupableCount = useMemo(
+    () => items.filter((it) => selectedIdSet.has(it.id) && it.type !== 'widget').length,
+    [items, selectedIdSet],
+  );
+
+  const handleToggleSelect = useCallback(
+    (itemId: string) => {
+      setSelectionState((prev) => {
+        const currentIds = prev.pageIndex === safePageIndex ? prev.ids : [];
+        const nextIds = currentIds.includes(itemId)
+          ? currentIds.filter((id) => id !== itemId)
+          : [...currentIds, itemId];
+        return { pageIndex: safePageIndex, ids: nextIds };
+      });
+    },
+    [safePageIndex],
+  );
 
   const progressive = useProgressiveList(items, {
     threshold: 80,
@@ -314,9 +381,9 @@ export const DesktopGrid: React.FC = () => {
     }
   };
 
-  // Touch swipe pagination (strict horizontal dominance + ignored during drag)
+  // Touch swipe pagination (strict horizontal dominance + ignored during drag or edit mode)
   const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
-    if (activeDrag !== null || e.touches.length !== 1) {
+    if (isEditMode || activeDrag !== null || e.touches.length !== 1) {
       touchStartRef.current = null;
       return;
     }
@@ -331,7 +398,7 @@ export const DesktopGrid: React.FC = () => {
   const handleTouchEnd = (e: React.TouchEvent<HTMLDivElement>) => {
     const start = touchStartRef.current;
     touchStartRef.current = null;
-    if (!start || pagesLength <= 1 || activeDrag !== null) return;
+    if (!start || isEditMode || pagesLength <= 1 || activeDrag !== null) return;
     const endTouch = e.changedTouches[0];
     if (!endTouch) return;
     const delta = resolveSwipePageDelta({
@@ -377,8 +444,10 @@ export const DesktopGrid: React.FC = () => {
   const showDockToGridHint = activeDrag?.zone === 'dock' && items.length === 0;
 
   return (
+    // biome-ignore lint/a11y/useKeyWithClickEvents: Blank canvas click exits edit mode; keyboard Escape is handled globally
     <section
       ref={setCombinedSectionRef}
+      data-desktop-grid="1"
       data-progressive-scroll-root="1"
       onWheel={handleWheel}
       onTouchStart={handleTouchStart}
@@ -386,7 +455,7 @@ export const DesktopGrid: React.FC = () => {
       onTouchCancel={handleTouchCancel}
       onClick={handleEmptyClick}
       onContextMenu={handleEmptyContextMenu}
-      className="desktop-scrollbar relative z-10 mt-6 w-full flex-1 overflow-x-hidden overflow-y-auto px-[5%] pt-3 pb-32 transition-opacity duration-300"
+      className="desktop-scrollbar relative z-10 mt-6 w-full flex-1 overflow-x-hidden overflow-y-auto px-[5%] pt-3 pb-32 transition-[opacity,filter] duration-200"
     >
       <SortableContext items={sortableIds} strategy={rectSortingStrategy}>
         {items.length === 0 ? (
@@ -407,7 +476,7 @@ export const DesktopGrid: React.FC = () => {
             <button
               type="button"
               onClick={() => openModal('addIcon')}
-              className="mt-4 flex items-center gap-1.5 rounded-full bg-[#1890ff] px-4 py-1.5 text-xs font-medium text-white shadow transition-colors hover:bg-[#1677ff]"
+              className="mt-4 flex items-center gap-1.5 rounded-full bg-[var(--p-c)] px-4 py-1.5 text-xs font-medium text-white shadow transition-colors hover:brightness-95"
             >
               <Plus className="h-3.5 w-3.5" />
               <span>添加图标</span>
@@ -435,6 +504,8 @@ export const DesktopGrid: React.FC = () => {
                 pageIndex={safePageIndex}
                 isMergeTarget={mergeTargetId === item.id}
                 isEditMode={isEditMode}
+                isSelected={selectedIdSet.has(item.id)}
+                onToggleSelect={isEditMode ? handleToggleSelect : undefined}
                 shortcutBadge={altBadgesVisible && !openFolderId && idx < 9 ? idx + 1 : undefined}
                 maxCols={availableCols}
               />
@@ -451,6 +522,140 @@ export const DesktopGrid: React.FC = () => {
             className="cursor-pointer rounded-full border border-white/25 bg-black/22 px-4 py-1.5 text-xs text-white/85 backdrop-blur-md transition hover:bg-black/35 hover:text-white"
           >
             已展示 {renderedItems.length} / {items.length} 项 · 向下滚动或点击加载更多
+          </button>
+        </div>
+      )}
+
+      {/* Floating Edit-Mode Batch & Organization Toolbar */}
+      {isEditMode && (
+        <div
+          data-testid="desktop-batch-toolbar"
+          onClick={(e) => e.stopPropagation()}
+          onKeyDown={(e) => e.stopPropagation()}
+          role="toolbar"
+          aria-label="桌面编辑批量操作栏"
+          className="animate-modal-in fixed bottom-[max(5.5rem,calc(var(--dots-bottom,5.5rem)+2.5rem))] left-1/2 z-40 flex max-w-[94vw] -translate-x-1/2 flex-wrap items-center justify-center gap-1.5 rounded-2xl border border-white/30 bg-zinc-900/88 px-3 py-2 text-xs text-white shadow-[0_12px_36px_rgba(0,0,0,0.4)] backdrop-blur-xl"
+        >
+          <span className="px-2 font-semibold text-sky-300">
+            已选 {activeSelectedIds.length} 项
+          </span>
+
+          <div className="relative">
+            <button
+              type="button"
+              disabled={activeSelectedIds.length === 0}
+              onClick={() => setMoveMenuOpen((v) => !v)}
+              className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-white/12 px-2.5 py-1.5 font-medium transition-colors hover:bg-white/20 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              <MoveRight className="h-3.5 w-3.5" />
+              <span>移动分页</span>
+            </button>
+            {moveMenuOpen && activeSelectedIds.length > 0 && (
+              <div className="absolute bottom-full left-0 mb-2 min-w-[140px] rounded-xl border border-white/20 bg-zinc-900/95 p-1.5 shadow-xl backdrop-blur-xl">
+                {pages.map((p, pIdx) =>
+                  pIdx === safePageIndex ? null : (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => {
+                        const moved = batchMoveItems(activeSelectedIds, pIdx);
+                        clearSelection();
+                        if (moved > 0) toast.success(`已移动 ${moved} 项至「${p.name}」`);
+                      }}
+                      className="flex w-full cursor-pointer items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs text-white/90 hover:bg-white/15"
+                    >
+                      <span className="truncate">{p.name}</span>
+                      <span className="text-[10px] text-white/50">第 {pIdx + 1} 页</span>
+                    </button>
+                  ),
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    const newIdx = addPage();
+                    const moved = batchMoveItems(activeSelectedIds, newIdx);
+                    clearSelection();
+                    if (moved > 0) toast.success(`已移动 ${moved} 项至新建的第 ${newIdx + 1} 页`);
+                  }}
+                  className="mt-0.5 flex w-full cursor-pointer items-center gap-1 rounded-lg border-t border-white/10 px-2.5 py-1.5 text-left text-xs text-sky-300 hover:bg-white/15"
+                >
+                  <Plus className="h-3 w-3" />
+                  <span>移动到新分页</span>
+                </button>
+              </div>
+            )}
+          </div>
+
+          <button
+            type="button"
+            disabled={selectedGroupableCount < 2}
+            onClick={() => {
+              const created = batchGroupIntoFolder(activeSelectedIds);
+              if (created) {
+                clearSelection();
+                toast.success(`已合并 ${selectedGroupableCount} 项到文件夹「${created.name}」`);
+              } else {
+                toast.info('请至少选中 2 个非小组件图标');
+              }
+            }}
+            className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-white/12 px-2.5 py-1.5 font-medium transition-colors hover:bg-white/20 disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            <FolderPlus className="h-3.5 w-3.5" />
+            <span>合并文件夹</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={activeSelectedIds.length === 0}
+            onClick={() => {
+              batchRemoveItems(activeSelectedIds);
+              clearSelection();
+            }}
+            className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-rose-500/80 px-2.5 py-1.5 font-medium text-white transition-colors hover:bg-rose-500 disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+            <span>批量删除</span>
+          </button>
+
+          <span className="mx-0.5 h-4 w-px bg-white/20" />
+
+          <button
+            type="button"
+            onClick={() => {
+              sortCurrentPageItems('name');
+              toast.success('已按名称对本页排序');
+            }}
+            className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-white/10 px-2.5 py-1.5 font-medium transition-colors hover:bg-white/20"
+          >
+            <ArrowDownAZ className="h-3.5 w-3.5" />
+            <span>按名称排序</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              sortCurrentPageItems('type');
+              toast.success('已按类型对本页排序');
+            }}
+            className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-white/10 px-2.5 py-1.5 font-medium transition-colors hover:bg-white/20"
+          >
+            <Layers className="h-3.5 w-3.5" />
+            <span>按类型排序</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              if (activeSelectedIds.length > 0) {
+                clearSelection();
+              } else {
+                setEditMode(false);
+              }
+            }}
+            className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-white/18 px-2.5 py-1.5 font-medium transition-colors hover:bg-white/28"
+          >
+            <X className="h-3.5 w-3.5" />
+            <span>{activeSelectedIds.length > 0 ? '退出多选' : '完成编辑'}</span>
           </button>
         </div>
       )}

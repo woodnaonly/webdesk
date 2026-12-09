@@ -167,10 +167,13 @@ async function performRemoteInitialHydration(
     }
 
     if (!remote.isDefault && hasUnsyncedLocal) {
+      const mergeReason =
+        hadGuestDirtyOnLogin || isGuestConfigDirty() ? 'guest_login' : 'version_conflict';
       setPendingMerge({
         remoteConfig: remote.config,
         remoteVersion: remote.version,
         remoteUpdatedAt: remote.updatedAt,
+        reason: mergeReason,
       });
       useDesktopStore.setState({ syncStatus: 'idle', syncError: null });
       return 'pendingMerge';
@@ -677,6 +680,7 @@ registerConfigConflictHandler((conflict) => {
       remoteConfig: conflict.remoteConfig,
       remoteVersion: conflict.remoteVersion,
       remoteUpdatedAt: conflict.remoteUpdatedAt,
+      reason: conflict.reason ?? 'version_conflict',
     },
   });
   toast.info('检测到云端配置已在其他设备更新，请选择冲突合并策略');

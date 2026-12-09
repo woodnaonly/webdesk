@@ -84,6 +84,8 @@ pub struct SearchEngine {
     pub default_active: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_custom: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bang: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -120,6 +122,8 @@ pub struct SearchBarSettings {
     pub preferred_translate_engine: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_search_first: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab_switch_engine: Option<bool>,
 }
 
 impl Default for SearchBarSettings {
@@ -136,6 +140,7 @@ impl Default for SearchBarSettings {
             placeholder: "输入搜索内容...".to_string(),
             preferred_translate_engine: None,
             local_search_first: None,
+            tab_switch_engine: None,
         }
     }
 }
@@ -254,6 +259,8 @@ pub struct WallpaperSettings {
     pub blur: u32,
     pub mask_opacity: f64,
     pub auto_rotate_bing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotate_favorites: Option<bool>,
 }
 
 impl Default for WallpaperSettings {
@@ -265,6 +272,7 @@ impl Default for WallpaperSettings {
             blur: 0,
             mask_opacity: 0.15,
             auto_rotate_bing: false,
+            rotate_favorites: None,
         }
     }
 }
@@ -274,6 +282,8 @@ impl Default for WallpaperSettings {
 pub struct LayoutSettings {
     pub mode: String,
     pub theme: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locale: Option<String>,
     pub scroll_switch_page: bool,
     pub show_page_indicator: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -293,6 +303,7 @@ impl Default for LayoutSettings {
         Self {
             mode: "widget".to_string(),
             theme: "auto".to_string(),
+            locale: None,
             scroll_switch_page: true,
             show_page_indicator: true,
             show_advanced_settings: None,

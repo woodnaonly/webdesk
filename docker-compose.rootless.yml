@@ -1,0 +1,19 @@
+# ==============================================================================
+# WebDesk 云桌面 — Distroless 零特权 Rootless Compose Override
+#
+# 使用方式（宿主机需先将数据目录属主设为 1000:1000）：
+#   mkdir -p ./data && chown -R 1000:1000 ./data
+#   docker compose -f docker-compose.yml -f docker-compose.rootless.yml up -d
+#
+# 说明：
+#   - 切换至基于 gcr.io/distroless/cc-debian12:nonroot 的无 Shell Rootless 镜像；
+#   - 通过 Compose Spec `!reset []` 彻底清空基础文件中的 cap_add (CHOWN/SETUID/SETGID)，
+#     结合 cap_drop: [ALL]、read_only: true 与 user: "1000:1000" 实现真零 Capabilities 运行；
+#   - 后端启动时会在空 ./data 目录自动创建 uploads/ 与 .uploads_tmp/ 子目录。
+# ==============================================================================
+
+services:
+  webdesk:
+    image: "${WEBDESK_IMAGE:-ghcr.io/woodnaonly/webdesk:2.0.0-rootless}"
+    user: "1000:1000"
+    cap_add: !reset []

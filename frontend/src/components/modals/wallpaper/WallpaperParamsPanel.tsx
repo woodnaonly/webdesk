@@ -1,6 +1,6 @@
 import type React from 'react';
 import { ExternalLink } from 'lucide-react';
-import { MacSlider } from '@/components/modals/ModalShell';
+import { MacSlider, MacSwitch } from '@/components/modals/ModalShell';
 import { useIdbAssetUrl } from '@/hooks/useIdbAssetUrl';
 import type { WallpaperSettings } from '@/types';
 import { resolveAssetUrl } from '@/utils/extensionBridge';
@@ -78,13 +78,33 @@ export const WallpaperParamsPanel: React.FC<WallpaperParamsPanelProps> = ({
             onChange={(val) => onSetWallpaper({ blur: val })}
           />
         </div>
+        <div className="px-4 py-3.5 flex items-center justify-between gap-3">
+          <div>
+            <div className="text-[13px] font-medium text-[var(--mac-text-primary)]">
+              收藏壁纸轮播
+            </div>
+            <div className="text-[11px] text-[var(--mac-text-secondary)]">
+              每次新开标签页自动切换下一张收藏壁纸
+            </div>
+          </div>
+          <MacSwitch
+            checked={Boolean(wallpaper.rotateFavorites)}
+            onChange={(val) =>
+              onSetWallpaper({
+                rotateFavorites: val,
+                ...(val ? { autoRotateBing: false } : {}),
+              })
+            }
+            ariaLabel="开启收藏壁纸轮播"
+          />
+        </div>
       </div>
 
       <div className="flex justify-end">
         <button
           type="button"
           onClick={onOpenFullSettings}
-          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-medium bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] hover:border-[#1890ff] text-[var(--mac-text-primary)] cursor-pointer"
+          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-medium bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] hover:border-[var(--p-c)] text-[var(--mac-text-primary)] cursor-pointer"
         >
           <ExternalLink className="w-3.5 h-3.5" />
           前往完整主题与壁纸设置

@@ -28,6 +28,7 @@ export {
   DEFAULT_PERMITTED_HOSTS,
   EXT_STORAGE_KEYS,
   type ExtensionMetadata,
+  type ExtensionMetaExistingUrl,
   type ExtensionMetaFolder,
   type ExtensionMetaPage,
   type ExtensionMetaUser,
@@ -61,9 +62,11 @@ export {
 
 export {
   type ConsumePendingExtensionAddsOptions,
+  canonicalizeExistingUrl,
   consumePendingExtensionAdds,
   enqueuePendingExtensionBookmark,
   flushExtensionMetadataWrites,
+  MAX_MIRRORED_EXISTING_URLS,
   type PendingBookmarkAddHandler,
   type PendingBookmarkAddResult,
   subscribePendingExtensionAdds,

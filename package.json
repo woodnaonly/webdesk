@@ -1,11 +1,11 @@
 {
   "name": "webdesk-monorepo",
   "private": true,
-  "version": "1.0.0",
+  "version": "2.1.0",
   "description": "WebDesk 云桌面全栈工作区（Rust Backend + React Frontend + Chrome MV3 Extension）",
   "packageManager": "pnpm@10.32.1",
   "engines": {
-    "node": ">=22.0.0",
+    "node": ">=22.16.0",
     "pnpm": ">=10.0.0"
   },
   "scripts": {
@@ -37,7 +37,9 @@
     "audit:extension": "node extension/scripts/verify-manifest.mjs --verify-dist",
     "audit:firefox": "node extension/scripts/verify-manifest.mjs --target=firefox --verify-dist",
     "zip:extension": "node extension/scripts/pack-extension.mjs",
+    "zip:firefox": "node extension/scripts/pack-extension.mjs --target=firefox",
     "pack:extension": "pnpm build:extension && pnpm audit:extension && pnpm zip:extension",
+    "pack:firefox": "pnpm build:extension && pnpm build:firefox && pnpm audit:firefox && pnpm zip:firefox",
     "fmt:backend": "node scripts/run-cargo.mjs fmt --manifest-path backend/Cargo.toml --all -- --check",
     "format": "biome format --write .",
     "format:check": "biome format .",
@@ -48,7 +50,7 @@
     "lint:biome": "biome lint --error-on-warnings .",
     "lint:backend": "node scripts/run-cargo.mjs clippy --locked --manifest-path backend/Cargo.toml --all-targets -- -D warnings",
     "lint": "pnpm lint:web && pnpm lint:biome && pnpm lint:backend",
-    "check": "pnpm check:presets && pnpm check:constants && pnpm fmt:backend && pnpm format:check && pnpm lint && pnpm typecheck && pnpm test && pnpm build && pnpm audit:extension"
+    "check": "pnpm check:presets && pnpm check:constants && pnpm fmt:backend && pnpm format:check && pnpm lint && pnpm typecheck && pnpm test && pnpm build && pnpm audit:extension && pnpm build:firefox && pnpm audit:firefox"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.10"

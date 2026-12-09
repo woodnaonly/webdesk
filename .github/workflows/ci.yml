@@ -4,23 +4,7 @@ on:
   push:
     branches:
       - main
-    # 仅忽略纯说明文档变更，避免跳过被 sync-boot-presets/seed.rs 依赖的 docs/presets.json
-    # 以及被 lint-check 校验 Rust 版本徽章的 README.md / README_EN.md
-    paths-ignore:
-      - 'CHANGELOG.md'
-      - 'CONTRIBUTING.md'
-      - 'SECURITY.md'
-      - 'LICENSE'
-      - 'docs/**/*.md'
-      - 'docs/**/*.html'
   pull_request:
-    paths-ignore:
-      - 'CHANGELOG.md'
-      - 'CONTRIBUTING.md'
-      - 'SECURITY.md'
-      - 'LICENSE'
-      - 'docs/**/*.md'
-      - 'docs/**/*.html'
   schedule:
     # 每周一 02:00 UTC 定期执行依赖与镜像安全巡检
     - cron: '0 2 * * 1'
@@ -29,27 +13,132 @@ on:
 permissions:
   contents: read
 
-# Security note: Third-party GitHub Actions below use major/patch tags for readability.
-# In production forks, consider pinning all `uses:` references to full 40-char commit SHAs
-# and keeping them updated automatically via Renovate or Dependabot (`github-actions`).
+# Security: All third-party GitHub Actions are pinned to immutable 40-character commit SHAs
+# (with inline version comments for readability) and kept updated via Dependabot (`github-actions`).
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    name: Detect Changed Paths
+    runs-on: ubuntu-latest
+    outputs:
+      has_code_changes: ${{ steps.filter.outputs.has_code_changes }}
+    steps:
+      - name: Checkout repository for path classification
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Classify changed files (fast-pass docs-only PRs without branch protection deadlock)
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+
+          # Scheduled & manual runs always execute the full CI matrix
+          if [ "${EVENT_NAME}" = "schedule" ] || [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            echo "Event ${EVENT_NAME}: running full CI suite."
+            echo "has_code_changes=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          CHANGED_FILES=""
+          if [ "${EVENT_NAME}" = "pull_request" ] && [ -n "${PR_BASE_SHA}" ]; then
+            CHANGED_FILES="$(git -c core.quotepath=false diff --name-only "${PR_BASE_SHA}...${GITHUB_SHA}" 2>/dev/null || true)"
+          elif [ "${EVENT_NAME}" = "push" ] && [ -n "${PUSH_BEFORE_SHA}" ] && [ "${PUSH_BEFORE_SHA}" != "0000000000000000000000000000000000000000" ]; then
+            CHANGED_FILES="$(git -c core.quotepath=false diff --name-only "${PUSH_BEFORE_SHA}..${GITHUB_SHA}" 2>/dev/null || true)"
+          fi
+
+          # Fail closed: if diff cannot be determined or is empty, run full CI
+          if [ -z "${CHANGED_FILES}" ]; then
+            echo "Unable to determine narrow changed file list (or empty diff); running full CI suite."
+            echo "has_code_changes=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          HAS_CODE="false"
+          while IFS= read -r file; do
+            [ -z "${file}" ] && continue
+            case "${file}" in
+              CHANGELOG.md|CONTRIBUTING.md|SECURITY.md|LICENSE|docs/*.md|docs/**/*.md|docs/*.html|docs/**/*.html)
+                ;;
+              *)
+                HAS_CODE="true"
+                echo "Code/config change detected: ${file}"
+                break
+                ;;
+            esac
+          done <<< "${CHANGED_FILES}"
+
+          if [ "${HAS_CODE}" = "false" ]; then
+            echo "Docs-only changes detected (README*/docs/presets.json untouched); skipping heavy CI jobs."
+          fi
+          echo "has_code_changes=${HAS_CODE}" >> "${GITHUB_OUTPUT}"
+
+      - name: Verify UTF-8 (no BOM) on docs-only changes
+        if: steps.filter.outputs.has_code_changes == 'false'
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" = "pull_request" ] && [ -n "${PR_BASE_SHA}" ]; then
+            DIFF_RANGE="${PR_BASE_SHA}...${GITHUB_SHA}"
+          else
+            DIFF_RANGE="${PUSH_BEFORE_SHA}..${GITHUB_SHA}"
+          fi
+          git -c core.quotepath=false diff --name-only --diff-filter=ACMR -z "${DIFF_RANGE}" | python3 -c '
+          import os, sys
+          raw = sys.stdin.buffer.read()
+          files = [p.decode("utf-8") for p in raw.split(b"\0") if p]
+          errors = []
+          for path in files:
+              if not os.path.isfile(path):
+                  continue
+              with open(path, "rb") as fh:
+                  data = fh.read()
+              if data.startswith(b"\xef\xbb\xbf"):
+                  errors.append(f"{path}: UTF-8 BOM detected; all files must be UTF-8 without BOM")
+                  continue
+              if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+                  errors.append(f"{path}: UTF-16 BOM detected; all files must be UTF-8 without BOM")
+                  continue
+              try:
+                  data.decode("utf-8")
+              except UnicodeDecodeError as exc:
+                  errors.append(f"{path}: Invalid UTF-8 byte sequence ({exc})")
+          if errors:
+              for err in errors:
+                  print(f"ERROR: {err}", file=sys.stderr)
+              sys.exit(1)
+          print(f"Verified {len(files)} docs-only changed file(s): valid UTF-8 without BOM.")
+          '
+
   backend:
     name: Backend Gate (Rustfmt, Clippy, Audit & Cargo Test)
+    needs: changes
+    if: needs.changes.outputs.has_code_changes == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Install pinned Rust toolchain (via rust-toolchain.toml, aligned with Dockerfile)
-        env:
-          RUST_TOOLCHAIN: '1.99.0'
+      - name: Verify pinned Rust toolchain dynamically from rust-toolchain.toml
         run: |
           set -euo pipefail
+          RUST_TOOLCHAIN="$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' rust-toolchain.toml | head -n 1)"
+          if [ -z "${RUST_TOOLCHAIN}" ]; then
+            echo "ERROR: Failed to extract [toolchain].channel from rust-toolchain.toml" >&2
+            exit 1
+          fi
+          echo "Expected Rust toolchain from rust-toolchain.toml: ${RUST_TOOLCHAIN}"
           rustup show active-toolchain
           rustc --version | grep -F "${RUST_TOOLCHAIN}"
           cargo --version
@@ -57,7 +146,7 @@ jobs:
           cargo clippy --version
 
       - name: Cache Cargo registry and build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: "backend -> target"
 
@@ -74,25 +163,27 @@ jobs:
         run: cargo test --locked
 
       - name: Run Cargo dependency security audit (blocking gate)
-        uses: rustsec/audit-check@v2.0.0
+        uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           cargo-lock-path: backend/Cargo.lock
 
   frontend-and-extension:
     name: Frontend, Shared & MV3 Extension Gate
+    needs: changes
+    if: needs.changes.outputs.has_code_changes == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
 
-      - name: Setup Node.js 22
-        uses: actions/setup-node@v4
+      - name: Setup Node.js (via .node-version)
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: 22
+          node-version-file: '.node-version'
           cache: 'pnpm'
 
       - name: Install workspace dependencies
@@ -101,10 +192,10 @@ jobs:
       - name: Verify boot presets parity with docs/presets.json
         run: pnpm check:presets
 
-      - name: Verify cross-language shared constants parity (TypeScript <-> Rust)
+      - name: Verify cross-language shared constants parity (constants.json <-> TS <-> Rust)
         run: pnpm check:constants
 
-      - name: Run web static lint & dependency parity check
+      - name: Run web static lint, env parity, boundary & dependency checks
         run: pnpm lint:web
 
       - name: Run Biome lint gate
@@ -122,42 +213,50 @@ jobs:
       - name: Run shared, scripts, frontend & extension unit and DOM tests
         run: pnpm test:shared && pnpm test:scripts && pnpm test:frontend && pnpm test:extension
 
-      - name: Build frontend & MV3 extension
+      - name: Build frontend & Chrome MV3 extension
         run: pnpm build
 
       - name: Audit Chrome Web Store Manifest V3 policy
         run: pnpm audit:extension
 
-      - name: Build & audit Firefox MV3 extension
-        run: |
-          set -euo pipefail
-          pnpm build:firefox
-          pnpm audit:firefox
-
       - name: Package Chrome MV3 extension ZIP (reusing built dist)
         run: pnpm zip:extension
 
+      - name: Build, audit & package Firefox MV3 extension ZIP
+        run: pnpm pack:firefox
+
       - name: Upload Chrome MV3 extension ZIP artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: webdesk-chrome-extension
           path: extension/release/webdesk-extension-v*.zip
           if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload Firefox MV3 extension ZIP artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: webdesk-firefox-extension
+          path: extension/release/webdesk-extension-firefox-v*.zip
+          if-no-files-found: error
+          retention-days: 7
 
   windows-scripts:
     name: Cross-Platform Ops Scripts & JS Tests Gate (Windows)
+    needs: changes
+    if: needs.changes.outputs.has_code_changes == 'true'
     runs-on: windows-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
 
-      - name: Setup Node.js 22
-        uses: actions/setup-node@v4
+      - name: Setup Node.js (via .node-version)
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: 22
+          node-version-file: '.node-version'
           cache: 'pnpm'
 
       - name: Install workspace dependencies
@@ -166,7 +265,7 @@ jobs:
       - name: Run cross-platform script unit tests on Windows
         run: pnpm test:scripts
 
-      - name: Verify UTF-8 / LF / toolchain / catalog parity on Windows
+      - name: Verify UTF-8 / LF / toolchain / catalog / env parity on Windows
         run: pnpm lint:web
 
       - name: Verify boot presets parity on Windows
@@ -186,18 +285,20 @@ jobs:
 
   docker-check:
     name: Docker Compose, Trivy Scan & Runtime Smoke Gate
+    needs: changes
+    if: needs.changes.outputs.has_code_changes == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
       - name: Lint docker-entrypoint.sh with ShellCheck
         run: shellcheck docker-entrypoint.sh
 
-      - name: Validate Docker Compose configurations (GHCR, Docker Secrets & local build override)
+      - name: Validate Docker Compose configurations (GHCR, Docker Secrets, rootless & local build override)
         run: |
           set -euo pipefail
           JWT_SECRET="ci-validation-jwt-secret-at-least-32-bytes-long-01" \
@@ -205,9 +306,10 @@ jobs:
           JWT_SECRET_FILE="/run/secrets/jwt_secret" \
             docker compose config -q
           docker compose -f docker-compose.yml -f docker-compose.build.yml config -q
+          docker compose -f docker-compose.yml -f docker-compose.rootless.yml config -q
 
       - name: Build multi-stage Dockerfile runtime target
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           target: runtime
@@ -216,17 +318,8 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Build multi-stage Dockerfile runtime-rootless target
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          target: runtime-rootless
-          load: true
-          tags: webdesk:ci-verify-rootless
-          cache-from: type=gha
-
       - name: Scan built runtime image for HIGH/CRITICAL vulnerabilities (Trivy)
-        uses: aquasecurity/trivy-action@0.30.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: webdesk:ci-verify
           format: 'table'
@@ -284,12 +377,39 @@ jobs:
           echo "ERROR: Timed out waiting for container HEALTHCHECK to become healthy" >&2
           exit 1
 
-      - name: Run runtime-rootless (UID 1000, zero capabilities) HEALTHCHECK verification
+      - name: Build multi-stage Dockerfile Distroless runtime-rootless target
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          target: runtime-rootless
+          load: true
+          tags: webdesk:ci-verify-rootless
+          cache-from: type=gha
+
+      - name: Scan built Distroless runtime-rootless image for HIGH/CRITICAL vulnerabilities (Trivy)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: webdesk:ci-verify-rootless
+          format: 'table'
+          exit-code: '1'
+          ignore-unfixed: true
+          vuln-type: 'os,library'
+          severity: 'HIGH,CRITICAL'
+
+      - name: Verify Distroless runtime-rootless metadata, CLI & HEALTHCHECK (UID 1000, zero capabilities)
         run: |
           set -euo pipefail
+          IMAGE_USER="$(docker inspect --format='{{.Config.User}}' webdesk:ci-verify-rootless)"
+          if [ "${IMAGE_USER}" != "1000:1000" ]; then
+            echo "ERROR: Expected runtime-rootless Config.User=1000:1000, got '${IMAGE_USER}'" >&2
+            exit 1
+          fi
+          docker run --rm --read-only webdesk:ci-verify-rootless --version
+          docker run --rm --read-only webdesk:ci-verify-rootless --help
+
           NONROOT_DATA_DIR="${RUNNER_TEMP}/webdesk-ci-nonroot-data"
-          mkdir -p "${NONROOT_DATA_DIR}/uploads" "${NONROOT_DATA_DIR}/.uploads_tmp"
-          sudo chown -R 1000:1000 "${NONROOT_DATA_DIR}"
+          mkdir -p "${NONROOT_DATA_DIR}"
+          sudo chown 1000:1000 "${NONROOT_DATA_DIR}"
           docker run -d \
             --name webdesk-ci-nonroot \
             --read-only \
@@ -309,12 +429,62 @@ jobs:
           for attempt in $(seq 1 30); do
             STATUS="$(docker inspect --format='{{.State.Health.Status}}' webdesk-ci-nonroot)"
             if [ "${STATUS}" = "healthy" ]; then
+              test -d "${NONROOT_DATA_DIR}/uploads"
+              test -d "${NONROOT_DATA_DIR}/.uploads_tmp"
               curl -fsS http://127.0.0.1:3001/api/v1/health
               echo ""
-              echo "Rootless runtime container HEALTHCHECK passed on attempt ${attempt}."
+              curl -fsS "http://127.0.0.1:3001/" >/dev/null
+              echo "Distroless runtime-rootless HEALTHCHECK, auto-created empty-PVC subdirs & SPA root (/) passed on attempt ${attempt}."
               exit 0
             fi
             sleep 1
           done
-          echo "ERROR: Timed out waiting for rootless container HEALTHCHECK to become healthy" >&2
+          echo "ERROR: Timed out waiting for Distroless rootless container HEALTHCHECK to become healthy" >&2
           exit 1
+
+  ci-gate:
+    name: CI Gate
+    needs:
+      - changes
+      - backend
+      - frontend-and-extension
+      - windows-scripts
+      - docker-check
+    if: ${{ always() && !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Evaluate aggregate CI gate status
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          HAS_CODE_CHANGES: ${{ needs.changes.outputs.has_code_changes }}
+          BACKEND_RESULT: ${{ needs.backend.result }}
+          WEB_RESULT: ${{ needs.frontend-and-extension.result }}
+          WINDOWS_RESULT: ${{ needs.windows-scripts.result }}
+          DOCKER_RESULT: ${{ needs.docker-check.result }}
+        run: |
+          set -euo pipefail
+          if [ "${CHANGES_RESULT}" != "success" ]; then
+            echo "ERROR: changes detection job finished with status '${CHANGES_RESULT}'." >&2
+            exit 1
+          fi
+          if [ "${HAS_CODE_CHANGES}" != "true" ]; then
+            echo "Docs-only PR/push verified — passing CI Gate cleanly without running heavy builds."
+            exit 0
+          fi
+          FAILED=0
+          for pair in \
+            "backend:${BACKEND_RESULT}" \
+            "frontend-and-extension:${WEB_RESULT}" \
+            "windows-scripts:${WINDOWS_RESULT}" \
+            "docker-check:${DOCKER_RESULT}"; do
+            JOB="${pair%%:*}"
+            RES="${pair#*:}"
+            if [ "${RES}" != "success" ]; then
+              echo "ERROR: Required job '${JOB}' finished with status '${RES}'." >&2
+              FAILED=1
+            fi
+          done
+          if [ "${FAILED}" -ne 0 ]; then
+            exit 1
+          fi
+          echo "All required CI jobs succeeded."

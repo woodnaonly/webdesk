@@ -6,6 +6,7 @@ import {
   KeyboardSensor,
   MouseSensor,
   TouchSensor,
+  type TouchSensorOptions,
   useSensor,
   useSensors,
 } from '@dnd-kit/core';
@@ -40,6 +41,33 @@ export type {
   DesktopDndOverlayTargetsValue,
   DragZone,
 };
+
+/**
+ * Guarded TouchSensor that stays inert outside desktop edit mode so touch
+ * scrolling and horizontal page swipes never trigger accidental drags.
+ * Keeping a constant sensor array prevents @dnd-kit's useSensorSetup effect
+ * dependency list from changing length across edit-mode transitions.
+ */
+class EditModeTouchSensor extends TouchSensor {
+  static activators = [
+    {
+      eventName: 'onTouchStart' as const,
+      handler: (
+        { nativeEvent: event }: React.TouchEvent,
+        { onActivation }: TouchSensorOptions,
+      ): boolean => {
+        if (!useDesktopStore.getState().isEditMode) {
+          return false;
+        }
+        if (event.touches.length > 1) {
+          return false;
+        }
+        onActivation?.({ event });
+        return true;
+      },
+    },
+  ];
+}
 
 export const DesktopDndCoordinator: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const safePageIndex = useDesktopStore((s) =>
@@ -77,6 +105,7 @@ export const DesktopDndCoordinator: React.FC<{ children: React.ReactNode }> = ({
     hoveredPageDotIndex,
     isDockDropActive,
     isDraggingOutOfFolder,
+    getCachedFolderPanelRect,
     handleDragStart,
     evaluateDragFeedback,
     handleDragEnd,
@@ -93,9 +122,9 @@ export const DesktopDndCoordinator: React.FC<{ children: React.ReactNode }> = ({
         distance: 6,
       },
     }),
-    useSensor(TouchSensor, {
+    useSensor(EditModeTouchSensor, {
       activationConstraint: {
-        delay: 250,
+        delay: 80,
         tolerance: 8,
       },
     }),
@@ -105,11 +134,8 @@ export const DesktopDndCoordinator: React.FC<{ children: React.ReactNode }> = ({
   );
 
   const collisionDetection = useMemo(
-    () =>
-      createDesktopCollisionDetection(
-        () => folderPanelElRef.current?.getBoundingClientRect() ?? null,
-      ),
-    [],
+    () => createDesktopCollisionDetection(getCachedFolderPanelRect),
+    [getCachedFolderPanelRect],
   );
 
   const gridFeedbackValue = useMemo<DesktopDndGridFeedbackValue>(

@@ -2,7 +2,7 @@ use std::{sync::Arc, time::Duration};
 
 use axum::{
     extract::{Path, State},
-    routing::{delete, get, post},
+    routing::{get, post},
     Json, Router,
 };
 use sqlx::{Sqlite, Transaction};
@@ -14,10 +14,11 @@ use crate::{
     middleware::auth::AuthUser,
     models::{
         default_desktop_config_from_presets, default_pages_and_dock_from_presets,
-        default_user_settings_from_presets, ApiResponse, AppState, BackupListResponse,
-        BackupRecord, ConfigBackupRow, CreateBackupRequest, DeleteIdResponse, DesktopConfig,
-        LatestBackupTimeResponse, ResetConfigResponse, SaveConfigRequest, SaveConfigResponse,
-        UserConfigResponse, UserConfigRow,
+        default_user_settings_from_presets, ApiResponse, AppState, BackupDetailResponse,
+        BackupListResponse, BackupRecord, ConfigBackupRow, ConfigVersionResponse,
+        CreateBackupRequest, DeleteIdResponse, DesktopConfig, LatestBackupTimeResponse,
+        ResetConfigResponse, SaveConfigRequest, SaveConfigResponse, UserConfigResponse,
+        UserConfigRow,
     },
 };
 
@@ -65,12 +66,33 @@ fn enforce_backup_write_rate_limit(state: &AppState, user_id: &str) -> AppResult
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/config", get(get_config).put(save_config))
+        .route("/config/version", get(get_config_version))
         .route("/config/reset-settings", post(reset_settings))
         .route("/config/reset-icons", post(reset_icons))
         .route("/backups", get(list_backups).post(create_backup))
         .route("/backups/latest-time", get(latest_backup_time))
         .route("/backups/{id}/restore", post(restore_backup))
-        .route("/backups/{id}", delete(delete_backup))
+        .route(
+            "/backups/{id}",
+            get(get_backup_detail).delete(delete_backup),
+        )
+}
+
+async fn get_config_version(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+) -> AppResult<Json<ApiResponse<ConfigVersionResponse>>> {
+    let row: Option<(i64, String)> =
+        sqlx::query_as("SELECT version, updated_at FROM user_configs WHERE user_id = ?1")
+            .bind(&auth.user_id)
+            .fetch_optional(&state.read_db)
+            .await?;
+
+    let (version, updated_at) = row.unwrap_or_else(|| (0, db::utc_now_rfc3339()));
+    Ok(ApiResponse::ok(ConfigVersionResponse {
+        version,
+        updated_at,
+    }))
 }
 
 async fn get_config(
@@ -200,7 +222,9 @@ async fn save_config(
 
     let version: i64 = match req.expected_version {
         Some(exp) if exp < 0 => {
-            return Err(AppError::Conflict("配置版本冲突，请刷新后重试".to_string()));
+            return Err(AppError::config_version_conflict(
+                "配置版本冲突，请刷新后重试",
+            ));
         }
         Some(0) => {
             let res = sqlx::query(
@@ -213,7 +237,9 @@ async fn save_config(
             .await?;
 
             if res.rows_affected() == 0 {
-                return Err(AppError::Conflict("配置版本冲突，请刷新后重试".to_string()));
+                return Err(AppError::config_version_conflict(
+                    "配置版本冲突，请刷新后重试",
+                ));
             }
             1
         }
@@ -236,7 +262,9 @@ async fn save_config(
             match updated_ver {
                 Some(v) => v,
                 None => {
-                    return Err(AppError::Conflict("配置版本冲突，请刷新后重试".to_string()));
+                    return Err(AppError::config_version_conflict(
+                        "配置版本冲突，请刷新后重试",
+                    ));
                 }
             }
         }
@@ -419,6 +447,42 @@ async fn list_backups(
     .await?;
 
     Ok(ApiResponse::ok(BackupListResponse { items }))
+}
+
+async fn get_backup_detail(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Path(backup_id): Path<String>,
+) -> AppResult<Json<ApiResponse<BackupDetailResponse>>> {
+    let row: Option<ConfigBackupRow> = sqlx::query_as(
+        r#"
+        SELECT id, user_id, note, source, config_json, size_bytes, created_at
+        FROM config_backups
+        WHERE id = ?1 AND user_id = ?2
+        LIMIT 1
+        "#,
+    )
+    .bind(&backup_id)
+    .bind(&auth.user_id)
+    .fetch_optional(&state.read_db)
+    .await?;
+
+    let Some(row) = row else {
+        return Err(AppError::NotFound("备份不存在".to_string()));
+    };
+
+    let config: DesktopConfig = serde_json::from_str(&row.config_json)
+        .map_err(|e| AppError::Internal(format!("backup config JSON corrupted: {e}")))?;
+
+    Ok(ApiResponse::ok(BackupDetailResponse {
+        id: row.id,
+        note: row.note,
+        source: row.source,
+        size_bytes: row.size_bytes,
+        created_at: row.created_at,
+        config_version: None,
+        config,
+    }))
 }
 
 async fn create_backup(

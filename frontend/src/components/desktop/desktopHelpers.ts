@@ -1,3 +1,5 @@
+import { t } from '@/i18n';
+import { useModalStore } from '@/store/useModalStore';
 import type { DesktopItem } from '@/types';
 import { normalizeUrl } from '@/utils/layout';
 import { sanitizeHttpUrl } from '@/utils/urlSafety';
@@ -12,31 +14,7 @@ export function isEditableElement(target: EventTarget | null): boolean {
   return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
 }
 
-/**
- * Batch-opens all valid HTTP/HTTPS link items inside a folder in background tabs,
- * prompting for confirmation when > 10 links are present.
- */
-export function openFolderUrlsInBackground(
-  folderName: string,
-  children: readonly DesktopItem[] | undefined,
-): void {
-  const urls = (children ?? [])
-    .flatMap((c) => (c.type === 'link' && c.url ? [sanitizeHttpUrl(normalizeUrl(c.url))] : []))
-    .filter((u): u is string => Boolean(u));
-
-  if (urls.length === 0) {
-    toast.info(`「${folderName}」内暂无可批量打开的网址`);
-    return;
-  }
-
-  if (
-    urls.length > 10 &&
-    typeof window !== 'undefined' &&
-    !window.confirm(`确定要在后台一次性打开「${folderName}」内的全部 ${urls.length} 个网页吗？`)
-  ) {
-    return;
-  }
-
+function executeBatchOpenUrls(folderName: string, urls: readonly string[]): void {
   const chromeTabsCreate = (
     globalThis as {
       chrome?: {
@@ -58,4 +36,35 @@ export function openFolderUrlsInBackground(
   }
 
   toast.success(`已在后台打开「${folderName}」中的 ${urls.length} 个网页`);
+}
+
+/**
+ * Batch-opens all valid HTTP/HTTPS link items inside a folder in background tabs,
+ * prompting with a non-blocking in-app confirmation modal when > 10 links are present.
+ */
+export function openFolderUrlsInBackground(
+  folderName: string,
+  children: readonly DesktopItem[] | undefined,
+): void {
+  const urls = (children ?? [])
+    .flatMap((c) => (c.type === 'link' && c.url ? [sanitizeHttpUrl(normalizeUrl(c.url))] : []))
+    .filter((u): u is string => Boolean(u));
+
+  if (urls.length === 0) {
+    toast.info(`「${folderName}」内暂无可批量打开的网址`);
+    return;
+  }
+
+  if (urls.length > 10) {
+    useModalStore.getState().openConfirmDialog({
+      title: t('confirm.batchOpenFolderTitle', { name: folderName }),
+      description: t('confirm.batchOpenFolderDesc', { name: folderName, count: urls.length }),
+      confirmLabel: t('confirm.batchOpenFolderBtn', { count: urls.length }),
+      cancelLabel: t('common.cancel'),
+      onConfirm: () => executeBatchOpenUrls(folderName, urls),
+    });
+    return;
+  }
+
+  executeBatchOpenUrls(folderName, urls);
 }

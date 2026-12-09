@@ -88,9 +88,17 @@ export const WallpaperImageGrid: React.FC<WallpaperImageGridProps> = ({
       return (
         <div
           key={item.id + item.url}
+          role="button"
+          tabIndex={0}
           onClick={() => onApply(sourceType, item.url, item.thumbnail)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              onApply(sourceType, item.url, item.thumbnail);
+            }
+          }}
           className={`group relative aspect-[16/10] rounded-xl overflow-hidden cursor-pointer border-2 transition-all duration-200 hover:-translate-y-0.5 hover:shadow-lg ${
-            active ? 'border-[#1890ff] ring-2 ring-[#1890ff]/35' : 'border-transparent'
+            active ? 'border-[var(--p-c)] ring-2 ring-[var(--p-c)]/35' : 'border-transparent'
           }`}
           style={fallbackStyle}
         >
@@ -137,7 +145,7 @@ export const WallpaperImageGrid: React.FC<WallpaperImageGridProps> = ({
           </div>
 
           {active && (
-            <div className="absolute top-2 left-2 px-2 py-0.5 rounded-full bg-[#1890ff] text-white text-[10px] font-medium flex items-center gap-1 shadow">
+            <div className="absolute top-2 left-2 px-2 py-0.5 rounded-full bg-[var(--p-c)] text-white text-[10px] font-medium flex items-center gap-1 shadow">
               <Check className="w-3 h-3 stroke-[3]" />
               使用中
             </div>
@@ -208,7 +216,7 @@ export const BingGalleryPanel: React.FC<BingGalleryPanelProps> = ({
             type="button"
             onClick={onRefreshBing}
             disabled={bingLoading}
-            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-white/75 dark:bg-white/10 border border-[var(--mac-card-border)] hover:border-[#1890ff] text-[var(--mac-text-primary)] cursor-pointer"
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-white/75 dark:bg-white/10 border border-[var(--mac-card-border)] hover:border-[var(--p-c)] text-[var(--mac-text-primary)] cursor-pointer"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${bingLoading ? 'animate-spin' : ''}`} />
             刷新
@@ -267,8 +275,8 @@ export const CuratedGalleryPanel: React.FC<CuratedGalleryPanelProps> = ({
             onClick={() => onSelectSubCategory(cat.id)}
             className={`px-3 py-1.5 rounded-full text-xs font-medium transition-all cursor-pointer border ${
               active
-                ? 'bg-[#1890ff] text-white border-[#1890ff] shadow-sm'
-                : 'bg-white/65 dark:bg-white/8 text-[var(--mac-text-primary)] border-[var(--mac-card-border)] hover:border-[#1890ff]/50'
+                ? 'bg-[var(--p-c)] text-white border-[var(--p-c)] shadow-sm'
+                : 'bg-white/65 dark:bg-white/8 text-[var(--mac-text-primary)] border-[var(--mac-card-border)] hover:border-[var(--p-c)]/50'
             }`}
           >
             {cat.label}
@@ -299,6 +307,8 @@ export interface FavoritesGalleryPanelProps {
   favLoading: boolean;
   favorites: readonly FavoriteWallpaperEntry[];
   currentWallpaperValue: string;
+  rotateFavorites?: boolean;
+  onToggleRotateFavorites?: (val: boolean) => void;
   onApply: (type: WallpaperType, value: string, thumbnail?: string | null) => void;
   onRemoveFavorite: (item: FavoriteWallpaperEntry) => void;
 }
@@ -307,67 +317,108 @@ export const FavoritesGalleryPanel: React.FC<FavoritesGalleryPanelProps> = ({
   favLoading,
   favorites,
   currentWallpaperValue,
+  rotateFavorites = false,
+  onToggleRotateFavorites,
   onApply,
   onRemoveFavorite,
-}) => (
-  <div className="space-y-4">
-    {favLoading ? (
-      <div className="py-16 flex items-center justify-center gap-2 text-xs text-[var(--mac-text-secondary)]">
-        <Loader2 className="w-4 h-4 animate-spin" />
-        正在同步云端收藏...
-      </div>
-    ) : favorites.length === 0 ? (
-      <div className="py-20 text-center space-y-2">
-        <Heart className="w-10 h-10 mx-auto text-[var(--mac-text-secondary)]/40" />
-        <div className="text-sm font-medium text-[var(--mac-text-primary)]">还没有收藏任何壁纸</div>
-        <div className="text-xs text-[var(--mac-text-secondary)]">
-          在「必应壁纸」「精选壁纸」或上传本地壁纸后即可在此快速切换
-        </div>
-      </div>
-    ) : (
-      <div className="grid grid-cols-2 md:grid-cols-3 gap-3.5">
-        {favorites.map((fav) => {
-          const active = currentWallpaperValue === fav.url;
-          const isColor = fav.type === 'solid' || fav.type === 'gradient';
-          const isLocal = isIdbAssetUrl(fav.url);
-          return (
-            <div
-              key={fav.url}
-              onClick={() => onApply(fav.type, fav.url, fav.thumbnail)}
-              className={`group relative aspect-[16/10] rounded-xl overflow-hidden cursor-pointer border-2 transition-all hover:-translate-y-0.5 hover:shadow-md ${
-                active ? 'border-[#1890ff] ring-2 ring-[#1890ff]/35' : 'border-transparent'
-              }`}
-              style={isColor ? { background: fav.url } : { background: '#1e293b' }}
-            >
-              {!isColor && <WallpaperThumbImg rawSrc={fav.thumbnail || fav.url} alt={fav.title} />}
-              <button
-                type="button"
-                title="取消收藏"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onRemoveFavorite(fav);
-                }}
-                className="absolute top-2 right-2 w-7 h-7 rounded-full bg-rose-500 text-white flex items-center justify-center shadow cursor-pointer"
-              >
-                <Heart className="w-3.5 h-3.5 fill-current" />
-              </button>
-              {active && (
-                <div className="absolute top-2 left-2 px-2 py-0.5 rounded-full bg-[#1890ff] text-white text-[10px] font-medium">
-                  使用中
-                </div>
-              )}
-              <div className="absolute inset-x-0 bottom-0 px-2.5 py-1.5 bg-gradient-to-t from-black/65 to-transparent text-white text-xs font-medium flex items-center justify-between gap-2">
-                <span className="truncate">{fav.title}</span>
-                {isLocal && (
-                  <span className="px-1.5 py-0.5 rounded text-[9px] bg-white/20 backdrop-blur-sm shrink-0">
-                    本地
-                  </span>
-                )}
-              </div>
+}) => {
+  const rotateSwitchId = useId();
+  return (
+    <div className="space-y-4">
+      {onToggleRotateFavorites && (
+        <div className="bg-mac px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <div className="text-[13px] font-semibold text-[var(--mac-text-primary)]">
+              收藏壁纸轮播
             </div>
-          );
-        })}
-      </div>
-    )}
-  </div>
-);
+            <div className="text-[11px] text-[var(--mac-text-secondary)]">
+              每次打开新标签页自动按序轮播您收藏的壁纸（需收藏至少 2 张）
+            </div>
+          </div>
+          <label
+            htmlFor={rotateSwitchId}
+            className="flex items-center gap-2 text-xs text-[var(--mac-text-primary)] cursor-pointer select-none"
+          >
+            <span>开启轮播</span>
+            <MacSwitch
+              id={rotateSwitchId}
+              checked={rotateFavorites}
+              onChange={onToggleRotateFavorites}
+              ariaLabel="每次新标签页轮播收藏壁纸"
+            />
+          </label>
+        </div>
+      )}
+      {favLoading ? (
+        <div className="py-16 flex items-center justify-center gap-2 text-xs text-[var(--mac-text-secondary)]">
+          <Loader2 className="w-4 h-4 animate-spin" />
+          正在同步云端收藏...
+        </div>
+      ) : favorites.length === 0 ? (
+        <div className="py-20 text-center space-y-2">
+          <Heart className="w-10 h-10 mx-auto text-[var(--mac-text-secondary)]/40" />
+          <div className="text-sm font-medium text-[var(--mac-text-primary)]">
+            还没有收藏任何壁纸
+          </div>
+          <div className="text-xs text-[var(--mac-text-secondary)]">
+            在「必应壁纸」「精选壁纸」或上传本地壁纸后即可在此快速切换
+          </div>
+        </div>
+      ) : (
+        <div className="grid grid-cols-2 md:grid-cols-3 gap-3.5">
+          {favorites.map((fav) => {
+            const active = currentWallpaperValue === fav.url;
+            const isColor = fav.type === 'solid' || fav.type === 'gradient';
+            const isLocal = isIdbAssetUrl(fav.url);
+            return (
+              <div
+                key={fav.url}
+                role="button"
+                tabIndex={0}
+                onClick={() => onApply(fav.type, fav.url, fav.thumbnail)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    onApply(fav.type, fav.url, fav.thumbnail);
+                  }
+                }}
+                className={`group relative aspect-[16/10] rounded-xl overflow-hidden cursor-pointer border-2 transition-all hover:-translate-y-0.5 hover:shadow-md ${
+                  active ? 'border-[var(--p-c)] ring-2 ring-[var(--p-c)]/35' : 'border-transparent'
+                }`}
+                style={isColor ? { background: fav.url } : { background: '#1e293b' }}
+              >
+                {!isColor && (
+                  <WallpaperThumbImg rawSrc={fav.thumbnail || fav.url} alt={fav.title} />
+                )}
+                <button
+                  type="button"
+                  title="取消收藏"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onRemoveFavorite(fav);
+                  }}
+                  className="absolute top-2 right-2 w-7 h-7 rounded-full bg-rose-500 text-white flex items-center justify-center shadow cursor-pointer"
+                >
+                  <Heart className="w-3.5 h-3.5 fill-current" />
+                </button>
+                {active && (
+                  <div className="absolute top-2 left-2 px-2 py-0.5 rounded-full bg-[var(--p-c)] text-white text-[10px] font-medium">
+                    使用中
+                  </div>
+                )}
+                <div className="absolute inset-x-0 bottom-0 px-2.5 py-1.5 bg-gradient-to-t from-black/65 to-transparent text-white text-xs font-medium flex items-center justify-between gap-2">
+                  <span className="truncate">{fav.title}</span>
+                  {isLocal && (
+                    <span className="px-1.5 py-0.5 rounded text-[9px] bg-white/20 backdrop-blur-sm shrink-0">
+                      本地
+                    </span>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+};

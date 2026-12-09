@@ -1,45 +1,180 @@
 use std::{
+    net::{IpAddr, Ipv6Addr, SocketAddr},
     path::Path,
     sync::{Arc, OnceLock},
     time::Duration,
 };
 
 use axum::{
-    extract::State,
-    http::{header::SET_COOKIE, HeaderMap},
-    routing::{get, post, put},
+    extract::{Path as AxumPath, State},
+    http::{header, header::SET_COOKIE, HeaderMap, HeaderValue, StatusCode},
+    routing::{delete, get, post, put},
     Json, Router,
 };
+use chrono::{Duration as ChronoDuration, Utc};
 use regex::Regex;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::{
+    config::RegistrationMode,
     crypto, db,
-    error::{AppError, AppJson, AppResult},
+    error::{reason_codes, AppError, AppJson, AppResult},
     middleware::{
-        auth::{build_auth_cookie_header, build_logout_cookie_header, AuthUser, OptionalAuthUser},
+        auth::{build_auth_cookie_header, build_logout_cookie_header, AuthUser, LogoutAuthUser},
         ClientIp,
     },
     models::{
-        is_safe_relative_asset_path, ApiResponse, AppState, AuthResponse, DeleteAccountRequest,
-        DeleteAccountResponse, LoginRequest, LogoutResponse, RegisterRequest,
-        UpdatePasswordRequest, UpdateProfileRequest, UpdatedResponse, UserProfile, UserRow,
-        ARGON2_ACQUIRE_TIMEOUT,
+        is_safe_relative_asset_path, ApiResponse, AppState, AuthPolicyResponse, AuthResponse,
+        DeleteAccountRequest, DeleteAccountResponse, DeleteIdResponse, LoginRequest,
+        LogoutResponse, RegisterRequest, RevokeOtherSessionsResponse, UpdatePasswordRequest,
+        UpdateProfileRequest, UpdatedResponse, UserProfile, UserRow, UserSessionItem,
+        UserSessionsResponse, ARGON2_ACQUIRE_TIMEOUT,
     },
 };
 
+pub use crate::db::{MAX_ACTIVE_SESSIONS_PER_USER, MAX_SESSIONS_LIST_LIMIT};
+pub use crate::infra::rate_limit::AUTH_LOGIN_SUCCESS_RATE_LIMIT_PER_MIN;
+
 const PROFILE_WRITE_RATE_LIMIT_PER_MIN: usize = 60;
 const LOGOUT_WRITE_RATE_LIMIT_PER_MIN: usize = 60;
+const SESSION_WRITE_RATE_LIMIT_PER_MIN: usize = 60;
+const MAX_USER_AGENT_CHARS: usize = 256;
 
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
+        .route("/auth/policy", get(get_auth_policy))
         .route("/auth/register", post(register))
         .route("/auth/login", post(login))
         .route("/auth/logout", post(logout))
+        .route("/auth/sessions", get(list_sessions))
+        .route("/auth/sessions/revoke-others", post(revoke_other_sessions))
+        .route("/auth/sessions/{id}", delete(revoke_session))
         .route("/user/me", get(get_me).delete(delete_me))
         .route("/user/profile", put(update_profile))
         .route("/user/password", put(update_password))
+}
+
+async fn get_auth_policy(
+    State(state): State<Arc<AppState>>,
+) -> (HeaderMap, Json<ApiResponse<AuthPolicyResponse>>) {
+    let mode = state.runtime_settings.read().await.registration_mode;
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    (
+        headers,
+        ApiResponse::ok(AuthPolicyResponse {
+            registration_mode: mode,
+            allow_registration: mode.allows_registration(),
+            invite_code_required: mode.requires_invite_code(),
+        }),
+    )
+}
+
+fn extract_user_agent(headers: &HeaderMap) -> String {
+    headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .map(|raw| {
+            raw.trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(MAX_USER_AGENT_CHARS)
+                .collect::<String>()
+        })
+        .unwrap_or_default()
+}
+
+fn derive_device_label(user_agent: &str) -> String {
+    let ua = user_agent.trim();
+    if ua.is_empty() {
+        return "Unknown Device".to_string();
+    }
+    let lower = ua.to_ascii_lowercase();
+
+    let browser = if lower.contains("edg/") || lower.contains("edga/") || lower.contains("edgios/")
+    {
+        Some("Edge")
+    } else if lower.contains("opr/") || lower.contains("opera") {
+        Some("Opera")
+    } else if lower.contains("firefox/") || lower.contains("fxios/") {
+        Some("Firefox")
+    } else if lower.contains("chrome/") || lower.contains("crios/") {
+        Some("Chrome")
+    } else if lower.contains("safari/") {
+        Some("Safari")
+    } else if lower.contains("curl/") {
+        Some("curl")
+    } else if lower.contains("webdesk") {
+        Some("WebDesk Client")
+    } else {
+        None
+    };
+
+    let os = if lower.contains("iphone") || lower.contains("ipad") || lower.contains("ipod") {
+        Some("iOS")
+    } else if lower.contains("android") {
+        Some("Android")
+    } else if lower.contains("windows") {
+        Some("Windows")
+    } else if lower.contains("macintosh") || lower.contains("mac os x") {
+        Some("macOS")
+    } else if lower.contains("linux") {
+        Some("Linux")
+    } else {
+        None
+    };
+
+    match (browser, os) {
+        (Some(b), Some(o)) => format!("{b} · {o}"),
+        (Some(b), None) => b.to_string(),
+        (None, Some(o)) => o.to_string(),
+        (None, None) => "Web Client".to_string(),
+    }
+}
+
+/// Produce a privacy-desensitized IP network prefix for session display:
+/// - IPv4 (`a.b.c.d`) -> `a.b.c.0/24`
+/// - IPv6 loopback (`::1`) -> `::1/128`; other IPv6 -> `/48` prefix
+pub fn format_ip_prefix(raw_ip: &str) -> String {
+    let trimmed = raw_ip.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("local") {
+        return "local".to_string();
+    }
+    let parsed = trimmed
+        .parse::<IpAddr>()
+        .or_else(|_| trimmed.trim_matches(['[', ']']).parse::<IpAddr>())
+        .or_else(|_| trimmed.parse::<SocketAddr>().map(|sa| sa.ip()))
+        .ok();
+
+    let Some(ip) = parsed else {
+        return "local".to_string();
+    };
+
+    let normalized = match ip {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+    };
+
+    match normalized {
+        IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            format!("{a}.{b}.{c}.0/24")
+        }
+        IpAddr::V6(v6) => {
+            if v6.is_loopback() {
+                "::1/128".to_string()
+            } else if v6.is_unspecified() {
+                "::/128".to_string()
+            } else {
+                let prefix_bits = u128::from(v6) & (u128::MAX << 80);
+                format!("{}/48", Ipv6Addr::from(prefix_bits))
+            }
+        }
+    }
 }
 
 fn username_regex() -> &'static Regex {
@@ -90,8 +225,16 @@ fn validate_avatar_url(raw: &str) -> AppResult<Option<String>> {
         }
         return Ok(Some(trimmed.to_string()));
     }
-    let is_http_scheme = (trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("http://"))
-        || (trimmed.len() > 8 && trimmed[..8].eq_ignore_ascii_case("https://"));
+    let is_http_scheme = (trimmed.len() > 7
+        && trimmed
+            .as_bytes()
+            .get(..7)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"http://")))
+        || (trimmed.len() > 8
+            && trimmed
+                .as_bytes()
+                .get(..8)
+                .is_some_and(|b| b.eq_ignore_ascii_case(b"https://")));
     if is_http_scheme {
         let parsed = url::Url::parse(trimmed)
             .map_err(|_| AppError::BadRequest("头像链接格式不正确".to_string()))?;
@@ -114,7 +257,7 @@ fn validate_username(username: &str) -> AppResult<String> {
     Ok(trimmed.to_string())
 }
 
-fn validate_optional_email(email: Option<String>) -> AppResult<Option<String>> {
+pub(crate) fn validate_optional_email(email: Option<String>) -> AppResult<Option<String>> {
     match email {
         None => Ok(None),
         Some(raw) => {
@@ -134,7 +277,7 @@ const MAX_LOGIN_ACCOUNT_CHARS: usize = 128;
 const MAX_LOGIN_ACCOUNT_BYTES: usize = 256;
 const MAX_PASSWORD_BYTES: usize = 256;
 
-fn validate_password(password: &str) -> AppResult<()> {
+pub(crate) fn validate_password(password: &str) -> AppResult<()> {
     if password.len() > MAX_PASSWORD_BYTES {
         return Err(AppError::BadRequest(
             "密码长度需在 6~128 位之间".to_string(),
@@ -152,16 +295,22 @@ fn validate_password(password: &str) -> AppResult<()> {
 async fn register(
     State(state): State<Arc<AppState>>,
     client_ip: ClientIp,
+    req_headers: HeaderMap,
     AppJson(req): AppJson<RegisterRequest>,
 ) -> AppResult<(HeaderMap, Json<ApiResponse<AuthResponse>>)> {
-    if !state.config.allow_registration {
+    let (registration_mode, max_users) = {
+        let rs = state.runtime_settings.read().await;
+        (rs.registration_mode, rs.max_users)
+    };
+
+    if registration_mode == RegistrationMode::Closed {
         tracing::warn!(
             event = "auth.register.disabled",
             client_ip = %client_ip.raw,
-            "Rejected registration attempt while ALLOW_REGISTRATION=false"
+            "Rejected registration attempt while registration mode is closed"
         );
-        return Err(AppError::Forbidden(
-            "当前服务器已关闭新用户注册".to_string(),
+        return Err(AppError::registration_disabled(
+            "当前服务器已关闭新用户注册",
         ));
     }
 
@@ -179,13 +328,36 @@ async fn register(
         ));
     }
 
-    if let Some(max_users) = state.config.max_users {
+    let normalized_invite_code = req
+        .invite_code
+        .as_deref()
+        .map(db::normalize_invite_code)
+        .filter(|s| !s.is_empty());
+
+    if registration_mode == RegistrationMode::InviteOnly {
+        let Some(ref code) = normalized_invite_code else {
+            return Err(AppError::invite_code_required("当前站点需要邀请码才能注册"));
+        };
+        if !db::is_plausible_invite_code(code) {
+            return Err(AppError::invite_code_invalid(
+                "邀请码无效、已被使用或已过期",
+            ));
+        }
+        let precheck_now = db::utc_now_rfc3339();
+        if !db::is_invite_code_usable_readonly(&state.read_db, code, &precheck_now).await? {
+            return Err(AppError::invite_code_invalid(
+                "邀请码无效、已被使用或已过期",
+            ));
+        }
+    }
+
+    if let Some(max_users) = max_users {
         let current_users: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
             .fetch_one(&state.read_db)
             .await?;
         if (current_users as u64) >= max_users {
-            return Err(AppError::Forbidden(
-                "当前服务器用户数量已达上限，暂不开放新用户注册".to_string(),
+            return Err(AppError::max_users_reached(
+                "当前服务器用户数量已达上限，暂不开放新用户注册",
             ));
         }
     }
@@ -206,24 +378,15 @@ async fn register(
         return Err(AppError::BadRequest("昵称长度不能超过 64 位".to_string()));
     }
 
-    let existing_username: Option<String> =
-        sqlx::query_scalar("SELECT id FROM users WHERE username = ?1 LIMIT 1")
-            .bind(&username)
-            .fetch_optional(&state.read_db)
-            .await?;
-    if existing_username.is_some() {
-        return Err(AppError::Conflict("用户名已被注册".to_string()));
-    }
-
-    if let Some(ref em) = email {
-        let existing_email: Option<String> =
-            sqlx::query_scalar("SELECT id FROM users WHERE email = ?1 LIMIT 1")
-                .bind(em)
-                .fetch_optional(&state.read_db)
-                .await?;
-        if existing_email.is_some() {
-            return Err(AppError::Conflict("邮箱已被注册".to_string()));
-        }
+    let existing_conflict: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM users WHERE username = ?1 OR (?2 IS NOT NULL AND email = ?2) LIMIT 1",
+    )
+    .bind(&username)
+    .bind(&email)
+    .fetch_optional(&state.read_db)
+    .await?;
+    if existing_conflict.is_some() {
+        return Err(AppError::user_already_exists("用户名或邮箱已被注册"));
     }
 
     let password_hash = crypto::hash_password_with_semaphore(
@@ -233,26 +396,72 @@ async fn register(
     )
     .await?;
     let id = Uuid::new_v4().to_string();
-    let now = db::utc_now_rfc3339();
+    let session_id = Uuid::new_v4().to_string();
+    let now_dt = Utc::now();
+    let now = db::format_utc_rfc3339(now_dt);
+    let session_expires_at =
+        db::format_utc_rfc3339(now_dt + ChronoDuration::seconds(state.config.jwt_max_age_secs()));
+    let user_agent = extract_user_agent(&req_headers);
+    let device_label = derive_device_label(&user_agent);
+    let ip_prefix = format_ip_prefix(&client_ip.raw);
 
     let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
 
-    if let Some(max_users) = state.config.max_users {
+    let (effective_mode, effective_max_users) = {
+        let rs = state.runtime_settings.read().await;
+        (rs.registration_mode, rs.max_users)
+    };
+    if effective_mode == RegistrationMode::Closed {
+        let _ = tx.rollback().await;
+        return Err(AppError::registration_disabled(
+            "当前服务器已关闭新用户注册",
+        ));
+    }
+
+    if let Some(max_users) = effective_max_users {
         let current_users: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
             .fetch_one(&mut *tx)
             .await?;
         if (current_users as u64) >= max_users {
             let _ = tx.rollback().await;
-            return Err(AppError::Forbidden(
-                "当前服务器用户数量已达上限，暂不开放新用户注册".to_string(),
+            return Err(AppError::max_users_reached(
+                "当前服务器用户数量已达上限，暂不开放新用户注册",
             ));
         }
     }
 
+    let verified_invite_id: Option<String> = if effective_mode == RegistrationMode::InviteOnly {
+        let Some(ref code) = normalized_invite_code else {
+            let _ = tx.rollback().await;
+            return Err(AppError::invite_code_required("当前站点需要邀请码才能注册"));
+        };
+        if !db::is_plausible_invite_code(code) {
+            let _ = tx.rollback().await;
+            return Err(AppError::invite_code_invalid(
+                "邀请码无效、已被使用或已过期",
+            ));
+        }
+        let Some(invite_id) = db::find_usable_invite_id_tx(&mut tx, code, &now).await? else {
+            let _ = tx.rollback().await;
+            return Err(AppError::invite_code_invalid(
+                "邀请码无效、已被使用或已过期",
+            ));
+        };
+        Some(invite_id)
+    } else {
+        None
+    };
+
+    let role = if state.config.is_bootstrap_admin(&username, email.as_deref()) {
+        "admin".to_string()
+    } else {
+        "user".to_string()
+    };
+
     let insert_res = sqlx::query(
         r#"
-        INSERT INTO users (id, username, email, password_hash, nickname, avatar, token_version, created_at, updated_at)
-        VALUES (?1, ?2, ?3, ?4, ?5, NULL, 0, ?6, ?7)
+        INSERT INTO users (id, username, email, password_hash, nickname, avatar, token_version, role, created_at, updated_at)
+        VALUES (?1, ?2, ?3, ?4, ?5, NULL, 0, ?6, ?7, ?8)
         "#,
     )
     .bind(&id)
@@ -260,6 +469,7 @@ async fn register(
     .bind(&email)
     .bind(&password_hash)
     .bind(&nickname)
+    .bind(&role)
     .bind(&now)
     .bind(&now)
     .execute(&mut *tx)
@@ -269,19 +479,60 @@ async fn register(
         let _ = tx.rollback().await;
         if let sqlx::Error::Database(ref db_err) = err {
             if db_err.is_unique_violation() {
-                return Err(AppError::Conflict("用户名或邮箱已被注册".to_string()));
+                return Err(AppError::user_already_exists("用户名或邮箱已被注册"));
             }
         }
         return Err(AppError::Database(err));
     }
 
+    if let Some(ref invite_id) = verified_invite_id {
+        let consume_res = sqlx::query(
+            r#"
+            UPDATE invite_codes
+            SET used_by_user_id = ?1, used_by_username = ?2, used_at = ?3
+            WHERE id = ?4
+              AND used_at IS NULL
+              AND revoked_at IS NULL
+              AND (expires_at IS NULL OR expires_at > ?3)
+            "#,
+        )
+        .bind(&id)
+        .bind(&username)
+        .bind(&now)
+        .bind(invite_id)
+        .execute(&mut *tx)
+        .await?;
+        if consume_res.rows_affected() != 1 {
+            let _ = tx.rollback().await;
+            return Err(AppError::invite_code_invalid(
+                "邀请码无效、已被使用或已过期",
+            ));
+        }
+    }
+
+    db::create_user_session_tx(
+        &mut tx,
+        &db::NewUserSession {
+            id: &session_id,
+            user_id: &id,
+            device_label: &device_label,
+            user_agent: &user_agent,
+            ip_prefix: &ip_prefix,
+            now: &now,
+            expires_at: &session_expires_at,
+        },
+        MAX_ACTIVE_SESSIONS_PER_USER,
+    )
+    .await?;
+
     tx.commit().await?;
 
-    let token = crypto::sign_jwt_with_version(
+    let token = crypto::sign_jwt_with_session(
         &id,
         &username,
         0,
-        &state.config.jwt_secret,
+        Some(&session_id),
+        state.config.jwt_secret.as_str(),
         state.config.jwt_expires_days,
     )?;
 
@@ -294,6 +545,7 @@ async fn register(
         email,
         nickname,
         avatar: None,
+        role,
         created_at: now,
     };
 
@@ -301,6 +553,7 @@ async fn register(
         event = "auth.register.success",
         user_id = %profile.id,
         username = %profile.username,
+        session_id = %session_id,
         client_ip = %client_ip.raw,
         "User registered successfully"
     );
@@ -317,6 +570,7 @@ async fn register(
 async fn login(
     State(state): State<Arc<AppState>>,
     client_ip: ClientIp,
+    req_headers: HeaderMap,
     AppJson(req): AppJson<LoginRequest>,
 ) -> AppResult<(HeaderMap, Json<ApiResponse<AuthResponse>>)> {
     let account = req.account.trim();
@@ -332,7 +586,7 @@ async fn login(
         ));
     }
 
-    let Some(attempt_guard) = state
+    let Some(mut attempt_guard) = state
         .auth_rate_limiter
         .try_reserve_login_attempt(&client_ip.rate_key, account)
     else {
@@ -350,7 +604,7 @@ async fn login(
 
     let user: Option<UserRow> = sqlx::query_as(
         r#"
-        SELECT id, username, email, password_hash, nickname, avatar, token_version, created_at, updated_at
+        SELECT id, username, email, password_hash, nickname, avatar, token_version, role, disabled_at, disabled_reason, created_at, updated_at
         FROM users
         WHERE username = ?1 OR email = ?1
         LIMIT 1
@@ -378,6 +632,7 @@ async fn login(
                 }
             }
             attempt_guard.commit_failure();
+            state.metrics.record_auth_login_failure();
             tracing::warn!(
                 event = "auth.login.failed",
                 account_hash = %account_log_fingerprint(account),
@@ -386,9 +641,21 @@ async fn login(
                 reason = "account_not_found",
                 "User login failed"
             );
-            return Err(AppError::Unauthorized("用户名或密码错误".to_string()));
+            return Err(AppError::invalid_credentials("用户名或密码错误"));
         }
     };
+
+    if !attempt_guard.attach_user_id(&user.id) {
+        tracing::warn!(
+            event = "auth.login.rate_limited",
+            user_id = %user.id,
+            client_ip = %client_ip.raw,
+            "Cross-IP canonical user_id login rate limit exceeded (429)"
+        );
+        return Err(AppError::TooManyRequests(
+            "登录失败次数过多，请稍后再试".to_string(),
+        ));
+    }
 
     let valid = crypto::verify_password_with_semaphore(
         req.password,
@@ -399,6 +666,7 @@ async fn login(
     .await?;
     if !valid {
         attempt_guard.commit_failure();
+        state.metrics.record_auth_login_failure();
         tracing::warn!(
             event = "auth.login.failed",
             user_id = %user.id,
@@ -407,16 +675,78 @@ async fn login(
             reason = "invalid_password",
             "User login failed"
         );
-        return Err(AppError::Unauthorized("用户名或密码错误".to_string()));
+        return Err(AppError::invalid_credentials("用户名或密码错误"));
     }
 
     attempt_guard.commit_success();
 
-    let token = crypto::sign_jwt_with_version(
+    if user.disabled_at.is_some() {
+        state.metrics.record_auth_login_failure();
+        tracing::warn!(
+            event = "auth.login.disabled",
+            user_id = %user.id,
+            username = %user.username,
+            client_ip = %client_ip.raw,
+            "Rejected login for disabled user account"
+        );
+        return Err(AppError::account_disabled("账号已被禁用，请联系管理员"));
+    }
+
+    if !state
+        .auth_rate_limiter
+        .check_and_record_login_success(&user.id)
+    {
+        tracing::warn!(
+            event = "auth.login.success_rate_limited",
+            user_id = %user.id,
+            username = %user.username,
+            client_ip = %client_ip.raw,
+            limit_per_min = AUTH_LOGIN_SUCCESS_RATE_LIMIT_PER_MIN,
+            "Successful login rate limit exceeded (429)"
+        );
+        return Err(AppError::TooManyRequests(
+            "登录操作过于频繁，请稍后再试".to_string(),
+        ));
+    }
+
+    state.metrics.record_auth_login_success();
+
+    let session_id = Uuid::new_v4().to_string();
+    let now_dt = Utc::now();
+    let now = db::format_utc_rfc3339(now_dt);
+    let session_expires_at =
+        db::format_utc_rfc3339(now_dt + ChronoDuration::seconds(state.config.jwt_max_age_secs()));
+    let user_agent = extract_user_agent(&req_headers);
+    let device_label = derive_device_label(&user_agent);
+    let ip_prefix = format_ip_prefix(&client_ip.raw);
+
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    let evicted_session_ids = db::create_user_session_tx(
+        &mut tx,
+        &db::NewUserSession {
+            id: &session_id,
+            user_id: &user.id,
+            device_label: &device_label,
+            user_agent: &user_agent,
+            ip_prefix: &ip_prefix,
+            now: &now,
+            expires_at: &session_expires_at,
+        },
+        MAX_ACTIVE_SESSIONS_PER_USER,
+    )
+    .await?;
+    tx.commit().await?;
+
+    for evicted_sid in &evicted_session_ids {
+        state.invalidate_session_cache(evicted_sid).await;
+    }
+
+    let token = crypto::sign_jwt_with_session(
         &user.id,
         &user.username,
         user.token_version,
-        &state.config.jwt_secret,
+        Some(&session_id),
+        state.config.jwt_secret.as_str(),
         state.config.jwt_expires_days,
     )?;
 
@@ -424,6 +754,7 @@ async fn login(
         event = "auth.login.success",
         user_id = %user.id,
         username = %user.username,
+        session_id = %session_id,
         client_ip = %client_ip.raw,
         "User logged in successfully"
     );
@@ -443,7 +774,7 @@ async fn login(
 async fn logout(
     State(state): State<Arc<AppState>>,
     client_ip: ClientIp,
-    OptionalAuthUser(maybe_user): OptionalAuthUser,
+    LogoutAuthUser(maybe_user): LogoutAuthUser,
 ) -> AppResult<(HeaderMap, Json<ApiResponse<LogoutResponse>>)> {
     let rate_key = match maybe_user.as_ref() {
         Some(u) => format!("logout:user:{}", u.user_id),
@@ -466,28 +797,63 @@ async fn logout(
 
     if let Some(auth_user) = maybe_user {
         let now = db::utc_now_rfc3339();
-        let new_token_version: Option<i64> = sqlx::query_scalar(
-            "UPDATE users SET token_version = token_version + 1, updated_at = ?1 WHERE id = ?2 RETURNING token_version",
-        )
-        .bind(&now)
-        .bind(&auth_user.user_id)
-        .fetch_optional(&state.db)
-        .await?;
+        if let Some(ref sid) = auth_user.session_id {
+            sqlx::query(
+                "UPDATE user_sessions SET revoked_at = ?1 WHERE id = ?2 AND user_id = ?3 AND revoked_at IS NULL",
+            )
+            .bind(&now)
+            .bind(sid)
+            .bind(&auth_user.user_id)
+            .execute(&state.db)
+            .await?;
 
-        if let Some(new_ver) = new_token_version {
-            state
-                .invalidate_auth_cache_with_version(&auth_user.user_id, new_ver)
-                .await;
+            state.invalidate_session_cache(sid).await;
+
+            tracing::info!(
+                event = "auth.logout",
+                user_id = %auth_user.user_id,
+                username = %auth_user.username,
+                session_id = %sid,
+                "User logged out current device session"
+            );
         } else {
-            state.invalidate_auth_cache(&auth_user.user_id).await;
-        }
+            let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+            let new_token_version: Option<i64> = sqlx::query_scalar(
+                "UPDATE users SET token_version = token_version + 1, updated_at = ?1 WHERE id = ?2 RETURNING token_version",
+            )
+            .bind(&now)
+            .bind(&auth_user.user_id)
+            .fetch_optional(&mut *tx)
+            .await?;
 
-        tracing::info!(
-            event = "auth.logout",
-            user_id = %auth_user.user_id,
-            username = %auth_user.username,
-            "User logged out and revoked active token version"
-        );
+            sqlx::query(
+                "UPDATE user_sessions SET revoked_at = ?1 WHERE user_id = ?2 AND revoked_at IS NULL",
+            )
+            .bind(&now)
+            .bind(&auth_user.user_id)
+            .execute(&mut *tx)
+            .await?;
+
+            tx.commit().await?;
+
+            if let Some(new_ver) = new_token_version {
+                state
+                    .invalidate_auth_cache_with_version(&auth_user.user_id, new_ver)
+                    .await;
+            } else {
+                state.invalidate_auth_cache(&auth_user.user_id).await;
+            }
+            state
+                .invalidate_user_sessions_cache(&auth_user.user_id, None, &[])
+                .await;
+
+            tracing::info!(
+                event = "auth.logout",
+                user_id = %auth_user.user_id,
+                username = %auth_user.username,
+                "User logged out legacy token and revoked active token version and all sessions"
+            );
+        }
     } else {
         tracing::info!(
             event = "auth.logout.anonymous",
@@ -503,13 +869,160 @@ async fn logout(
     ))
 }
 
+async fn list_sessions(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+) -> AppResult<Json<ApiResponse<UserSessionsResponse>>> {
+    let now = db::utc_now_rfc3339();
+    let rows =
+        db::list_active_user_sessions(&state.read_db, &auth.user_id, &now, MAX_SESSIONS_LIST_LIMIT)
+            .await?;
+
+    let items = rows
+        .into_iter()
+        .map(|row| {
+            let is_current = auth.session_id.as_deref() == Some(row.id.as_str());
+            UserSessionItem {
+                id: row.id,
+                device_label: row.device_label,
+                user_agent: row.user_agent,
+                ip_prefix: row.ip_prefix,
+                created_at: row.created_at,
+                last_seen_at: row.last_seen_at,
+                expires_at: row.expires_at,
+                is_current,
+            }
+        })
+        .collect();
+
+    Ok(ApiResponse::ok(UserSessionsResponse { items }))
+}
+
+async fn revoke_session(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    AxumPath(raw_id): AxumPath<String>,
+) -> AppResult<(HeaderMap, Json<ApiResponse<DeleteIdResponse>>)> {
+    if !state.write_rate_limiter.check_and_record(
+        &format!("session_write:user:{}", auth.user_id),
+        Duration::from_secs(60),
+        SESSION_WRITE_RATE_LIMIT_PER_MIN,
+    ) {
+        return Err(AppError::TooManyRequests(
+            "会话操作过于频繁，请稍后再试".to_string(),
+        ));
+    }
+
+    let session_id = raw_id.trim();
+    if session_id.is_empty() {
+        return Err(AppError::NotFound("会话不存在或已注销".to_string()));
+    }
+
+    let now = db::utc_now_rfc3339();
+    let res = sqlx::query(
+        "UPDATE user_sessions SET revoked_at = ?1 WHERE id = ?2 AND user_id = ?3 AND revoked_at IS NULL AND expires_at > ?1",
+    )
+    .bind(&now)
+    .bind(session_id)
+    .bind(&auth.user_id)
+    .execute(&state.db)
+    .await?;
+
+    if res.rows_affected() == 0 {
+        return Err(AppError::NotFound("会话不存在或已注销".to_string()));
+    }
+
+    state.invalidate_session_cache(session_id).await;
+
+    tracing::info!(
+        event = "auth.sessions.revoked",
+        user_id = %auth.user_id,
+        revoked_session_id = %session_id,
+        "User revoked specific device session"
+    );
+
+    let mut headers = HeaderMap::new();
+    if auth.session_id.as_deref() == Some(session_id) {
+        headers.insert(SET_COOKIE, build_logout_cookie_header(&state.config));
+    }
+
+    Ok((
+        headers,
+        ApiResponse::ok(DeleteIdResponse {
+            deleted: true,
+            id: session_id.to_string(),
+        }),
+    ))
+}
+
+async fn revoke_other_sessions(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+) -> AppResult<Json<ApiResponse<RevokeOtherSessionsResponse>>> {
+    if !state.write_rate_limiter.check_and_record(
+        &format!("session_write:user:{}", auth.user_id),
+        Duration::from_secs(60),
+        SESSION_WRITE_RATE_LIMIT_PER_MIN,
+    ) {
+        return Err(AppError::TooManyRequests(
+            "会话操作过于频繁，请稍后再试".to_string(),
+        ));
+    }
+
+    let now = db::utc_now_rfc3339();
+    let revoked_ids: Vec<String> = if let Some(ref current_sid) = auth.session_id {
+        sqlx::query_scalar(
+            r#"
+            UPDATE user_sessions
+            SET revoked_at = ?1
+            WHERE user_id = ?2 AND id != ?3 AND revoked_at IS NULL AND expires_at > ?1
+            RETURNING id
+            "#,
+        )
+        .bind(&now)
+        .bind(&auth.user_id)
+        .bind(current_sid)
+        .fetch_all(&state.db)
+        .await?
+    } else {
+        sqlx::query_scalar(
+            r#"
+            UPDATE user_sessions
+            SET revoked_at = ?1
+            WHERE user_id = ?2 AND revoked_at IS NULL AND expires_at > ?1
+            RETURNING id
+            "#,
+        )
+        .bind(&now)
+        .bind(&auth.user_id)
+        .fetch_all(&state.db)
+        .await?
+    };
+
+    let revoked_count = revoked_ids.len() as u64;
+    state
+        .invalidate_user_sessions_cache(&auth.user_id, auth.session_id.as_deref(), &revoked_ids)
+        .await;
+
+    tracing::info!(
+        event = "auth.sessions.revoke_others",
+        user_id = %auth.user_id,
+        revoked_count = revoked_count,
+        "User revoked all other active device sessions"
+    );
+
+    Ok(ApiResponse::ok(RevokeOtherSessionsResponse {
+        revoked_count,
+    }))
+}
+
 async fn get_me(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
 ) -> AppResult<Json<ApiResponse<UserProfile>>> {
     let user: Option<UserRow> = sqlx::query_as(
         r#"
-        SELECT id, username, email, password_hash, nickname, avatar, token_version, created_at, updated_at
+        SELECT id, username, email, password_hash, nickname, avatar, token_version, role, disabled_at, disabled_reason, created_at, updated_at
         FROM users
         WHERE id = ?1
         LIMIT 1
@@ -547,12 +1060,16 @@ async fn delete_me(
 
     if req.current_password.is_empty() || req.current_password.len() > MAX_PASSWORD_BYTES {
         attempt_guard.commit_failure();
-        return Err(AppError::BadRequest("当前密码不正确".to_string()));
+        return Err(AppError::with_code(
+            StatusCode::BAD_REQUEST,
+            reason_codes::INVALID_CREDENTIALS,
+            "当前密码不正确",
+        ));
     }
 
     let user: UserRow = sqlx::query_as(
         r#"
-        SELECT id, username, email, password_hash, nickname, avatar, token_version, created_at, updated_at
+        SELECT id, username, email, password_hash, nickname, avatar, token_version, role, disabled_at, disabled_reason, created_at, updated_at
         FROM users
         WHERE id = ?1
         LIMIT 1
@@ -564,7 +1081,7 @@ async fn delete_me(
     .ok_or_else(|| AppError::Unauthorized("用户不存在或登录已过期".to_string()))?;
 
     if user.token_version != auth.token_version {
-        return Err(AppError::Unauthorized("会话已失效，请重新登录".to_string()));
+        return Err(AppError::session_revoked("会话已失效，请重新登录"));
     }
 
     let valid = crypto::verify_password_with_semaphore(
@@ -584,7 +1101,11 @@ async fn delete_me(
             reason = "invalid_current_password",
             "User self-service account deletion failed"
         );
-        return Err(AppError::BadRequest("当前密码不正确".to_string()));
+        return Err(AppError::with_code(
+            StatusCode::BAD_REQUEST,
+            reason_codes::INVALID_CREDENTIALS,
+            "当前密码不正确",
+        ));
     }
 
     attempt_guard.commit_success();
@@ -599,7 +1120,16 @@ async fn delete_me(
 
     if current_ver != Some(auth.token_version) {
         let _ = tx.rollback().await;
-        return Err(AppError::Unauthorized("用户不存在或登录已过期".to_string()));
+        return Err(AppError::session_revoked("会话已失效，请重新登录"));
+    }
+
+    let now = db::utc_now_rfc3339();
+    if let Some(ref sid) = auth.session_id {
+        if !db::is_session_active_tx(&mut tx, sid, &user.id, &now).await? {
+            let _ = tx.rollback().await;
+            state.invalidate_session_cache(sid).await;
+            return Err(AppError::session_revoked("当前会话已失效，请重新登录"));
+        }
     }
 
     let owned_uploads: Vec<(String, String)> =
@@ -607,6 +1137,14 @@ async fn delete_me(
             .bind(&user.id)
             .fetch_all(&mut *tx)
             .await?;
+
+    sqlx::query(
+        "UPDATE user_sessions SET revoked_at = ?1 WHERE user_id = ?2 AND revoked_at IS NULL",
+    )
+    .bind(&now)
+    .bind(&user.id)
+    .execute(&mut *tx)
+    .await?;
 
     // Detach uploads explicitly for physical reclamation (in addition to ON DELETE SET NULL)
     sqlx::query("UPDATE uploads SET user_id = NULL WHERE user_id = ?1")
@@ -622,7 +1160,7 @@ async fn delete_me(
 
     if deleted_res.rows_affected() == 0 {
         let _ = tx.rollback().await;
-        return Err(AppError::Unauthorized("用户不存在或登录已过期".to_string()));
+        return Err(AppError::session_revoked("会话已失效，请重新登录"));
     }
 
     tx.commit().await?;
@@ -632,6 +1170,9 @@ async fn delete_me(
         .clear_password_change_failures(&user.id);
     state
         .invalidate_auth_cache_with_version(&user.id, auth.token_version.saturating_add(1))
+        .await;
+    state
+        .invalidate_user_sessions_cache(&user.id, None, &[])
         .await;
 
     // Best-effort immediate physical cleanup for the deleted user's uploads; any file that fails
@@ -736,7 +1277,7 @@ async fn update_profile(
 
     let mut user: UserRow = sqlx::query_as(
         r#"
-        SELECT id, username, email, password_hash, nickname, avatar, token_version, created_at, updated_at
+        SELECT id, username, email, password_hash, nickname, avatar, token_version, role, disabled_at, disabled_reason, created_at, updated_at
         FROM users
         WHERE id = ?1
         LIMIT 1
@@ -828,13 +1369,17 @@ async fn update_password(
 
     if req.current_password.is_empty() || req.current_password.len() > MAX_PASSWORD_BYTES {
         attempt_guard.commit_failure();
-        return Err(AppError::BadRequest("当前密码不正确".to_string()));
+        return Err(AppError::with_code(
+            StatusCode::BAD_REQUEST,
+            reason_codes::INVALID_CREDENTIALS,
+            "当前密码不正确",
+        ));
     }
     validate_password(&req.new_password)?;
 
     let user: UserRow = sqlx::query_as(
         r#"
-        SELECT id, username, email, password_hash, nickname, avatar, token_version, created_at, updated_at
+        SELECT id, username, email, password_hash, nickname, avatar, token_version, role, disabled_at, disabled_reason, created_at, updated_at
         FROM users
         WHERE id = ?1
         LIMIT 1
@@ -846,8 +1391,8 @@ async fn update_password(
     .ok_or_else(|| AppError::Unauthorized("用户不存在或登录已过期".to_string()))?;
 
     if user.token_version != auth.token_version {
-        return Err(AppError::Unauthorized(
-            "会话已失效，请重新登录后再修改密码".to_string(),
+        return Err(AppError::session_revoked(
+            "会话已失效，请重新登录后再修改密码",
         ));
     }
 
@@ -868,7 +1413,11 @@ async fn update_password(
             reason = "invalid_current_password",
             "User password change failed"
         );
-        return Err(AppError::BadRequest("当前密码不正确".to_string()));
+        return Err(AppError::with_code(
+            StatusCode::BAD_REQUEST,
+            reason_codes::INVALID_CREDENTIALS,
+            "当前密码不正确",
+        ));
     }
 
     attempt_guard.commit_success();
@@ -881,6 +1430,18 @@ async fn update_password(
     .await?;
     let now = db::utc_now_rfc3339();
 
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+
+    if let Some(ref sid) = auth.session_id {
+        if !db::is_session_active_tx(&mut tx, sid, &user.id, &now).await? {
+            let _ = tx.rollback().await;
+            state.invalidate_session_cache(sid).await;
+            return Err(AppError::session_revoked(
+                "当前会话已失效，请重新登录后再修改密码",
+            ));
+        }
+    }
+
     let Some(new_token_version): Option<i64> = sqlx::query_scalar(
         "UPDATE users SET password_hash = ?1, token_version = token_version + 1, updated_at = ?2 WHERE id = ?3 AND token_version = ?4 RETURNING token_version",
     )
@@ -888,19 +1449,33 @@ async fn update_password(
     .bind(&now)
     .bind(&user.id)
     .bind(auth.token_version)
-    .fetch_optional(&state.db)
+    .fetch_optional(&mut *tx)
     .await?
     else {
-        return Err(AppError::Unauthorized(
-            "会话已失效，请重新登录后再修改密码".to_string(),
+        let _ = tx.rollback().await;
+        return Err(AppError::session_revoked(
+            "会话已失效，请重新登录后再修改密码",
         ));
     };
+
+    sqlx::query(
+        "UPDATE user_sessions SET revoked_at = ?1 WHERE user_id = ?2 AND revoked_at IS NULL",
+    )
+    .bind(&now)
+    .bind(&user.id)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
 
     state
         .auth_rate_limiter
         .clear_password_change_failures(&user.id);
     state
         .invalidate_auth_cache_with_version(&user.id, new_token_version)
+        .await;
+    state
+        .invalidate_user_sessions_cache(&user.id, None, &[])
         .await;
 
     tracing::info!(

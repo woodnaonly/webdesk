@@ -121,11 +121,15 @@ export function buildFallbackExternalLinks(
   targetLang = 'auto',
   fromLang = 'auto',
 ): TranslateExternalLinks {
+  const trimmed = rawText.trim();
+  const encoded = encodeURIComponent(trimmed);
   return {
     baidu: buildExternalTranslateUrl('baidu', rawText, targetLang, null, fromLang),
     google: buildExternalTranslateUrl('google', rawText, targetLang, null, fromLang),
     deepl: buildExternalTranslateUrl('deepl', rawText, targetLang, null, fromLang),
-    youdao: 'https://fanyi.youdao.com/',
+    youdao: trimmed
+      ? `https://dict.youdao.com/result?word=${encoded}&lang=en`
+      : 'https://fanyi.youdao.com/',
   };
 }
 

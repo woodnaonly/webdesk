@@ -1,6 +1,8 @@
 import type React from 'react';
 import {
   AppWindow,
+  Copy,
+  CopyPlus,
   CornerUpLeft,
   ExternalLink,
   FolderOpen,
@@ -13,6 +15,7 @@ import {
 } from 'lucide-react';
 import { triggerSystemAction } from '@/components/desktop/TileVisual';
 import { toast } from '@/components/desktop/ToastContainer';
+import { useI18n } from '@/i18n';
 import { getWidgetRegistryEntry } from '@/registry/widgetRegistry';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
@@ -33,6 +36,7 @@ export const TileItemContextMenu: React.FC<TileItemContextMenuProps> = ({
   folderId,
   onLayoutChange,
 }) => {
+  const { t } = useI18n();
   const closeContextMenu = useModalStore((s) => s.closeContextMenu);
   const openFolder = useModalStore((s) => s.openFolder);
   const openEditItem = useModalStore((s) => s.openEditItem);
@@ -45,7 +49,24 @@ export const TileItemContextMenu: React.FC<TileItemContextMenuProps> = ({
   const removeItemFromFolder = useDesktopStore((s) => s.removeItemFromFolder);
   const dissolveFolder = useDesktopStore((s) => s.dissolveFolder);
   const moveItemToPage = useDesktopStore((s) => s.moveItemToPage);
+  const duplicateItem = useDesktopStore((s) => s.duplicateItem);
   const addDockItem = useDesktopStore((s) => s.addDockItem);
+
+  const handleCopyLink = (url: string) => {
+    void navigator.clipboard
+      ?.writeText(url)
+      .then(() => toast.success('已复制链接'))
+      .catch(() => toast.error('复制链接失败'));
+    closeContextMenu();
+  };
+
+  const handleDuplicate = () => {
+    const cloned = duplicateItem(item.id, pageIndex);
+    if (cloned) {
+      toast.success(`已创建副本「${cloned.name}」`);
+    }
+    closeContextMenu();
+  };
 
   // 1. Child Item inside Folder
   if (folderId) {
@@ -54,7 +75,7 @@ export const TileItemContextMenu: React.FC<TileItemContextMenuProps> = ({
         {(item.type === 'link' || item.type === 'system' || item.type === 'tool') && (
           <MenuButton
             icon={<ExternalLink className="h-4 w-4" />}
-            label={item.type === 'link' ? '在新标签页打开' : '打开'}
+            label={item.type === 'link' ? t('common.openInNewTab') : t('contextMenu.open')}
             onClick={() => {
               if (item.type === 'link' && item.url) {
                 openUrl(item.url, true);
@@ -68,17 +89,26 @@ export const TileItemContextMenu: React.FC<TileItemContextMenuProps> = ({
           />
         )}
         {item.type === 'link' && item.url && (
-          <MenuButton
-            icon={<AppWindow className="h-4 w-4 text-sky-500" />}
-            label="🪟 页内小窗速览"
-            onClick={() => {
-              if (item.url) openIframePreview(item.url, item.name);
-            }}
-          />
+          <>
+            <MenuButton
+              icon={<AppWindow className="h-4 w-4 text-[var(--p-c)]" />}
+              label={t('contextMenu.iframePreview')}
+              onClick={() => {
+                if (item.url) openIframePreview(item.url, item.name);
+              }}
+            />
+            <MenuButton
+              icon={<Copy className="h-4 w-4" />}
+              label="复制链接"
+              onClick={() => {
+                if (item.url) handleCopyLink(item.url);
+              }}
+            />
+          </>
         )}
         <MenuButton
           icon={<Pencil className="h-4 w-4" />}
-          label="编辑图标"
+          label={t('contextMenu.editIcon')}
           onClick={() =>
             openEditItem({
               item,
@@ -88,11 +118,16 @@ export const TileItemContextMenu: React.FC<TileItemContextMenuProps> = ({
           }
         />
         <MenuButton
+          icon={<CopyPlus className="h-4 w-4" />}
+          label="创建副本"
+          onClick={handleDuplicate}
+        />
+        <MenuButton
           icon={<CornerUpLeft className="h-4 w-4" />}
-          label="移出到当前桌面"
+          label={t('contextMenu.moveOutOfFolder')}
           onClick={() => {
             removeItemFromFolder(folderId, item.id, true, pageIndex);
-            toast.success(`已将「${item.name}」移出到桌面`);
+            toast.success(t('contextMenu.toastMovedOut', { name: item.name }));
             closeContextMenu();
           }}
         />
@@ -109,7 +144,7 @@ export const TileItemContextMenu: React.FC<TileItemContextMenuProps> = ({
         <MenuDivider />
         <MenuButton
           icon={<Trash2 className="h-4 w-4" />}
-          label="删除"
+          label={t('contextMenu.delete')}
           danger
           onClick={() => {
             removeItemFromFolder(folderId, item.id, false, pageIndex);
@@ -126,12 +161,12 @@ export const TileItemContextMenu: React.FC<TileItemContextMenuProps> = ({
       <>
         <MenuButton
           icon={<FolderOpen className="h-4 w-4" />}
-          label="打开文件夹"
+          label={t('contextMenu.openFolder')}
           onClick={() => openFolder(item.id)}
         />
         <MenuButton
           icon={<Pencil className="h-4 w-4" />}
-          label="重命名与外观"
+          label={t('contextMenu.renameFolder')}
           onClick={() =>
             openEditItem({
               item,
@@ -156,17 +191,21 @@ export const TileItemContextMenu: React.FC<TileItemContextMenuProps> = ({
           onLayoutChange={onLayoutChange}
         />
         <MenuButton
+          icon={<CopyPlus className="h-4 w-4" />}
+          label="创建副本"
+          onClick={handleDuplicate}
+        />
+        <MenuButton
           icon={<Ungroup className="h-4 w-4" />}
-          label="解散释放文件夹"
+          label={t('folder.dissolve')}
           onClick={() => {
             dissolveFolder(item.id, pageIndex);
-            toast.info(`已释放「${item.name}」`);
             closeContextMenu();
           }}
         />
         <MenuButton
           icon={<Trash2 className="h-4 w-4" />}
-          label="删除文件夹"
+          label={t('contextMenu.deleteFolder')}
           danger
           onClick={() => {
             removeItem(item.id, pageIndex);
@@ -182,8 +221,8 @@ export const TileItemContextMenu: React.FC<TileItemContextMenuProps> = ({
     return (
       <>
         <MenuButton
-          icon={<SlidersHorizontal className="h-4 w-4 text-sky-500" />}
-          label="⚙️ 配置组件与外观"
+          icon={<SlidersHorizontal className="h-4 w-4 text-[var(--p-c)]" />}
+          label={t('contextMenu.configureWidget')}
           onClick={() =>
             openEditItem({
               item,
@@ -193,14 +232,14 @@ export const TileItemContextMenu: React.FC<TileItemContextMenuProps> = ({
         />
         <MenuButton
           icon={<RefreshCw className="h-4 w-4" />}
-          label="刷新组件数据"
+          label={t('contextMenu.refreshWidget')}
           onClick={() => {
             window.dispatchEvent(
               new CustomEvent('webdesk:refresh-widget', {
                 detail: { id: item.id, widgetType: item.widgetType },
               }),
             );
-            toast.success(`已刷新「${item.name}」`);
+            toast.success(t('contextMenu.toastRefreshed', { name: item.name }));
             closeContextMenu();
           }}
         />
@@ -222,8 +261,13 @@ export const TileItemContextMenu: React.FC<TileItemContextMenuProps> = ({
           onLayoutChange={onLayoutChange}
         />
         <MenuButton
+          icon={<CopyPlus className="h-4 w-4" />}
+          label="创建副本"
+          onClick={handleDuplicate}
+        />
+        <MenuButton
           icon={<Trash2 className="h-4 w-4" />}
-          label="移除组件"
+          label={t('contextMenu.removeWidget')}
           danger
           onClick={() => {
             removeItem(item.id, pageIndex);
@@ -241,17 +285,24 @@ export const TileItemContextMenu: React.FC<TileItemContextMenuProps> = ({
         <>
           <MenuButton
             icon={<ExternalLink className="h-4 w-4" />}
-            label="在新标签页打开"
+            label={t('common.openInNewTab')}
             onClick={() => {
               if (item.url) openUrl(item.url, true);
               closeContextMenu();
             }}
           />
           <MenuButton
-            icon={<AppWindow className="h-4 w-4 text-sky-500" />}
-            label="🪟 页内小窗速览"
+            icon={<AppWindow className="h-4 w-4 text-[var(--p-c)]" />}
+            label={t('contextMenu.iframePreview')}
             onClick={() => {
               if (item.url) openIframePreview(item.url, item.name);
+            }}
+          />
+          <MenuButton
+            icon={<Copy className="h-4 w-4" />}
+            label="复制链接"
+            onClick={() => {
+              if (item.url) handleCopyLink(item.url);
             }}
           />
         </>
@@ -259,7 +310,7 @@ export const TileItemContextMenu: React.FC<TileItemContextMenuProps> = ({
       {(item.type === 'system' || item.type === 'tool') && (
         <MenuButton
           icon={<ExternalLink className="h-4 w-4" />}
-          label="打开工具"
+          label={t('contextMenu.openTool')}
           onClick={() => {
             const toolId = typeof item.config?.toolId === 'string' ? item.config.toolId : undefined;
             triggerSystemAction(item.action, toolId);
@@ -269,13 +320,18 @@ export const TileItemContextMenu: React.FC<TileItemContextMenuProps> = ({
       )}
       <MenuButton
         icon={<Pencil className="h-4 w-4" />}
-        label="编辑图标与外观"
+        label={t('contextMenu.editAppearance')}
         onClick={() =>
           openEditItem({
             item,
             pageIndex,
           })
         }
+      />
+      <MenuButton
+        icon={<CopyPlus className="h-4 w-4" />}
+        label="创建副本"
+        onClick={handleDuplicate}
       />
       <MenuDivider />
       <SizeSelectorSection
@@ -286,7 +342,7 @@ export const TileItemContextMenu: React.FC<TileItemContextMenuProps> = ({
       <MenuDivider />
       <MenuButton
         icon={<Pin className="h-4 w-4" />}
-        label="固定到 Dock"
+        label={t('contextMenu.pinToDock')}
         onClick={() => {
           addDockItem({
             type: item.type as 'link' | 'system' | 'tool',
@@ -297,7 +353,7 @@ export const TileItemContextMenu: React.FC<TileItemContextMenuProps> = ({
             bgColor: item.bgColor,
             action: item.action,
           });
-          toast.success(`已将「${item.name}」固定到 Dock`);
+          toast.success(t('contextMenu.toastPinnedDock', { name: item.name }));
           closeContextMenu();
         }}
       />
@@ -312,7 +368,7 @@ export const TileItemContextMenu: React.FC<TileItemContextMenuProps> = ({
       />
       <MenuButton
         icon={<Trash2 className="h-4 w-4" />}
-        label="删除"
+        label={t('contextMenu.delete')}
         danger
         onClick={() => {
           removeItem(item.id, pageIndex);

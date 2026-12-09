@@ -6,15 +6,23 @@
  *   - Non-GET requests (POST / PUT / PATCH / DELETE / etc.)
  *   - `/api` & `/api/*` (authenticated & dynamic API endpoints)
  *   - `/uploads` & `/uploads/*` (user-uploaded private / mutable media)
+ *   - `/metrics` & `/metrics/*` (observability / Prometheus metrics)
+ *   - `/admin`, `/admin/*` & `/admin.html` (privileged admin console — never cached or SPA-fallback shadowed)
+ *   - `/sw.js` (service worker update script itself)
  *   - Requests carrying an `Authorization` header
  *   - Cross-origin or non-HTTP(S) requests
- * - Cache-First with bounded LRU eviction:
- *   - Content-hashed Vite build assets under `/assets/*` (capped at `MAX_HASHED_ASSET_ENTRIES`)
+ * - Immutable Core Precache (`PRECACHE_CACHE`, never evicted):
+ *   - App shell (`/`, `/index.html`, manifest, PWA icons) + build-injected critical entry JS/CSS (`PRECACHE_CORE_ASSETS`)
+ * - Bounded Cache-First (`RUNTIME_CACHE`, capped at `MAX_HASHED_ASSET_ENTRIES`):
+ *   - Content-hashed Vite build assets under `/assets/*` (zero read-path write amplification)
  * - Stale-While-Revalidate (SWR):
  *   - Same-origin static assets (`/icons/*`, `/manifest.webmanifest`, etc.)
  * - Network-First with offline cache fallback (`/index.html` / `/`):
- *   - SPA document navigations so offline reloads never white-screen
- * - Automatic old cache version cleanup on `activate` (build-injected unique `CACHE_VERSION`)
+ *   - Strict SPA navigations (`request.mode === 'navigate'`)
+ *   - Only `/` or `/index.html` responses refresh the cached root shell (prevents error page poisoning)
+ * - Safe Update Activation:
+ *   - Never calls `self.skipWaiting()` unconditionally on `install`; waits for explicit `SKIP_WAITING`
+ *     message from the page update prompt so active tabs never hit lazy ChunkLoadError.
  */
 
 const CACHE_PREFIX = 'webdesk-pwa-';
@@ -22,9 +30,11 @@ const BUILD_CACHE_VERSION = '__WEBDESK_SW_CACHE_VERSION__';
 const CACHE_VERSION = BUILD_CACHE_VERSION.startsWith('__WEBDESK_')
   ? 'webdesk-pwa-dev'
   : BUILD_CACHE_VERSION;
-const MAX_HASHED_ASSET_ENTRIES = 80;
+const PRECACHE_CACHE = `${CACHE_VERSION}-core`;
+const RUNTIME_CACHE = `${CACHE_VERSION}-runtime`;
+const MAX_HASHED_ASSET_ENTRIES = 160;
 
-const PRECACHE_URLS = [
+const PRECACHE_STATIC_URLS = [
   '/',
   '/index.html',
   '/manifest.webmanifest',
@@ -35,14 +45,28 @@ const PRECACHE_URLS = [
   '/icons/apple-touch-icon.png',
 ];
 
+const PRECACHE_CORE_ASSETS = /*__WEBDESK_SW_CORE_ASSETS__*/ [];
+
+const PRECACHE_URLS = Array.from(
+  new Set([
+    ...PRECACHE_STATIC_URLS,
+    ...(Array.isArray(PRECACHE_CORE_ASSETS) ? PRECACHE_CORE_ASSETS : []),
+  ]),
+);
+
 function isNetworkOnlyRequest(request, url) {
-  if (!request || request.method !== 'GET') return true;
+  if (request?.method !== 'GET') return true;
   if (!url || (url.protocol !== 'http:' && url.protocol !== 'https:')) return true;
   if (url.origin !== self.location.origin) return true;
 
   const pathname = url.pathname || '';
   if (pathname === '/api' || pathname.startsWith('/api/')) return true;
   if (pathname === '/uploads' || pathname.startsWith('/uploads/')) return true;
+  if (pathname === '/metrics' || pathname.startsWith('/metrics/')) return true;
+  if (pathname === '/admin' || pathname.startsWith('/admin/') || pathname === '/admin.html') {
+    return true;
+  }
+  if (pathname === '/sw.js') return true;
   if (
     request.headers &&
     typeof request.headers.has === 'function' &&
@@ -55,28 +79,35 @@ function isNetworkOnlyRequest(request, url) {
 }
 
 function isCacheableResponse(response) {
-  if (!response || response.status !== 200 || response.type !== 'basic') {
+  if (response?.status !== 200 || response.type !== 'basic') {
     return false;
   }
-  const cacheControl =
-    response.headers && typeof response.headers.get === 'function'
-      ? response.headers.get('cache-control') || ''
-      : '';
-  if (/\b(?:no-store|private)\b/i.test(cacheControl)) {
-    return false;
+  const headers = response.headers;
+  if (headers && typeof headers.get === 'function') {
+    const cacheControl = headers.get('cache-control') || '';
+    if (/\b(?:no-store|private)\b/i.test(cacheControl)) {
+      return false;
+    }
+    if (
+      (typeof headers.has === 'function' && headers.has('set-cookie')) ||
+      headers.get('set-cookie')
+    ) {
+      return false;
+    }
+    const vary = headers.get('vary') || '';
+    if (vary.trim() === '*' || /(?:^|,)\s*cookie\s*(?:,|$)/i.test(vary)) {
+      return false;
+    }
   }
   return true;
 }
 
 function isNavigationRequest(request) {
-  if (request.mode === 'navigate' || request.destination === 'document') {
-    return true;
-  }
-  const accept =
-    request.headers && typeof request.headers.get === 'function'
-      ? request.headers.get('accept') || ''
-      : '';
-  return accept.includes('text/html');
+  return request?.mode === 'navigate';
+}
+
+function isRootDocumentPath(pathname) {
+  return pathname === '/' || pathname === '/index.html';
 }
 
 function isHashedAssetPath(pathname) {
@@ -99,7 +130,10 @@ async function trimHashedAssetCache(cache, maxEntries) {
   const assetKeys = [];
   for (const keyReq of keys) {
     try {
-      const keyUrl = new URL(typeof keyReq === 'string' ? keyReq : keyReq.url, self.location.origin);
+      const keyUrl = new URL(
+        typeof keyReq === 'string' ? keyReq : keyReq.url,
+        self.location.origin,
+      );
       if (isHashedAssetPath(keyUrl.pathname)) {
         assetKeys.push(keyReq);
       }
@@ -112,35 +146,27 @@ async function trimHashedAssetCache(cache, maxEntries) {
   await Promise.allSettled(assetKeys.slice(0, overflow).map((staleReq) => cache.delete(staleReq)));
 }
 
-async function touchCacheEntryLru(cache, request, response) {
-  if (!cache || typeof cache.delete !== 'function' || typeof cache.put !== 'function') {
-    return;
-  }
-  await cache.delete(request);
-  await cache.put(request, response);
-}
-
-async function handleNavigationRequest(request) {
-  const cache = await caches.open(CACHE_VERSION);
+async function handleNavigationRequest(request, url) {
+  const coreCache = await caches.open(PRECACHE_CACHE);
   try {
     const networkResponse = await fetch(request);
-    if (isCacheableResponse(networkResponse)) {
+    if (isCacheableResponse(networkResponse) && isRootDocumentPath(url.pathname)) {
       const contentType =
         networkResponse.headers && typeof networkResponse.headers.get === 'function'
           ? networkResponse.headers.get('content-type') || ''
           : '';
       if (!contentType || contentType.includes('text/html')) {
-        await cache.put('/index.html', networkResponse.clone());
-        await cache.put('/', networkResponse.clone());
+        await coreCache.put('/index.html', networkResponse.clone());
+        await coreCache.put('/', networkResponse.clone());
       }
     }
     return networkResponse;
   } catch {
-    const cachedExact = await cache.match(request);
+    const cachedExact = await coreCache.match(request);
     if (cachedExact) return cachedExact;
-    const cachedIndex = await cache.match('/index.html');
+    const cachedIndex = await coreCache.match('/index.html');
     if (cachedIndex) return cachedIndex;
-    const cachedRoot = await cache.match('/');
+    const cachedRoot = await coreCache.match('/');
     if (cachedRoot) return cachedRoot;
     return new Response('Offline — WebDesk cache unavailable', {
       status: 503,
@@ -150,33 +176,36 @@ async function handleNavigationRequest(request) {
   }
 }
 
-async function handleCacheFirst(request, event) {
-  const cache = await caches.open(CACHE_VERSION);
-  const cached = await cache.match(request);
+async function handleCacheFirst(request) {
+  // Immutable core precache is checked first and never evicted
+  const coreCache = await caches.open(PRECACHE_CACHE);
+  const precached = await coreCache.match(request);
+  if (precached) {
+    return precached;
+  }
+
+  const runtimeCache = await caches.open(RUNTIME_CACHE);
+  const cached = await runtimeCache.match(request);
   if (cached) {
-    const touchPromise = touchCacheEntryLru(cache, request, cached.clone()).catch(() => undefined);
-    if (event && typeof event.waitUntil === 'function') {
-      event.waitUntil(touchPromise);
-    } else {
-      void touchPromise;
-    }
     return cached;
   }
+
   const networkResponse = await fetch(request);
   if (isCacheableResponse(networkResponse)) {
-    await cache.put(request, networkResponse.clone());
-    await trimHashedAssetCache(cache, MAX_HASHED_ASSET_ENTRIES);
+    await runtimeCache.put(request, networkResponse.clone());
+    await trimHashedAssetCache(runtimeCache, MAX_HASHED_ASSET_ENTRIES);
   }
   return networkResponse;
 }
 
 async function handleStaleWhileRevalidate(request, event) {
-  const cache = await caches.open(CACHE_VERSION);
-  const cached = await cache.match(request);
+  const coreCache = await caches.open(PRECACHE_CACHE);
+  const runtimeCache = await caches.open(RUNTIME_CACHE);
+  const cached = (await runtimeCache.match(request)) || (await coreCache.match(request));
 
   const revalidatePromise = fetch(request).then(async (networkResponse) => {
     if (isCacheableResponse(networkResponse)) {
-      await cache.put(request, networkResponse.clone());
+      await runtimeCache.put(request, networkResponse.clone());
     }
     return networkResponse;
   });
@@ -196,15 +225,12 @@ async function handleStaleWhileRevalidate(request, event) {
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches
-      .open(CACHE_VERSION)
+      .open(PRECACHE_CACHE)
       .then((cache) =>
         Promise.allSettled(
-          PRECACHE_URLS.map((assetUrl) =>
-            cache.add(new Request(assetUrl, { cache: 'reload' })),
-          ),
+          PRECACHE_URLS.map((assetUrl) => cache.add(new Request(assetUrl, { cache: 'reload' }))),
         ),
-      )
-      .then(() => self.skipWaiting()),
+      ),
   );
 });
 
@@ -215,7 +241,10 @@ self.addEventListener('activate', (event) => {
       .then((keys) =>
         Promise.all(
           keys
-            .filter((key) => key.startsWith(CACHE_PREFIX) && key !== CACHE_VERSION)
+            .filter(
+              (key) =>
+                key.startsWith(CACHE_PREFIX) && key !== PRECACHE_CACHE && key !== RUNTIME_CACHE,
+            )
             .map((staleKey) => caches.delete(staleKey)),
         ),
       )
@@ -238,18 +267,18 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Strict NetworkOnly bypass for APIs, uploads, non-GET, cross-origin, and auth requests
+  // Strict NetworkOnly bypass for APIs, uploads, metrics, sw.js, non-GET, cross-origin, and auth requests
   if (isNetworkOnlyRequest(request, url)) {
     return;
   }
 
   if (isNavigationRequest(request)) {
-    event.respondWith(handleNavigationRequest(request));
+    event.respondWith(handleNavigationRequest(request, url));
     return;
   }
 
   if (isHashedAssetPath(url.pathname)) {
-    event.respondWith(handleCacheFirst(request, event));
+    event.respondWith(handleCacheFirst(request));
     return;
   }
 

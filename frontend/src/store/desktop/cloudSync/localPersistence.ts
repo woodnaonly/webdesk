@@ -140,6 +140,10 @@ export function bumpMutationSequence(): number {
   return cloudSyncRuntime.mutationSeq;
 }
 
+export function getCloudSyncMutationSeq(): number {
+  return cloudSyncRuntime.mutationSeq;
+}
+
 export function flushLocalPersistence(): boolean {
   if (cloudSyncRuntime.localPersistTimer !== null) {
     clearTimeout(cloudSyncRuntime.localPersistTimer);
@@ -166,7 +170,7 @@ export function flushLocalPersistence(): boolean {
     cloudSyncRuntime.hasPendingLocalPersist = true;
     return false;
   }
-  syncExtensionMetadata(config.pages);
+  syncExtensionMetadata(config.pages, undefined, config.dock);
   return true;
 }
 

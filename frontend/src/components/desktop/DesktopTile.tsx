@@ -17,11 +17,14 @@ export interface DesktopTileProps {
   isDragging?: boolean;
   isMergeTarget?: boolean;
   isOverlay?: boolean;
+  isSelected?: boolean;
+  onToggleSelect?: (itemId: string) => void;
   shortcutBadge?: number;
   maxCols?: number;
 }
 
-const LONG_PRESS_EDIT_MS = 550;
+const LONG_PRESS_EDIT_MS = 400;
+const LONG_PRESS_MOVE_TOLERANCE_PX = 8;
 
 function isInteractiveInnerTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -48,10 +51,19 @@ export const DesktopTile: React.FC<DesktopTileProps> = memo(
     isDragging = false,
     isMergeTarget = false,
     isOverlay = false,
+    isSelected = false,
+    onToggleSelect,
     shortcutBadge,
     maxCols,
   }) => {
-    const iconSettings = useDesktopStore((s) => s.settings.icon);
+    const iconSize = useDesktopStore((s) => s.settings.icon.size);
+    const iconBorderRadius = useDesktopStore((s) => s.settings.icon.borderRadius);
+    const iconOpacity = useDesktopStore((s) => s.settings.icon.opacity);
+    const iconGapX = useDesktopStore((s) => s.settings.icon.gapX);
+    const iconGapY = useDesktopStore((s) => s.settings.icon.gapY);
+    const iconShowName = useDesktopStore((s) => s.settings.icon.showName);
+    const iconNameFontSize = useDesktopStore((s) => s.settings.icon.nameFontSize);
+    const iconNameColor = useDesktopStore((s) => s.settings.icon.nameColor);
     const openInNewTab = useDesktopStore((s) => s.settings.openMode.iconOpenInNewTab);
     const isEditMode = useDesktopStore((s) => s.isEditMode);
     const setEditMode = useDesktopStore((s) => s.setEditMode);
@@ -68,6 +80,7 @@ export const DesktopTile: React.FC<DesktopTileProps> = memo(
     const tileRootRef = useRef<HTMLDivElement>(null);
     const longPressTimerRef = useRef<number | null>(null);
     const pressOriginRef = useRef<{ x: number; y: number } | null>(null);
+    const activePointerIdRef = useRef<number | null>(null);
     const suppressNextClickRef = useRef(false);
 
     const clearLongPress = useCallback(() => {
@@ -76,6 +89,7 @@ export const DesktopTile: React.FC<DesktopTileProps> = memo(
         longPressTimerRef.current = null;
       }
       pressOriginRef.current = null;
+      activePointerIdRef.current = null;
     }, []);
 
     useEffect(() => {
@@ -96,14 +110,10 @@ export const DesktopTile: React.FC<DesktopTileProps> = memo(
       }
     }, [isHighlighted]);
 
-    const effectiveGapY = getEffectiveRowGap(
-      iconSettings.gapY,
-      iconSettings.showName,
-      iconSettings.nameFontSize,
-    );
+    const effectiveGapY = getEffectiveRowGap(iconGapY, iconShowName, iconNameFontSize);
 
     const computeDimsForSize = (size: ItemSize) => {
-      const rawDims = getTileDimensions(size, iconSettings.size, iconSettings.gapX, effectiveGapY);
+      const rawDims = getTileDimensions(size, iconSize, iconGapX, effectiveGapY);
       const parsedSize = parseItemSize(size);
       const clampedCols =
         typeof maxCols === 'number' && maxCols > 0
@@ -111,8 +121,7 @@ export const DesktopTile: React.FC<DesktopTileProps> = memo(
           : parsedSize.cols;
       return clampedCols < parsedSize.cols
         ? {
-            width:
-              clampedCols * iconSettings.size + Math.max(0, clampedCols - 1) * iconSettings.gapX,
+            width: clampedCols * iconSize + Math.max(0, clampedCols - 1) * iconGapX,
             height: rawDims.height,
           }
         : rawDims;
@@ -124,8 +133,8 @@ export const DesktopTile: React.FC<DesktopTileProps> = memo(
         item,
         pageIndex,
         dims: baseDims,
-        iconSize: iconSettings.size,
-        iconGapX: iconSettings.gapX,
+        iconSize,
+        iconGapX,
         effectiveGapY,
         resizeItem,
       });
@@ -137,7 +146,7 @@ export const DesktopTile: React.FC<DesktopTileProps> = memo(
     const shouldShowExternalLabel =
       item.type === 'folder' || (item.type !== 'widget' && !isMultiSize);
     const tileRadius = Math.min(
-      iconSettings.borderRadius,
+      iconBorderRadius,
       Math.round(Math.min(dims.width, dims.height) / 2),
     );
 
@@ -148,7 +157,7 @@ export const DesktopTile: React.FC<DesktopTileProps> = memo(
       ? 0
       : typeof shell?.borderRadius === 'number' && Number.isFinite(shell.borderRadius)
         ? Math.max(0, Math.min(80, shell.borderRadius))
-        : Math.min(iconSettings.borderRadius, 24);
+        : Math.min(iconBorderRadius, 24);
     const folderRadius = isFrameless
       ? 0
       : typeof shell?.borderRadius === 'number' && Number.isFinite(shell.borderRadius)
@@ -164,32 +173,50 @@ export const DesktopTile: React.FC<DesktopTileProps> = memo(
     }, [item]);
 
     const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-      if (isOverlay || isEditMode || e.button !== 0) return;
+      if (isOverlay || isEditMode) return;
+      if (e.pointerType !== 'touch' && e.button !== 0) return;
+      if (activePointerIdRef.current !== null && activePointerIdRef.current !== e.pointerId) {
+        clearLongPress();
+        return;
+      }
       if (isInteractiveInnerTarget(e.target)) return;
 
       clearLongPress();
+      activePointerIdRef.current = e.pointerId;
       pressOriginRef.current = { x: e.clientX, y: e.clientY };
       longPressTimerRef.current = window.setTimeout(() => {
         longPressTimerRef.current = null;
         pressOriginRef.current = null;
+        activePointerIdRef.current = null;
         suppressNextClickRef.current = true;
+        if (typeof navigator !== 'undefined') {
+          navigator.vibrate?.(15);
+        }
         setEditMode(true);
       }, LONG_PRESS_EDIT_MS);
     };
 
     const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
       if (!pressOriginRef.current) return;
+      if (activePointerIdRef.current !== null && activePointerIdRef.current !== e.pointerId) {
+        return;
+      }
       const dist = Math.hypot(
         e.clientX - pressOriginRef.current.x,
         e.clientY - pressOriginRef.current.y,
       );
-      if (dist > 5) {
+      if (dist > LONG_PRESS_MOVE_TOLERANCE_PX) {
         clearLongPress();
       }
     };
 
     const activateTile = useCallback(
       (ctrlOrMeta = false) => {
+        if (isEditMode && onToggleSelect && item.type !== 'widget') {
+          onToggleSelect(item.id);
+          return;
+        }
+
         if (item.type === 'folder') {
           if (ctrlOrMeta) {
             handleOpenAllFolderUrls();
@@ -219,6 +246,7 @@ export const DesktopTile: React.FC<DesktopTileProps> = memo(
         item.type,
         item.url,
         handleOpenAllFolderUrls,
+        onToggleSelect,
         openFolder,
         openInNewTab,
         toolId,
@@ -303,9 +331,13 @@ export const DesktopTile: React.FC<DesktopTileProps> = memo(
       removeItem(item.id, pageIndex);
     }, [item.id, pageIndex, removeItem]);
 
-    const labelWidth = dims.width + Math.min(iconSettings.gapX, 24);
+    const handleToggleSelect = useCallback(() => {
+      onToggleSelect?.(item.id);
+    }, [item.id, onToggleSelect]);
+
+    const labelWidth = dims.width + Math.min(iconGapX, 24);
     const showHoverTooltip =
-      !iconSettings.showName &&
+      !iconShowName &&
       shouldShowExternalLabel &&
       isHovered &&
       !isDragging &&
@@ -334,7 +366,7 @@ export const DesktopTile: React.FC<DesktopTileProps> = memo(
         onKeyDown={handleKeyDown}
         onContextMenu={handleContextMenu}
         onMouseEnter={() => {
-          if (!iconSettings.showName && !isOverlay) setIsHovered(true);
+          if (!iconShowName && !isOverlay) setIsHovered(true);
         }}
         onMouseLeave={() => {
           clearLongPress();
@@ -343,7 +375,7 @@ export const DesktopTile: React.FC<DesktopTileProps> = memo(
         title={
           item.type === 'folder'
             ? `${item.name}（中键或 Ctrl+单击后台打开全部网址）`
-            : iconSettings.showName || !shouldShowExternalLabel
+            : iconShowName || !shouldShowExternalLabel
               ? item.description
                 ? `${item.name} — ${item.description}`
                 : item.name
@@ -351,7 +383,7 @@ export const DesktopTile: React.FC<DesktopTileProps> = memo(
         }
         className={`group relative flex flex-col items-center select-none ${
           isEditMode
-            ? 'cursor-grab active:cursor-grabbing'
+            ? 'touch-none cursor-grab active:cursor-grabbing'
             : item.type === 'widget'
               ? 'cursor-default'
               : 'cursor-pointer'
@@ -366,11 +398,13 @@ export const DesktopTile: React.FC<DesktopTileProps> = memo(
           className={`relative rounded-[inherit] transition-[transform,box-shadow] duration-150 ${
             isMergeTarget
               ? 'scale-[1.07] ring-[3px] ring-white/95 shadow-[0_0_24px_rgba(255,255,255,0.55)]'
-              : isHighlighted
-                ? 'tile-highlight-pulse'
-                : isEditMode && !isOverlay
-                  ? 'tile-edit-ring'
-                  : ''
+              : isSelected && isEditMode && !isOverlay
+                ? 'ring-[3px] ring-[var(--p-c)] shadow-[0_0_18px_rgba(56,189,248,0.5)]'
+                : isHighlighted
+                  ? 'tile-highlight-pulse'
+                  : isEditMode && !isOverlay
+                    ? 'tile-edit-ring'
+                    : ''
           }`}
           style={{
             borderRadius: cardRadius,
@@ -379,8 +413,11 @@ export const DesktopTile: React.FC<DesktopTileProps> = memo(
           <TileCardBody
             item={item}
             effectiveSize={effectiveSize}
-            dims={dims}
-            iconSettings={iconSettings}
+            width={dims.width}
+            height={dims.height}
+            iconSize={iconSize}
+            iconBorderRadius={iconBorderRadius}
+            iconOpacity={iconOpacity}
             toolId={toolId}
             isFrameless={isFrameless}
             widgetRadius={widgetRadius}
@@ -397,7 +434,7 @@ export const DesktopTile: React.FC<DesktopTileProps> = memo(
           {shortcutBadge !== undefined && !isOverlay && !isEditMode && (
             <span
               aria-hidden="true"
-              className="animate-modal-in pointer-events-none absolute -top-2 -right-2 z-30 flex h-5 min-w-5 items-center justify-center rounded-full border border-white/65 bg-[#1890ff] px-1 text-[11px] font-bold text-white shadow-[0_3px_10px_rgba(0,0,0,0.35)]"
+              className="animate-modal-in pointer-events-none absolute -top-2 -right-2 z-30 flex h-5 min-w-5 items-center justify-center rounded-full border border-white/65 bg-[var(--p-c)] px-1 text-[11px] font-bold text-white shadow-[0_3px_10px_rgba(0,0,0,0.35)]"
             >
               {shortcutBadge}
             </span>
@@ -409,6 +446,8 @@ export const DesktopTile: React.FC<DesktopTileProps> = memo(
               item={item}
               effectiveSize={effectiveSize}
               isResizing={isResizing}
+              isSelected={isSelected}
+              onToggleSelect={onToggleSelect ? handleToggleSelect : undefined}
               onEdit={handleQuickEdit}
               onDelete={handleQuickDelete}
               onResizePointerDown={handleResizeHandlePointerDown}
@@ -418,13 +457,13 @@ export const DesktopTile: React.FC<DesktopTileProps> = memo(
         </div>
 
         {/* Tile Label (1x1 icons & folders when showName is ON) */}
-        {iconSettings.showName && shouldShowExternalLabel && (
+        {iconShowName && shouldShowExternalLabel && (
           <div
             className="tile-label-shadow pointer-events-none absolute top-full left-1/2 z-10 mt-1.5 -translate-x-1/2 truncate text-center leading-tight font-normal"
             style={{
               width: labelWidth,
-              fontSize: `${iconSettings.nameFontSize}px`,
-              color: iconSettings.nameColor || '#ffffff',
+              fontSize: `${iconNameFontSize}px`,
+              color: iconNameColor || '#ffffff',
             }}
           >
             {item.name}

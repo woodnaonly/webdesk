@@ -147,6 +147,27 @@ impl UpstreamCircuitBreaker {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    /// Return a sorted point-in-time snapshot of all tracked upstream circuit breakers for admin diagnostics.
+    pub fn snapshot(&self) -> Vec<(String, &'static str, u32)> {
+        let now = Instant::now();
+        let guard = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out: Vec<(String, &'static str, u32)> = guard
+            .iter()
+            .map(|(name, st)| {
+                let state = if st.open_until.is_some_and(|u| u > now) {
+                    "open"
+                } else if st.half_open_in_flight {
+                    "half_open"
+                } else {
+                    "closed"
+                };
+                (name.clone(), state, st.consecutive_failures)
+            })
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
 }
 
 #[cfg(test)]

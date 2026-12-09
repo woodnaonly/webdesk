@@ -120,7 +120,7 @@ export const SchemaConfigForm: React.FC<SchemaConfigFormProps> = ({
                 <button
                   type="button"
                   onClick={() => onChange({ [field.key]: field.defaultValue ?? '' })}
-                  className="text-[11px] text-[#1890ff] hover:underline cursor-pointer"
+                  className="text-[11px] text-[var(--p-c)] hover:underline cursor-pointer"
                 >
                   重置
                 </button>
@@ -132,7 +132,7 @@ export const SchemaConfigForm: React.FC<SchemaConfigFormProps> = ({
               value={textVal}
               placeholder={field.placeholder}
               onChange={(e) => onChange({ [field.key]: e.target.value })}
-              className="w-full px-3 py-1.5 rounded-lg text-xs bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] placeholder:text-[var(--mac-text-secondary)] focus:outline-none focus:ring-2 focus:ring-[#1890ff]/50"
+              className="w-full px-3 py-1.5 rounded-lg text-xs bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] placeholder:text-[var(--mac-text-secondary)] focus:outline-none focus:ring-2 focus:ring-[var(--p-c)]/50"
             />
             {field.description && (
               <div className="text-[11px] text-[var(--mac-text-secondary)] leading-snug">
@@ -177,7 +177,7 @@ export const SchemaConfigForm: React.FC<SchemaConfigFormProps> = ({
                 <button
                   type="button"
                   onClick={() => onChange({ [field.key]: fallbackNum })}
-                  className="text-[11px] text-[#1890ff] hover:underline cursor-pointer"
+                  className="text-[11px] text-[var(--p-c)] hover:underline cursor-pointer"
                 >
                   重置
                 </button>
@@ -211,7 +211,7 @@ export const SchemaConfigForm: React.FC<SchemaConfigFormProps> = ({
                     onChange({ [field.key]: parsed });
                   }
                 }}
-                className="w-full px-3 py-1.5 rounded-lg text-xs bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[#1890ff]/50"
+                className="w-full px-3 py-1.5 rounded-lg text-xs bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--p-c)]/50"
               />
             )}
             {field.description && (
@@ -256,8 +256,8 @@ export const SchemaConfigForm: React.FC<SchemaConfigFormProps> = ({
                       onClick={() => onChange({ [field.key]: opt.value })}
                       className={`px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors cursor-pointer truncate ${
                         active
-                          ? 'bg-[#1890ff] text-white border-[#1890ff] shadow-sm'
-                          : 'bg-white/75 dark:bg-white/10 text-[var(--mac-text-primary)] border-[var(--mac-card-border)] hover:border-[#1890ff]/50'
+                          ? 'bg-[var(--p-c)] text-white border-[var(--p-c)] shadow-sm'
+                          : 'bg-white/75 dark:bg-white/10 text-[var(--mac-text-primary)] border-[var(--mac-card-border)] hover:border-[var(--p-c)]/50'
                       }`}
                     >
                       {opt.label}
@@ -273,7 +273,7 @@ export const SchemaConfigForm: React.FC<SchemaConfigFormProps> = ({
                   const matched = options.find((o) => String(o.value) === e.target.value);
                   onChange({ [field.key]: matched ? matched.value : e.target.value });
                 }}
-                className="w-full px-3 py-1.5 rounded-lg text-xs bg-white/85 dark:bg-slate-800/90 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[#1890ff]/50 cursor-pointer"
+                className="w-full px-3 py-1.5 rounded-lg text-xs bg-white/85 dark:bg-slate-800/90 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--p-c)]/50 cursor-pointer"
               >
                 {options.map((opt) => (
                   <option key={String(opt.value)} value={String(opt.value)}>
@@ -335,8 +335,8 @@ export const SchemaConfigForm: React.FC<SchemaConfigFormProps> = ({
                     onClick={() => toggleOption(opt.value)}
                     className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-medium border transition-all cursor-pointer ${
                       active
-                        ? 'bg-[#1890ff] text-white border-[#1890ff] shadow-sm'
-                        : 'bg-white/70 dark:bg-white/8 text-[var(--mac-text-primary)] border-[var(--mac-card-border)] hover:border-[#1890ff]/50'
+                        ? 'bg-[var(--p-c)] text-white border-[var(--p-c)] shadow-sm'
+                        : 'bg-white/70 dark:bg-white/8 text-[var(--mac-text-primary)] border-[var(--mac-card-border)] hover:border-[var(--p-c)]/50'
                     }`}
                   >
                     {active && <Check className="w-3 h-3 stroke-[2.5]" />}
@@ -367,7 +367,7 @@ export const SchemaConfigForm: React.FC<SchemaConfigFormProps> = ({
                 <button
                   type="button"
                   onClick={() => onChange({ [field.key]: '' })}
-                  className="text-[11px] text-[#1890ff] hover:underline cursor-pointer"
+                  className="text-[11px] text-[var(--p-c)] hover:underline cursor-pointer"
                 >
                   跟随系统主题
                 </button>
@@ -403,7 +403,7 @@ export const SchemaConfigForm: React.FC<SchemaConfigFormProps> = ({
                 <button
                   type="button"
                   onClick={() => onChange({ [field.key]: field.defaultValue ?? '' })}
-                  className="text-[11px] text-[#1890ff] hover:underline cursor-pointer"
+                  className="text-[11px] text-[var(--p-c)] hover:underline cursor-pointer"
                 >
                   重置
                 </button>
@@ -414,7 +414,7 @@ export const SchemaConfigForm: React.FC<SchemaConfigFormProps> = ({
               type="date"
               value={dateVal}
               onChange={(e) => onChange({ [field.key]: e.target.value })}
-              className="w-full px-3 py-1.5 rounded-lg text-xs bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[#1890ff]/50"
+              className="w-full px-3 py-1.5 rounded-lg text-xs bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--p-c)]/50"
             />
             {field.description && (
               <div className="text-[11px] text-[var(--mac-text-secondary)] leading-snug">
@@ -445,7 +445,7 @@ export const SchemaConfigForm: React.FC<SchemaConfigFormProps> = ({
             <button
               type="button"
               onClick={handleResetAll}
-              className="inline-flex items-center gap-1 text-[11px] font-medium text-[#1890ff] hover:underline cursor-pointer"
+              className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--p-c)] hover:underline cursor-pointer"
             >
               <RotateCcw className="w-3 h-3" />
               恢复默认

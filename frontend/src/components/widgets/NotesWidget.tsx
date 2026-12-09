@@ -1,6 +1,21 @@
 import type React from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronLeft, ChevronRight, Pin, Plus, StickyNote, Trash2 } from 'lucide-react';
+import {
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Copy,
+  Edit3,
+  Eye,
+  Maximize2,
+  Pin,
+  Plus,
+  Search,
+  StickyNote,
+  Trash2,
+} from 'lucide-react';
+import { toast } from '@/components/desktop/ToastContainer';
+import { useCopyToClipboard } from '@/hooks/useCopyToClipboard';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import type { DesktopItem, NoteThemeId } from '@/types';
 import { NotesEditorPopover } from './notes/NotesEditorPopover';
@@ -12,6 +27,7 @@ import {
   NOTE_THEMES,
   resolveNoteThemeId,
 } from './notes/notesHelpers';
+import { SafeMarkdownPreview, toggleMarkdownCheckboxAtLine } from './notes/SafeMarkdownPreview';
 import { useDebouncedNoteDraft } from './notes/useDebouncedNoteDraft';
 import { handleRoleButtonKeyDown, stopPointer } from './widgetShared';
 
@@ -20,6 +36,8 @@ export interface NotesWidgetProps {
   width: number;
   height: number;
 }
+
+let lastHandledOpenNoteEvent: Event | null = null;
 
 export const NotesWidget: React.FC<NotesWidgetProps> = ({ item }) => {
   const notes = useDesktopStore((s) => s.widgetData.notes);
@@ -41,6 +59,9 @@ export const NotesWidget: React.FC<NotesWidgetProps> = ({ item }) => {
     return notes[0]?.id ?? '';
   });
   const [popoverOpen, setPopoverOpen] = useState(false);
+  const [cardPreviewMode, setCardPreviewMode] = useState(false);
+  const [wideSearchQuery, setWideSearchQuery] = useState('');
+  const { copied, copy: copyToClipboard } = useCopyToClipboard(1600);
   const cardRef = useRef<HTMLDivElement | null>(null);
   const prevPinnedRef = useRef<string>(pinnedNoteId);
 
@@ -115,10 +136,58 @@ export const NotesWidget: React.FC<NotesWidgetProps> = ({ item }) => {
     discardDraftForNote,
   } = useDebouncedNoteDraft(activeNote, updateNote);
 
+  // Listen to OmniSearch `webdesk:open-note` custom event to open editor directly on target note
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onOpenNote = (e: Event) => {
+      if (lastHandledOpenNoteEvent === e) return;
+      const detail = (e as CustomEvent<{ noteId?: string }>).detail;
+      const targetNoteId = typeof detail?.noteId === 'string' ? detail.noteId.trim() : '';
+      if (!targetNoteId) return;
+      const currentNotes = useDesktopStore.getState().widgetData.notes;
+      if (!currentNotes.some((n) => n.id === targetNoteId)) return;
+      lastHandledOpenNoteEvent = e;
+      flushDraft();
+      setActiveId(targetNoteId);
+      setPopoverOpen(true);
+    };
+    window.addEventListener('webdesk:open-note', onOpenNote);
+    return () => window.removeEventListener('webdesk:open-note', onOpenNote);
+  }, [flushDraft]);
+
+  const handleImmediateContentChange = useCallback(
+    (nextContent: string) => {
+      handleContentChange(nextContent);
+      flushDraft();
+    },
+    [flushDraft, handleContentChange],
+  );
+
+  const handleCopyActiveNote = useCallback(async () => {
+    if (!activeNote) return;
+    const titlePart = draftTitle.trim();
+    const contentPart = draftContent;
+    const fullText =
+      titlePart && contentPart ? `${titlePart}\n\n${contentPart}` : titlePart || contentPart;
+    if (!fullText.trim()) return;
+    const ok = await copyToClipboard(fullText);
+    if (ok) {
+      toast.success('已复制便签全文');
+    }
+  }, [activeNote, copyToClipboard, draftContent, draftTitle]);
+
   const currentTheme = useMemo(() => {
     const id = resolveNoteThemeId(activeNote, defaultTheme);
     return NOTE_THEMES.find((t) => t.id === id) ?? NOTE_THEMES[0];
   }, [activeNote, defaultTheme]);
+
+  const wideFilteredNotes = useMemo(() => {
+    const clean = wideSearchQuery.trim().toLowerCase();
+    if (!clean) return notes;
+    return notes.filter(
+      (n) => n.title.toLowerCase().includes(clean) || n.content.toLowerCase().includes(clean),
+    );
+  }, [notes, wideSearchQuery]);
 
   const selectNote = useCallback(
     (nextId: string) => {
@@ -202,6 +271,7 @@ export const NotesWidget: React.FC<NotesWidgetProps> = ({ item }) => {
       currentTheme={currentTheme}
       draftTitle={draftTitle}
       draftContent={draftContent}
+      copied={copied}
       onSelectNote={selectNote}
       onAddNote={handleAddNote}
       onDeleteNote={handleDeleteNote}
@@ -209,6 +279,8 @@ export const NotesWidget: React.FC<NotesWidgetProps> = ({ item }) => {
       onSelectTheme={setNoteTheme}
       onTitleChange={handleTitleChange}
       onContentChange={handleContentChange}
+      onImmediateContentChange={handleImmediateContentChange}
+      onCopyNote={() => void handleCopyActiveNote()}
       onFlushDraft={flushDraft}
     />
   );
@@ -351,251 +423,386 @@ export const NotesWidget: React.FC<NotesWidgetProps> = ({ item }) => {
   // 4x2: Two-column mini Notes studio
   if (item.size === '4x2') {
     return (
+      <>
+        <div
+          ref={cardRef}
+          className="w-full h-full flex bg-slate-900/65 text-white select-none overflow-hidden"
+        >
+          <div
+            className="w-[128px] shrink-0 border-r border-white/12 bg-black/20 flex flex-col"
+            onPointerDown={stopPointer}
+          >
+            <div className="flex items-center justify-between px-2 py-1.5 border-b border-white/10">
+              <span className="text-[11px] font-semibold flex items-center gap-1">
+                <StickyNote className="w-3 h-3 text-amber-300" />
+                便签
+              </span>
+              <button
+                type="button"
+                onClick={handleAddNote}
+                className="p-0.5 rounded bg-white/12 hover:bg-white/22 cursor-pointer"
+                title="新建便签"
+                aria-label="新建便签"
+              >
+                <Plus className="w-3 h-3" />
+              </button>
+            </div>
+            <div className="px-1.5 py-1 border-b border-white/8">
+              <div className="relative">
+                <Search className="w-2.5 h-2.5 text-white/45 absolute left-1.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={wideSearchQuery}
+                  onChange={(e) => setWideSearchQuery(e.target.value)}
+                  placeholder="筛选..."
+                  aria-label="搜索便签"
+                  className="w-full bg-white/8 rounded pl-5 pr-1.5 py-0.5 text-[10px] text-white placeholder:text-white/40 focus:outline-none"
+                />
+              </div>
+            </div>
+            <div className="flex-1 overflow-y-auto mac-scrollbar p-1 space-y-0.5">
+              {wideFilteredNotes.map((n) => {
+                const dot =
+                  NOTE_THEMES.find((t) => t.id === resolveNoteThemeId(n, defaultTheme))?.swatch ??
+                  '#f59e0b';
+                const active = activeNote?.id === n.id;
+                return (
+                  <button
+                    key={n.id}
+                    type="button"
+                    onClick={() => selectNote(n.id)}
+                    className={`w-full text-left px-1.5 py-1 rounded-md transition cursor-pointer ${
+                      active ? 'bg-white/18 text-white' : 'text-white/70 hover:bg-white/8'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1">
+                      <div className="flex items-center gap-1 min-w-0">
+                        <span
+                          className="w-1.5 h-1.5 rounded-full shrink-0"
+                          style={{ backgroundColor: dot }}
+                        />
+                        <span className="text-[11px] font-medium truncate">
+                          {n.title || '无标题'}
+                        </span>
+                      </div>
+                      {pinnedNoteId === n.id && (
+                        <Pin className="w-2.5 h-2.5 text-amber-300 shrink-0" />
+                      )}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className={`flex-1 flex flex-col min-w-0 p-2.5 ${currentTheme.bgClass}`}>
+            {activeNote ? (
+              <>
+                <div className="flex items-center justify-between gap-1.5 mb-1.5 shrink-0">
+                  <input
+                    type="text"
+                    value={draftTitle}
+                    onPointerDown={stopPointer}
+                    onChange={(e) => handleTitleChange(e.target.value)}
+                    onBlur={flushDraft}
+                    placeholder="标题..."
+                    className="flex-1 min-w-0 bg-transparent text-xs font-semibold text-white placeholder:text-white/55 focus:outline-none"
+                  />
+                  <div className="flex items-center gap-0.5 shrink-0" onPointerDown={stopPointer}>
+                    <NotesThemeSwatches
+                      currentThemeId={currentTheme.id}
+                      onSelect={(themeId) => setNoteTheme(activeNote.id, themeId)}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        flushDraft();
+                        setCardPreviewMode((v) => !v);
+                      }}
+                      className={`ml-0.5 p-0.5 rounded transition cursor-pointer ${
+                        cardPreviewMode
+                          ? 'bg-white/25 text-white'
+                          : 'hover:bg-black/20 text-white/75 hover:text-white'
+                      }`}
+                      title={cardPreviewMode ? '切换回编辑模式' : 'Markdown 预览'}
+                      aria-label={cardPreviewMode ? '切换编辑模式' : 'Markdown 预览'}
+                    >
+                      {cardPreviewMode ? (
+                        <Edit3 className="w-3 h-3" />
+                      ) : (
+                        <Eye className="w-3 h-3" />
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyActiveNote()}
+                      className="p-0.5 rounded hover:bg-black/20 text-white/75 hover:text-white cursor-pointer"
+                      title="复制全文"
+                      aria-label="复制便签全文"
+                    >
+                      {copied ? (
+                        <Check className="w-3 h-3 text-emerald-200" />
+                      ) : (
+                        <Copy className="w-3 h-3" />
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPopoverOpen(true)}
+                      className="p-0.5 rounded hover:bg-black/20 text-white/75 hover:text-white cursor-pointer"
+                      title="展开大屏弹窗"
+                      aria-label="展开便签弹窗"
+                    >
+                      <Maximize2 className="w-3 h-3" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => togglePinNoteToCard(activeNote.id)}
+                      className={`p-0.5 rounded transition cursor-pointer ${
+                        isActivePinned
+                          ? 'bg-white/25 text-white'
+                          : 'hover:bg-black/20 text-white/70 hover:text-white'
+                      }`}
+                      title={isActivePinned ? '取消在此卡片置顶' : '置顶固定到此卡片'}
+                      aria-label={isActivePinned ? '取消在此卡片置顶' : '置顶固定到此卡片'}
+                    >
+                      <Pin className="w-3 h-3" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteNote(activeNote.id)}
+                      className="p-0.5 rounded hover:bg-black/20 text-white/75 hover:text-white cursor-pointer"
+                      title="删除便签"
+                      aria-label="删除便签"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                    </button>
+                  </div>
+                </div>
+                {cardPreviewMode ? (
+                  <div
+                    onPointerDown={stopPointer}
+                    className="flex-1 min-h-0 overflow-y-auto bg-black/10 rounded-lg p-2 mac-scrollbar"
+                  >
+                    <SafeMarkdownPreview
+                      compact
+                      content={draftContent}
+                      onToggleCheckbox={(lineIdx) =>
+                        handleImmediateContentChange(
+                          toggleMarkdownCheckboxAtLine(draftContent, lineIdx),
+                        )
+                      }
+                    />
+                  </div>
+                ) : (
+                  <textarea
+                    value={draftContent}
+                    onPointerDown={stopPointer}
+                    onChange={(e) => handleContentChange(e.target.value)}
+                    onBlur={flushDraft}
+                    placeholder="记录灵感、待办草稿..."
+                    className="flex-1 w-full resize-none bg-black/10 rounded-lg p-2 text-[11px] leading-relaxed text-white/95 placeholder:text-white/55 focus:outline-none mac-scrollbar"
+                  />
+                )}
+              </>
+            ) : (
+              <div className="flex-1 flex flex-col items-center justify-center gap-2 text-xs">
+                <button
+                  type="button"
+                  onPointerDown={stopPointer}
+                  onClick={handleAddNote}
+                  className="px-2.5 py-1 rounded-lg bg-white/20 hover:bg-white/30 cursor-pointer"
+                >
+                  + 新建便签
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+        {editorPopover}
+      </>
+    );
+  }
+
+  // 2x2: Instant sticky note card with switcher + Markdown preview + expand + pin + color picker
+  return (
+    <>
       <div
         ref={cardRef}
-        className="w-full h-full flex bg-slate-900/65 text-white select-none overflow-hidden"
+        className={`w-full h-full flex flex-col text-white p-2.5 select-none ${currentTheme.bgClass}`}
       >
-        <div
-          className="w-[122px] shrink-0 border-r border-white/12 bg-black/20 flex flex-col"
-          onPointerDown={stopPointer}
-        >
-          <div className="flex items-center justify-between px-2 py-1.5 border-b border-white/10">
-            <span className="text-[11px] font-semibold flex items-center gap-1">
-              <StickyNote className="w-3 h-3 text-amber-300" />
-              便签
+        <div className="flex items-center justify-between gap-1 mb-1.5 shrink-0">
+          <div className="flex items-center gap-1 min-w-0">
+            <StickyNote className="w-3.5 h-3.5 shrink-0" />
+            <span className="text-[11px] font-semibold truncate">
+              便签{notes.length > 1 ? ` ${activeIndex + 1}/${notes.length}` : ''}
             </span>
+          </div>
+
+          <div className="flex items-center gap-0.5 shrink-0" onPointerDown={stopPointer}>
+            {notes.length > 1 && (
+              <>
+                <button
+                  type="button"
+                  onClick={handlePrev}
+                  className="p-0.5 rounded hover:bg-black/20 cursor-pointer"
+                  title="上一条"
+                  aria-label="上一条便签"
+                >
+                  <ChevronLeft className="w-3 h-3" />
+                </button>
+                <button
+                  type="button"
+                  onClick={handleNext}
+                  className="p-0.5 rounded hover:bg-black/20 cursor-pointer"
+                  title="下一条"
+                  aria-label="下一条便签"
+                >
+                  <ChevronRight className="w-3 h-3" />
+                </button>
+              </>
+            )}
+            {activeNote && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    flushDraft();
+                    setCardPreviewMode((v) => !v);
+                  }}
+                  className={`p-0.5 rounded cursor-pointer ${
+                    cardPreviewMode ? 'bg-white/25 text-white' : 'hover:bg-black/20 text-white/80'
+                  }`}
+                  title={cardPreviewMode ? '编辑模式' : 'Markdown 预览'}
+                  aria-label={cardPreviewMode ? '切换编辑模式' : 'Markdown 预览'}
+                >
+                  {cardPreviewMode ? <Edit3 className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPopoverOpen(true)}
+                  className="p-0.5 rounded hover:bg-black/20 text-white/80 hover:text-white cursor-pointer"
+                  title="展开大屏弹窗"
+                  aria-label="展开便签弹窗"
+                >
+                  <Maximize2 className="w-3 h-3" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => togglePinNoteToCard(activeNote.id)}
+                  className={`p-0.5 rounded cursor-pointer ${
+                    isActivePinned ? 'bg-white/25 text-white' : 'hover:bg-black/20 text-white/80'
+                  }`}
+                  title={isActivePinned ? '取消在此卡片置顶' : '置顶固定到此卡片'}
+                  aria-label={isActivePinned ? '取消在此卡片置顶' : '置顶固定到此卡片'}
+                >
+                  <Pin className="w-3 h-3" />
+                </button>
+              </>
+            )}
             <button
               type="button"
               onClick={handleAddNote}
-              className="p-0.5 rounded bg-white/12 hover:bg-white/22 cursor-pointer"
+              className="p-0.5 rounded hover:bg-black/20 cursor-pointer"
               title="新建便签"
               aria-label="新建便签"
             >
               <Plus className="w-3 h-3" />
             </button>
-          </div>
-          <div className="flex-1 overflow-y-auto mac-scrollbar p-1 space-y-0.5">
-            {notes.map((n) => {
-              const dot =
-                NOTE_THEMES.find((t) => t.id === resolveNoteThemeId(n, defaultTheme))?.swatch ??
-                '#f59e0b';
-              const active = activeNote?.id === n.id;
-              return (
-                <button
-                  key={n.id}
-                  type="button"
-                  onClick={() => selectNote(n.id)}
-                  className={`w-full text-left px-1.5 py-1 rounded-md transition cursor-pointer ${
-                    active ? 'bg-white/18 text-white' : 'text-white/70 hover:bg-white/8'
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-1">
-                    <div className="flex items-center gap-1 min-w-0">
-                      <span
-                        className="w-1.5 h-1.5 rounded-full shrink-0"
-                        style={{ backgroundColor: dot }}
-                      />
-                      <span className="text-[11px] font-medium truncate">
-                        {n.title || '无标题'}
-                      </span>
-                    </div>
-                    {pinnedNoteId === n.id && (
-                      <Pin className="w-2.5 h-2.5 text-amber-300 shrink-0" />
-                    )}
-                  </div>
-                </button>
-              );
-            })}
+            {activeNote && (
+              <button
+                type="button"
+                onClick={() => handleDeleteNote(activeNote.id)}
+                className="p-0.5 rounded hover:bg-black/20 cursor-pointer"
+                title="删除便签"
+                aria-label="删除便签"
+              >
+                <Trash2 className="w-3 h-3" />
+              </button>
+            )}
           </div>
         </div>
 
-        <div className={`flex-1 flex flex-col min-w-0 p-2.5 ${currentTheme.bgClass}`}>
-          {activeNote ? (
-            <>
-              <div className="flex items-center justify-between gap-1.5 mb-1.5 shrink-0">
-                <input
-                  type="text"
-                  value={draftTitle}
-                  onPointerDown={stopPointer}
-                  onChange={(e) => handleTitleChange(e.target.value)}
-                  onBlur={flushDraft}
-                  placeholder="标题..."
-                  className="flex-1 min-w-0 bg-transparent text-xs font-semibold text-white placeholder:text-white/55 focus:outline-none"
+        {activeNote ? (
+          <>
+            <input
+              type="text"
+              value={draftTitle}
+              onPointerDown={stopPointer}
+              onChange={(e) => handleTitleChange(e.target.value)}
+              onBlur={flushDraft}
+              placeholder="标题..."
+              className="w-full bg-transparent text-xs font-semibold text-white placeholder:text-white/55 border-b border-white/20 pb-1 mb-1.5 focus:outline-none"
+            />
+            {cardPreviewMode ? (
+              <div
+                onPointerDown={stopPointer}
+                className="flex-1 min-h-0 overflow-y-auto mac-scrollbar pr-0.5"
+              >
+                <SafeMarkdownPreview
+                  compact
+                  content={draftContent}
+                  onToggleCheckbox={(lineIdx) =>
+                    handleImmediateContentChange(
+                      toggleMarkdownCheckboxAtLine(draftContent, lineIdx),
+                    )
+                  }
                 />
-                <div className="flex items-center gap-1 shrink-0" onPointerDown={stopPointer}>
-                  <NotesThemeSwatches
-                    currentThemeId={currentTheme.id}
-                    onSelect={(themeId) => setNoteTheme(activeNote.id, themeId)}
-                  />
-                  <button
-                    type="button"
-                    onClick={() => togglePinNoteToCard(activeNote.id)}
-                    className={`ml-0.5 p-0.5 rounded transition cursor-pointer ${
-                      isActivePinned
-                        ? 'bg-white/25 text-white'
-                        : 'hover:bg-black/20 text-white/70 hover:text-white'
-                    }`}
-                    title={isActivePinned ? '取消在此卡片置顶' : '置顶固定到此卡片'}
-                    aria-label={isActivePinned ? '取消在此卡片置顶' : '置顶固定到此卡片'}
-                  >
-                    <Pin className="w-3 h-3" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleDeleteNote(activeNote.id)}
-                    className="p-0.5 rounded hover:bg-black/20 text-white/75 hover:text-white cursor-pointer"
-                    title="删除便签"
-                    aria-label="删除便签"
-                  >
-                    <Trash2 className="w-3 h-3" />
-                  </button>
-                </div>
               </div>
+            ) : (
               <textarea
                 value={draftContent}
                 onPointerDown={stopPointer}
                 onChange={(e) => handleContentChange(e.target.value)}
                 onBlur={flushDraft}
-                placeholder="记录灵感、待办草稿..."
-                className="flex-1 w-full resize-none bg-black/10 rounded-lg p-2 text-[11px] leading-relaxed text-white/95 placeholder:text-white/55 focus:outline-none mac-scrollbar"
+                placeholder="写点什么..."
+                className="flex-1 w-full min-h-0 resize-none bg-transparent text-[11px] leading-relaxed text-white/95 placeholder:text-white/55 focus:outline-none mac-scrollbar"
               />
-            </>
-          ) : (
-            <div className="flex-1 flex flex-col items-center justify-center gap-2 text-xs">
-              <button
-                type="button"
-                onPointerDown={stopPointer}
-                onClick={handleAddNote}
-                className="px-2.5 py-1 rounded-lg bg-white/20 hover:bg-white/30 cursor-pointer"
-              >
-                + 新建便签
-              </button>
+            )}
+            <div
+              className="flex items-center justify-between pt-1 mt-1 border-t border-white/15 shrink-0"
+              onPointerDown={stopPointer}
+            >
+              <NotesThemeSwatches
+                currentThemeId={currentTheme.id}
+                onSelect={(themeId) => setNoteTheme(activeNote.id, themeId)}
+              />
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => void handleCopyActiveNote()}
+                  className="p-0.5 rounded hover:bg-black/20 text-white/75 hover:text-white cursor-pointer"
+                  title="复制全文"
+                  aria-label="复制便签全文"
+                >
+                  {copied ? (
+                    <Check className="w-2.5 h-2.5 text-emerald-200" />
+                  ) : (
+                    <Copy className="w-2.5 h-2.5" />
+                  )}
+                </button>
+                <span className="text-[9px] text-white/70">
+                  {formatShortTime(activeNote.updatedAt)}
+                </span>
+              </div>
             </div>
-          )}
-        </div>
-      </div>
-    );
-  }
-
-  // 2x2: Instant sticky note card with switcher + pin + color picker
-  return (
-    <div
-      ref={cardRef}
-      className={`w-full h-full flex flex-col text-white p-2.5 select-none ${currentTheme.bgClass}`}
-    >
-      <div className="flex items-center justify-between gap-1 mb-1.5 shrink-0">
-        <div className="flex items-center gap-1 min-w-0">
-          <StickyNote className="w-3.5 h-3.5 shrink-0" />
-          <span className="text-[11px] font-semibold truncate">
-            便签{notes.length > 1 ? ` ${activeIndex + 1}/${notes.length}` : ''}
-          </span>
-        </div>
-
-        <div className="flex items-center gap-0.5 shrink-0" onPointerDown={stopPointer}>
-          {notes.length > 1 && (
-            <>
-              <button
-                type="button"
-                onClick={handlePrev}
-                className="p-0.5 rounded hover:bg-black/20 cursor-pointer"
-                title="上一条"
-                aria-label="上一条便签"
-              >
-                <ChevronLeft className="w-3 h-3" />
-              </button>
-              <button
-                type="button"
-                onClick={handleNext}
-                className="p-0.5 rounded hover:bg-black/20 cursor-pointer"
-                title="下一条"
-                aria-label="下一条便签"
-              >
-                <ChevronRight className="w-3 h-3" />
-              </button>
-            </>
-          )}
-          {activeNote && (
+          </>
+        ) : (
+          <div className="flex-1 flex flex-col items-center justify-center gap-1.5 text-[11px]">
+            <span className="text-white/80">暂无便签</span>
             <button
               type="button"
-              onClick={() => togglePinNoteToCard(activeNote.id)}
-              className={`p-0.5 rounded cursor-pointer ${
-                isActivePinned ? 'bg-white/25 text-white' : 'hover:bg-black/20 text-white/80'
-              }`}
-              title={isActivePinned ? '取消在此卡片置顶' : '置顶固定到此卡片'}
-              aria-label={isActivePinned ? '取消在此卡片置顶' : '置顶固定到此卡片'}
+              onPointerDown={stopPointer}
+              onClick={handleAddNote}
+              className="px-2.5 py-1 rounded-md bg-white/20 hover:bg-white/30 cursor-pointer"
             >
-              <Pin className="w-3 h-3" />
+              + 新建
             </button>
-          )}
-          <button
-            type="button"
-            onClick={handleAddNote}
-            className="p-0.5 rounded hover:bg-black/20 cursor-pointer"
-            title="新建便签"
-            aria-label="新建便签"
-          >
-            <Plus className="w-3 h-3" />
-          </button>
-          {activeNote && (
-            <button
-              type="button"
-              onClick={() => handleDeleteNote(activeNote.id)}
-              className="p-0.5 rounded hover:bg-black/20 cursor-pointer"
-              title="删除便签"
-              aria-label="删除便签"
-            >
-              <Trash2 className="w-3 h-3" />
-            </button>
-          )}
-        </div>
-      </div>
-
-      {activeNote ? (
-        <>
-          <input
-            type="text"
-            value={draftTitle}
-            onPointerDown={stopPointer}
-            onChange={(e) => handleTitleChange(e.target.value)}
-            onBlur={flushDraft}
-            placeholder="标题..."
-            className="w-full bg-transparent text-xs font-semibold text-white placeholder:text-white/55 border-b border-white/20 pb-1 mb-1.5 focus:outline-none"
-          />
-          <textarea
-            value={draftContent}
-            onPointerDown={stopPointer}
-            onChange={(e) => handleContentChange(e.target.value)}
-            onBlur={flushDraft}
-            placeholder="写点什么..."
-            className="flex-1 w-full min-h-0 resize-none bg-transparent text-[11px] leading-relaxed text-white/95 placeholder:text-white/55 focus:outline-none mac-scrollbar"
-          />
-          <div
-            className="flex items-center justify-between pt-1 mt-1 border-t border-white/15 shrink-0"
-            onPointerDown={stopPointer}
-          >
-            <NotesThemeSwatches
-              currentThemeId={currentTheme.id}
-              onSelect={(themeId) => setNoteTheme(activeNote.id, themeId)}
-            />
-            <span className="text-[9px] text-white/70">
-              {formatShortTime(activeNote.updatedAt)}
-            </span>
           </div>
-        </>
-      ) : (
-        <div className="flex-1 flex flex-col items-center justify-center gap-1.5 text-[11px]">
-          <span className="text-white/80">暂无便签</span>
-          <button
-            type="button"
-            onPointerDown={stopPointer}
-            onClick={handleAddNote}
-            className="px-2.5 py-1 rounded-md bg-white/20 hover:bg-white/30 cursor-pointer"
-          >
-            + 新建
-          </button>
-        </div>
-      )}
-    </div>
+        )}
+      </div>
+      {editorPopover}
+    </>
   );
 };
 

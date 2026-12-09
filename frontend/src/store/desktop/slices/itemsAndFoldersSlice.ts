@@ -1,11 +1,10 @@
+import { t } from '../../../i18n/core.ts';
 import type { DesktopItem, DockItem, ItemSize } from '../../../types/index.ts';
 import { createId } from '../../../utils/layout.ts';
 import { persistAndScheduleSync } from '../cloudSyncEngine.ts';
 import { normalizeDesktopItemMetadata } from '../configSanitizer.ts';
 import {
-  UNDO_DELETE_DURATION_MS,
-  cloneDockSnapshot,
-  clonePagesSnapshot,
+  cloneItemTreeWithFreshIds,
   computeMergedFolderPageItems,
   findItemByIdInPages,
 } from '../itemTreeHelpers.ts';
@@ -35,10 +34,23 @@ export type ItemsAndFoldersSlice = Pick<
   | 'dissolveFolder'
   | 'createEmptyFolder'
   | 'renameFolder'
+  | 'duplicateItem'
+  | 'batchMoveItems'
+  | 'batchGroupIntoFolder'
+  | 'batchRemoveItems'
+  | 'sortCurrentPageItems'
 >;
 
+const ITEM_TYPE_SORT_ORDER: Record<DesktopItem['type'], number> = {
+  folder: 0,
+  widget: 1,
+  link: 2,
+  tool: 3,
+  system: 4,
+};
+
 export function createItemsAndFoldersSlice(
-  refs: DesktopRuntimeRefs,
+  _refs: DesktopRuntimeRefs,
 ): DesktopSliceCreator<ItemsAndFoldersSlice> {
   return (set, get) => {
     const performMergeItems = (
@@ -104,6 +116,17 @@ export function createItemsAndFoldersSlice(
       },
 
       updateItem: (itemId, patch, pageIndex) => {
+        if (pageIndex === -1) {
+          get().updateDockItem(itemId, {
+            ...(patch.name !== undefined ? { name: patch.name } : {}),
+            ...(patch.url !== undefined ? { url: patch.url } : {}),
+            ...(patch.icon !== undefined ? { icon: patch.icon } : {}),
+            ...(patch.iconText !== undefined ? { iconText: patch.iconText } : {}),
+            ...(patch.bgColor !== undefined ? { bgColor: patch.bgColor } : {}),
+            ...(patch.action !== undefined ? { action: patch.action } : {}),
+          });
+          return;
+        }
         set((state) => {
           const updateList = (items: DesktopItem[]): DesktopItem[] =>
             items.map((item) => {
@@ -127,18 +150,20 @@ export function createItemsAndFoldersSlice(
       },
 
       removeItem: (itemId, pageIndex) => {
+        if (pageIndex === -1) {
+          get().removeDockItem(itemId);
+          return;
+        }
         const prevState = get();
         const targetItem = findItemByIdInPages(prevState.pages, itemId, pageIndex);
         if (!targetItem) return;
 
-        refs.lastDeletedSnapshot = {
-          itemName: targetItem.name,
-          isFolder: targetItem.type === 'folder',
-          pages: clonePagesSnapshot(prevState.pages),
-          dock: cloneDockSnapshot(prevState.dock),
-          currentPage: prevState.currentPage,
-          createdAt: Date.now(),
-        };
+        const childCount = targetItem.type === 'folder' ? (targetItem.children?.length ?? 0) : 0;
+        const label =
+          targetItem.type === 'folder'
+            ? `删除文件夹「${targetItem.name}」`
+            : `删除「${targetItem.name}」`;
+        get().pushUndoSnapshot(label);
 
         const destroyedFolders = new Set<string>();
 
@@ -181,21 +206,12 @@ export function createItemsAndFoldersSlice(
         closeOpenFolderIfAutoDestroyed(destroyedFolders);
         persistAndScheduleSync();
 
-        const childCount = targetItem.type === 'folder' ? (targetItem.children?.length ?? 0) : 0;
         const message =
           targetItem.type === 'folder'
             ? `已删除文件夹「${targetItem.name}」${childCount > 0 ? `（含 ${childCount} 个图标）` : ''}`
             : `已删除「${targetItem.name}」`;
 
-        refs.notifyInfo(message, {
-          duration: UNDO_DELETE_DURATION_MS,
-          action: {
-            label: '撤销',
-            onClick: () => {
-              get().undoLastDelete();
-            },
-          },
-        });
+        get().notifyUndoableAction(message);
       },
 
       resizeItem: (itemId, size, pageIndex) => {
@@ -364,14 +380,7 @@ export function createItemsAndFoldersSlice(
         if (!deletedChild) return;
 
         if (!moveToDesktop) {
-          refs.lastDeletedSnapshot = {
-            itemName: deletedChild.name,
-            isFolder: deletedChild.type === 'folder',
-            pages: clonePagesSnapshot(prevState.pages),
-            dock: cloneDockSnapshot(prevState.dock),
-            currentPage: prevState.currentPage,
-            createdAt: Date.now(),
-          };
+          get().pushUndoSnapshot(`删除「${deletedChild.name}」`);
         }
 
         const destroyedFolders = new Set<string>();
@@ -406,15 +415,7 @@ export function createItemsAndFoldersSlice(
         persistAndScheduleSync();
 
         if (!moveToDesktop) {
-          refs.notifyInfo(`已删除「${deletedChild.name}」`, {
-            duration: UNDO_DELETE_DURATION_MS,
-            action: {
-              label: '撤销',
-              onClick: () => {
-                get().undoLastDelete();
-              },
-            },
-          });
+          get().notifyUndoableAction(`已删除「${deletedChild.name}」`);
         }
       },
 
@@ -633,6 +634,11 @@ export function createItemsAndFoldersSlice(
       },
 
       dissolveFolder: (folderId, pageIndex) => {
+        const prevState = get();
+        const targetFolder = findItemByIdInPages(prevState.pages, folderId, pageIndex);
+        if (targetFolder?.type !== 'folder') return;
+
+        get().pushUndoSnapshot(`解散文件夹「${targetFolder.name}」`);
         const destroyedFolders = new Set<string>([folderId]);
         set((state) => {
           const pages = state.pages.map((page, idx) => {
@@ -654,6 +660,7 @@ export function createItemsAndFoldersSlice(
         });
         closeOpenFolderIfAutoDestroyed(destroyedFolders);
         persistAndScheduleSync();
+        get().notifyUndoableAction(t('contextMenu.toastDissolved', { name: targetFolder.name }));
       },
 
       createEmptyFolder: (name = '新建文件夹', pageIndex) => {
@@ -672,6 +679,217 @@ export function createItemsAndFoldersSlice(
         const trimmed = name.trim();
         if (!trimmed) return;
         get().updateItem(folderId, { name: trimmed }, pageIndex);
+      },
+
+      duplicateItem: (itemId, pageIndex) => {
+        const state = get();
+        let created: DesktopItem | null = null;
+        const nextPages = state.pages.map((page, idx) => {
+          if (pageIndex !== undefined && idx !== pageIndex) return page;
+          const topIdx = page.items.findIndex((it) => it.id === itemId);
+          if (topIdx !== -1) {
+            const source = page.items[topIdx];
+            const cloned = normalizeDesktopItemMetadata({
+              ...cloneItemTreeWithFreshIds(source),
+              name: `${source.name} 副本`,
+            });
+            created = cloned;
+            const nextItems = [...page.items];
+            nextItems.splice(topIdx + 1, 0, cloned);
+            return { ...page, items: nextItems };
+          }
+          let updatedInFolder = false;
+          const mappedItems = page.items.map((it) => {
+            if (it.type !== 'folder' || !it.children) return it;
+            const childIdx = it.children.findIndex((c) => c.id === itemId);
+            if (childIdx === -1) return it;
+            const source = it.children[childIdx];
+            const cloned = normalizeDesktopItemMetadata({
+              ...cloneItemTreeWithFreshIds(source),
+              name: `${source.name} 副本`,
+              size: '1x1',
+            });
+            created = cloned;
+            updatedInFolder = true;
+            const nextChildren = [...it.children];
+            nextChildren.splice(childIdx + 1, 0, cloned);
+            return { ...it, children: nextChildren };
+          });
+          return updatedInFolder ? { ...page, items: mappedItems } : page;
+        });
+
+        if (!created) return null;
+        set({ pages: nextPages });
+        persistAndScheduleSync();
+        return created;
+      },
+
+      batchMoveItems: (itemIds, targetPageIndex) => {
+        const idSet = new Set(itemIds);
+        if (idSet.size === 0) return 0;
+        const state = get();
+        if (targetPageIndex < 0 || targetPageIndex >= state.pages.length) return 0;
+
+        const moving: DesktopItem[] = [];
+        const nextPages = state.pages.map((page, idx) => {
+          if (idx === targetPageIndex) return page;
+          const remaining: DesktopItem[] = [];
+          for (const item of page.items) {
+            if (idSet.has(item.id)) {
+              moving.push(item);
+            } else {
+              remaining.push(item);
+            }
+          }
+          return remaining.length === page.items.length ? page : { ...page, items: remaining };
+        });
+
+        if (moving.length === 0) return 0;
+        nextPages[targetPageIndex] = {
+          ...nextPages[targetPageIndex],
+          items: [...nextPages[targetPageIndex].items, ...moving],
+        };
+
+        set({ pages: nextPages, currentPage: targetPageIndex });
+        persistAndScheduleSync();
+        return moving.length;
+      },
+
+      batchGroupIntoFolder: (itemIds, folderName = '新建文件夹') => {
+        const idSet = new Set(itemIds);
+        if (idSet.size < 2) return null;
+        const state = get();
+        const pageIdx = state.currentPage;
+        const page = state.pages[pageIdx];
+        if (!page) return null;
+
+        const groupable: DesktopItem[] = [];
+        let firstInsertIdx = -1;
+        for (let i = 0; i < page.items.length; i += 1) {
+          const item = page.items[i];
+          if (!idSet.has(item.id) || item.type === 'widget') continue;
+          if (firstInsertIdx === -1) firstInsertIdx = i;
+          groupable.push(item);
+        }
+
+        if (groupable.length < 2) return null;
+
+        const children: DesktopItem[] = [];
+        const removedIds = new Set<string>();
+        for (const item of groupable) {
+          removedIds.add(item.id);
+          if (item.type === 'folder') {
+            for (const child of item.children ?? []) {
+              children.push({ ...child, size: '1x1' });
+            }
+          } else {
+            children.push({ ...item, size: '1x1' });
+          }
+        }
+
+        const newFolder: DesktopItem = normalizeDesktopItemMetadata({
+          id: createId('folder'),
+          type: 'folder',
+          name: folderName.trim() || '新建文件夹',
+          size: '1x1',
+          children,
+        });
+
+        const nextItems: DesktopItem[] = [];
+        let inserted = false;
+        for (let i = 0; i < page.items.length; i += 1) {
+          const item = page.items[i];
+          if (removedIds.has(item.id)) {
+            if (!inserted && i >= firstInsertIdx) {
+              nextItems.push(newFolder);
+              inserted = true;
+            }
+            continue;
+          }
+          nextItems.push(item);
+        }
+        if (!inserted) nextItems.push(newFolder);
+
+        const pages = state.pages.map((p, idx) =>
+          idx === pageIdx ? { ...p, items: nextItems } : p,
+        );
+        set({ pages });
+        persistAndScheduleSync();
+        return newFolder;
+      },
+
+      batchRemoveItems: (itemIds) => {
+        const idSet = new Set(itemIds);
+        if (idSet.size === 0) return 0;
+
+        const prevState = get();
+        let matchCount = 0;
+        for (const page of prevState.pages) {
+          for (const item of page.items) {
+            if (idSet.has(item.id)) {
+              matchCount += 1;
+            } else if (item.type === 'folder' && item.children) {
+              for (const child of item.children) {
+                if (idSet.has(child.id)) matchCount += 1;
+              }
+            }
+          }
+        }
+        if (matchCount === 0) return 0;
+
+        get().pushUndoSnapshot(`批量删除 ${matchCount} 项`);
+        const destroyedFolders = new Set<string>();
+
+        set((state) => {
+          const pages = state.pages.map((page) => {
+            const nextItems = page.items
+              .filter((item) => !idSet.has(item.id))
+              .map((item) => {
+                if (item.type === 'folder' && item.children) {
+                  const nextChildren = item.children.filter((c) => !idSet.has(c.id));
+                  if (item.children.length > 0 && nextChildren.length === 0) {
+                    destroyedFolders.add(item.id);
+                  }
+                  return { ...item, children: nextChildren };
+                }
+                return item;
+              })
+              .filter((item) => !destroyedFolders.has(item.id));
+            return { ...page, items: nextItems };
+          });
+          return { pages };
+        });
+
+        closeOpenFolderIfAutoDestroyed(destroyedFolders);
+        persistAndScheduleSync();
+        get().notifyUndoableAction(`已批量删除 ${matchCount} 项`);
+        return matchCount;
+      },
+
+      sortCurrentPageItems: (by) => {
+        set((state) => {
+          const pageIdx = state.currentPage;
+          const page = state.pages[pageIdx];
+          if (!page || page.items.length < 2) return state;
+
+          const sorted = [...page.items].sort((a, b) => {
+            if (by === 'type') {
+              const diff =
+                (ITEM_TYPE_SORT_ORDER[a.type] ?? 99) - (ITEM_TYPE_SORT_ORDER[b.type] ?? 99);
+              if (diff !== 0) return diff;
+            }
+            return a.name.localeCompare(b.name, 'zh-Hans-CN', {
+              numeric: true,
+              sensitivity: 'base',
+            });
+          });
+
+          const pages = state.pages.map((p, idx) =>
+            idx === pageIdx ? { ...p, items: sorted } : p,
+          );
+          return { pages };
+        });
+        persistAndScheduleSync();
       },
     };
   };

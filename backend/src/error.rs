@@ -12,6 +12,37 @@ use axum::{
 use serde::{de::DeserializeOwned, Serialize};
 use thiserror::Error;
 
+/// Canonical stable machine-readable error codes synchronized with `@webdesk/shared`
+/// `API_ERROR_REASON_CODES` (verified by `backend/tests/contract_parity.rs`).
+pub mod reason_codes {
+    pub const BAD_REQUEST: &str = "BAD_REQUEST";
+    pub const VALIDATION_FAILED: &str = "VALIDATION_FAILED";
+    pub const UNAUTHORIZED: &str = "UNAUTHORIZED";
+    pub const INVALID_CREDENTIALS: &str = "INVALID_CREDENTIALS";
+    pub const SESSION_REVOKED: &str = "SESSION_REVOKED";
+    pub const FORBIDDEN: &str = "FORBIDDEN";
+    pub const ADMIN_REQUIRED: &str = "ADMIN_REQUIRED";
+    pub const ACCOUNT_DISABLED: &str = "ACCOUNT_DISABLED";
+    pub const ADMIN_SELF_ACTION_FORBIDDEN: &str = "ADMIN_SELF_ACTION_FORBIDDEN";
+    pub const LAST_ADMIN_PROTECTED: &str = "LAST_ADMIN_PROTECTED";
+    pub const REGISTRATION_DISABLED: &str = "REGISTRATION_DISABLED";
+    pub const INVITE_CODE_REQUIRED: &str = "INVITE_CODE_REQUIRED";
+    pub const INVITE_CODE_INVALID: &str = "INVITE_CODE_INVALID";
+    pub const MAX_USERS_REACHED: &str = "MAX_USERS_REACHED";
+    pub const NOT_FOUND: &str = "NOT_FOUND";
+    pub const CONFLICT: &str = "CONFLICT";
+    pub const USER_ALREADY_EXISTS: &str = "USER_ALREADY_EXISTS";
+    pub const CONFIG_VERSION_CONFLICT: &str = "CONFIG_VERSION_CONFLICT";
+    pub const PAYLOAD_TOO_LARGE: &str = "PAYLOAD_TOO_LARGE";
+    pub const QUOTA_EXCEEDED: &str = "QUOTA_EXCEEDED";
+    pub const UNPROCESSABLE_ENTITY: &str = "UNPROCESSABLE_ENTITY";
+    pub const TOO_MANY_REQUESTS: &str = "TOO_MANY_REQUESTS";
+    pub const INTERNAL_SERVER_ERROR: &str = "INTERNAL_SERVER_ERROR";
+    pub const BAD_GATEWAY: &str = "BAD_GATEWAY";
+    pub const SERVICE_UNAVAILABLE: &str = "SERVICE_UNAVAILABLE";
+    pub const DATABASE_BUSY: &str = "DATABASE_BUSY";
+}
+
 #[derive(Debug, Error)]
 pub enum AppError {
     #[error("{0}")]
@@ -52,12 +83,21 @@ pub enum AppError {
 
     #[error("内部服务器错误: {0}")]
     Internal(String),
+
+    #[error("{message}")]
+    Coded {
+        status: StatusCode,
+        error_code: &'static str,
+        message: String,
+    },
 }
 
 #[derive(Debug, Serialize)]
 pub struct ApiErrorBody {
     pub code: u16,
     pub message: String,
+    #[serde(rename = "errorCode")]
+    pub error_code: &'static str,
 }
 
 fn is_sqlite_transient_busy(err: &sqlx::Error) -> bool {
@@ -78,6 +118,130 @@ fn is_sqlite_transient_busy(err: &sqlx::Error) -> bool {
 }
 
 impl AppError {
+    pub fn with_code(
+        status: StatusCode,
+        error_code: &'static str,
+        message: impl Into<String>,
+    ) -> Self {
+        Self::Coded {
+            status,
+            error_code,
+            message: message.into(),
+        }
+    }
+
+    pub fn validation_failed(message: impl Into<String>) -> Self {
+        Self::with_code(
+            StatusCode::BAD_REQUEST,
+            reason_codes::VALIDATION_FAILED,
+            message,
+        )
+    }
+
+    pub fn invalid_credentials(message: impl Into<String>) -> Self {
+        Self::with_code(
+            StatusCode::UNAUTHORIZED,
+            reason_codes::INVALID_CREDENTIALS,
+            message,
+        )
+    }
+
+    pub fn session_revoked(message: impl Into<String>) -> Self {
+        Self::with_code(
+            StatusCode::UNAUTHORIZED,
+            reason_codes::SESSION_REVOKED,
+            message,
+        )
+    }
+
+    pub fn admin_required(message: impl Into<String>) -> Self {
+        Self::with_code(StatusCode::FORBIDDEN, reason_codes::ADMIN_REQUIRED, message)
+    }
+
+    pub fn account_disabled(message: impl Into<String>) -> Self {
+        Self::with_code(
+            StatusCode::FORBIDDEN,
+            reason_codes::ACCOUNT_DISABLED,
+            message,
+        )
+    }
+
+    pub fn admin_self_action_forbidden(message: impl Into<String>) -> Self {
+        Self::with_code(
+            StatusCode::BAD_REQUEST,
+            reason_codes::ADMIN_SELF_ACTION_FORBIDDEN,
+            message,
+        )
+    }
+
+    pub fn last_admin_protected(message: impl Into<String>) -> Self {
+        Self::with_code(
+            StatusCode::CONFLICT,
+            reason_codes::LAST_ADMIN_PROTECTED,
+            message,
+        )
+    }
+
+    pub fn registration_disabled(message: impl Into<String>) -> Self {
+        Self::with_code(
+            StatusCode::FORBIDDEN,
+            reason_codes::REGISTRATION_DISABLED,
+            message,
+        )
+    }
+
+    pub fn invite_code_required(message: impl Into<String>) -> Self {
+        Self::with_code(
+            StatusCode::BAD_REQUEST,
+            reason_codes::INVITE_CODE_REQUIRED,
+            message,
+        )
+    }
+
+    pub fn invite_code_invalid(message: impl Into<String>) -> Self {
+        Self::with_code(
+            StatusCode::BAD_REQUEST,
+            reason_codes::INVITE_CODE_INVALID,
+            message,
+        )
+    }
+
+    pub fn max_users_reached(message: impl Into<String>) -> Self {
+        Self::with_code(
+            StatusCode::FORBIDDEN,
+            reason_codes::MAX_USERS_REACHED,
+            message,
+        )
+    }
+
+    pub fn user_already_exists(message: impl Into<String>) -> Self {
+        Self::with_code(
+            StatusCode::CONFLICT,
+            reason_codes::USER_ALREADY_EXISTS,
+            message,
+        )
+    }
+
+    pub fn config_version_conflict(message: impl Into<String>) -> Self {
+        Self::with_code(
+            StatusCode::CONFLICT,
+            reason_codes::CONFIG_VERSION_CONFLICT,
+            message,
+        )
+    }
+
+    pub fn quota_exceeded(message: impl Into<String>) -> Self {
+        Self::with_code(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            reason_codes::QUOTA_EXCEEDED,
+            message,
+        )
+    }
+
+    pub fn quota_exceeded_with_status(status: StatusCode, message: impl Into<String>) -> Self {
+        Self::with_code(status, reason_codes::QUOTA_EXCEEDED, message)
+    }
+
     pub fn too_many_requests_with_retry_after(
         message: impl Into<String>,
         retry_after_secs: u64,
@@ -91,7 +255,12 @@ impl AppError {
     pub fn is_too_many_requests(&self) -> bool {
         matches!(
             self,
-            AppError::TooManyRequests(_) | AppError::TooManyRequestsWithRetryAfter { .. }
+            AppError::TooManyRequests(_)
+                | AppError::TooManyRequestsWithRetryAfter { .. }
+                | AppError::Coded {
+                    status: StatusCode::TOO_MANY_REQUESTS,
+                    ..
+                }
         )
     }
 
@@ -112,6 +281,26 @@ impl AppError {
                 StatusCode::SERVICE_UNAVAILABLE
             }
             AppError::Database(_) | AppError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            AppError::Coded { status, .. } => *status,
+        }
+    }
+
+    pub fn error_code(&self) -> &'static str {
+        match self {
+            AppError::BadRequest(_) => reason_codes::BAD_REQUEST,
+            AppError::Unauthorized(_) => reason_codes::UNAUTHORIZED,
+            AppError::Forbidden(_) => reason_codes::FORBIDDEN,
+            AppError::NotFound(_) => reason_codes::NOT_FOUND,
+            AppError::Conflict(_) => reason_codes::CONFLICT,
+            AppError::PayloadTooLarge(_) => reason_codes::PAYLOAD_TOO_LARGE,
+            AppError::UnprocessableEntity(_) => reason_codes::UNPROCESSABLE_ENTITY,
+            AppError::TooManyRequests(_) | AppError::TooManyRequestsWithRetryAfter { .. } => {
+                reason_codes::TOO_MANY_REQUESTS
+            }
+            AppError::BadGateway(_) => reason_codes::BAD_GATEWAY,
+            AppError::Database(err) if is_sqlite_transient_busy(err) => reason_codes::DATABASE_BUSY,
+            AppError::Database(_) | AppError::Internal(_) => reason_codes::INTERNAL_SERVER_ERROR,
+            AppError::Coded { error_code, .. } => error_code,
         }
     }
 
@@ -133,6 +322,7 @@ impl AppError {
                 tracing::error!(error = %msg, "Internal server error");
                 "服务器内部错误".to_string()
             }
+            AppError::Coded { message, .. } => message.clone(),
             other => other.to_string(),
         }
     }
@@ -141,17 +331,20 @@ impl AppError {
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         let status = self.status_code();
+        let error_code = self.error_code();
         let retry_after = match &self {
             AppError::TooManyRequestsWithRetryAfter {
                 retry_after_secs, ..
             } => HeaderValue::from_str(&retry_after_secs.max(&1).to_string()).ok(),
             AppError::TooManyRequests(_) => Some(HeaderValue::from_static("60")),
+            _ if status == StatusCode::TOO_MANY_REQUESTS => Some(HeaderValue::from_static("60")),
             _ if status == StatusCode::SERVICE_UNAVAILABLE => Some(HeaderValue::from_static("5")),
             _ => None,
         };
         let body = ApiErrorBody {
             code: status.as_u16(),
             message: self.client_message(),
+            error_code,
         };
         let mut resp = (status, Json(body)).into_response();
         if let Some(val) = retry_after {

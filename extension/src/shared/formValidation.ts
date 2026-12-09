@@ -2,7 +2,7 @@
  * Pure, zero-DOM form validation helpers for Extension PopupApp.
  * Extracted for direct unit testing without mounting React components.
  */
-import type { ItemSize } from '@webdesk/shared';
+import type { AppLocale, ItemSize } from '@webdesk/shared';
 import {
   deriveFaviconFromUrl,
   extractWebHostname,
@@ -52,25 +52,31 @@ export function validatePopupBookmarkForm(
     rawIcon,
     pageUrl,
   ) => sanitizeBookmarkFaviconUrl(rawIcon, pageUrl, MAX_FAVICON_URL_LENGTH),
+  locale: AppLocale = 'zh-CN',
 ): PopupBookmarkFormValidationResult {
+  const isEn = locale === 'en-US';
   const normalizedUrl = validateAndNormalizeWebUrl(input.url);
   if (!normalizedUrl) {
     return {
       ok: false,
-      error: '请输入有效的网页地址（如 https://github.com 或 http://localhost:3000）',
+      error: isEn
+        ? 'Enter a valid web URL (e.g. https://github.com or http://localhost:3000)'
+        : '请输入有效的网页地址（如 https://github.com 或 http://localhost:3000）',
     };
   }
 
   if (input.targetType === 'folder' && !input.targetFolderId?.trim()) {
     return {
       ok: false,
-      error: '当前页面暂无文件夹，请切换页面或改选「桌面页面」',
+      error: isEn
+        ? 'No folders on this page yet. Switch pages or choose "Desktop Page".'
+        : '当前页面暂无文件夹，请切换页面或改选「桌面页面」',
     };
   }
 
   let candidateIcon = input.favicon;
   if (input.isFaviconManuallyEdited) {
-    const customCheck = validateCustomFaviconUrl(input.favicon);
+    const customCheck = validateCustomFaviconUrl(input.favicon, MAX_FAVICON_URL_LENGTH, locale);
     if (!customCheck.ok) {
       return { ok: false, error: customCheck.error };
     }

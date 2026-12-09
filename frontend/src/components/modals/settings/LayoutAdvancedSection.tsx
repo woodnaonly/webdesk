@@ -12,12 +12,13 @@ import {
 import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
 import type { PotatoModePref } from '@/types';
-import { MAX_CUSTOM_CSS_LENGTH, sanitizeCustomCss } from '@/utils/cssSafety';
+import { loadCssSafetyModule, MAX_CUSTOM_CSS_LENGTH } from '@/utils/cssSafetyBridge';
 import {
   detectAvailableLocalFonts,
   validateCustomFontUrl,
   type DetectedFontOption,
 } from '@/utils/fontLoader';
+import { isImeComposing } from '@/utils/keyboard';
 import { detectSoftwareRenderer } from '@/utils/potatoMode';
 import { CardGroup } from './SettingsShared';
 
@@ -61,6 +62,7 @@ export const LayoutAdvancedSection: React.FC = () => {
     if (!showAdvanced) return;
     setDetectedFonts(detectAvailableLocalFonts(false));
     setIsSoftwareGpu(detectSoftwareRenderer(false));
+    void loadCssSafetyModule();
   }, [showAdvanced]);
 
   const handleCommitFontUrl = (rawInput: string) => {
@@ -93,17 +95,22 @@ export const LayoutAdvancedSection: React.FC = () => {
     });
   };
 
-  const handleApplyCustomCss = (rawInput: string) => {
+  const handleApplyCustomCss = async (rawInput: string) => {
     const trimmed = rawInput.trim();
-    const sanitized = trimmed ? sanitizeCustomCss(trimmed) : '';
+    if (!trimmed) {
+      updateSettings({ layout: { customCss: undefined } });
+      setCssDraft('');
+      setCssSavedHint('已清空自定义 CSS');
+      return;
+    }
+    const { sanitizeCustomCss } = await loadCssSafetyModule();
+    const sanitized = sanitizeCustomCss(trimmed);
     updateSettings({ layout: { customCss: sanitized || undefined } });
     setCssDraft(sanitized);
     setCssSavedHint(
-      trimmed
-        ? sanitized !== trimmed
-          ? '已应用并自动过滤不安全规则（如 @import 或非法外链）'
-          : '安全自定义 CSS 已即时生效'
-        : '已清空自定义 CSS',
+      sanitized !== trimmed
+        ? '已应用并自动过滤不安全规则（如 @import 或非法外链）'
+        : '安全自定义 CSS 已即时生效',
     );
   };
 
@@ -111,7 +118,7 @@ export const LayoutAdvancedSection: React.FC = () => {
     return (
       <div className="bg-mac p-4 flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-3 min-w-0 flex-1">
-          <div className="w-9 h-9 rounded-xl bg-[#1890ff]/12 text-[#1890ff] flex items-center justify-center shrink-0">
+          <div className="w-9 h-9 rounded-xl bg-[var(--p-c)]/12 text-[var(--p-c)] flex items-center justify-center shrink-0">
             <SlidersHorizontal className="w-4 h-4" />
           </div>
           <div className="min-w-0">
@@ -126,7 +133,7 @@ export const LayoutAdvancedSection: React.FC = () => {
         <button
           type="button"
           onClick={() => updateSettings({ layout: { showAdvancedSettings: true } })}
-          className="px-3 py-1.5 rounded-lg text-xs font-medium bg-[#1890ff] hover:bg-[#1677ff] text-white cursor-pointer shrink-0"
+          className="px-3 py-1.5 rounded-lg text-xs font-medium bg-[var(--p-c)] hover:brightness-95 text-white cursor-pointer shrink-0"
         >
           展开高级设置
         </button>
@@ -147,7 +154,7 @@ export const LayoutAdvancedSection: React.FC = () => {
         <div className="p-4 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
-              <Cpu className="w-4 h-4 text-[#1890ff]" />
+              <Cpu className="w-4 h-4 text-[var(--p-c)]" />
               <span className="text-[13px] font-medium text-[var(--mac-text-primary)]">
                 软渲染与核显流畅降级策略
               </span>
@@ -173,8 +180,8 @@ export const LayoutAdvancedSection: React.FC = () => {
                   onClick={() => updateSettings({ layout: { potatoMode: opt.id } })}
                   className={`p-2.5 rounded-xl border text-left transition-all cursor-pointer ${
                     active
-                      ? 'bg-[#1890ff] text-white border-[#1890ff] shadow-sm'
-                      : 'bg-white/60 dark:bg-white/8 text-[var(--mac-text-primary)] border-[var(--mac-card-border)] hover:border-[#1890ff]/50'
+                      ? 'bg-[var(--p-c)] text-white border-[var(--p-c)] shadow-sm'
+                      : 'bg-white/60 dark:bg-white/8 text-[var(--mac-text-primary)] border-[var(--mac-card-border)] hover:border-[var(--p-c)]/50'
                   }`}
                 >
                   <div className="text-xs font-semibold">{opt.label}</div>
@@ -199,7 +206,7 @@ export const LayoutAdvancedSection: React.FC = () => {
             <button
               type="button"
               onClick={() => setDetectedFonts(detectAvailableLocalFonts(true))}
-              className="inline-flex items-center gap-1 text-[11px] text-[#1890ff] hover:underline cursor-pointer"
+              className="inline-flex items-center gap-1 text-[11px] text-[var(--p-c)] hover:underline cursor-pointer"
             >
               <RefreshCw className="w-3 h-3" />
               重新嗅探本机字体
@@ -225,7 +232,7 @@ export const LayoutAdvancedSection: React.FC = () => {
         <div className="p-4 space-y-3.5">
           <div className="space-y-1.5">
             <div className="flex items-center gap-1.5 text-xs font-medium text-[var(--mac-text-primary)]">
-              <Type className="w-3.5 h-3.5 text-[#1890ff]" />
+              <Type className="w-3.5 h-3.5 text-[var(--p-c)]" />
               <span>一键选用本机已安装的精选字体（零权限离线嗅探）</span>
             </div>
             <div className="flex flex-wrap gap-1.5">
@@ -240,7 +247,7 @@ export const LayoutAdvancedSection: React.FC = () => {
                 }}
                 className={`px-2.5 py-1 rounded-lg text-xs font-medium border transition-colors cursor-pointer ${
                   !currentFontFamily && !currentFontUrl
-                    ? 'bg-[#1890ff] text-white border-[#1890ff]'
+                    ? 'bg-[var(--p-c)] text-white border-[var(--p-c)]'
                     : 'bg-white/70 dark:bg-white/8 text-[var(--mac-text-primary)] border-[var(--mac-card-border)]'
                 }`}
               >
@@ -260,9 +267,9 @@ export const LayoutAdvancedSection: React.FC = () => {
                     style={{ fontFamily: `"${font.matchedFamily}", sans-serif` }}
                     className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium border transition-all cursor-pointer ${
                       active
-                        ? 'bg-[#1890ff] text-white border-[#1890ff] shadow-sm'
+                        ? 'bg-[var(--p-c)] text-white border-[var(--p-c)] shadow-sm'
                         : font.available
-                          ? 'bg-white/80 dark:bg-white/10 text-[var(--mac-text-primary)] border-emerald-500/35 hover:border-[#1890ff]'
+                          ? 'bg-white/80 dark:bg-white/10 text-[var(--mac-text-primary)] border-emerald-500/35 hover:border-[var(--p-c)]'
                           : 'bg-black/4 dark:bg-white/5 text-[var(--mac-text-secondary)] border-[var(--mac-card-border)] opacity-75'
                     }`}
                   >
@@ -302,7 +309,7 @@ export const LayoutAdvancedSection: React.FC = () => {
                   })
                 }
                 placeholder="例如：LXGW WenKai / JetBrains Mono"
-                className="w-full px-3 py-1.5 rounded-lg text-xs bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[#1890ff]/50"
+                className="w-full px-3 py-1.5 rounded-lg text-xs bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--p-c)]/50"
               />
             </div>
             <div className="space-y-1">
@@ -327,6 +334,7 @@ export const LayoutAdvancedSection: React.FC = () => {
                     }
                   }}
                   onKeyDown={(e) => {
+                    if (isImeComposing(e)) return;
                     if (e.key === 'Enter') {
                       e.preventDefault();
                       handleCommitFontUrl(fontUrlDraft);
@@ -334,7 +342,7 @@ export const LayoutAdvancedSection: React.FC = () => {
                   }}
                   placeholder="https://.../font.woff2 或 Google Fonts CSS"
                   aria-invalid={hasFontUrlDraftError || fontUrlFeedback?.tone === 'error'}
-                  className={`flex-1 min-w-0 px-3 py-1.5 rounded-lg text-xs bg-white/80 dark:bg-white/10 border text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[#1890ff]/50 ${
+                  className={`flex-1 min-w-0 px-3 py-1.5 rounded-lg text-xs bg-white/80 dark:bg-white/10 border text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--p-c)]/50 ${
                     hasFontUrlDraftError || fontUrlFeedback?.tone === 'error'
                       ? 'border-red-500'
                       : 'border-[var(--mac-card-border)]'
@@ -344,7 +352,7 @@ export const LayoutAdvancedSection: React.FC = () => {
                   type="button"
                   onClick={() => handleCommitFontUrl(fontUrlDraft)}
                   disabled={!isFontUrlDirty && !fontUrlDraft.trim()}
-                  className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-[#1890ff] hover:bg-[#1677ff] disabled:opacity-45 text-white shrink-0 cursor-pointer disabled:cursor-not-allowed"
+                  className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-[var(--p-c)] hover:brightness-95 disabled:opacity-45 text-white shrink-0 cursor-pointer disabled:cursor-not-allowed"
                 >
                   应用
                 </button>
@@ -374,7 +382,7 @@ export const LayoutAdvancedSection: React.FC = () => {
           <div className="flex flex-wrap items-start justify-between gap-2">
             <div className="space-y-1 max-w-[520px]">
               <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--mac-text-primary)]">
-                <Code2 className="w-4 h-4 text-[#1890ff]" />
+                <Code2 className="w-4 h-4 text-[var(--p-c)]" />
                 <span>自定义桌面 CSS（MV3 CSP 零脚本沙箱保护）</span>
               </div>
               <div className="text-[11px] text-[var(--mac-text-secondary)] leading-relaxed flex items-start gap-1.5">
@@ -409,7 +417,7 @@ export const LayoutAdvancedSection: React.FC = () => {
             rows={5}
             maxLength={MAX_CUSTOM_CSS_LENGTH}
             placeholder={`/* 示例：自定义时钟阴影或搜索框细节 */\n.clock-tabular {\n  letter-spacing: 0.04em;\n}`}
-            className="w-full resize-y rounded-xl p-3 font-mono text-xs leading-relaxed bg-slate-900/90 text-emerald-200 placeholder:text-slate-500 border border-white/15 focus:outline-none focus:ring-2 focus:ring-[#1890ff]/60 mac-scrollbar"
+            className="w-full resize-y rounded-xl p-3 font-mono text-xs leading-relaxed bg-slate-900/90 text-emerald-200 placeholder:text-slate-500 border border-white/15 focus:outline-none focus:ring-2 focus:ring-[var(--p-c)]/60 mac-scrollbar"
           />
 
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -433,7 +441,7 @@ export const LayoutAdvancedSection: React.FC = () => {
               {cssDraft.trim() && (
                 <button
                   type="button"
-                  onClick={() => handleApplyCustomCss('')}
+                  onClick={() => void handleApplyCustomCss('')}
                   className="px-3 py-1.5 rounded-lg text-xs font-medium bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] hover:text-red-500 text-[var(--mac-text-primary)] cursor-pointer"
                 >
                   清空样式
@@ -441,8 +449,8 @@ export const LayoutAdvancedSection: React.FC = () => {
               )}
               <button
                 type="button"
-                onClick={() => handleApplyCustomCss(cssDraft)}
-                className="px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-[#1890ff] hover:bg-[#1677ff] text-white shadow-sm cursor-pointer"
+                onClick={() => void handleApplyCustomCss(cssDraft)}
+                className="px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-[var(--p-c)] hover:brightness-95 text-white shadow-sm cursor-pointer"
               >
                 应用安全 CSS
               </button>

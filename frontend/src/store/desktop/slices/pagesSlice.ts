@@ -3,11 +3,7 @@ import { normalizePinnedPages } from '../../../utils/tileStyleSafety.ts';
 import { createId } from '../../../utils/layout.ts';
 import { persistAndScheduleSync } from '../cloudSyncEngine.ts';
 import type { BootContext } from '../configSanitizer.ts';
-import {
-  cloneDockSnapshot,
-  cloneItemTreeWithFreshIds,
-  clonePagesSnapshot,
-} from '../itemTreeHelpers.ts';
+import { cloneItemTreeWithFreshIds } from '../itemTreeHelpers.ts';
 import type { DesktopRuntimeRefs, DesktopSliceCreator, DesktopStoreState } from './types.ts';
 
 export type PagesSlice = Pick<
@@ -180,14 +176,11 @@ export function createPagesSlice(
         return;
       }
 
-      refs.lastDeletedSnapshot = {
-        itemName: targetPage.name,
-        isFolder: false,
-        pages: clonePagesSnapshot(prevState.pages),
-        dock: cloneDockSnapshot(prevState.dock),
-        currentPage: prevState.currentPage,
-        createdAt: Date.now(),
-      };
+      const actionLabel =
+        strategy === 'merge'
+          ? `合并并删除分页「${targetPage.name}」`
+          : `删除分页「${targetPage.name}」`;
+      get().pushUndoSnapshot(actionLabel);
 
       set((state) => {
         if (state.pages.length <= 1) return state;
@@ -218,6 +211,11 @@ export function createPagesSlice(
         };
       });
       persistAndScheduleSync();
+      get().notifyUndoableAction(
+        strategy === 'merge'
+          ? `已将「${targetPage.name}」图标合并至上一页`
+          : `已删除分页「${targetPage.name}」`,
+      );
     },
   });
 }

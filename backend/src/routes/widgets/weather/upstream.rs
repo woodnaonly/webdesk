@@ -15,14 +15,16 @@ use super::{
         clean_display_city_name, find_nearest_builtin_city, normalize_city_query,
         score_open_meteo_candidate,
     },
-    WeatherCityCandidate, WeatherDailyItem, WeatherResponse,
+    WeatherCityCandidate, WeatherDailyItem, WeatherHourlyItem, WeatherResponse,
 };
 
 const WEATHER_TIMEOUT_SECS: u64 = 6;
+const AIR_QUALITY_TIMEOUT_SECS: u64 = 2;
 const REVERSE_GEO_TIMEOUT_SECS: u64 = 3;
 const WEATHER_GEOCODING_SERVICE: &str = "weather:open_meteo_geocoding";
 const WEATHER_REVERSE_GEO_SERVICE: &str = "weather:reverse_geo";
 const WEATHER_FORECAST_SERVICE: &str = "weather:open_meteo_forecast";
+const WEATHER_AIR_QUALITY_SERVICE: &str = "weather:open_meteo_air_quality";
 
 pub(super) async fn fetch_open_meteo_geocoding(
     state: &AppState,
@@ -212,19 +214,37 @@ pub(super) async fn reverse_geocode_coords(
     ("当前位置".to_string(), "中国".to_string())
 }
 
-pub(super) async fn fetch_open_meteo_forecast(
-    state: &AppState,
-    city: &str,
-    country: &str,
-    lat: f64,
-    lon: f64,
-) -> Option<WeatherResponse> {
+/// Map US AQI integer value to concise Chinese air-quality level label.
+pub fn map_us_aqi_label(aqi: i64) -> &'static str {
+    match aqi {
+        i64::MIN..=50 => "优",
+        51..=100 => "良",
+        101..=150 => "轻度污染",
+        151..=200 => "中度污染",
+        201..=300 => "重度污染",
+        _ => "严重污染",
+    }
+}
+
+fn json_opt_i64(val: &Value) -> Option<i64> {
+    val.as_i64().or_else(|| {
+        val.as_f64()
+            .filter(|f| f.is_finite())
+            .map(|f| f.round() as i64)
+    })
+}
+
+fn json_opt_finite_f64(val: &Value) -> Option<f64> {
+    val.as_f64().filter(|f| f.is_finite())
+}
+
+async fn fetch_open_meteo_forecast_body(state: &AppState, lat: f64, lon: f64) -> Option<Value> {
     if state.upstream_breaker.is_open(WEATHER_FORECAST_SERVICE) {
         return None;
     }
 
     let url = format!(
-        "https://api.open-meteo.com/v1/forecast?latitude={lat:.2}&longitude={lon:.2}&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m&daily=temperature_2m_max,temperature_2m_min,weather_code,sunrise,sunset&timezone=auto&forecast_days=5"
+        "https://api.open-meteo.com/v1/forecast?latitude={lat:.2}&longitude={lon:.2}&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m,uv_index&hourly=temperature_2m,weather_code,precipitation_probability&daily=temperature_2m_max,temperature_2m_min,weather_code,sunrise,sunset,precipitation_probability_max,uv_index_max&timezone=auto&forecast_days=5"
     );
 
     let resp = match state
@@ -255,6 +275,71 @@ pub(super) async fn fetch_open_meteo_forecast(
     state
         .upstream_breaker
         .record_success(WEATHER_FORECAST_SERVICE);
+    Some(body)
+}
+
+async fn fetch_open_meteo_air_quality(
+    state: &AppState,
+    lat: f64,
+    lon: f64,
+) -> Option<(i64, String)> {
+    if state.upstream_breaker.is_open(WEATHER_AIR_QUALITY_SERVICE) {
+        return None;
+    }
+
+    let url = format!(
+        "https://air-quality-api.open-meteo.com/v1/air-quality?latitude={lat:.2}&longitude={lon:.2}&current=us_aqi&timezone=auto"
+    );
+
+    let fut = async {
+        let resp = state
+            .http_client
+            .get(&url)
+            .timeout(Duration::from_secs(AIR_QUALITY_TIMEOUT_SECS))
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        read_json_capped::<Value>(resp, DEFAULT_UPSTREAM_MAX_BYTES)
+            .await
+            .ok()
+    };
+
+    let body = match tokio::time::timeout(Duration::from_secs(AIR_QUALITY_TIMEOUT_SECS), fut).await
+    {
+        Ok(Some(v)) => v,
+        _ => {
+            state
+                .upstream_breaker
+                .record_default_failure(WEATHER_AIR_QUALITY_SERVICE);
+            return None;
+        }
+    };
+
+    state
+        .upstream_breaker
+        .record_success(WEATHER_AIR_QUALITY_SERVICE);
+
+    let aqi = body
+        .get("current")
+        .and_then(|c| c.get("us_aqi"))
+        .and_then(json_opt_i64)
+        .filter(|&v| v >= 0)?;
+
+    Some((aqi, map_us_aqi_label(aqi).to_string()))
+}
+
+/// Parse an Open-Meteo Forecast JSON payload (plus optional AQI tuple) into [`WeatherResponse`].
+pub fn parse_open_meteo_forecast_payload(
+    body: &Value,
+    city: &str,
+    country: &str,
+    lat: f64,
+    lon: f64,
+    aqi_info: Option<(i64, String)>,
+) -> Option<WeatherResponse> {
     let current = body.get("current")?;
 
     let temperature = current.get("temperature_2m")?.as_f64()?;
@@ -264,7 +349,7 @@ pub(super) async fn fetch_open_meteo_forecast(
         .unwrap_or(temperature);
     let humidity = current
         .get("relative_humidity_2m")
-        .and_then(|v| v.as_i64())
+        .and_then(json_opt_i64)
         .unwrap_or(50);
     let wind_speed = current
         .get("wind_speed_10m")
@@ -272,10 +357,65 @@ pub(super) async fn fetch_open_meteo_forecast(
         .unwrap_or(0.0);
     let weather_code = current
         .get("weather_code")
-        .and_then(|v| v.as_i64())
+        .and_then(json_opt_i64)
         .unwrap_or(0);
+    let uv_index = current.get("uv_index").and_then(json_opt_finite_f64);
 
     let (condition_text, icon) = map_wmo_code(weather_code);
+
+    // Parse up to 12 bi-hourly points over the next 24 hours starting from the current local hour.
+    let hourly = body.get("hourly").and_then(|hourly_obj| {
+        let times = hourly_obj.get("time").and_then(|v| v.as_array())?;
+        let temps = hourly_obj
+            .get("temperature_2m")
+            .and_then(|v| v.as_array())?;
+        let codes = hourly_obj.get("weather_code").and_then(|v| v.as_array())?;
+        let precips = hourly_obj
+            .get("precipitation_probability")
+            .and_then(|v| v.as_array());
+
+        let current_hour_prefix = current
+            .get("time")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| s.len() >= 13)
+            .map(|s| format!("{}:00", &s[..13]));
+
+        let start_idx = current_hour_prefix
+            .as_deref()
+            .and_then(|target| {
+                times
+                    .iter()
+                    .position(|t| t.as_str().is_some_and(|s| s >= target))
+            })
+            .unwrap_or(0);
+
+        let mut items = Vec::with_capacity(12);
+        for idx in (start_idx..times.len()).step_by(2).take(12) {
+            if let (Some(time), Some(temp), Some(code)) = (
+                times.get(idx).and_then(|v| v.as_str()),
+                temps.get(idx).and_then(json_opt_finite_f64),
+                codes.get(idx).and_then(json_opt_i64),
+            ) {
+                let precip_prob = precips
+                    .and_then(|arr| arr.get(idx))
+                    .and_then(json_opt_i64)
+                    .map(|p| p.clamp(0, 100));
+                items.push(WeatherHourlyItem {
+                    time: time.to_string(),
+                    temperature: temp,
+                    weather_code: code,
+                    precip_prob,
+                });
+            }
+        }
+
+        if items.is_empty() {
+            None
+        } else {
+            Some(items)
+        }
+    });
 
     let mut daily_items = Vec::new();
     if let Some(daily) = body.get("daily") {
@@ -285,14 +425,18 @@ pub(super) async fn fetch_open_meteo_forecast(
         let codes = daily.get("weather_code").and_then(|v| v.as_array());
         let sunrises = daily.get("sunrise").and_then(|v| v.as_array());
         let sunsets = daily.get("sunset").and_then(|v| v.as_array());
+        let precip_probs = daily
+            .get("precipitation_probability_max")
+            .and_then(|v| v.as_array());
+        let uv_maxes = daily.get("uv_index_max").and_then(|v| v.as_array());
 
         if let (Some(times), Some(maxes), Some(mins), Some(codes)) = (times, maxes, mins, codes) {
             for idx in 0..times.len() {
                 if let (Some(date), Some(tmax), Some(tmin), Some(code)) = (
                     times.get(idx).and_then(|v| v.as_str()),
-                    maxes.get(idx).and_then(|v| v.as_f64()),
-                    mins.get(idx).and_then(|v| v.as_f64()),
-                    codes.get(idx).and_then(|v| v.as_i64()),
+                    maxes.get(idx).and_then(json_opt_finite_f64),
+                    mins.get(idx).and_then(json_opt_finite_f64),
+                    codes.get(idx).and_then(json_opt_i64),
                 ) {
                     let (cond, _) = map_wmo_code(code);
                     let sunrise = sunrises
@@ -307,6 +451,13 @@ pub(super) async fn fetch_open_meteo_forecast(
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(ToString::to_string);
+                    let precip_prob = precip_probs
+                        .and_then(|arr| arr.get(idx))
+                        .and_then(json_opt_i64)
+                        .map(|p| p.clamp(0, 100));
+                    let uv_index_max = uv_maxes
+                        .and_then(|arr| arr.get(idx))
+                        .and_then(json_opt_finite_f64);
                     daily_items.push(WeatherDailyItem {
                         date: date.to_string(),
                         temp_max: tmax,
@@ -315,11 +466,18 @@ pub(super) async fn fetch_open_meteo_forecast(
                         condition_text: cond.to_string(),
                         sunrise,
                         sunset,
+                        precip_prob,
+                        uv_index_max,
                     });
                 }
             }
         }
     }
+
+    let (aqi, aqi_label) = match aqi_info {
+        Some((val, label)) => (Some(val), Some(label)),
+        None => (None, None),
+    };
 
     Some(WeatherResponse {
         city: city.to_string(),
@@ -333,10 +491,29 @@ pub(super) async fn fetch_open_meteo_forecast(
         weather_code,
         condition_text: condition_text.to_string(),
         icon: icon.to_string(),
+        uv_index,
+        aqi,
+        aqi_label,
+        hourly,
         daily: daily_items,
         updated_at: db::utc_now_rfc3339(),
         is_fallback: false,
     })
+}
+
+pub(super) async fn fetch_open_meteo_forecast(
+    state: &AppState,
+    city: &str,
+    country: &str,
+    lat: f64,
+    lon: f64,
+) -> Option<WeatherResponse> {
+    let (forecast_body, aqi_info) = tokio::join!(
+        fetch_open_meteo_forecast_body(state, lat, lon),
+        fetch_open_meteo_air_quality(state, lat, lon),
+    );
+    let body = forecast_body?;
+    parse_open_meteo_forecast_payload(&body, city, country, lat, lon, aqi_info)
 }
 
 pub(crate) fn build_fallback_weather(
@@ -369,6 +546,8 @@ pub(crate) fn build_fallback_weather(
                 condition_text: cond.to_string(),
                 sunrise,
                 sunset,
+                precip_prob: None,
+                uv_index_max: None,
             }
         })
         .collect();
@@ -385,6 +564,10 @@ pub(crate) fn build_fallback_weather(
         weather_code: 1,
         condition_text: "晴间多云".to_string(),
         icon: "partly-cloudy".to_string(),
+        uv_index: None,
+        aqi: None,
+        aqi_label: None,
+        hourly: None,
         daily,
         updated_at: db::utc_now_rfc3339(),
         is_fallback: true,

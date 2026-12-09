@@ -20,7 +20,7 @@ export const ModalSuspenseFallback: React.FC = () => {
       }`}
     >
       <div className="flex items-center gap-2.5 rounded-2xl border border-white/30 dark:border-white/15 bg-white/80 dark:bg-zinc-900/80 px-4 py-2.5 text-xs font-medium text-[var(--mac-text-primary)] shadow-xl backdrop-blur-xl">
-        <Loader2 className="h-4 w-4 animate-spin text-[#1890ff]" />
+        <Loader2 className="h-4 w-4 animate-spin text-[var(--p-c)]" />
         <span>正在加载...</span>
       </div>
     </div>

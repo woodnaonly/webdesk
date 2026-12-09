@@ -10,13 +10,26 @@
   :root {
     /* Theme & Accent Colors */
     --p-c: #1890ff;
+    --p-c-rgb: 24, 144, 255;
 
     /* Glassmorphism & Translucent Surfaces (Light) */
     --glass-modal-bg: rgba(255, 255, 255, 0.62);
     --glass-folder-bg: rgba(255, 255, 255, 0.3);
     --dock-bg-rgb: 255, 255, 255;
     --dock-border-alpha: 0.22;
-    --glass-search-suggest-bg: rgba(255, 255, 255, 0.68);
+    --glass-search-bg-rgb: 255, 255, 255;
+    --glass-search-border: rgba(15, 23, 42, 0.11);
+    --glass-search-suggest-bg: rgba(255, 255, 255, 0.91);
+    --glass-search-suggest-border: rgba(15, 23, 42, 0.12);
+    --search-text-primary: #0f172a;
+    --search-text-secondary: #475569;
+    --search-text-muted: #64748b;
+    --search-item-bg: rgba(15, 23, 42, 0.045);
+    --search-item-hover: rgba(15, 23, 42, 0.085);
+    --search-item-border: rgba(15, 23, 42, 0.11);
+    --search-chip-bg: rgba(15, 23, 42, 0.075);
+    --search-divider: rgba(15, 23, 42, 0.11);
+    --search-result-surface: rgba(248, 250, 252, 0.9);
     --glass-widget-bg: rgba(255, 255, 255, 0.22);
     --glass-widget-border: rgba(255, 255, 255, 0.22);
 
@@ -62,7 +75,19 @@
     --glass-folder-bg: rgba(24, 24, 27, 0.45);
     --dock-bg-rgb: 24, 24, 27;
     --dock-border-alpha: 0.14;
-    --glass-search-suggest-bg: rgba(28, 28, 32, 0.78);
+    --glass-search-bg-rgb: 24, 26, 34;
+    --glass-search-border: rgba(255, 255, 255, 0.16);
+    --glass-search-suggest-bg: rgba(24, 26, 34, 0.92);
+    --glass-search-suggest-border: rgba(255, 255, 255, 0.14);
+    --search-text-primary: #f4f4f5;
+    --search-text-secondary: #b4b8c2;
+    --search-text-muted: #94a3b8;
+    --search-item-bg: rgba(255, 255, 255, 0.065);
+    --search-item-hover: rgba(255, 255, 255, 0.13);
+    --search-item-border: rgba(255, 255, 255, 0.13);
+    --search-chip-bg: rgba(255, 255, 255, 0.11);
+    --search-divider: rgba(255, 255, 255, 0.12);
+    --search-result-surface: rgba(15, 17, 23, 0.68);
     --glass-widget-bg: rgba(20, 24, 38, 0.48);
     --glass-widget-border: rgba(255, 255, 255, 0.14);
 
@@ -81,11 +106,24 @@
   /* Warm-Amber Sunset Theme Overrides (Daytime Golden Hour) */
   [data-theme="sunset"] {
     --p-c: #d97706;
+    --p-c-rgb: 217, 119, 6;
     --glass-modal-bg: rgba(255, 248, 238, 0.72);
     --glass-folder-bg: rgba(255, 240, 220, 0.34);
     --dock-bg-rgb: 255, 244, 230;
     --dock-border-alpha: 0.28;
-    --glass-search-suggest-bg: rgba(255, 248, 238, 0.78);
+    --glass-search-bg-rgb: 255, 250, 243;
+    --glass-search-border: rgba(146, 64, 14, 0.16);
+    --glass-search-suggest-bg: rgba(255, 250, 243, 0.92);
+    --glass-search-suggest-border: rgba(146, 64, 14, 0.17);
+    --search-text-primary: #2f1c10;
+    --search-text-secondary: #6e4a32;
+    --search-text-muted: #8a6349;
+    --search-item-bg: rgba(120, 53, 15, 0.055);
+    --search-item-hover: rgba(146, 64, 14, 0.11);
+    --search-item-border: rgba(146, 64, 14, 0.16);
+    --search-chip-bg: rgba(120, 53, 15, 0.085);
+    --search-divider: rgba(120, 53, 15, 0.14);
+    --search-result-surface: rgba(255, 245, 232, 0.92);
     --glass-widget-bg: rgba(255, 237, 213, 0.28);
     --glass-widget-border: rgba(253, 186, 116, 0.32);
 
@@ -104,11 +142,24 @@
   /* Warm-Amber Sunset Theme Overrides (After Sunset Dusk / Night) */
   html.dark[data-theme="sunset"] {
     --p-c: #f59e0b;
+    --p-c-rgb: 245, 158, 11;
     --glass-modal-bg: rgba(38, 26, 20, 0.8);
     --glass-folder-bg: rgba(34, 23, 18, 0.52);
     --dock-bg-rgb: 36, 24, 18;
     --dock-border-alpha: 0.2;
-    --glass-search-suggest-bg: rgba(40, 28, 22, 0.84);
+    --glass-search-bg-rgb: 36, 24, 19;
+    --glass-search-border: rgba(251, 191, 36, 0.22);
+    --glass-search-suggest-bg: rgba(34, 23, 18, 0.93);
+    --glass-search-suggest-border: rgba(251, 191, 36, 0.22);
+    --search-text-primary: #fef3e7;
+    --search-text-secondary: #d7beaa;
+    --search-text-muted: #b89c84;
+    --search-item-bg: rgba(251, 191, 36, 0.08);
+    --search-item-hover: rgba(251, 191, 36, 0.16);
+    --search-item-border: rgba(251, 191, 36, 0.2);
+    --search-chip-bg: rgba(251, 191, 36, 0.13);
+    --search-divider: rgba(251, 191, 36, 0.17);
+    --search-result-surface: rgba(22, 14, 10, 0.72);
     --glass-widget-bg: rgba(42, 26, 18, 0.54);
     --glass-widget-border: rgba(251, 191, 36, 0.22);
 
@@ -162,6 +213,17 @@
   html:not(.potato)[data-search-focus="1"] {
     --search-focus-blur: 10px;
     --search-focus-mask: 0.12;
+  }
+
+  /* Softly de-emphasize underlying desktop tiles/widgets while any search popover is open */
+  html[data-search-popover="1"] [data-desktop-grid="1"] {
+    opacity: 0.45;
+    filter: blur(2.5px);
+  }
+
+  html.potato[data-search-popover="1"] [data-desktop-grid="1"] {
+    opacity: 0.56;
+    filter: none;
   }
 
   /* Base Reset */
@@ -239,28 +301,55 @@
 
   .mac-sidebar {
     background-color: var(--glass-modal-bg);
-    backdrop-filter: blur(20px);
     -webkit-backdrop-filter: blur(20px);
+    backdrop-filter: blur(20px);
     color: var(--mac-text-primary);
   }
 
   .glass-search {
-    backdrop-filter: blur(18px);
-    -webkit-backdrop-filter: blur(18px);
-    box-shadow: 0 0 10px 3px rgba(0, 0, 0, 0.1);
+    background-color: rgba(var(--glass-search-bg-rgb), var(--search-bar-opacity, 0.85));
+    border: 1px solid var(--glass-search-border);
+    color: var(--search-text-primary);
+    -webkit-backdrop-filter: blur(20px) saturate(150%);
+    backdrop-filter: blur(20px) saturate(150%);
+    box-shadow:
+      0 8px 24px rgba(15, 23, 42, 0.12),
+      0 1px 4px rgba(15, 23, 42, 0.06),
+      inset 0 1px 0 rgba(255, 255, 255, 0.35);
+  }
+
+  [data-theme="dark"] .glass-search,
+  html.dark .glass-search {
+    box-shadow:
+      0 10px 28px rgba(0, 0, 0, 0.36),
+      0 1px 4px rgba(0, 0, 0, 0.22),
+      inset 0 1px 0 rgba(255, 255, 255, 0.08);
   }
 
   .glass-suggest {
     background-color: var(--glass-search-suggest-bg);
-    backdrop-filter: blur(15px);
-    -webkit-backdrop-filter: blur(15px);
-    box-shadow: 0 8px 32px rgba(0, 0, 0, 0.14);
+    border: 1px solid var(--glass-search-suggest-border);
+    color: var(--search-text-primary);
+    -webkit-backdrop-filter: blur(22px) saturate(165%);
+    backdrop-filter: blur(22px) saturate(165%);
+    box-shadow:
+      0 18px 42px rgba(15, 23, 42, 0.18),
+      0 2px 10px rgba(15, 23, 42, 0.08),
+      inset 0 1px 0 rgba(255, 255, 255, 0.45);
+  }
+
+  [data-theme="dark"] .glass-suggest,
+  html.dark .glass-suggest {
+    box-shadow:
+      0 20px 48px rgba(0, 0, 0, 0.5),
+      0 2px 12px rgba(0, 0, 0, 0.28),
+      inset 0 1px 0 rgba(255, 255, 255, 0.08);
   }
 
   .glass-folder-tile {
     background-color: var(--glass-folder-bg);
-    backdrop-filter: blur(4px);
     -webkit-backdrop-filter: blur(4px);
+    backdrop-filter: blur(4px);
     transition:
       box-shadow 150ms cubic-bezier(0.4, 0, 0.2, 1),
       transform 150ms cubic-bezier(0.4, 0, 0.2, 1);
@@ -272,31 +361,31 @@
 
   .glass-folder-modal {
     background-color: var(--glass-folder-bg);
-    backdrop-filter: blur(14px);
     -webkit-backdrop-filter: blur(14px);
+    backdrop-filter: blur(14px);
     border: 1px solid rgba(255, 255, 255, 0.22);
     box-shadow: 0 24px 64px rgba(0, 0, 0, 0.32);
   }
 
   .glass-widget {
     background-color: var(--glass-widget-bg);
-    backdrop-filter: blur(16px);
     -webkit-backdrop-filter: blur(16px);
+    backdrop-filter: blur(16px);
     border: 1px solid var(--glass-widget-border);
     box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
   }
 
   .glass-dock {
-    backdrop-filter: blur(12px);
     -webkit-backdrop-filter: blur(12px);
+    backdrop-filter: blur(12px);
     border: 1px solid rgba(255, 255, 255, var(--dock-border-alpha, 0.18));
     box-shadow: 0 0 14px 0 rgba(0, 0, 0, 0.25);
   }
 
   .glass-context-menu {
     background-color: rgba(255, 255, 255, 0.78);
-    backdrop-filter: blur(20px);
     -webkit-backdrop-filter: blur(20px);
+    backdrop-filter: blur(20px);
     border: 1px solid rgba(255, 255, 255, 0.35);
     box-shadow: 0 12px 32px rgba(0, 0, 0, 0.22);
     color: #1f2937;
@@ -333,7 +422,7 @@
 
   .tile-highlight-pulse {
     animation: wd-highlight-pulse 900ms cubic-bezier(0.2, 0.8, 0.2, 1) 3;
-    outline: 2.5px solid #38bdf8;
+    outline: 2.5px solid var(--p-c);
     outline-offset: 2px;
   }
 
@@ -355,10 +444,14 @@
   html.potato .glass-dock,
   html.potato .glass-context-menu,
   html.potato [class*="backdrop-blur"] {
-    /* biome-ignore lint/complexity/noImportantStyles: Must override Tailwind @layer utilities backdrop-blur-* in potato mode */
-    backdrop-filter: none !important;
     /* biome-ignore lint/complexity/noImportantStyles: Must override Tailwind @layer utilities -webkit-backdrop-filter in potato mode */
     -webkit-backdrop-filter: none !important;
+    /* biome-ignore lint/complexity/noImportantStyles: Must override Tailwind @layer utilities backdrop-filter in potato mode */
+    backdrop-filter: none !important;
+  }
+
+  html.potato .glass-search {
+    background-color: rgba(var(--glass-search-bg-rgb), max(0.92, var(--search-bar-opacity, 0.92)));
   }
 
   html.potato .glass-context-menu {
@@ -380,7 +473,7 @@
 
   html.potato .tile-edit-ring {
     animation: none;
-    box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.85);
+    box-shadow: 0 0 0 2px rgba(var(--p-c-rgb), 0.85);
   }
 
   /* Text Readability on Wallpapers */
@@ -470,27 +563,33 @@
     }
 
     .tile-edit-ring {
-      box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.85);
+      box-shadow: 0 0 0 2px rgba(var(--p-c-rgb), 0.85);
     }
   }
 
   /* Search suggestion signature hover indent */
   .search-suggest-item {
     padding-left: 22px;
+    color: var(--search-text-primary);
     transition:
       padding-left 200ms cubic-bezier(0.4, 0, 0.2, 1),
       background-color 150ms ease;
   }
 
-  .search-suggest-item:hover,
-  .search-suggest-item[data-active="true"] {
+  .search-suggest-item:hover {
     padding-left: 30px;
-    background-color: rgba(255, 255, 255, 0.35);
+    background-color: var(--search-item-hover);
   }
 
-  html.dark .search-suggest-item:hover,
+  .search-suggest-item[data-active="true"] {
+    padding-left: 30px;
+    background-color: rgba(var(--p-c-rgb), 0.14);
+    color: var(--search-text-primary);
+  }
+
+  [data-theme="dark"] .search-suggest-item[data-active="true"],
   html.dark .search-suggest-item[data-active="true"] {
-    background-color: rgba(255, 255, 255, 0.12);
+    background-color: rgba(var(--p-c-rgb), 0.24);
   }
 
   /* Directory Card Hover Lift */
@@ -550,26 +649,26 @@
 @keyframes wd-highlight-pulse {
   0% {
     box-shadow:
-      0 0 0 0 rgba(24, 144, 255, 0.95),
-      0 0 22px 4px rgba(56, 189, 248, 0.75);
+      0 0 0 0 rgba(var(--p-c-rgb), 0.95),
+      0 0 22px 4px rgba(var(--p-c-rgb), 0.72);
     transform: scale(1);
   }
   35% {
     box-shadow:
-      0 0 0 10px rgba(24, 144, 255, 0),
-      0 0 32px 8px rgba(56, 189, 248, 0.85);
+      0 0 0 10px rgba(var(--p-c-rgb), 0),
+      0 0 32px 8px rgba(var(--p-c-rgb), 0.82);
     transform: scale(1.07);
   }
   70% {
     box-shadow:
-      0 0 0 0 rgba(24, 144, 255, 0.75),
-      0 0 24px 4px rgba(56, 189, 248, 0.65);
+      0 0 0 0 rgba(var(--p-c-rgb), 0.75),
+      0 0 24px 4px rgba(var(--p-c-rgb), 0.62);
     transform: scale(1.02);
   }
   100% {
     box-shadow:
-      0 0 0 8px rgba(24, 144, 255, 0),
-      0 0 16px 2px rgba(56, 189, 248, 0.35);
+      0 0 0 8px rgba(var(--p-c-rgb), 0),
+      0 0 16px 2px rgba(var(--p-c-rgb), 0.35);
     transform: scale(1);
   }
 }
@@ -583,7 +682,7 @@
   }
   50% {
     box-shadow:
-      0 0 0 2px rgba(56, 189, 248, 0.82),
-      0 8px 22px rgba(24, 144, 255, 0.24);
+      0 0 0 2px rgba(var(--p-c-rgb), 0.82),
+      0 8px 22px rgba(var(--p-c-rgb), 0.28);
   }
 }

@@ -1,20 +1,23 @@
 import type React from 'react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  ExternalLink,
-  RefreshCw,
-  Copy,
+  ArrowRight,
   Check,
-  Maximize2,
-  Minimize2,
-  ShieldAlert,
+  Copy,
+  ExternalLink,
   Globe,
   Loader2,
+  Maximize2,
+  Minimize2,
+  RefreshCw,
+  ShieldAlert,
   X,
 } from 'lucide-react';
 import { directoryApi } from '@/api/endpoints';
 import { useCopyToClipboard } from '@/hooks/useCopyToClipboard';
+import { useI18n } from '@/i18n';
 import type { IframePreviewTarget } from '@/store/useModalStore';
+import { isChromeExtension } from '@/utils/extensionBridge';
 import { extractDomain, getFaviconUrl, normalizeUrl } from '@/utils/layout';
 import {
   isSameOriginPreviewUrl,
@@ -33,31 +36,68 @@ export interface IframeModalProps {
 type EmbedCheckState =
   | { status: 'checking' }
   | { status: 'allowed'; offlineFallback?: boolean }
-  | { status: 'blocked'; reason: string }
+  | { status: 'blocked'; reason: string; isHttpBlocked?: boolean }
   | { status: 'invalid' };
 
 export const IframeModal: React.FC<IframeModalProps> = ({ target, onClose }) => {
+  const { t } = useI18n();
   const [checkState, setCheckState] = useState<EmbedCheckState>({ status: 'checking' });
   const [iframeLoading, setIframeLoading] = useState(true);
   const [reloadKey, setReloadKey] = useState(0);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [overrideUrl, setOverrideUrl] = useState<string | null>(null);
+  const [urlInput, setUrlInput] = useState(target?.url ?? '');
   const { copied, copy } = useCopyToClipboard(1800);
 
-  const safeUrl = useMemo(() => {
-    if (!target?.url) return '';
-    return sanitizeHttpUrl(normalizeUrl(target.url), false);
+  useEffect(() => {
+    setOverrideUrl(null);
+    setUrlInput(target?.url ?? '');
   }, [target?.url]);
+
+  const activeRawUrl = overrideUrl ?? target?.url ?? '';
+
+  const safeUrl = useMemo(() => {
+    if (!activeRawUrl) return '';
+    return sanitizeHttpUrl(normalizeUrl(activeRawUrl), false);
+  }, [activeRawUrl]);
 
   const iframeSandbox = useMemo(() => resolveIframeSandboxAttr(safeUrl), [safeUrl]);
 
   const domain = useMemo(() => (safeUrl ? extractDomain(safeUrl) : ''), [safeUrl]);
-  const displayTitle = target?.title?.trim() || domain || '网页速览';
+  const displayTitle = overrideUrl
+    ? domain || '网页速览'
+    : target?.title?.trim() || domain || '网页速览';
+
+  const handleNavigateUrl = (e: React.FormEvent) => {
+    e.preventDefault();
+    const candidate = sanitizeHttpUrl(normalizeUrl(urlInput), false);
+    if (!candidate) {
+      setCheckState({ status: 'invalid' });
+      setIframeLoading(false);
+      return;
+    }
+    setOverrideUrl(candidate);
+    setUrlInput(candidate);
+    setReloadKey((k) => k + 1);
+  };
 
   useEffect(() => {
     if (!target) return;
 
     if (!safeUrl) {
       setCheckState({ status: 'invalid' });
+      setIframeLoading(false);
+      return;
+    }
+
+    // Extension MV3 CSP tightens `frame-src https:`: refuse plaintext http:// iframe embedding
+    // and guide the user to open in a new tab instead.
+    if (isChromeExtension() && /^http:\/\//i.test(safeUrl)) {
+      setCheckState({
+        status: 'blocked',
+        reason: t('iframe.httpBlockedDesc'),
+        isHttpBlocked: true,
+      });
       setIframeLoading(false);
       return;
     }
@@ -91,7 +131,7 @@ export const IframeModal: React.FC<IframeModalProps> = ({ target, onClose }) => 
     return () => {
       cancelled = true;
     };
-  }, [target, safeUrl]);
+  }, [target, safeUrl, t]);
 
   // Safety timeout so progress bar never hangs indefinitely on slow sub-resources
   useEffect(() => {
@@ -138,7 +178,7 @@ export const IframeModal: React.FC<IframeModalProps> = ({ target, onClose }) => 
       {/* Top macOS Browser Titlebar */}
       <header className="relative h-12 shrink-0 px-4 border-b border-[var(--mac-divider)] mac-sidebar flex items-center justify-between gap-3">
         {/* Left: Close + Site Identity */}
-        <div className="flex items-center gap-2.5 min-w-0">
+        <div className="flex items-center gap-2 min-w-0 shrink-0">
           <MacCloseButton onClick={onClose} />
           <div className="flex items-center gap-2 min-w-0 ml-1">
             {safeUrl ? (
@@ -153,16 +193,34 @@ export const IframeModal: React.FC<IframeModalProps> = ({ target, onClose }) => 
             ) : (
               <Globe className="w-4 h-4 text-[var(--mac-text-secondary)] shrink-0" />
             )}
-            <span className="text-xs font-semibold text-[var(--mac-text-primary)] truncate max-w-[220px] sm:max-w-[340px]">
+            <span className="hidden md:inline text-xs font-semibold text-[var(--mac-text-primary)] truncate max-w-[160px]">
               {displayTitle}
             </span>
-            {domain && (
-              <span className="hidden sm:inline-block px-2 py-0.5 rounded-md text-[11px] font-mono bg-black/5 dark:bg-white/10 text-[var(--mac-text-secondary)] truncate max-w-[200px]">
-                {domain}
-              </span>
-            )}
           </div>
         </div>
+
+        {/* Center: Editable Sanitized URL Bar */}
+        <form
+          onSubmit={handleNavigateUrl}
+          className="flex-1 min-w-0 max-w-[460px] flex items-center gap-1"
+        >
+          <input
+            type="text"
+            value={urlInput}
+            onChange={(e) => setUrlInput(e.target.value)}
+            placeholder="输入 https:// 网址后按回车跳转..."
+            aria-label="页内速览网址栏"
+            className="w-full min-w-0 px-2.5 py-1 rounded-lg text-[11px] font-mono bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--p-c)]/45"
+          />
+          <button
+            type="submit"
+            title="前往该网址"
+            aria-label="前往该网址"
+            className="p-1.5 rounded-lg text-[var(--mac-text-secondary)] hover:text-[var(--p-c)] hover:bg-black/6 dark:hover:bg-white/10 transition-colors cursor-pointer shrink-0"
+          >
+            <ArrowRight className="w-3.5 h-3.5" />
+          </button>
+        </form>
 
         {/* Right: Refresh, Copy Link, Fullscreen Toggle, Open in New Tab, Close */}
         <div className="flex items-center gap-1.5 shrink-0">
@@ -220,9 +278,9 @@ export const IframeModal: React.FC<IframeModalProps> = ({ target, onClose }) => 
             <button
               type="button"
               onClick={handleOpenInNewTab}
-              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold bg-[#1890ff] hover:bg-[#1677ff] text-white shadow-sm transition-colors cursor-pointer"
+              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold bg-[var(--p-c)] hover:brightness-95 text-white shadow-sm transition-all cursor-pointer"
             >
-              <span>在新标签页打开</span>
+              <span>{t('iframe.openExternalBtn')}</span>
               <ExternalLink className="w-3.5 h-3.5" />
             </button>
           )}
@@ -240,8 +298,8 @@ export const IframeModal: React.FC<IframeModalProps> = ({ target, onClose }) => 
 
         {/* Loading Progress Indicator */}
         {showProgressBar && (
-          <div className="absolute inset-x-0 bottom-0 h-[2px] overflow-hidden bg-[#1890ff]/15">
-            <div className="h-full w-2/5 bg-[#1890ff] rounded-full animate-pulse" />
+          <div className="absolute inset-x-0 bottom-0 h-[2px] overflow-hidden bg-[var(--p-c)]/15">
+            <div className="h-full w-2/5 bg-[var(--p-c)] rounded-full animate-pulse" />
           </div>
         )}
       </header>
@@ -250,7 +308,7 @@ export const IframeModal: React.FC<IframeModalProps> = ({ target, onClose }) => 
       <div className="flex-1 min-h-0 relative bg-white dark:bg-slate-900 flex flex-col">
         {checkState.status === 'checking' && (
           <div className="flex-1 flex flex-col items-center justify-center gap-3 p-6 mac-window-content">
-            <Loader2 className="w-7 h-7 text-[#1890ff] animate-spin" />
+            <Loader2 className="w-7 h-7 text-[var(--p-c)] animate-spin" />
             <div className="text-xs font-medium text-[var(--mac-text-secondary)]">
               正在检测目标站点安全嵌套策略...
             </div>
@@ -274,7 +332,7 @@ export const IframeModal: React.FC<IframeModalProps> = ({ target, onClose }) => 
                 onClick={onClose}
                 className="px-4 py-2 rounded-xl text-xs font-medium bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] cursor-pointer"
               >
-                返回桌面
+                {t('common.back')}
               </button>
             </div>
           </div>
@@ -299,7 +357,9 @@ export const IframeModal: React.FC<IframeModalProps> = ({ target, onClose }) => 
                 </div>
                 <div>
                   <h3 className="text-base font-semibold text-[var(--mac-text-primary)]">
-                    该网站不支持在页内小窗打开
+                    {checkState.isHttpBlocked
+                      ? t('iframe.httpBlockedTitle')
+                      : '该网站不支持在页内小窗打开'}
                   </h3>
                   <div className="text-xs font-mono text-[var(--mac-text-secondary)] mt-0.5 truncate max-w-[340px]">
                     {domain}
@@ -318,9 +378,9 @@ export const IframeModal: React.FC<IframeModalProps> = ({ target, onClose }) => 
                     handleOpenInNewTab();
                     onClose();
                   }}
-                  className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-5 py-2.5 rounded-xl text-xs font-semibold bg-[#1890ff] hover:bg-[#1677ff] text-white shadow-md transition-colors cursor-pointer"
+                  className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-5 py-2.5 rounded-xl text-xs font-semibold bg-[var(--p-c)] hover:brightness-95 text-white shadow-md transition-all cursor-pointer"
                 >
-                  <span>在新标签页打开 ↗</span>
+                  <span>{t('iframe.openExternalBtn')} ↗</span>
                 </button>
                 <button
                   type="button"

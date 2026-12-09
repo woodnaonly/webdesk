@@ -233,6 +233,7 @@ export const ActionPopover: React.FC<ActionPopoverProps> = ({
   }
 
   return createPortal(
+    // biome-ignore lint/a11y/useKeyWithClickEvents: Backdrop click dismissal; Escape key is handled by popover keydown listener
     <div
       className={`fixed inset-0 z-50 ${
         showBackdrop ? 'bg-black/25 backdrop-blur-[2px]' : 'bg-transparent'
@@ -248,6 +249,7 @@ export const ActionPopover: React.FC<ActionPopoverProps> = ({
         e.stopPropagation();
       }}
     >
+      {/* biome-ignore lint/a11y/useKeyWithClickEvents: Pointer-only propagation guard inside popover dialog */}
       <div
         ref={panelRef}
         role="dialog"

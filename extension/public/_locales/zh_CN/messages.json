@@ -1,0 +1,26 @@
+{
+  "extName": {
+    "message": "WebDesk 云桌面",
+    "description": "扩展显示名称"
+  },
+  "extShortName": {
+    "message": "WebDesk",
+    "description": "扩展简称"
+  },
+  "extDesc": {
+    "message": "macOS 毛玻璃风格浏览器云桌面新标签页，支持一键收藏与整窗标签收纳、选中剪藏、书签直读、扩展管理与 Rust 云同步",
+    "description": "扩展功能简介"
+  },
+  "optionalTabsDesc": {
+    "message": "仅在主动点击「收纳本窗标签页」时按需申请，用于一次性将当前窗口网页标签保存为桌面文件夹",
+    "description": "可选 tabs 权限说明"
+  },
+  "actionTitle": {
+    "message": "WebDesk 云桌面 - 快捷收藏",
+    "description": "工具栏图标悬浮提示"
+  },
+  "commandOpenWebDesk": {
+    "message": "打开 WebDesk 云桌面",
+    "description": "全局快捷键描述"
+  }
+}

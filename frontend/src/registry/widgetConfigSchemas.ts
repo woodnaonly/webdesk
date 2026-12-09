@@ -166,6 +166,20 @@ export const WIDGET_CONFIG_SCHEMAS: Record<WidgetType, readonly ConfigFieldSchem
       type: 'boolean',
       defaultValue: false,
     },
+    {
+      key: 'autoStartNext',
+      label: '自动开始下一阶段',
+      type: 'boolean',
+      defaultValue: false,
+      description: '当前专注或休息倒计时结束后自动开启下一阶段计时',
+    },
+    {
+      key: 'notifyDesktop',
+      label: '后台浏览器通知',
+      type: 'boolean',
+      defaultValue: false,
+      description: '标签页处于后台时，到点自动推送系统桌面通知提醒',
+    },
   ],
 
   translate: [
@@ -246,10 +260,28 @@ export const WIDGET_CONFIG_SCHEMAS: Record<WidgetType, readonly ConfigFieldSchem
       defaultValue: '新年倒计时',
     },
     {
+      key: 'mode',
+      label: '计时模式',
+      type: 'select',
+      defaultValue: 'countdown',
+      options: [
+        { label: '倒计时', value: 'countdown' },
+        { label: '纪念日正计时', value: 'anniversary' },
+      ],
+      description: '倒计时显示剩余天数；纪念日模式显示已过去天数与周年数',
+    },
+    {
       key: 'targetDate',
       label: '目标日期',
       type: 'date',
       defaultValue: getDefaultNextMilestoneDate(),
+    },
+    {
+      key: 'isLunar',
+      label: '农历日期模式',
+      type: 'boolean',
+      defaultValue: false,
+      description: '按农历月日计算目标日期（适合春节、端午、中秋与农历生日）',
     },
     {
       key: 'repeatYearly',
@@ -288,6 +320,28 @@ export const WIDGET_CONFIG_SCHEMAS: Record<WidgetType, readonly ConfigFieldSchem
       max: 30,
       step: 1,
       defaultValue: 12,
+    },
+    {
+      key: 'openInIframe',
+      label: '站内弹窗预览打开',
+      type: 'boolean',
+      defaultValue: false,
+      description: '点击热榜条目时优先在站内 Iframe 弹窗中预览网页',
+    },
+    {
+      key: 'rssUrl',
+      label: '自定义 RSS/Atom 订阅地址',
+      type: 'text',
+      placeholder: 'https://example.com/feed.xml',
+      defaultValue: '',
+      description: '填写公网 RSS/Atom 地址后，可直接在热榜卡片中阅读自定义订阅源',
+    },
+    {
+      key: 'rssTitle',
+      label: '自定义订阅名称',
+      type: 'text',
+      placeholder: '留空将自动使用订阅源标题',
+      defaultValue: '',
     },
   ],
 

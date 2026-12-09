@@ -1,0 +1,57 @@
+# ==============================================================================
+# WebDesk Cloud Desktop — Prometheus Scrape Configuration
+#
+# Validate directly with:
+#   promtool check config docs/deploy/prometheus/prometheus.yml
+#
+# Prerequisites:
+#   1. Enable metrics on WebDesk by setting `METRICS_TOKEN` or `METRICS_TOKEN_FILE`
+#      (>= 32 bytes in production/strict mode). When unset, `/metrics` returns HTTP 404.
+#   2. Mount the identical token into Prometheus at `/etc/prometheus/secrets/webdesk_metrics_token`
+#      (mode 0400; trailing newline is trimmed automatically by Prometheus `credentials_file`).
+#   3. Both `/metrics` and `/api/v1/metrics` expose the same Prometheus exposition format.
+# ==============================================================================
+
+global:
+  scrape_interval: 15s
+  evaluation_interval: 30s
+
+rule_files:
+  - alerts.yml
+
+scrape_configs:
+  - job_name: webdesk
+    metrics_path: /metrics
+    scrape_interval: 15s
+    scrape_timeout: 5s
+    scheme: http
+    authorization:
+      type: Bearer
+      credentials_file: /etc/prometheus/secrets/webdesk_metrics_token
+      # Alternatively (for quick local testing only — prefer credentials_file in production):
+      # credentials: "REPLACE_WITH_METRICS_TOKEN"
+    static_configs:
+      - targets:
+          # Docker Compose on same host (or Kubernetes Service `webdesk.default.svc:80`)
+          - "127.0.0.1:3000"
+        labels:
+          service: webdesk
+          env: production
+
+  # Optional: Blackbox Exporter active probe for `/api/v1/health`.
+  # Returns HTTP 200 when `dbWritable=true && uploadDirWritable=true`, or HTTP 503 when degraded.
+  # If you enable this job, also uncomment the `WebDeskHealthProbeDegraded` rule in `alerts.yml`.
+  # - job_name: webdesk-health
+  #   metrics_path: /probe
+  #   params:
+  #     module: [http_2xx]
+  #   static_configs:
+  #     - targets:
+  #         - "http://127.0.0.1:3000/api/v1/health"
+  #   relabel_configs:
+  #     - source_labels: [__address__]
+  #       target_label: __param_target
+  #     - source_labels: [__param_target]
+  #       target_label: instance
+  #     - target_label: __address__
+  #       replacement: "127.0.0.1:9115"

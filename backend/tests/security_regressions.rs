@@ -1499,6 +1499,7 @@ async fn test_p0_p1_p2_audit_regressions_argon2_svg_fragment_shares_cors_and_val
 
     let reclaimed = webdesk_backend::db::cleanup_orphan_uploads(
         &srv.state.db,
+        &srv.state.read_db,
         std::path::Path::new(&srv.state.config.upload_dir),
     )
     .await
@@ -1706,7 +1707,9 @@ async fn test_upload_rate_limit_temp_guard_quota_precheck_auth_cache_race_and_he
         "user already at quota must be rejected immediately with 413"
     );
 
-    // 1d. Auth cache race: logout writes monotonic version floor; stale backfill (ver=0) is rejected
+    // 1d. Auth cache race:
+    // - Single-device `sid` logout revokes only that session via session tombstone (even if auth_user_cache keeps token_version=0).
+    // - Legacy (no-`sid`) logout bumps `token_version` and writes monotonic version floor=1 so stale backfill (ver=0) is rejected.
     let me_before = client
         .get(format!("{}/api/v1/user/me", srv.base_url))
         .bearer_auth(&token)
@@ -1723,7 +1726,36 @@ async fn test_upload_rate_limit_temp_guard_quota_precheck_auth_cache_race_and_he
         .unwrap();
     assert_eq!(logout_res.status(), 200);
 
-    // Simulate a lagging concurrent reader trying to backfill old token_version=0 after logout
+    let me_after_sid_logout = client
+        .get(format!("{}/api/v1/user/me", srv.base_url))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        me_after_sid_logout.status(),
+        401,
+        "revoked sid-bound token must be rejected immediately on logout"
+    );
+
+    // Legacy no-`sid` token logout bumps token_version -> 1 and writes monotonic floor=1
+    let legacy_token = webdesk_backend::crypto::sign_jwt_with_version(
+        &user_id,
+        "upload_rl_user",
+        0,
+        srv.state.config.jwt_secret.as_str(),
+        7,
+    )
+    .unwrap();
+    let legacy_logout_res = client
+        .post(format!("{}/api/v1/auth/logout", srv.base_url))
+        .bearer_auth(&legacy_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(legacy_logout_res.status(), 200);
+
+    // Simulate a lagging concurrent reader trying to backfill old token_version=0 after legacy logout
     let effective_ver = srv
         .state
         .set_cached_auth_user(user_id.clone(), "upload_rl_user".to_string(), 0)
@@ -1735,14 +1767,14 @@ async fn test_upload_rate_limit_temp_guard_quota_precheck_auth_cache_race_and_he
 
     let me_after_stale_backfill = client
         .get(format!("{}/api/v1/user/me", srv.base_url))
-        .bearer_auth(&token)
+        .bearer_auth(&legacy_token)
         .send()
         .await
         .unwrap();
     assert_eq!(
         me_after_stale_backfill.status(),
         401,
-        "revoked token must remain rejected even after concurrent stale cache backfill attempt"
+        "revoked legacy token must remain rejected even after concurrent stale cache backfill attempt"
     );
 
     // 2. cookie_secure=true emits Strict-Transport-Security + X-Frame-Options: DENY

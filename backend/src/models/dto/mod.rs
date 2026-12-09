@@ -1,3 +1,4 @@
+pub mod admin;
 pub mod auth;
 pub mod common;
 pub mod config;
@@ -5,6 +6,7 @@ pub mod desktop;
 pub mod directory;
 pub mod widgets;
 
+pub use admin::*;
 pub use auth::*;
 pub use common::*;
 pub use config::*;

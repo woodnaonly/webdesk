@@ -4,7 +4,11 @@ import {
   isApiErrorEnvelope,
   isApiSuccessEnvelope,
 } from '@webdesk/shared';
-import type { HealthData } from '../types/index.ts';
+import {
+  type ServerConnectionTestResult,
+  testServerConnection,
+} from '@webdesk/shared/server-probe';
+import { getLocale, translateErrorCode } from '../i18n/core.ts';
 import {
   getAuthToken,
   getServerBaseUrl,
@@ -12,6 +16,8 @@ import {
   normalizeServerBaseUrl,
   setAuthToken,
 } from '../utils/extensionBridge.ts';
+
+export { type ServerConnectionTestResult, testServerConnection };
 
 const API_BASE = API_BASE_PATH;
 
@@ -58,10 +64,14 @@ export function isSessionAuthenticated(): boolean {
   return sessionAuthStatusGetter();
 }
 
+const AUTH_FLOW_EXEMPT_PATHS = new Set(['/auth/login', '/auth/register', '/auth/logout']);
+
 export function isAuthFlowPath(path: string): boolean {
-  const normalized = path.startsWith('/') ? path : `/${path}`;
+  const withoutQuery = path.split(/[?#]/, 1)[0] ?? '';
+  const normalized = withoutQuery.startsWith('/') ? withoutQuery : `/${withoutQuery}`;
   const stripped = normalized.startsWith(API_BASE) ? normalized.slice(API_BASE.length) : normalized;
-  return stripped.startsWith('/auth/');
+  const trimmed = stripped.replace(/\/+$/, '');
+  return AUTH_FLOW_EXEMPT_PATHS.has(trimmed);
 }
 
 export function shouldTriggerSessionExpired(
@@ -105,12 +115,16 @@ export function notifySessionExpired(message?: string): void {
 export class ApiError extends Error {
   readonly status: number;
   readonly code: number;
+  readonly errorCode?: string;
 
-  constructor(message: string, status: number, code: number = status) {
+  constructor(message: string, status: number, code: number = status, errorCode?: string) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.code = code;
+    if (errorCode) {
+      this.errorCode = errorCode;
+    }
   }
 }
 
@@ -148,13 +162,6 @@ export interface ExecuteFetchOptions {
   invalidJsonMessage?: string;
   invalidEnvelopeMessage?: string;
   sessionExpiredFallbackMessage?: string;
-}
-
-export interface ServerConnectionTestResult {
-  ok: boolean;
-  latencyMs: number;
-  version?: string;
-  error?: string;
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -202,19 +209,33 @@ function extractEnvelopeError(
   payload: unknown,
   fallbackMessage: string,
   httpStatus: number,
-): { message: string; code: number } {
+): { message: string; code: number; errorCode?: string } {
   if (isApiErrorEnvelope(payload)) {
+    const rawErrorCode =
+      typeof payload.errorCode === 'string' && payload.errorCode.trim()
+        ? payload.errorCode.trim()
+        : undefined;
+    const rawMessage = payload.message || fallbackMessage;
     return {
-      message: payload.message || fallbackMessage,
+      message: translateErrorCode(rawErrorCode, rawMessage),
       code: payload.code,
+      errorCode: rawErrorCode,
     };
   }
   if (isPlainRecord(payload)) {
     const rawMsg = payload.message;
     const rawCode = payload.code;
-    const message = typeof rawMsg === 'string' && rawMsg.trim() ? rawMsg : fallbackMessage;
+    const rawErrorCode =
+      typeof payload.errorCode === 'string' && payload.errorCode.trim()
+        ? payload.errorCode.trim()
+        : undefined;
+    const baseMessage = typeof rawMsg === 'string' && rawMsg.trim() ? rawMsg : fallbackMessage;
     const code = typeof rawCode === 'number' && rawCode !== API_SUCCESS_CODE ? rawCode : httpStatus;
-    return { message, code };
+    return {
+      message: translateErrorCode(rawErrorCode, baseMessage),
+      code,
+      errorCode: rawErrorCode,
+    };
   }
   return { message: fallbackMessage, code: httpStatus };
 }
@@ -357,6 +378,7 @@ const inFlightGetRequests = new Map<string, Promise<unknown>>();
  * 401 session expiration notification.
  */
 export async function executeFetch<T>(options: ExecuteFetchOptions): Promise<T> {
+  const isEn = getLocale() === 'en-US';
   const {
     path,
     query,
@@ -365,13 +387,24 @@ export async function executeFetch<T>(options: ExecuteFetchOptions): Promise<T> 
     signal: externalSignal,
     timeoutMs,
     allowEmptySuccess = false,
-    timeoutMessage = (sec) => `请求超时（${sec}秒），请稍后重试`,
-    networkErrorMessage = '网络连接失败，请检查后端服务是否启动',
-    failurePrefix = '请求失败',
-    nonJsonMessage = '服务器返回了非 JSON 响应',
-    invalidJsonMessage = '服务器返回了无效的 JSON 响应',
-    invalidEnvelopeMessage = '服务器返回了非法的响应信封结构',
-    sessionExpiredFallbackMessage = '登录已过期，请重新登录',
+    timeoutMessage = (sec) =>
+      isEn
+        ? `Request timed out (${sec}s). Please try again later.`
+        : `请求超时（${sec}秒），请稍后重试`,
+    networkErrorMessage = isEn
+      ? 'Network connection failed. Please check if the server is running.'
+      : '网络连接失败，请检查后端服务是否启动',
+    failurePrefix = isEn ? 'Request failed' : '请求失败',
+    nonJsonMessage = isEn ? 'Server returned a non-JSON response' : '服务器返回了非 JSON 响应',
+    invalidJsonMessage = isEn
+      ? 'Server returned an invalid JSON response'
+      : '服务器返回了无效的 JSON 响应',
+    invalidEnvelopeMessage = isEn
+      ? 'Server returned an invalid response envelope'
+      : '服务器返回了非法的响应信封结构',
+    sessionExpiredFallbackMessage = isEn
+      ? 'Your session has expired. Please sign in again.'
+      : '登录已过期，请重新登录',
   } = options;
 
   if (externalSignal?.aborted) {
@@ -445,15 +478,15 @@ export async function executeFetch<T>(options: ExecuteFetchOptions): Promise<T> 
       const fallback = response.ok
         ? invalidEnvelopeMessage
         : `${failurePrefix} (HTTP ${response.status})`;
-      const { message: errMsg, code: errCode } = extractEnvelopeError(
-        payload,
-        fallback,
-        response.status,
-      );
+      const {
+        message: errMsg,
+        code: errCode,
+        errorCode,
+      } = extractEnvelopeError(payload, fallback, response.status);
       if (shouldTriggerSessionExpired(response.status, path, hadToken)) {
         notifySessionExpired(errMsg);
       }
-      throw new ApiError(errMsg, response.status, errCode);
+      throw new ApiError(errMsg, response.status, errCode, errorCode);
     }
 
     return payload.data;
@@ -553,6 +586,7 @@ export async function apiUpload<T>(
   options: UploadRequestOptions = {},
 ): Promise<T> {
   const { signal, timeoutMs = DEFAULT_UPLOAD_TIMEOUT_MS } = options;
+  const isEn = getLocale() === 'en-US';
 
   return executeFetch<T>({
     path,
@@ -563,83 +597,25 @@ export async function apiUpload<T>(
       method: 'POST',
       body: formData,
     },
-    timeoutMessage: (sec) => `文件上传超时（${sec}秒），请稍后重试`,
-    networkErrorMessage: '文件上传失败，请检查网络连接',
-    failurePrefix: '文件上传失败',
-    nonJsonMessage: '服务器返回了非 JSON 上传响应',
-    invalidJsonMessage: '服务器返回了无效的上传 JSON 响应',
-    invalidEnvelopeMessage: '服务器返回了非法的上传响应结构',
-    sessionExpiredFallbackMessage: '登录已过期，请重新登录后再上传',
+    timeoutMessage: (sec) =>
+      isEn
+        ? `File upload timed out (${sec}s). Please try again later.`
+        : `文件上传超时（${sec}秒），请稍后重试`,
+    networkErrorMessage: isEn
+      ? 'File upload failed. Please check your network connection.'
+      : '文件上传失败，请检查网络连接',
+    failurePrefix: isEn ? 'File upload failed' : '文件上传失败',
+    nonJsonMessage: isEn
+      ? 'Server returned a non-JSON upload response'
+      : '服务器返回了非 JSON 上传响应',
+    invalidJsonMessage: isEn
+      ? 'Server returned an invalid upload JSON response'
+      : '服务器返回了无效的上传 JSON 响应',
+    invalidEnvelopeMessage: isEn
+      ? 'Server returned an invalid upload response structure'
+      : '服务器返回了非法的上传响应结构',
+    sessionExpiredFallbackMessage: isEn
+      ? 'Your session has expired. Please sign in again before uploading.'
+      : '登录已过期，请重新登录后再上传',
   });
-}
-
-/**
- * Test connectivity to a WebDesk backend server URL via `GET {baseUrl}/api/v1/health`.
- */
-export async function testServerConnection(baseUrl: string): Promise<ServerConnectionTestResult> {
-  const normalized = normalizeServerBaseUrl(baseUrl);
-  const url = buildApiUrl('/health', undefined, normalized);
-  const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 5000);
-
-  try {
-    const response = await fetch(url, {
-      method: 'GET',
-      credentials: 'omit',
-      signal: controller.signal,
-    });
-    const latencyMs = Math.max(
-      1,
-      Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt),
-    );
-
-    if (!response.ok) {
-      return {
-        ok: false,
-        latencyMs,
-        error: `服务器返回异常状态码 (HTTP ${response.status})`,
-      };
-    }
-
-    const payload: unknown = await response.json();
-    if (
-      !isApiSuccessEnvelope<HealthData>(payload) ||
-      !payload.data ||
-      typeof payload.data !== 'object' ||
-      payload.data.status !== 'ok'
-    ) {
-      const errInfo = extractEnvelopeError(
-        payload,
-        '响应不是有效的 WebDesk 健康检查结果',
-        response.status,
-      );
-      return {
-        ok: false,
-        latencyMs,
-        error: errInfo.message,
-      };
-    }
-
-    return {
-      ok: true,
-      latencyMs,
-      version: payload.data.version,
-    };
-  } catch (err) {
-    const latencyMs = Math.max(
-      1,
-      Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt),
-    );
-    const isTimeout = isAbortLikeError(err);
-    return {
-      ok: false,
-      latencyMs,
-      error: isTimeout
-        ? '连接超时（5秒），请检查服务器地址或网络'
-        : '无法连接到服务器，请确认后端已启动且地址正确',
-    };
-  } finally {
-    clearTimeout(timer);
-  }
 }

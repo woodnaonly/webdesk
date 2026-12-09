@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ConfigMergeModal } from '@/components/modals/ConfigMergeModal';
 import { createDefaultDesktopConfig } from '@/data/defaultPresets';
+import { setLocale } from '@/i18n';
 import {
   type ConfigMergeStrategy,
   type PendingConfigMerge,
@@ -97,6 +98,7 @@ describe('ConfigMergeModal real DOM interactions', () => {
   });
 
   afterEach(() => {
+    setLocale('zh-CN');
     useAuthStore.setState({
       pendingMerge: null,
       resolveConfigMerge: originalResolveConfigMerge,
@@ -237,5 +239,40 @@ describe('ConfigMergeModal real DOM interactions', () => {
 
     expect(screen.getByRole('dialog', { name: '检测到本地与云端配置冲突' })).toBeTruthy();
     expect(useAuthStore.getState().pendingMerge).not.toBeNull();
+  });
+
+  it('distinguishes version_conflict copy, remote version, and diff summary from guest_login', () => {
+    const conflictMerge: PendingConfigMerge = {
+      ...buildPendingMerge(),
+      remoteVersion: 12,
+      reason: 'version_conflict',
+    };
+    useAuthStore.setState({ pendingMerge: conflictMerge });
+
+    render(<ConfigMergeModal />);
+
+    expect(screen.getByText('检测到多端配置版本冲突')).toBeTruthy();
+    expect(screen.getByText(/云端配置已在其他设备更新至 v12/)).toBeTruthy();
+    expect(screen.getByText(/本机：1 页 \/ 2 项 · 云端：1 页 \/ 3 项/)).toBeTruthy();
+    expect(screen.getByText('智能三方合并（保留两端改动）')).toBeTruthy();
+    expect(screen.getByText('采用云端最新配置')).toBeTruthy();
+    expect(screen.getByText('用本机版本覆盖云端')).toBeTruthy();
+  });
+
+  it('renders localized English copy for both guest_login and version_conflict when locale is en-US', () => {
+    setLocale('en-US');
+    useAuthStore.setState({
+      pendingMerge: {
+        ...buildPendingMerge(),
+        remoteVersion: 9,
+        reason: 'version_conflict',
+      },
+    });
+
+    render(<ConfigMergeModal />);
+
+    expect(screen.getByText('Multi-Device Version Conflict')).toBeTruthy();
+    expect(screen.getByText('Smart Three-Way Merge')).toBeTruthy();
+    expect(screen.getByText(/Local: 1 pages \/ 2 items · Cloud: 1 pages \/ 3 items/)).toBeTruthy();
   });
 });

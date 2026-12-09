@@ -1,5 +1,4 @@
-import type React from 'react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React from 'react';
 import {
   Globe,
   Heart,
@@ -9,43 +8,61 @@ import {
   Sparkles,
   Upload,
 } from 'lucide-react';
-import { wallpaperApi } from '@/api/endpoints';
-import {
-  DEFAULT_PRESETS,
-  loadWallpaperGalleryAsync,
-  type WallpaperGalleryPresets,
-} from '@/data/defaultPresets';
-import { useAuthStore } from '@/store/useAuthStore';
-import { useDesktopStore } from '@/store/useDesktopStore';
+import { type I18nKey, useI18n } from '@/i18n';
 import { useModalStore } from '@/store/useModalStore';
-import type { WallpaperFavorite, WallpaperItem, WallpaperType } from '@/types';
-import { resolveAssetUrl } from '@/utils/extensionBridge';
-import { isIdbAssetUrl, sanitizeHttpUrl } from '@/utils/urlSafety';
 import { MacCloseButton, ModalShell } from './ModalShell';
 import { CustomUploadPanel } from './wallpaper/CustomUploadPanel';
 import { SolidGradientPanel } from './wallpaper/SolidGradientPanel';
+import { useWallpaperModalData, type WallpaperSectionId } from './wallpaper/useWallpaperModalData';
 import {
   BingGalleryPanel,
   CuratedGalleryPanel,
   FavoritesGalleryPanel,
-  type FavoriteWallpaperEntry,
 } from './wallpaper/WallpaperGalleryGrid';
 import { WallpaperParamsPanel } from './wallpaper/WallpaperParamsPanel';
 
-type WallpaperSectionId = 'bing' | 'curated' | 'solid' | 'custom' | 'favorites' | 'params';
-
 const SIDEBAR_ITEMS: Array<{
   id: WallpaperSectionId;
-  label: string;
+  i18nKey: I18nKey;
   icon: React.ComponentType<{ className?: string }>;
   badgeBg: string;
 }> = [
-  { id: 'bing', label: '必应壁纸', icon: Globe, badgeBg: 'bg-sky-500' },
-  { id: 'curated', label: '精选壁纸', icon: Sparkles, badgeBg: 'bg-violet-500' },
-  { id: 'solid', label: '纯色 / 渐变', icon: Palette, badgeBg: 'bg-emerald-500' },
-  { id: 'custom', label: '自定义壁纸', icon: Upload, badgeBg: 'bg-amber-500' },
-  { id: 'favorites', label: '我的收藏', icon: Heart, badgeBg: 'bg-rose-500' },
-  { id: 'params', label: '参数设置', icon: SlidersHorizontal, badgeBg: 'bg-slate-500' },
+  {
+    id: 'bing',
+    i18nKey: 'wallpaper.tab.bing',
+    icon: Globe,
+    badgeBg: 'bg-sky-500',
+  },
+  {
+    id: 'curated',
+    i18nKey: 'wallpaper.tab.curated',
+    icon: Sparkles,
+    badgeBg: 'bg-violet-500',
+  },
+  {
+    id: 'solid',
+    i18nKey: 'wallpaper.tab.solid',
+    icon: Palette,
+    badgeBg: 'bg-emerald-500',
+  },
+  {
+    id: 'custom',
+    i18nKey: 'wallpaper.tab.custom',
+    icon: Upload,
+    badgeBg: 'bg-amber-500',
+  },
+  {
+    id: 'favorites',
+    i18nKey: 'wallpaper.tab.favorites',
+    icon: Heart,
+    badgeBg: 'bg-rose-500',
+  },
+  {
+    id: 'params',
+    i18nKey: 'wallpaper.tab.params',
+    icon: SlidersHorizontal,
+    badgeBg: 'bg-slate-500',
+  },
 ];
 
 export interface WallpaperModalProps {
@@ -54,13 +71,7 @@ export interface WallpaperModalProps {
 }
 
 export const WallpaperModal: React.FC<WallpaperModalProps> = ({ open, onClose }) => {
-  const wallpaper = useDesktopStore((s) => s.settings.wallpaper);
-  const setWallpaper = useDesktopStore((s) => s.setWallpaper);
-  const favoriteWallpapers = useDesktopStore((s) => s.favoriteWallpapers);
-  const toggleFavoriteWallpaper = useDesktopStore((s) => s.toggleFavoriteWallpaper);
-
-  const isAuthenticated = useAuthStore((s) => s.isAuthenticated);
-
+  const { t } = useI18n();
   const wallpaperTab = useModalStore((s) => s.wallpaperTab);
   const setWallpaperTab = useModalStore((s) => s.setWallpaperTab);
   const openModal = useModalStore((s) => s.openModal);
@@ -69,307 +80,30 @@ export const WallpaperModal: React.FC<WallpaperModalProps> = ({ open, onClose })
     ? (wallpaperTab as WallpaperSectionId)
     : 'bing';
 
-  // Lazy-hydrated preset wallpapers (compatible with async bootPresets split)
-  const [galleryPresets, setGalleryPresets] = useState<WallpaperGalleryPresets>(() => ({
-    solidWallpapers: DEFAULT_PRESETS.solidWallpapers,
-    curatedWallpapers: DEFAULT_PRESETS.curatedWallpapers,
-  }));
-
-  const [bingList, setBingList] = useState<WallpaperItem[]>([]);
-  const [bingLoading, setBingLoading] = useState(false);
-
-  const [curatedSub, setCuratedSub] = useState<string>('all');
-  const [curatedList, setCuratedList] = useState<WallpaperItem[]>(
-    () => DEFAULT_PRESETS.curatedWallpapers,
-  );
-  const [curatedLoading, setCuratedLoading] = useState(false);
-
-  const [cloudFavorites, setCloudFavorites] = useState<WallpaperFavorite[]>([]);
-  const [favLoading, setFavLoading] = useState(false);
-  const [notice, setNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
-
-  const bingReqSeqRef = useRef(0);
-  const curatedReqSeqRef = useRef(0);
-  const favReqSeqRef = useRef(0);
-
-  useEffect(() => {
-    if (!open) {
-      bingReqSeqRef.current += 1;
-      curatedReqSeqRef.current += 1;
-      favReqSeqRef.current += 1;
-    }
-  }, [open]);
-
-  useEffect(() => {
-    return () => {
-      bingReqSeqRef.current += 1;
-      curatedReqSeqRef.current += 1;
-      favReqSeqRef.current += 1;
-    };
-  }, []);
-
-  useEffect(() => {
-    if (!open) return;
-    let cancelled = false;
-    void loadWallpaperGalleryAsync().then((loaded) => {
-      if (cancelled) return;
-      setGalleryPresets(loaded);
-      setCuratedList((prev) => (prev.length > 0 ? prev : loaded.curatedWallpapers));
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [open]);
-
-  const loadBing = useCallback(async () => {
-    const seq = ++bingReqSeqRef.current;
-    setBingLoading(true);
-    try {
-      const [res, loadedPresets] = await Promise.all([
-        wallpaperApi.getList('bing').catch(() => ({ items: [] as WallpaperItem[] })),
-        loadWallpaperGalleryAsync(),
-      ]);
-      if (seq !== bingReqSeqRef.current) return;
-      if (res.items && res.items.length > 0) {
-        setBingList(res.items);
-      } else {
-        setBingList(loadedPresets.curatedWallpapers.slice(0, 6));
-      }
-    } catch {
-      if (seq !== bingReqSeqRef.current) return;
-      setBingList(galleryPresets.curatedWallpapers.slice(0, 6));
-    } finally {
-      if (seq === bingReqSeqRef.current) {
-        setBingLoading(false);
-      }
-    }
-  }, [galleryPresets.curatedWallpapers]);
-
-  const loadCurated = useCallback(async (subCat: string) => {
-    const seq = ++curatedReqSeqRef.current;
-    setCuratedLoading(true);
-    const loadedPresets = await loadWallpaperGalleryAsync();
-    if (seq !== curatedReqSeqRef.current) return;
-    const localFiltered =
-      subCat === 'all'
-        ? loadedPresets.curatedWallpapers
-        : loadedPresets.curatedWallpapers.filter((w) => w.category === subCat);
-
-    try {
-      const apiCat = subCat === 'all' ? 'curated' : subCat;
-      const res = await wallpaperApi.getList(apiCat);
-      if (seq !== curatedReqSeqRef.current) return;
-      if (res.items && res.items.length > 0) {
-        if (subCat === 'all') {
-          const seen = new Set(res.items.map((x) => x.url));
-          const extra = loadedPresets.curatedWallpapers.filter((x) => !seen.has(x.url));
-          setCuratedList([...res.items, ...extra]);
-        } else {
-          setCuratedList(res.items);
-        }
-      } else {
-        setCuratedList(localFiltered);
-      }
-    } catch {
-      if (seq !== curatedReqSeqRef.current) return;
-      setCuratedList(localFiltered);
-    } finally {
-      if (seq === curatedReqSeqRef.current) {
-        setCuratedLoading(false);
-      }
-    }
-  }, []);
-
-  const loadFavorites = useCallback(async () => {
-    const seq = ++favReqSeqRef.current;
-    if (!isAuthenticated) {
-      setCloudFavorites([]);
-      setFavLoading(false);
-      return;
-    }
-    setFavLoading(true);
-    try {
-      const res = await wallpaperApi.getFavorites();
-      if (seq !== favReqSeqRef.current) return;
-      setCloudFavorites(res.items ?? []);
-    } catch {
-      // Keep local favorites
-    } finally {
-      if (seq === favReqSeqRef.current) {
-        setFavLoading(false);
-      }
-    }
-  }, [isAuthenticated]);
-
-  useEffect(() => {
-    if (!open) return;
-    if (isAuthenticated) {
-      void loadFavorites();
-    } else {
-      setCloudFavorites([]);
-    }
-    if (activeSection === 'bing' && bingList.length === 0) {
-      void loadBing();
-    }
-    if (activeSection === 'curated') {
-      void loadCurated(curatedSub);
-    }
-  }, [
-    open,
+  const {
+    wallpaper,
+    setWallpaper,
+    toggleFavoriteWallpaper,
     isAuthenticated,
-    activeSection,
-    bingList.length,
+    galleryPresets,
+    bingList,
+    bingLoading,
     curatedSub,
+    setCuratedSub,
+    curatedList,
+    curatedLoading,
+    favLoading,
+    notice,
+    setNotice,
     loadBing,
-    loadCurated,
-    loadFavorites,
-  ]);
+    isFavorited,
+    handleApplyWallpaper,
+    handleToggleFavorite,
+    mergedFavorites,
+    localIdbWallpapers,
+  } = useWallpaperModalData(open, activeSection);
 
-  const allKnownWallpapers = useMemo(() => {
-    const map = new Map<string, WallpaperItem>();
-    for (const item of [
-      ...galleryPresets.curatedWallpapers,
-      ...galleryPresets.solidWallpapers,
-      ...bingList,
-      ...curatedList,
-    ]) {
-      map.set(item.url, item);
-    }
-    return map;
-  }, [bingList, curatedList, galleryPresets]);
-
-  const isFavorited = useCallback(
-    (url: string) => favoriteWallpapers.includes(url) || cloudFavorites.some((f) => f.url === url),
-    [favoriteWallpapers, cloudFavorites],
-  );
-
-  const handleApplyWallpaper = (type: WallpaperType, value: string, thumbnail?: string | null) => {
-    if (type === 'image' || type === 'bing') {
-      const safeUrl = sanitizeHttpUrl(resolveAssetUrl(value), true);
-      if (!safeUrl) {
-        setNotice({
-          type: 'err',
-          text: '图片链接协议不安全或格式无效，仅支持 HTTP / HTTPS 或本地缓存壁纸',
-        });
-        return;
-      }
-    }
-    setWallpaper({
-      type,
-      value,
-      thumbnail: thumbnail || undefined,
-    });
-    setNotice({ type: 'ok', text: '壁纸已即时应用到桌面' });
-  };
-
-  const handleToggleFavorite = async (item: FavoriteWallpaperEntry) => {
-    const alreadyFav = isFavorited(item.url);
-    const hadLocalFav = favoriteWallpapers.includes(item.url);
-
-    if (alreadyFav && hadLocalFav) {
-      toggleFavoriteWallpaper(item.url);
-    } else if (!alreadyFav && !hadLocalFav) {
-      toggleFavoriteWallpaper(item.url);
-    }
-
-    if (isAuthenticated && !isIdbAssetUrl(item.url)) {
-      if (alreadyFav) {
-        const prevCloud = cloudFavorites;
-        const knownMatches = prevCloud.filter((f) => f.url === item.url);
-        setCloudFavorites((prev) => prev.filter((f) => f.url !== item.url));
-        try {
-          let targets = knownMatches;
-          if (targets.length === 0) {
-            const remote = await wallpaperApi.getFavorites();
-            targets = (remote.items ?? []).filter((f) => f.url === item.url);
-          }
-          await Promise.all(targets.map((f) => wallpaperApi.removeFavorite(f.id)));
-        } catch (err) {
-          // Roll back optimistic removal across cloud and local store
-          setCloudFavorites(prevCloud);
-          const currentlyLocalFav = useDesktopStore
-            .getState()
-            .favoriteWallpapers.includes(item.url);
-          if (hadLocalFav && !currentlyLocalFav) {
-            toggleFavoriteWallpaper(item.url);
-          }
-          setNotice({
-            type: 'err',
-            text:
-              err instanceof Error && err.message
-                ? `取消云端收藏失败：${err.message}`
-                : '取消云端收藏失败，已恢复原状态',
-          });
-        }
-      } else {
-        try {
-          const created = await wallpaperApi.addFavorite({
-            wallpaperId: item.id ?? null,
-            type: item.type,
-            url: item.url,
-            thumbnail: item.thumbnail ?? null,
-            title: item.title,
-          });
-          setCloudFavorites((prev) => [created, ...prev.filter((f) => f.url !== created.url)]);
-        } catch (err) {
-          // Roll back optimistic addition in local store
-          const currentlyLocalFav = useDesktopStore
-            .getState()
-            .favoriteWallpapers.includes(item.url);
-          if (!hadLocalFav && currentlyLocalFav) {
-            toggleFavoriteWallpaper(item.url);
-          }
-          setNotice({
-            type: 'err',
-            text:
-              err instanceof Error && err.message
-                ? `云端收藏同步失败：${err.message}`
-                : '云端收藏同步失败，已撤销本次收藏',
-          });
-        }
-      }
-    }
-  };
-
-  const mergedFavorites = useMemo<FavoriteWallpaperEntry[]>(() => {
-    const byUrl = new Map<string, FavoriteWallpaperEntry>();
-
-    for (const cf of cloudFavorites) {
-      byUrl.set(cf.url, {
-        id: cf.id,
-        type: cf.type,
-        url: cf.url,
-        thumbnail: cf.thumbnail,
-        title: cf.title,
-      });
-    }
-
-    for (const url of favoriteWallpapers) {
-      if (!byUrl.has(url)) {
-        const known = allKnownWallpapers.get(url);
-        const inferredType: WallpaperType = url.startsWith('linear-gradient')
-          ? 'gradient'
-          : url.startsWith('#') || url.startsWith('rgb')
-            ? 'solid'
-            : 'image';
-        const defaultTitle = isIdbAssetUrl(url) ? '本地高清壁纸' : '收藏壁纸';
-        byUrl.set(url, {
-          id: known?.id,
-          type: known?.type ?? inferredType,
-          url,
-          thumbnail: known?.thumbnail ?? url,
-          title: known?.title ?? defaultTitle,
-        });
-      }
-    }
-
-    return Array.from(byUrl.values());
-  }, [cloudFavorites, favoriteWallpapers, allKnownWallpapers]);
-
-  const localIdbWallpapers = useMemo(
-    () => mergedFavorites.filter((item) => isIdbAssetUrl(item.url)),
-    [mergedFavorites],
-  );
+  const resolveItemLabel = (item: (typeof SIDEBAR_ITEMS)[number]) => t(item.i18nKey);
 
   const renderMainContent = () => {
     switch (activeSection) {
@@ -429,6 +163,13 @@ export const WallpaperModal: React.FC<WallpaperModalProps> = ({ open, onClose })
             favLoading={favLoading}
             favorites={mergedFavorites}
             currentWallpaperValue={wallpaper.value}
+            rotateFavorites={Boolean(wallpaper.rotateFavorites)}
+            onToggleRotateFavorites={(val) =>
+              setWallpaper({
+                rotateFavorites: val,
+                ...(val ? { autoRotateBing: false } : {}),
+              })
+            }
             onApply={handleApplyWallpaper}
             onRemoveFavorite={(item) => void handleToggleFavorite(item)}
           />
@@ -452,88 +193,83 @@ export const WallpaperModal: React.FC<WallpaperModalProps> = ({ open, onClose })
     <ModalShell
       open={open}
       onClose={onClose}
-      ariaLabel="壁纸库"
-      className="w-[1124px] max-w-[95vw] h-[657px] max-h-[88vh] flex"
+      ariaLabel={t('wallpaper.title')}
+      className="w-[1124px] max-w-[95vw] h-[657px] max-h-[88vh] flex flex-col sm:flex-row"
     >
-      {/* Left Sidebar */}
-      <aside className="w-[200px] shrink-0 mac-sidebar border-r border-[var(--mac-divider)] flex flex-col">
-        <div className="h-12 px-4 border-b border-[var(--mac-divider)] flex items-center gap-2">
-          <ImageIcon className="w-4 h-4 text-[#1890ff]" />
-          <span className="text-sm font-semibold text-[var(--mac-text-primary)]">壁纸库</span>
+      {/* Responsive Navigation: Horizontal Scrollable Capsule Bar (< 640px) / Left Sidebar (>= 640px) */}
+      <aside className="w-full sm:w-[200px] shrink-0 mac-sidebar border-b sm:border-b-0 sm:border-r border-[var(--mac-divider)] flex flex-col">
+        <div className="h-11 sm:h-12 px-3.5 sm:px-4 border-b border-[var(--mac-divider)] flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <ImageIcon className="w-4 h-4 text-[var(--p-c)] shrink-0" />
+            <span className="text-sm font-semibold text-[var(--mac-text-primary)] truncate">
+              {t('wallpaper.title')}
+            </span>
+          </div>
+          <div className="sm:hidden shrink-0">
+            <MacCloseButton onClick={onClose} />
+          </div>
         </div>
 
-        <nav className="flex-1 p-2 space-y-0.5 overflow-y-auto mac-scrollbar">
-          {SIDEBAR_ITEMS.slice(0, 5).map((item) => {
+        <nav
+          aria-label={t('wallpaper.navAria')}
+          className="flex sm:flex-col sm:flex-1 overflow-x-auto sm:overflow-x-hidden sm:overflow-y-auto mac-scrollbar px-2.5 py-2 sm:p-2 gap-1.5 sm:gap-0 sm:space-y-0.5"
+        >
+          {SIDEBAR_ITEMS.map((item) => {
             const Icon = item.icon;
             const active = activeSection === item.id;
             return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => {
-                  setNotice(null);
-                  setWallpaperTab(item.id);
-                }}
-                className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-[13px] font-medium transition-colors cursor-pointer ${
-                  active
-                    ? 'bg-[#1890ff] text-white shadow-sm'
-                    : 'text-[var(--mac-text-primary)] hover:bg-[var(--mac-sidebar-active)]'
-                }`}
-              >
-                <span
-                  className={`w-6 h-6 rounded-md flex items-center justify-center shrink-0 ${
-                    active ? 'bg-white/20 text-white' : `${item.badgeBg} text-white`
+              <React.Fragment key={item.id}>
+                {item.id === 'params' && (
+                  <div
+                    aria-hidden="true"
+                    className="hidden sm:block sm:mt-auto sm:pt-2 sm:border-t sm:border-[var(--mac-divider)]"
+                  />
+                )}
+                <button
+                  type="button"
+                  aria-current={active ? 'page' : undefined}
+                  onClick={() => {
+                    setNotice(null);
+                    setWallpaperTab(item.id);
+                  }}
+                  className={`shrink-0 sm:w-full flex items-center gap-1.5 sm:gap-2.5 px-3 py-1.5 sm:px-2.5 sm:py-2 rounded-full sm:rounded-lg text-xs sm:text-[13px] font-medium transition-colors cursor-pointer ${
+                    active
+                      ? 'bg-[var(--p-c)] text-white shadow-sm'
+                      : 'bg-black/5 dark:bg-white/8 sm:bg-transparent sm:dark:bg-transparent text-[var(--mac-text-primary)] hover:bg-[var(--mac-sidebar-active)]'
                   }`}
                 >
-                  <Icon className="w-3.5 h-3.5" />
-                </span>
-                <span className="truncate flex-1 text-left">{item.label}</span>
-                {item.id === 'favorites' && mergedFavorites.length > 0 && (
                   <span
-                    className={`text-[10px] px-1.5 py-0.5 rounded-full ${
-                      active ? 'bg-white/25 text-white' : 'bg-black/10 dark:bg-white/10'
+                    className={`w-5 h-5 sm:w-6 sm:h-6 rounded-full sm:rounded-md flex items-center justify-center shrink-0 ${
+                      active ? 'bg-white/20 text-white' : `${item.badgeBg} text-white`
                     }`}
                   >
-                    {mergedFavorites.length}
+                    <Icon className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
                   </span>
-                )}
-              </button>
+                  <span className="whitespace-nowrap sm:truncate sm:flex-1 sm:text-left">
+                    {resolveItemLabel(item)}
+                  </span>
+                  {item.id === 'favorites' && mergedFavorites.length > 0 && (
+                    <span
+                      className={`text-[10px] px-1.5 py-0.5 rounded-full ${
+                        active ? 'bg-white/25 text-white' : 'bg-black/10 dark:bg-white/10'
+                      }`}
+                    >
+                      {mergedFavorites.length}
+                    </span>
+                  )}
+                </button>
+              </React.Fragment>
             );
           })}
         </nav>
-
-        {/* Bottom quick Params tab */}
-        <div className="p-2 border-t border-[var(--mac-divider)]">
-          <button
-            type="button"
-            onClick={() => {
-              setNotice(null);
-              setWallpaperTab('params');
-            }}
-            className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-[13px] font-medium transition-colors cursor-pointer ${
-              activeSection === 'params'
-                ? 'bg-[#1890ff] text-white shadow-sm'
-                : 'text-[var(--mac-text-primary)] hover:bg-[var(--mac-sidebar-active)]'
-            }`}
-          >
-            <span
-              className={`w-6 h-6 rounded-md flex items-center justify-center shrink-0 ${
-                activeSection === 'params' ? 'bg-white/20 text-white' : 'bg-slate-500 text-white'
-              }`}
-            >
-              <SlidersHorizontal className="w-3.5 h-3.5" />
-            </span>
-            <span>参数设置</span>
-          </button>
-        </div>
       </aside>
 
       {/* Right Content */}
-      <div className="flex-1 min-w-0 mac-window-content flex flex-col">
-        <header className="h-12 shrink-0 px-5 border-b border-[var(--mac-divider)] flex items-center justify-between gap-3">
+      <div className="flex-1 min-w-0 min-h-0 mac-window-content flex flex-col">
+        <header className="h-11 sm:h-12 shrink-0 px-4 sm:px-5 border-b border-[var(--mac-divider)] flex items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
-            <h2 className="text-[15px] font-semibold text-[var(--mac-text-primary)]">
-              {currentItem.label}
+            <h2 className="text-sm sm:text-[15px] font-semibold text-[var(--mac-text-primary)] truncate">
+              {resolveItemLabel(currentItem)}
             </h2>
             {notice && (
               <span
@@ -547,10 +283,14 @@ export const WallpaperModal: React.FC<WallpaperModalProps> = ({ open, onClose })
               </span>
             )}
           </div>
-          <MacCloseButton onClick={onClose} />
+          <div className="hidden sm:block shrink-0">
+            <MacCloseButton onClick={onClose} />
+          </div>
         </header>
 
-        <div className="flex-1 overflow-y-auto mac-scrollbar p-5">{renderMainContent()}</div>
+        <div className="flex-1 min-h-0 overflow-y-auto mac-scrollbar p-4 sm:p-5">
+          {renderMainContent()}
+        </div>
       </div>
     </ModalShell>
   );

@@ -1,0 +1,85 @@
+# ==============================================================================
+# WebDesk Cloud Desktop — Prometheus Core Alerting Rules
+#
+# Validate directly with:
+#   promtool check rules docs/deploy/prometheus/alerts.yml
+#
+# All active rules below scope strictly to `job="webdesk"` exposed by the main
+# scrape job in `docs/deploy/prometheus/prometheus.yml`.
+# ==============================================================================
+
+groups:
+  - name: webdesk-core-alerts
+    interval: 30s
+    rules:
+      - alert: WebDeskInstanceDown
+        expr: up{job="webdesk"} == 0
+        for: 1m
+        labels:
+          severity: critical
+          service: webdesk
+        annotations:
+          summary: "WebDesk instance is unreachable ({{ $labels.instance }})"
+          description: >-
+            Prometheus has failed to scrape WebDesk /metrics for more than 1 minute.
+            Check container health (`docker compose ps` / `kubectl get pods`), `/api/v1/health`,
+            and `METRICS_TOKEN` alignment.
+
+      - alert: WebDeskHigh5xxErrorRate
+        expr: |
+          (
+            sum by (instance) (rate(webdesk_http_requests_by_status_total{job="webdesk",class="5xx"}[5m]))
+            /
+            clamp_min(sum by (instance) (rate(webdesk_http_requests_total{job="webdesk"}[5m])), 1e-6)
+          ) > 0.05
+          and
+          sum by (instance) (increase(webdesk_http_requests_by_status_total{job="webdesk",class="5xx"}[5m])) > 5
+        for: 5m
+        labels:
+          severity: critical
+          service: webdesk
+        annotations:
+          summary: "WebDesk HTTP 5xx error ratio above 5% ({{ $labels.instance }})"
+          description: >-
+            More than 5% of HTTP responses (and > 5 errors over 5m) returned 5xx.
+            Check structured JSON logs (`LOG_FORMAT=json`) and SQLite busy/pool metrics.
+
+      - alert: WebDeskAsyncLogsDropped
+        expr: increase(webdesk_logs_dropped_total{job="webdesk"}[5m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+          service: webdesk
+        annotations:
+          summary: "WebDesk async stderr log writer is dropping log records ({{ $labels.instance }})"
+          description: >-
+            `webdesk_logs_dropped_total` increased over the last 5 minutes, indicating
+            non-blocking stderr log channel backpressure. Check container log driver I/O latency
+            or reduce overly verbose `RUST_LOG` levels.
+
+      - alert: WebDeskRateLimitSpike
+        expr: sum by (instance) (rate(webdesk_http_rate_limited_total{job="webdesk"}[5m])) > 5
+        for: 5m
+        labels:
+          severity: warning
+          service: webdesk
+        annotations:
+          summary: "Elevated HTTP 429 rate-limiting on WebDesk ({{ $labels.instance }})"
+          description: >-
+            WebDesk is emitting more than 5 HTTP 429 responses/sec over 5m.
+            Verify whether this is abusive traffic or a misconfigured `TRUST_PROXY_HEADERS` /
+            `TRUSTED_PROXIES` causing all reverse-proxied users to share one client IP key.
+
+      # Optional: Uncomment ONLY after enabling the `webdesk-health` Blackbox Exporter job
+      # in `docs/deploy/prometheus/prometheus.yml`.
+      # - alert: WebDeskHealthProbeDegraded
+      #   expr: probe_success{job="webdesk-health"} == 0
+      #   for: 1m
+      #   labels:
+      #     severity: critical
+      #     service: webdesk
+      #   annotations:
+      #     summary: "WebDesk /api/v1/health returned non-200 ({{ $labels.instance }})"
+      #     description: >-
+      #       The health endpoint is degraded (HTTP 503 indicates SQLite `dbWritable=false` or
+      #       `uploadDirWritable=false`). Inspect disk space, mount permissions (UID 1000), and SQLite WAL locks.

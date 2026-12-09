@@ -20,8 +20,14 @@ interface DroppablePageDotProps {
   isActive: boolean;
   isDropArmed: boolean;
   isDraggingTile: boolean;
+  canDragReorder: boolean;
+  isReorderTarget: boolean;
   onSelect: () => void;
   onContextMenu: (e: React.MouseEvent) => void;
+  onDragStartPage: (index: number, e: React.DragEvent) => void;
+  onDragOverPage: (index: number, e: React.DragEvent) => void;
+  onDropPage: (index: number, e: React.DragEvent) => void;
+  onDragEndPage: () => void;
 }
 
 const DroppablePageDot: React.FC<DroppablePageDotProps> = ({
@@ -30,8 +36,14 @@ const DroppablePageDot: React.FC<DroppablePageDotProps> = ({
   isActive,
   isDropArmed,
   isDraggingTile,
+  canDragReorder,
+  isReorderTarget,
   onSelect,
   onContextMenu,
+  onDragStartPage,
+  onDragOverPage,
+  onDropPage,
+  onDragEndPage,
 }) => {
   const [hovered, setHovered] = useState(false);
 
@@ -46,26 +58,37 @@ const DroppablePageDot: React.FC<DroppablePageDotProps> = ({
 
   const label = page.name || `第 ${index + 1} 页`;
   const isPinned = page.pinned === true;
-  const showBubble = hovered || isDropArmed;
+  const showBubble = hovered || isDropArmed || isReorderTarget;
 
   return (
     <div className="relative flex items-center justify-center">
       {showBubble && (
         <div
           className={`animate-modal-in pointer-events-none absolute -top-8 left-1/2 z-40 flex -translate-x-1/2 items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-medium whitespace-nowrap shadow-md backdrop-blur-md ${
-            isDropArmed
-              ? 'border-sky-300/70 bg-[#1890ff] text-white'
+            isDropArmed || isReorderTarget
+              ? 'border-sky-300/70 bg-[var(--p-c)] text-white'
               : 'border-white/25 bg-zinc-900/85 text-white'
           }`}
         >
           {isPinned && <span>📌</span>}
-          <span>{isDropArmed ? `投递到「${label}」...` : label}</span>
+          <span>
+            {isDropArmed
+              ? `投递到「${label}」...`
+              : isReorderTarget
+                ? `移动到第 ${index + 1} 位`
+                : label}
+          </span>
         </div>
       )}
 
       <button
         ref={setNodeRef}
         type="button"
+        draggable={canDragReorder}
+        onDragStart={(e) => onDragStartPage(index, e)}
+        onDragOver={(e) => onDragOverPage(index, e)}
+        onDrop={(e) => onDropPage(index, e)}
+        onDragEnd={onDragEndPage}
         onClick={onSelect}
         onContextMenu={onContextMenu}
         onMouseEnter={() => setHovered(true)}
@@ -74,7 +97,9 @@ const DroppablePageDot: React.FC<DroppablePageDotProps> = ({
         aria-current={isActive ? 'page' : undefined}
         className={`group flex items-center justify-center rounded-full transition-all duration-150 ${
           isDraggingTile ? 'h-6 px-1.5' : 'h-5 px-1'
-        } ${isDropArmed ? 'scale-125 bg-sky-400/35 ring-2 ring-sky-300' : ''}`}
+        } ${canDragReorder ? 'cursor-grab active:cursor-grabbing' : ''} ${
+          isDropArmed || isReorderTarget ? 'scale-125 bg-sky-400/35 ring-2 ring-sky-300' : ''
+        }`}
       >
         {isPinned ? (
           <span
@@ -119,7 +144,11 @@ export const PageDots: React.FC = () => {
   const showPageIndicator = useDesktopStore((s) => s.settings.layout.showPageIndicator);
   const setCurrentPage = useDesktopStore((s) => s.setCurrentPage);
   const addPage = useDesktopStore((s) => s.addPage);
+  const reorderPages = useDesktopStore((s) => s.reorderPages);
   const openContextMenu = useModalStore((s) => s.openContextMenu);
+
+  const [draggingPageIdx, setDraggingPageIdx] = useState<number | null>(null);
+  const [dragOverPageIdx, setDragOverPageIdx] = useState<number | null>(null);
 
   const activeDrag = useActiveDrag();
   const { hoveredPageDotIndex } = useDesktopOverlayDnd();
@@ -129,6 +158,44 @@ export const PageDots: React.FC = () => {
   }
 
   const isDraggingTile = activeDrag?.zone === 'grid' || activeDrag?.zone === 'folder-item';
+  const hasPinnedHome = pages[0]?.pinned === true;
+
+  const handleDragStartPage = (index: number, e: React.DragEvent) => {
+    if (isDraggingTile || pages[index]?.pinned) {
+      e.preventDefault();
+      return;
+    }
+    setDraggingPageIdx(index);
+    e.dataTransfer.effectAllowed = 'move';
+    e.dataTransfer.setData('text/plain', String(index));
+  };
+
+  const handleDragOverPage = (index: number, e: React.DragEvent) => {
+    if (draggingPageIdx === null && !e.dataTransfer.types.includes('text/plain')) return;
+    if (hasPinnedHome && index === 0) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'move';
+    if (dragOverPageIdx !== index) {
+      setDragOverPageIdx(index);
+    }
+  };
+
+  const handleDropPage = (targetIndex: number, e: React.DragEvent) => {
+    e.preventDefault();
+    const fromIdx = draggingPageIdx ?? Number.parseInt(e.dataTransfer.getData('text/plain'), 10);
+    setDraggingPageIdx(null);
+    setDragOverPageIdx(null);
+    if (!Number.isInteger(fromIdx) || fromIdx < 0 || fromIdx >= pages.length) return;
+    if (hasPinnedHome && (fromIdx === 0 || targetIndex === 0)) return;
+    if (fromIdx !== targetIndex) {
+      reorderPages(fromIdx, targetIndex);
+    }
+  };
+
+  const handleDragEndPage = () => {
+    setDraggingPageIdx(null);
+    setDragOverPageIdx(null);
+  };
 
   const handleAddPage = () => {
     const idx = addPage();
@@ -166,8 +233,14 @@ export const PageDots: React.FC = () => {
           isActive={index === currentPage}
           isDropArmed={hoveredPageDotIndex === index}
           isDraggingTile={isDraggingTile}
+          canDragReorder={!page.pinned && !isDraggingTile && pages.length > 1}
+          isReorderTarget={dragOverPageIdx === index && draggingPageIdx !== index}
           onSelect={() => setCurrentPage(index)}
           onContextMenu={(e) => handleDotContextMenu(e, index, page.id)}
+          onDragStartPage={handleDragStartPage}
+          onDragOverPage={handleDragOverPage}
+          onDropPage={handleDropPage}
+          onDragEndPage={handleDragEndPage}
         />
       ))}
 

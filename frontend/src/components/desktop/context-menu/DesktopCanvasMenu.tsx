@@ -21,11 +21,13 @@ import {
   Trash2,
 } from 'lucide-react';
 import { toast } from '@/components/desktop/ToastContainer';
+import { useI18n } from '@/i18n';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
 import { MenuButton, MenuDivider, MenuSectionTitle } from './MenuPrimitives';
 
 export const EmptyDesktopMenu: React.FC<{ pageIndex: number }> = ({ pageIndex }) => {
+  const { t, locale } = useI18n();
   const closeContextMenu = useModalStore((s) => s.closeContextMenu);
   const openModal = useModalStore((s) => s.openModal);
 
@@ -43,13 +45,21 @@ export const EmptyDesktopMenu: React.FC<{ pageIndex: number }> = ({ pageIndex })
     <>
       <MenuButton
         icon={<Plus className="h-4 w-4" />}
-        label="添加新图标 / 组件"
+        label={locale === 'en-US' ? t('contextMenu.addIcon') : '添加新图标 / 组件'}
         onClick={() => openModal('addIcon')}
       />
       {layoutMode !== 'minimal' && (
         <MenuButton
           icon={<Sparkles className="h-4 w-4 text-sky-500" />}
-          label={isEditMode ? '完成整理桌面' : '✨ 整理桌面（编辑模式）'}
+          label={
+            isEditMode
+              ? locale === 'en-US'
+                ? t('contextMenu.finishEdit')
+                : '完成整理桌面'
+              : locale === 'en-US'
+                ? t('contextMenu.editLayout')
+                : '✨ 整理桌面（编辑模式）'
+          }
           onClick={() => {
             toggleEditMode();
             closeContextMenu();
@@ -58,7 +68,7 @@ export const EmptyDesktopMenu: React.FC<{ pageIndex: number }> = ({ pageIndex })
       )}
       <MenuButton
         icon={<FolderPlus className="h-4 w-4" />}
-        label="新建文件夹"
+        label={t('contextMenu.newFolder')}
         onClick={() => {
           createEmptyFolder('新建文件夹', pageIndex);
           toast.success('已新建文件夹');
@@ -77,7 +87,7 @@ export const EmptyDesktopMenu: React.FC<{ pageIndex: number }> = ({ pageIndex })
       <MenuDivider />
       <MenuButton
         icon={<ImageIcon className="h-4 w-4" />}
-        label="更换壁纸"
+        label={t('contextMenu.changeWallpaper')}
         onClick={() => openModal('wallpaper')}
       />
       <MenuButton
@@ -88,7 +98,7 @@ export const EmptyDesktopMenu: React.FC<{ pageIndex: number }> = ({ pageIndex })
             <LayoutGrid className="h-4 w-4" />
           )
         }
-        label={layoutMode === 'widget' ? '切换极简模式' : '切换组件模式'}
+        label={layoutMode === 'widget' ? t('topBar.minimalMode') : t('topBar.widgetMode')}
         onClick={() => {
           toggleLayoutMode();
           closeContextMenu();
@@ -117,7 +127,7 @@ export const EmptyDesktopMenu: React.FC<{ pageIndex: number }> = ({ pageIndex })
       <MenuDivider />
       <MenuButton
         icon={<Settings className="h-4 w-4" />}
-        label="系统设置"
+        label={locale === 'en-US' ? t('contextMenu.settings') : '系统设置'}
         onClick={() => openModal('settings')}
       />
     </>

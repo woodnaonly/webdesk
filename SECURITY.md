@@ -6,8 +6,8 @@ WebDesk 仅对当前最新的主线发布版本提供安全修复支持：
 
 | 版本 | 安全支持状态 |
 | --- | --- |
-| `1.x`（最新 Release） | ✅ 支持 |
-| `< 1.0` / 未维护分支 | ❌ 不再支持 |
+| `2.x`（最新 Release） | ✅ 支持 |
+| `< 2.0` / 未维护分支 | ❌ 不再支持 |
 
 ---
 
@@ -48,6 +48,6 @@ WebDesk 仅对当前最新的主线发布版本提供安全修复支持：
 - [ ] **可选指标端点鉴权**：若启用 Prometheus `/metrics` / `/api/v1/metrics` 采集，请配置长度不少于 32 字节的高熵 `METRICS_TOKEN`（生产/严格模式强制校验长度 >= 32 字节并附带鉴权失败限流）并避免将指标端点暴露至公网（未配置时默认返回 `404` 关闭）。
 - [ ] **最小权限容器运行**：
   - 默认 `docker-compose.yml` 已启用 `read_only: true`、`no-new-privileges:true`、`cap_drop: [ALL]`；
-  - 在 Kubernetes 或极致无特权场景中，优先使用 `runtime-rootless` 构建目标或预先 `chown -R 1000:1000 ./data` 并启用 `user: "1000:1000"` + 移除 `cap_add`。
+  - 在 Docker Compose 极致无特权场景中，优先执行 `chown -R 1000:1000 ./data` 并叠加 `docker-compose.rootless.yml` 切换 Distroless 无 Shell 镜像且通过 `cap_add: !reset []` 实现真零 Capabilities 运行；在 Kubernetes 中配合 `docs/deploy/kubernetes-rootless.yaml` 中的 `NetworkPolicy` 仅允许 Ingress Controller 与 Prometheus 访问 3000 端口。
 - [ ] **上传限流与配额控制**：合理配置 `MAX_UPLOAD_QUOTA_MB`（默认 `100`）与 `UPLOAD_RATE_LIMIT_PER_MIN`（默认 `20`），避免磁盘被异常上传耗尽。
 - [ ] **本地磁盘存储与定期热备**：确保 `./data` 挂载在宿主机本地文件系统（严禁 NFS/SMB），并配置定时 `node scripts/backup-sqlite.mjs` 在线热备与定期 `restore-sqlite.mjs` 完整性演练。

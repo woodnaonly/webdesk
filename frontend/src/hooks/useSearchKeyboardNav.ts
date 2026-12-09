@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type React from 'react';
 import type { SearchEngine } from '../types/index.ts';
+import { isImeComposing } from '../utils/keyboard.ts';
+import type { OmniCommandItem } from '../utils/omniCommands.ts';
+import type { SafeMathEvalResult } from '../utils/safeMathEval.ts';
 
 export const ENGINE_SWITCH_HINT_DURATION_MS = 1450;
 
@@ -9,6 +12,8 @@ export interface SearchHitBase {
 }
 
 export type SearchNavigableRow<THit extends SearchHitBase = SearchHitBase> =
+  | { kind: 'command'; key: string; command: OmniCommandItem }
+  | { kind: 'math'; key: string; result: SafeMathEvalResult }
   | { kind: 'direct-url'; key: string; url: string }
   | { kind: 'web-search'; key: string; query: string }
   | { kind: 'local'; key: string; hit: THit }
@@ -25,11 +30,14 @@ export interface BuildNavigableRowsParams<THit extends SearchHitBase> {
   showHistory: boolean;
   showSuggestions: boolean;
   localSearchFirst: boolean;
+  isCommandMode?: boolean;
+  commands?: readonly OmniCommandItem[];
+  mathResult?: SafeMathEvalResult | null;
 }
 
 /**
- * Build unified navigable list across direct-url, local hits, web-search fallback,
- * online suggestions, or search history.
+ * Build unified navigable list across commands, inline math, direct-url, local hits,
+ * web-search fallback, online suggestions, or search history.
  */
 export function buildNavigableRows<THit extends SearchHitBase>(
   params: BuildNavigableRowsParams<THit>,
@@ -44,6 +52,9 @@ export function buildNavigableRows<THit extends SearchHitBase>(
     showHistory,
     showSuggestions,
     localSearchFirst,
+    isCommandMode = false,
+    commands = [],
+    mathResult = null,
   } = params;
 
   if (!isOpen) return [];
@@ -59,7 +70,23 @@ export function buildNavigableRows<THit extends SearchHitBase>(
     return [];
   }
 
+  if (isCommandMode) {
+    return commands.map((command) => ({
+      kind: 'command' as const,
+      key: `cmd-${command.id}`,
+      command,
+    }));
+  }
+
   const rows: SearchNavigableRow<THit>[] = [];
+
+  if (mathResult) {
+    rows.push({
+      kind: 'math',
+      key: `math-${mathResult.copyText}`,
+      result: mathResult,
+    });
+  }
 
   if (directUrl) {
     rows.push({
@@ -109,9 +136,22 @@ export function computeDefaultActiveIndex(params: {
   directUrl: string | null;
   localSearchFirst: boolean;
   localHitsCount: number;
+  isCommandMode?: boolean;
+  commandsCount?: number;
+  hasMathResult?: boolean;
 }): number {
-  const { trimmedQuery, directUrl, localSearchFirst, localHitsCount } = params;
+  const {
+    trimmedQuery,
+    directUrl,
+    localSearchFirst,
+    localHitsCount,
+    isCommandMode = false,
+    commandsCount = 0,
+    hasMathResult = false,
+  } = params;
   if (!trimmedQuery) return -1;
+  if (isCommandMode) return commandsCount > 0 ? 0 : -1;
+  if (hasMathResult) return 0;
   if (directUrl) return 0;
   if (localSearchFirst && localHitsCount > 0) return 0;
   return -1;
@@ -141,6 +181,8 @@ export function cycleEngineIndex(
 export type EnterKeyAction<THit extends SearchHitBase> =
   | { type: 'translate-external' }
   | { type: 'translate-run' }
+  | { type: 'execute-command'; command: OmniCommandItem }
+  | { type: 'copy-math'; result: SafeMathEvalResult }
   | { type: 'locate-local-hit'; hit: THit }
   | { type: 'execute-local-hit'; hit: THit }
   | { type: 'direct-url'; url: string }
@@ -199,6 +241,10 @@ export function resolveEnterKeyAction<THit extends SearchHitBase>(params: {
 
   if (activeRow) {
     switch (activeRow.kind) {
+      case 'command':
+        return { type: 'execute-command', command: activeRow.command };
+      case 'math':
+        return { type: 'copy-math', result: activeRow.result };
       case 'direct-url':
         return { type: 'direct-url', url: activeRow.url };
       case 'web-search':
@@ -233,6 +279,11 @@ export interface UseSearchKeyboardNavOptions<THit extends SearchHitBase> {
   showHistory: boolean;
   showSuggestions: boolean;
   localSearchFirst: boolean;
+  isCommandMode?: boolean;
+  commands?: readonly OmniCommandItem[];
+  mathResult?: SafeMathEvalResult | null;
+  /** Optional legacy preference (default false to comply with WCAG 2.1.2 keyboard navigation) */
+  tabSwitchEngine?: boolean;
   enabledEngines: readonly SearchEngine[];
   activeEngine: SearchEngine | undefined;
   onSetActiveEngine: (engineId: string) => void;
@@ -244,6 +295,8 @@ export interface UseSearchKeyboardNavOptions<THit extends SearchHitBase> {
   onExecuteSearch: (query: string) => void;
   onExecuteLocalHit: (hit: THit) => void;
   onLocateLocalHit: (hit: THit) => boolean;
+  onExecuteCommand?: (command: OmniCommandItem) => void;
+  onCopyMathResult?: (result: SafeMathEvalResult) => void;
   onRunTranslate: () => void;
   onOpenExternalTranslate: () => void;
 }
@@ -263,6 +316,10 @@ export function useSearchKeyboardNav<THit extends SearchHitBase>({
   showHistory,
   showSuggestions,
   localSearchFirst,
+  isCommandMode = false,
+  commands = [],
+  mathResult = null,
+  tabSwitchEngine = false,
   enabledEngines,
   activeEngine,
   onSetActiveEngine,
@@ -274,6 +331,8 @@ export function useSearchKeyboardNav<THit extends SearchHitBase>({
   onExecuteSearch,
   onExecuteLocalHit,
   onLocateLocalHit,
+  onExecuteCommand,
+  onCopyMathResult,
   onRunTranslate,
   onOpenExternalTranslate,
 }: UseSearchKeyboardNavOptions<THit>) {
@@ -319,7 +378,8 @@ export function useSearchKeyboardNav<THit extends SearchHitBase>({
     };
   }, [onFocusSearchShortcut, onOpenTranslateShortcut]);
 
-  // Reset default active highlight ONLY when query, directUrl, or localSearchFirst changes
+  // Reset default active highlight ONLY when query, command mode, math, directUrl, or localSearchFirst changes
+  const hasMathResult = mathResult !== null;
   useEffect(() => {
     setActiveIndex(
       computeDefaultActiveIndex({
@@ -327,9 +387,20 @@ export function useSearchKeyboardNav<THit extends SearchHitBase>({
         directUrl,
         localSearchFirst,
         localHitsCount: localHits.length,
+        isCommandMode,
+        commandsCount: commands.length,
+        hasMathResult,
       }),
     );
-  }, [trimmedQuery, directUrl, localSearchFirst, localHits.length]);
+  }, [
+    trimmedQuery,
+    directUrl,
+    localSearchFirst,
+    localHits.length,
+    isCommandMode,
+    commands.length,
+    hasMathResult,
+  ]);
 
   const navigableRows: SearchNavigableRow<THit>[] = useMemo(
     () =>
@@ -343,6 +414,9 @@ export function useSearchKeyboardNav<THit extends SearchHitBase>({
         showHistory,
         showSuggestions,
         localSearchFirst,
+        isCommandMode,
+        commands,
+        mathResult,
       }),
     [
       isFocused,
@@ -356,6 +430,9 @@ export function useSearchKeyboardNav<THit extends SearchHitBase>({
       showHistory,
       showSuggestions,
       localSearchFirst,
+      isCommandMode,
+      commands,
+      mathResult,
     ],
   );
 
@@ -401,9 +478,31 @@ export function useSearchKeyboardNav<THit extends SearchHitBase>({
 
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLInputElement>) => {
-      if (e.key === 'Tab') {
+      // Never intercept keys while an IME composition session is active (e.g. CJK Pinyin confirmation)
+      if (isImeComposing(e)) {
+        return;
+      }
+
+      // Standard non-trapping shortcuts for switching search engines:
+      // Alt + ArrowDown / ArrowUp, or Ctrl/Cmd + ] / [
+      if (e.altKey && !e.ctrlKey && !e.metaKey && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
         e.preventDefault();
-        handleCycleEngine(e.shiftKey ? -1 : 1);
+        handleCycleEngine(e.key === 'ArrowDown' ? 1 : -1);
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === ']' || e.key === '[')) {
+        e.preventDefault();
+        handleCycleEngine(e.key === ']' ? 1 : -1);
+        return;
+      }
+
+      // Tab / Shift+Tab engine cycling is opt-in (default false) to preserve standard WCAG 2.1.2 focus flow
+      if (e.key === 'Tab') {
+        if (tabSwitchEngine) {
+          e.preventDefault();
+          handleCycleEngine(e.shiftKey ? -1 : 1);
+        }
         return;
       }
 
@@ -413,14 +512,14 @@ export function useSearchKeyboardNav<THit extends SearchHitBase>({
         return;
       }
 
-      if (e.key === 'ArrowDown' && navigableRows.length > 0) {
+      if (e.key === 'ArrowDown' && !e.altKey && navigableRows.length > 0) {
         e.preventDefault();
         keyboardNavRef.current = true;
         setActiveIndex((prev) => stepActiveIndex(prev, 1, navigableRows.length));
         return;
       }
 
-      if (e.key === 'ArrowUp' && navigableRows.length > 0) {
+      if (e.key === 'ArrowUp' && !e.altKey && navigableRows.length > 0) {
         e.preventDefault();
         keyboardNavRef.current = true;
         setActiveIndex((prev) => stepActiveIndex(prev, -1, navigableRows.length));
@@ -449,6 +548,12 @@ export function useSearchKeyboardNav<THit extends SearchHitBase>({
           case 'translate-run':
             onRunTranslate();
             return;
+          case 'execute-command':
+            onExecuteCommand?.(action.command);
+            return;
+          case 'copy-math':
+            onCopyMathResult?.(action.result);
+            return;
           case 'locate-local-hit':
             if (!onLocateLocalHit(action.hit)) {
               onExecuteLocalHit(action.hit);
@@ -461,6 +566,7 @@ export function useSearchKeyboardNav<THit extends SearchHitBase>({
             onExecuteDirectUrl(action.url);
             return;
           case 'web-search':
+            if (isCommandMode) return;
             if (action.syncQueryText) {
               onSetQuery(action.query);
             }
@@ -474,9 +580,12 @@ export function useSearchKeyboardNav<THit extends SearchHitBase>({
       directUrl,
       handleCycleEngine,
       inputRef,
+      isCommandMode,
       localHits,
       navigableRows,
       onCloseAllPopovers,
+      onCopyMathResult,
+      onExecuteCommand,
       onExecuteDirectUrl,
       onExecuteLocalHit,
       onExecuteSearch,
@@ -485,6 +594,7 @@ export function useSearchKeyboardNav<THit extends SearchHitBase>({
       onRunTranslate,
       onSetQuery,
       query,
+      tabSwitchEngine,
       translateOpen,
       trimmedQuery,
     ],

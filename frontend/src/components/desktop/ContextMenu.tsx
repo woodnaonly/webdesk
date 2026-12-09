@@ -66,18 +66,12 @@ const ContextMenuOpen: React.FC<{ contextMenu: ContextMenuState }> = ({ contextM
     };
   }, [closeContextMenu]);
 
-  // Focus menu container on open so ArrowDown / ArrowUp immediately navigate menu items
+  // Capture previously focused element once on mount and restore it only when menu actually unmounts,
+  // preventing inline rename transitions from stealing focus away from the rename input.
   useEffect(() => {
-    if (inlineEditing) return;
     const prevFocused =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const rafId = window.requestAnimationFrame(() => {
-      if (menuRef.current && !menuRef.current.contains(document.activeElement)) {
-        menuRef.current.focus({ preventScroll: true });
-      }
-    });
     return () => {
-      window.cancelAnimationFrame(rafId);
       if (prevFocused && document.contains(prevFocused)) {
         try {
           prevFocused.focus({ preventScroll: true });
@@ -85,6 +79,19 @@ const ContextMenuOpen: React.FC<{ contextMenu: ContextMenuState }> = ({ contextM
           // ignore
         }
       }
+    };
+  }, []);
+
+  // Focus menu container when not in inline editing mode so ArrowDown / ArrowUp work immediately
+  useEffect(() => {
+    if (inlineEditing) return;
+    const rafId = window.requestAnimationFrame(() => {
+      if (menuRef.current && !menuRef.current.contains(document.activeElement)) {
+        menuRef.current.focus({ preventScroll: true });
+      }
+    });
+    return () => {
+      window.cancelAnimationFrame(rafId);
     };
   }, [inlineEditing]);
 

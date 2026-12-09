@@ -10,15 +10,17 @@ use axum::{
     routing::get,
     Json, Router,
 };
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::{
     db,
-    error::AppError,
+    error::{reason_codes, AppError},
     middleware::ClientIp,
     models::{ApiResponse, AppState, HealthData},
 };
 
+pub mod admin;
 pub mod auth;
 pub mod config;
 pub mod directory;
@@ -31,7 +33,26 @@ pub mod widgets;
 const METRICS_AUTH_FAILURE_WINDOW: Duration = Duration::from_secs(60);
 const METRICS_AUTH_FAILURE_LIMIT_PER_MIN: usize = 10;
 
-async fn health(State(state): State<Arc<AppState>>) -> (StatusCode, Json<ApiResponse<HealthData>>) {
+#[derive(Debug, Serialize)]
+struct LivezData {
+    status: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+struct DegradedHealthResponse {
+    code: i32,
+    #[serde(rename = "errorCode")]
+    error_code: &'static str,
+    data: HealthData,
+    message: &'static str,
+}
+
+/// Zero-I/O process liveness probe (`GET /api/v1/livez`) for Kubernetes `livenessProbe`.
+async fn livez() -> Json<ApiResponse<LivezData>> {
+    ApiResponse::ok(LivezData { status: "ok" })
+}
+
+async fn health(State(state): State<Arc<AppState>>) -> Response {
     let read_ok = !state.read_db.is_closed()
         && sqlx::query_scalar::<_, i32>("SELECT 1")
             .fetch_one(&state.read_db)
@@ -52,16 +73,18 @@ async fn health(State(state): State<Arc<AppState>>) -> (StatusCode, Json<ApiResp
     };
 
     if healthy {
-        (StatusCode::OK, ApiResponse::ok(data))
+        (StatusCode::OK, ApiResponse::ok(data)).into_response()
     } else {
         (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(ApiResponse {
+            Json(DegradedHealthResponse {
                 code: StatusCode::SERVICE_UNAVAILABLE.as_u16() as i32,
+                error_code: reason_codes::SERVICE_UNAVAILABLE,
                 data,
                 message: "degraded",
             }),
         )
+            .into_response()
     }
 }
 
@@ -82,7 +105,12 @@ fn extract_metrics_token(headers: &HeaderMap) -> Option<&str> {
         .and_then(|v| v.to_str().ok())
     {
         let trimmed = auth.trim();
-        if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+        if trimmed.len() > 7
+            && trimmed
+                .as_bytes()
+                .get(..7)
+                .is_some_and(|b| b.eq_ignore_ascii_case(b"bearer "))
+        {
             let tok = trimmed[7..].trim();
             if !tok.is_empty() {
                 return Some(tok);
@@ -104,7 +132,7 @@ pub async fn metrics_handler(
     client_ip: ClientIp,
     headers: HeaderMap,
 ) -> Response {
-    let Some(expected_token) = state.config.metrics_token.as_deref() else {
+    let Some(expected_token) = state.config.metrics_token.as_deref().map(String::as_str) else {
         return AppError::NotFound("接口不存在".to_string()).into_response();
     };
 
@@ -149,8 +177,10 @@ pub async fn metrics_handler(
         + state.widget_rate_limiter.len()
         + state.upload_rate_limiter.len()
         + state.write_rate_limiter.len()
-        + state.metrics_rate_limiter.len();
+        + state.metrics_rate_limiter.len()
+        + state.admin_rate_limiter.len();
     let uptime_secs = state.started_at.elapsed().as_secs();
+    let logs_dropped = crate::ops::logs_dropped_total();
 
     let body = format!(
         concat!(
@@ -195,7 +225,10 @@ pub async fn metrics_handler(
             "webdesk_sqlite_pool_connections{{pool=\"read\",state=\"idle\"}} {db_r_idle}\n",
             "# HELP webdesk_rate_limit_tracked_keys Total active rate-limit keys tracked in memory.\n",
             "# TYPE webdesk_rate_limit_tracked_keys gauge\n",
-            "webdesk_rate_limit_tracked_keys {rl_keys}\n"
+            "webdesk_rate_limit_tracked_keys {rl_keys}\n",
+            "# HELP webdesk_logs_dropped_total Total async log records dropped when the background writer channel was full.\n",
+            "# TYPE webdesk_logs_dropped_total counter\n",
+            "webdesk_logs_dropped_total {logs_dropped}\n"
         ),
         uptime = uptime_secs,
         http_total = m.http_requests_total.load(Ordering::Relaxed),
@@ -215,6 +248,7 @@ pub async fn metrics_handler(
         db_r_size = state.read_db.size(),
         db_r_idle = state.read_db.num_idle(),
         rl_keys = rate_limit_keys,
+        logs_dropped = logs_dropped,
     );
 
     let mut res = (StatusCode::OK, body).into_response();
@@ -229,9 +263,11 @@ pub async fn metrics_handler(
 
 pub fn api_router() -> Router<Arc<AppState>> {
     Router::new()
+        .route("/livez", get(livez))
         .route("/health", get(health))
         .route("/metrics", get(metrics_handler))
         .merge(auth::router())
+        .merge(admin::router())
         .merge(config::router())
         .merge(upload::router())
         .merge(directory::router())

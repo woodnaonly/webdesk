@@ -116,7 +116,7 @@ const SortableDockItem: React.FC<SortableDockItemProps> = React.memo(
             onTooltipChange(null);
             onContextMenu(e, item);
           }}
-          className={`flex cursor-pointer flex-col items-center rounded-[inherit] outline-none transition-transform duration-150 ease-out hover:-translate-y-1.5 hover:scale-110 active:scale-95 focus-visible:ring-2 focus-visible:ring-[#1890ff] focus-visible:ring-offset-2 focus-visible:ring-offset-transparent ${
+          className={`flex cursor-pointer flex-col items-center rounded-[inherit] outline-none transition-transform duration-150 ease-out hover:-translate-y-1.5 hover:scale-110 active:scale-95 focus-visible:ring-2 focus-visible:ring-[var(--p-c)] focus-visible:ring-offset-2 focus-visible:ring-offset-transparent ${
             isHighlighted ? 'tile-highlight-pulse' : ''
           }`}
           style={{ borderRadius: iconRadius }}

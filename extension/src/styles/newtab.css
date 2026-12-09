@@ -1,3 +1,55 @@
 @import "../../../frontend/src/index.css";
 @custom-variant dark (&:where(.dark, .dark *, [data-theme="dark"], [data-theme="dark"] *));
 @source "../../../frontend/src";
+
+@layer base {
+  :root {
+    --webdesk-boot-bg: #f1f5f9;
+    --webdesk-boot-fg: #0f172a;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]):not([data-theme="sunset"]) {
+      --webdesk-boot-bg: #0f172a;
+      --webdesk-boot-fg: #f8fafc;
+      color-scheme: dark;
+    }
+  }
+
+  html[data-theme="light"] {
+    --webdesk-boot-bg: #f1f5f9;
+    --webdesk-boot-fg: #0f172a;
+  }
+
+  html.dark,
+  html[data-theme="dark"] {
+    --webdesk-boot-bg: #0f172a;
+    --webdesk-boot-fg: #f8fafc;
+  }
+
+  html[data-theme="sunset"] {
+    --webdesk-boot-bg: #faf3ea;
+    --webdesk-boot-fg: #3b2416;
+  }
+
+  html.dark[data-theme="sunset"] {
+    --webdesk-boot-bg: #1e1612;
+    --webdesk-boot-fg: #f8fafc;
+  }
+
+  /* Keep the boot backdrop strictly on `html` (root canvas) so `body` stays transparent
+     and NEVER paints an opaque z-index:0 sheet over `<WallpaperLayer />` (`-z-10`). */
+  html {
+    background-color: var(--webdesk-boot-bg);
+    background-image: var(--webdesk-boot-poster, var(--webdesk-boot-bg-image, none));
+    background-size: cover;
+    background-position: center;
+    background-repeat: no-repeat;
+    color: var(--webdesk-boot-fg);
+  }
+
+  .ext-newtab-boot {
+    background: transparent;
+    color: var(--webdesk-boot-fg);
+  }
+}

@@ -1,12 +1,15 @@
 import {
+  type AppLocale,
   chromeStorageLocalGetDetailed,
   chromeStorageSessionGetDetailed,
   DEFAULT_OFFICIAL_SERVER_URL,
   EXTENSION_STORAGE_KEYS,
   type ExtensionAuthStorageMode,
   isChromeStorageSessionAvailable,
+  normalizeAppLocale,
   normalizeExtensionAuthStorageMode,
 } from '@webdesk/shared';
+import { setLocale } from '../../i18n/core.ts';
 import {
   clearLocalAccountPrivacyCaches,
   extractCleanToken,
@@ -15,6 +18,7 @@ import {
   getInternalAuthToken,
   onAuthStorageModeChange,
   purgePlaintextLocalStorageToken,
+  readPersistedAuthStorageMode,
   setInternalAuthStorageMode,
   setInternalAuthToken,
 } from './authState.ts';
@@ -64,6 +68,7 @@ export function hydrateExtensionStorage(): Promise<{
       EXTENSION_STORAGE_KEYS.SERVER_URL,
       EXTENSION_STORAGE_KEYS.AUTH_TOKEN,
       EXTENSION_STORAGE_KEYS.AUTH_STORAGE_MODE,
+      EXTENSION_STORAGE_KEYS.LOCALE,
     ];
 
     try {
@@ -121,10 +126,23 @@ export function hydrateExtensionStorage(): Promise<{
 
       purgePlaintextLocalStorageToken();
 
-      const resolvedMode = normalizeExtensionAuthStorageMode(
-        data[EXTENSION_STORAGE_KEYS.AUTH_STORAGE_MODE],
-      );
-      if (!readFailed || EXTENSION_STORAGE_KEYS.AUTH_STORAGE_MODE in data) {
+      let rawLocale = data[EXTENSION_STORAGE_KEYS.LOCALE];
+      if (!(EXTENSION_STORAGE_KEYS.LOCALE in data) && !readFailed) {
+        const localeRes = await chromeStorageLocalGetDetailed([EXTENSION_STORAGE_KEYS.LOCALE]);
+        if (!localeRes.hasError && EXTENSION_STORAGE_KEYS.LOCALE in localeRes.data) {
+          rawLocale = localeRes.data[EXTENSION_STORAGE_KEYS.LOCALE];
+        }
+      }
+      if (typeof rawLocale === 'string' && rawLocale.trim()) {
+        setLocale(normalizeAppLocale(rawLocale), { persist: true, syncExtension: false });
+      }
+
+      const hasModeInData = EXTENSION_STORAGE_KEYS.AUTH_STORAGE_MODE in data;
+      const resolvedMode =
+        !readFailed || hasModeInData
+          ? normalizeExtensionAuthStorageMode(data[EXTENSION_STORAGE_KEYS.AUTH_STORAGE_MODE])
+          : readPersistedAuthStorageMode();
+      if (!readFailed || hasModeInData) {
         setInternalAuthStorageMode(resolvedMode);
       }
 
@@ -202,6 +220,7 @@ export function subscribeExtensionStorageChanges(handlers: {
   onServerUrlChange?: (url: string) => void;
   onAuthTokenChange?: (token: string | null) => void;
   onAuthStorageModeChange?: (mode: ExtensionAuthStorageMode) => void;
+  onLocaleChange?: (locale: AppLocale) => void;
 }): () => void {
   const unsubLocalMode = handlers.onAuthStorageModeChange
     ? onAuthStorageModeChange(handlers.onAuthStorageModeChange)
@@ -224,6 +243,15 @@ export function subscribeExtensionStorageChanges(handlers: {
       );
       setInternalAuthStorageMode(nextMode);
       handlers.onAuthStorageModeChange?.(nextMode);
+    }
+
+    if (areaName === 'local' && EXTENSION_STORAGE_KEYS.LOCALE in changes) {
+      const rawLocale = changes[EXTENSION_STORAGE_KEYS.LOCALE]?.newValue;
+      if (typeof rawLocale === 'string' && rawLocale.trim()) {
+        const nextLocale = normalizeAppLocale(rawLocale);
+        setLocale(nextLocale, { persist: true, syncExtension: false });
+        handlers.onLocaleChange?.(nextLocale);
+      }
     }
 
     if (areaName === 'local' && EXTENSION_STORAGE_KEYS.SERVER_URL in changes) {

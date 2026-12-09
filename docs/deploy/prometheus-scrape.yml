@@ -1,0 +1,11 @@
+# ==============================================================================
+# Notice: Split into Validatable Prometheus Config & Rule Files
+#
+# Prometheus requires scrape configuration (`scrape_configs`) and alerting rules
+# (`groups`) to live in separate YAML files so `promtool check config` and
+# `promtool check rules` can validate them directly.
+#
+# Use the split templates under `docs/deploy/prometheus/`:
+#   - Scrape config : docs/deploy/prometheus/prometheus.yml
+#   - Alerting rules: docs/deploy/prometheus/alerts.yml
+# ==============================================================================

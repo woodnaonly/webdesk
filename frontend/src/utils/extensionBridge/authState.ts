@@ -12,9 +12,11 @@ import {
   type ExtensionAuthStorageMode,
   isChromeStorageSessionAvailable,
   normalizeExtensionAuthStorageMode,
+  SESSION_PRIVACY_EXACT_KEYS,
   SESSION_PRIVACY_PREFIXES,
   WEB_STORAGE_KEYS,
 } from '@webdesk/shared';
+import { clearAllIdbAssets } from '../wallpaperCache.ts';
 import {
   chromeStorageRemove,
   chromeStorageSet,
@@ -22,8 +24,34 @@ import {
   setLastMirroredUser,
 } from './chromeRuntime.ts';
 
+export function readPersistedAuthStorageMode(): ExtensionAuthStorageMode {
+  if (typeof window === 'undefined' || !window.localStorage) {
+    return 'local';
+  }
+  try {
+    return normalizeExtensionAuthStorageMode(
+      window.localStorage.getItem(EXTENSION_STORAGE_KEYS.AUTH_STORAGE_MODE),
+    );
+  } catch {
+    return 'local';
+  }
+}
+
+export function persistAuthStorageModeToLocalStorage(mode: ExtensionAuthStorageMode): void {
+  if (typeof window === 'undefined' || !window.localStorage) {
+    return;
+  }
+  try {
+    if (window.localStorage.getItem(EXTENSION_STORAGE_KEYS.AUTH_STORAGE_MODE) !== mode) {
+      window.localStorage.setItem(EXTENSION_STORAGE_KEYS.AUTH_STORAGE_MODE, mode);
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+}
+
 let inMemoryAuthToken: string | null = null;
-let currentAuthStorageMode: ExtensionAuthStorageMode = 'local';
+let currentAuthStorageMode: ExtensionAuthStorageMode = readPersistedAuthStorageMode();
 
 const authStorageModeListeners = new Set<(mode: ExtensionAuthStorageMode) => void>();
 
@@ -52,6 +80,7 @@ export function getInternalAuthToken(): string | null {
 
 export function setInternalAuthStorageMode(mode: ExtensionAuthStorageMode): void {
   currentAuthStorageMode = mode;
+  persistAuthStorageModeToLocalStorage(mode);
 }
 
 export function notifyAuthStorageModeListeners(mode: ExtensionAuthStorageMode): void {
@@ -114,12 +143,21 @@ export function clearLocalAccountPrivacyCaches(options?: {
         : null;
     const boundUserId =
       typeof ls.getItem === 'function' ? ls.getItem(WEB_STORAGE_KEYS.BOUND_USER_ID) : null;
+    const hadBoundUser = typeof boundUserId === 'string' && boundUserId.trim().length > 0;
 
     if (!preserveId || (boundUserId && boundUserId.trim() !== preserveId)) {
       ls.removeItem(WEB_STORAGE_KEYS.BOUND_USER_ID);
     }
 
     if (!options?.clearUserScopedCaches) {
+      // Even in persistent 'local' mode, once a previously bound user is logged out,
+      // remove shared exact-key visual caches (e.g. tiny wallpaper poster) so the logged-out
+      // user's wallpaper never leaks onto the guest boot screen.
+      if (!preserveId && hadBoundUser) {
+        for (const exactKey of SESSION_PRIVACY_EXACT_KEYS) {
+          ls.removeItem(exactKey);
+        }
+      }
       return;
     }
 
@@ -142,8 +180,18 @@ export function clearLocalAccountPrivacyCaches(options?: {
       }
     }
 
+    for (const exactKey of SESSION_PRIVACY_EXACT_KEYS) {
+      if (!preserveId) {
+        keysToDelete.push(exactKey);
+      }
+    }
+
     for (const key of keysToDelete) {
       ls.removeItem(key);
+    }
+
+    if (!preserveId) {
+      void clearAllIdbAssets().catch(() => {});
     }
   } catch {
     // Ignore storage access errors
@@ -183,10 +231,12 @@ export async function readExtensionAuthTokenAndMode(): Promise<{
     EXTENSION_STORAGE_KEYS.AUTH_STORAGE_MODE,
     EXTENSION_STORAGE_KEYS.AUTH_TOKEN,
   ]);
-  const mode = normalizeExtensionAuthStorageMode(
-    localRes.data[EXTENSION_STORAGE_KEYS.AUTH_STORAGE_MODE],
-  );
+  const mode = localRes.hasError
+    ? readPersistedAuthStorageMode()
+    : normalizeExtensionAuthStorageMode(localRes.data[EXTENSION_STORAGE_KEYS.AUTH_STORAGE_MODE]);
   if (!localRes.hasError) {
+    setInternalAuthStorageMode(mode);
+  } else {
     currentAuthStorageMode = mode;
   }
 
@@ -227,7 +277,7 @@ export async function setAuthStorageMode(nextMode: ExtensionAuthStorageMode): Pr
   const mode = normalizeExtensionAuthStorageMode(nextMode);
 
   if (!isChromeExtension()) {
-    currentAuthStorageMode = mode;
+    setInternalAuthStorageMode(mode);
     if (mode === 'session') {
       const keepUserId = extractUserIdFromToken(inMemoryAuthToken);
       clearLocalAccountPrivacyCaches({
@@ -262,8 +312,10 @@ export async function setAuthStorageMode(nextMode: ExtensionAuthStorageMode): Pr
       : (localToken ?? inMemoryAuthToken);
 
   if (mode === 'session') {
-    // Persist mode first so storage.onChanged listeners know session is authoritative
+    // Persist mode first (including localStorage mirror for fail-closed preload.js)
+    // so storage.onChanged listeners and next cold boot know session is authoritative
     // before old local token is removed.
+    persistAuthStorageModeToLocalStorage('session');
     await chromeStorageLocalSetAsync({
       [EXTENSION_STORAGE_KEYS.AUTH_STORAGE_MODE]: 'session',
     });
@@ -299,7 +351,7 @@ export async function setAuthStorageMode(nextMode: ExtensionAuthStorageMode): Pr
   }
 
   purgePlaintextLocalStorageToken();
-  currentAuthStorageMode = mode;
+  setInternalAuthStorageMode(mode);
   inMemoryAuthToken = activeToken;
   notifyAuthStorageModeListeners(mode);
   return { mode, token: activeToken };

@@ -148,8 +148,15 @@ pub fn normalize_host_for_policy(host: &str) -> String {
 pub fn is_metadata_hostname(host_lower: &str) -> bool {
     matches!(
         host_lower,
-        "metadata.google.internal" | "metadata.goog" | "metadata" | "instance-data"
+        "metadata.google.internal"
+            | "metadata.goog"
+            | "metadata"
+            | "instance-data"
+            | "metadata.tencentyun.com"
+            | "metadata.azure.com"
     ) || host_lower.ends_with(".metadata.google.internal")
+        || host_lower.ends_with(".metadata.tencentyun.com")
+        || host_lower.ends_with(".metadata.azure.com")
 }
 
 /// Unified SSRF-safe DNS resolver for `reqwest::Client`.
@@ -427,6 +434,8 @@ fn is_always_disallowed_ipv4(ip: Ipv4Addr) -> bool {
         || ip.is_broadcast()
         || ip.is_unspecified()
         || ip.is_multicast()
+        // Alibaba Cloud ECS metadata endpoint
+        || ip == Ipv4Addr::new(100, 100, 100, 200)
         || a == 0
         || a >= 240
 }
@@ -434,6 +443,11 @@ fn is_always_disallowed_ipv4(ip: Ipv4Addr) -> bool {
 fn is_always_disallowed_ipv6(ip: Ipv6Addr) -> bool {
     // Block all IPv4-mapped IPv6 addresses (`::ffff:0:0/96`) outright on outbound connections
     if ip.to_ipv4_mapped().is_some() {
+        return true;
+    }
+
+    // AWS EC2 IMDSv2 IPv6 metadata endpoint (`fd00:ec2::254`)
+    if ip == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254) {
         return true;
     }
 
@@ -567,7 +581,7 @@ fn safe_redirect_policy(max_hops: usize) -> reqwest::redirect::Policy {
 }
 
 /// Build the shared outbound HTTP client for public APIs (Bing, Weather, Suggest, Translate).
-pub fn build_general_http_client() -> reqwest::Client {
+pub fn build_general_http_client() -> Result<reqwest::Client, reqwest::Error> {
     reqwest::Client::builder()
         .no_proxy()
         .dns_resolver(Arc::new(SafeDnsResolver::public_only()))
@@ -576,11 +590,10 @@ pub fn build_general_http_client() -> reqwest::Client {
         .redirect(safe_redirect_policy(3))
         .user_agent(WEBDESK_USER_AGENT)
         .build()
-        .expect("build general safe reqwest client")
 }
 
 /// Build the shared outbound HTTP client for `/directory/fetch-icon`.
-pub fn build_icon_http_client(timeout_secs: u64) -> reqwest::Client {
+pub fn build_icon_http_client(timeout_secs: u64) -> Result<reqwest::Client, reqwest::Error> {
     reqwest::Client::builder()
         .no_proxy()
         .dns_resolver(Arc::new(SafeDnsResolver::public_only()))
@@ -589,12 +602,11 @@ pub fn build_icon_http_client(timeout_secs: u64) -> reqwest::Client {
         .redirect(safe_redirect_policy(3))
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
         .build()
-        .expect("build icon safe reqwest client")
 }
 
 /// Build the outbound HTTP client for administrator-configured `DAILY_HOT_API_URL`,
 /// permitting private/container networks while still blocking link-local & cloud metadata IPs.
-pub fn build_daily_hot_http_client() -> reqwest::Client {
+pub fn build_daily_hot_http_client() -> Result<reqwest::Client, reqwest::Error> {
     reqwest::Client::builder()
         .no_proxy()
         .dns_resolver(Arc::new(SafeDnsResolver::allow_private_service()))
@@ -603,7 +615,6 @@ pub fn build_daily_hot_http_client() -> reqwest::Client {
         .redirect(reqwest::redirect::Policy::none())
         .user_agent(WEBDESK_USER_AGENT)
         .build()
-        .expect("build daily hot service reqwest client")
 }
 
 #[cfg(test)]
@@ -766,8 +777,12 @@ mod tests {
         for metadata_url in [
             "http://169.254.169.254/latest/meta-data/",
             "http://169.254.169.254:6688/",
+            "http://100.100.100.200/latest/meta-data/",
+            "http://[fd00:ec2::254]/latest/meta-data/",
             "http://[fe80::1]:6688/",
             "http://metadata.google.internal/",
+            "http://metadata.tencentyun.com/",
+            "http://metadata.azure.com/",
             "http://0.0.0.0:6688/",
         ] {
             assert!(

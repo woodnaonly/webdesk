@@ -24,15 +24,25 @@ export interface QuickTranslateControllerProps {
   controllerRef: React.RefObject<QuickTranslateControllerHandle | null>;
 }
 
+export type TranslateLangChoice = 'auto' | 'en' | 'zh' | 'ja';
+
 export const QuickTranslateController: React.FC<QuickTranslateControllerProps> = ({
   query,
   trimmedQuery,
   autoRunOnMount = false,
   controllerRef,
 }) => {
-  const [translateTarget, setTranslateTarget] = useState<'auto' | 'en' | 'zh' | 'ja'>('auto');
+  const [translateFrom, setTranslateFrom] = useState<TranslateLangChoice>('auto');
+  const [translateTarget, setTranslateTarget] = useState<TranslateLangChoice>('auto');
+  const [autoTranslate, setAutoTranslate] = useState(false);
   const { copied: copiedTranslate, copy: copyToClipboard } = useCopyToClipboard(1800);
   const autoRanRef = useRef(false);
+  const lastAutoTranslatedRef = useRef('');
+
+  const speechSupported =
+    typeof window !== 'undefined' &&
+    'speechSynthesis' in window &&
+    typeof window.SpeechSynthesisUtterance === 'function';
 
   const {
     preferredEngine: preferredTranslateEngine,
@@ -47,25 +57,27 @@ export const QuickTranslateController: React.FC<QuickTranslateControllerProps> =
     populateFallbackResultOnError: true,
   });
 
-  const resolvedTranslateTo = resolveTranslateTargetLang(trimmedQuery, translateTarget) as
-    | 'en'
-    | 'zh'
-    | 'ja';
+  const resolvedTranslateTo = resolveTranslateTargetLang(
+    trimmedQuery,
+    translateTarget,
+    translateFrom,
+  ) as 'en' | 'zh' | 'ja';
 
   const runTranslate = useCallback(
     async (
       textToTranslate: string,
-      targetLang: 'auto' | 'en' | 'zh' | 'ja' = translateTarget,
+      targetLang: TranslateLangChoice = translateTarget,
       engineOverride?: TranslateEngine,
+      fromLang: TranslateLangChoice = translateFrom,
     ) => {
       await executeQuickTranslate({
         text: textToTranslate,
-        fromLang: 'auto',
+        fromLang,
         toLang: targetLang,
         providerOverride: engineOverride ?? preferredTranslateEngine,
       });
     },
-    [executeQuickTranslate, preferredTranslateEngine, translateTarget],
+    [executeQuickTranslate, preferredTranslateEngine, translateFrom, translateTarget],
   );
 
   const openExternal = useCallback(() => {
@@ -74,9 +86,16 @@ export const QuickTranslateController: React.FC<QuickTranslateControllerProps> =
       trimmedQuery,
       resolvedTranslateTo,
       translateResult?.externalLinks,
+      translateFrom,
     );
     openUrl(extUrl, true);
-  }, [preferredTranslateEngine, resolvedTranslateTo, translateResult?.externalLinks, trimmedQuery]);
+  }, [
+    preferredTranslateEngine,
+    resolvedTranslateTo,
+    translateFrom,
+    translateResult?.externalLinks,
+    trimmedQuery,
+  ]);
 
   useImperativeHandle(
     controllerRef,
@@ -96,14 +115,39 @@ export const QuickTranslateController: React.FC<QuickTranslateControllerProps> =
   useEffect(() => {
     if (autoRunOnMount && !autoRanRef.current && query.trim()) {
       autoRanRef.current = true;
+      lastAutoTranslatedRef.current = query.trim();
       void runTranslate(query);
     }
   }, [autoRunOnMount, query, runTranslate]);
 
+  useEffect(() => {
+    if (!autoTranslate) return;
+    if (!trimmedQuery) {
+      lastAutoTranslatedRef.current = '';
+      clearTranslate();
+      return;
+    }
+    const key = `${trimmedQuery}|${translateFrom}|${translateTarget}|${preferredTranslateEngine}`;
+    if (lastAutoTranslatedRef.current === key) return;
+    const timer = window.setTimeout(() => {
+      lastAutoTranslatedRef.current = key;
+      void runTranslate(trimmedQuery, translateTarget, preferredTranslateEngine, translateFrom);
+    }, 550);
+    return () => window.clearTimeout(timer);
+  }, [
+    autoTranslate,
+    clearTranslate,
+    preferredTranslateEngine,
+    runTranslate,
+    translateFrom,
+    translateTarget,
+    trimmedQuery,
+  ]);
+
   const handleSelectTranslateEngine = (engineId: TranslateEngine) => {
     selectPreferredEngine(engineId);
     if (query.trim()) {
-      void runTranslate(query, translateTarget, engineId);
+      void runTranslate(query, translateTarget, engineId, translateFrom);
     }
   };
 
@@ -117,23 +161,45 @@ export const QuickTranslateController: React.FC<QuickTranslateControllerProps> =
     }
   };
 
+  const handleSpeakTranslation = useCallback(() => {
+    if (!speechSupported || !translateResult?.translatedText) return;
+    try {
+      window.speechSynthesis.cancel();
+      const utterance = new window.SpeechSynthesisUtterance(translateResult.translatedText);
+      const lang = translateResult.targetLang || resolvedTranslateTo;
+      utterance.lang = lang === 'zh' ? 'zh-CN' : lang === 'ja' ? 'ja-JP' : 'en-US';
+      window.speechSynthesis.speak(utterance);
+    } catch {
+      toast.error('当前浏览器暂不支持语音朗读');
+    }
+  }, [resolvedTranslateTo, speechSupported, translateResult]);
+
   return (
     <QuickTranslatePanel
       trimmedQuery={trimmedQuery}
       preferredTranslateEngine={preferredTranslateEngine}
+      translateFrom={translateFrom}
       translateTarget={translateTarget}
       resolvedTranslateTo={resolvedTranslateTo}
+      autoTranslate={autoTranslate}
+      speechSupported={speechSupported}
       translateLoading={translateLoading}
       translateResult={translateResult}
       translateError={translateError}
       copiedTranslate={copiedTranslate}
       onSelectTranslateEngine={handleSelectTranslateEngine}
+      onChangeFromLang={(from) => {
+        setTranslateFrom(from);
+        if (trimmedQuery) void runTranslate(query, translateTarget, undefined, from);
+      }}
       onChangeTargetLang={(target) => {
         setTranslateTarget(target);
-        if (trimmedQuery) void runTranslate(query, target);
+        if (trimmedQuery) void runTranslate(query, target, undefined, translateFrom);
       }}
+      onToggleAutoTranslate={() => setAutoTranslate((prev) => !prev)}
       onRunTranslate={() => void runTranslate(query)}
       onCopyTranslation={() => void handleCopyTranslation()}
+      onSpeakTranslation={handleSpeakTranslation}
     />
   );
 };

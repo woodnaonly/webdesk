@@ -398,7 +398,7 @@ export const WeatherWidget: React.FC<WeatherWidgetProps> = ({ item }) => {
               </div>
             </div>
 
-            <div className="flex items-center gap-3 text-[10px] text-white/85">
+            <div className="flex flex-wrap items-center gap-2.5 text-[10px] text-white/85">
               <span className="flex items-center gap-0.5">
                 <Thermometer className="w-3 h-3" />
                 体感 {fmtT(data.feelsLike)}
@@ -411,6 +411,12 @@ export const WeatherWidget: React.FC<WeatherWidgetProps> = ({ item }) => {
                 <Wind className="w-3 h-3" />
                 {Math.round(data.windSpeed)}km/h
               </span>
+              {typeof data.aqi === 'number' && Number.isFinite(data.aqi) && (
+                <span className="px-1.5 py-0.2 rounded bg-black/20 text-[9px]">
+                  AQI {Math.round(data.aqi)}
+                  {data.aqiLabel ? ` ${data.aqiLabel}` : ''}
+                </span>
+              )}
             </div>
           </div>
 
@@ -438,6 +444,11 @@ export const WeatherWidget: React.FC<WeatherWidgetProps> = ({ item }) => {
                       <span className="text-[9px] text-white/70 tabular-nums">
                         {fmtT(day.tempMin)}
                       </span>
+                      {typeof day.precipProb === 'number' && Number.isFinite(day.precipProb) && (
+                        <span className="text-[8px] text-sky-200/90 tabular-nums">
+                          {Math.round(day.precipProb)}%
+                        </span>
+                      )}
                     </div>
                   );
                 })}

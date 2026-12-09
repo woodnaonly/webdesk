@@ -18,13 +18,14 @@ import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { buildCargoEnv } from './run-cargo.mjs';
+import { buildCargoEnv, resolveCargoCommand } from './run-cargo.mjs';
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(scriptDir, '..');
 
 const RESET = '\x1b[0m';
-const FORCE_KILL_TIMEOUT_MS = 5000;
+export const FORCE_KILL_TIMEOUT_MS = 5000;
+export const WINDOWS_GRACEFUL_SHUTDOWN_MS = 2000;
 
 function printHelp() {
   console.log(`WebDesk Cross-Platform Full-Stack Dev Runner (Node.js >= 22)
@@ -107,11 +108,23 @@ export function checkBackendEnvHint(
  */
 export function buildServiceSpecs(
   { withExtension = false, backendOnly = false } = {},
-  { platform = process.platform, repoRoot = rootDir, comspec = process.env.ComSpec } = {},
+  {
+    platform = process.platform,
+    repoRoot = rootDir,
+    comspec = process.env.ComSpec,
+    env = process.env,
+    homeDir,
+    existsSync,
+  } = {},
 ) {
   const isWin = platform === 'win32';
   const backendDir = path.join(repoRoot, 'backend');
   const winShell = comspec || 'cmd.exe';
+  const cargoCmd = resolveCargoCommand(env, {
+    platform,
+    ...(homeDir !== undefined ? { homeDir } : {}),
+    ...(existsSync !== undefined ? { existsSync } : {}),
+  });
 
   const makePnpmSpec = (name, color, pnpmSubArgs) => {
     if (isWin) {
@@ -138,7 +151,7 @@ export function buildServiceSpecs(
     {
       name: 'backend',
       color: '\x1b[36m',
-      command: isWin ? 'cargo.exe' : 'cargo',
+      command: cargoCmd,
       args: ['run'],
       cwd: backendDir,
       shell: false,
@@ -178,11 +191,13 @@ export function terminateChild(
   }
   try {
     if (platform === 'win32' && child.pid) {
-      // Gentle termination first (`taskkill /T` without `/F`), escalating to `/F` only on SIGKILL timeout
-      const taskkillArgs =
-        signal === 'SIGKILL'
-          ? ['/pid', String(child.pid), '/T', '/F']
-          : ['/pid', String(child.pid), '/T'];
+      const pidStr = String(child.pid);
+      const isForce = signal === 'SIGKILL';
+      // On Windows, attempt gentle tree termination (`taskkill /T`) without immediately escalating to `/F`
+      // on non-zero exit so console processes (e.g. `cargo run -> webdesk-backend`) keep the full
+      // graceful shutdown window (2000ms) to process CTRL_C_EVENT, run SQLite `wal_checkpoint`,
+      // and flush logs before `runServices` escalates to `SIGKILL` (`taskkill /T /F`).
+      const taskkillArgs = isForce ? ['/pid', pidStr, '/T', '/F'] : ['/pid', pidStr, '/T'];
       const killer = spawnFn('taskkill', taskkillArgs, {
         stdio: 'ignore',
         windowsHide: true,
@@ -224,16 +239,22 @@ export function runServices(
     spawnFn = spawn,
     stdout = process.stdout,
     stderr = process.stderr,
-    forceKillTimeoutMs = FORCE_KILL_TIMEOUT_MS,
+    forceKillTimeoutMs,
     registerSignals = true,
+    signalTarget = process,
   } = {},
 ) {
   const isWin = platform === 'win32';
+  const effectiveForceKillTimeoutMs =
+    forceKillTimeoutMs ?? (isWin ? WINDOWS_GRACEFUL_SHUTDOWN_MS : FORCE_KILL_TIMEOUT_MS);
   const children = new Map();
   let shuttingDown = false;
+  let shutdownReason = null;
   let finalExitCode = 0;
   let forceKillTimer = null;
   let settled = false;
+
+  const isUserShutdownReason = (reason) => reason === 'SIGINT' || reason === 'SIGTERM';
 
   return new Promise((resolve) => {
     const clearForceKillTimer = () => {
@@ -247,9 +268,9 @@ export function runServices(
       if (settled) return;
       settled = true;
       clearForceKillTimer();
-      if (registerSignals) {
-        process.off('SIGINT', onSigInt);
-        process.off('SIGTERM', onSigTerm);
+      if (registerSignals && signalTarget && typeof signalTarget.off === 'function') {
+        signalTarget.off('SIGINT', onSigInt);
+        signalTarget.off('SIGTERM', onSigTerm);
       }
       resolve(exitCode);
     };
@@ -257,11 +278,16 @@ export function runServices(
     const shutdown = (signal, exitCode = 0) => {
       if (shuttingDown) return;
       shuttingDown = true;
-      finalExitCode = exitCode;
-      process.exitCode = finalExitCode;
+      shutdownReason = signal;
+      finalExitCode = isUserShutdownReason(signal) ? 0 : exitCode;
       stdout.write(`\n[dev-all] Received ${signal}, stopping all dev services...\n`);
       const forwardSignal = signal === 'SIGINT' ? 'SIGINT' : 'SIGTERM';
       for (const child of children.values()) {
+        // On Windows user SIGINT/SIGTERM, give console children the graceful window to receive
+        // naturally propagated CTRL_C_EVENT (wal_checkpoint + flush_logs) before taskkill /T /F.
+        if (isWin && isUserShutdownReason(signal)) {
+          continue;
+        }
         terminateChild(child, forwardSignal, { platform, spawnFn });
       }
 
@@ -273,22 +299,24 @@ export function runServices(
       forceKillTimer = setTimeout(() => {
         if (children.size === 0) return;
         stderr.write(
-          `[dev-all] Force killing ${children.size} remaining service(s) after ${forceKillTimeoutMs}ms timeout...\n`,
+          `[dev-all] Force killing ${children.size} remaining service(s) after ${effectiveForceKillTimeoutMs}ms timeout...\n`,
         );
         for (const child of children.values()) {
           terminateChild(child, 'SIGKILL', { platform, spawnFn });
         }
-        finish(finalExitCode || 1);
-      }, forceKillTimeoutMs);
+        const timeoutExitCode = isUserShutdownReason(shutdownReason) ? 0 : finalExitCode || 1;
+        finalExitCode = timeoutExitCode;
+        finish(timeoutExitCode);
+      }, effectiveForceKillTimeoutMs);
       forceKillTimer.unref();
     };
 
     const onSigInt = () => shutdown('SIGINT', 0);
     const onSigTerm = () => shutdown('SIGTERM', 0);
 
-    if (registerSignals) {
-      process.on('SIGINT', onSigInt);
-      process.on('SIGTERM', onSigTerm);
+    if (registerSignals && signalTarget && typeof signalTarget.on === 'function') {
+      signalTarget.on('SIGINT', onSigInt);
+      signalTarget.on('SIGTERM', onSigTerm);
     }
 
     if (services.length === 0) {
@@ -311,20 +339,23 @@ export function runServices(
       pipePrefixed(child.stderr, stderr, prefix);
 
       child.on('error', (err) => {
+        if (!children.has(svc.name)) return;
         children.delete(svc.name);
         stderr.write(`${prefix} Failed to start (${svc.command}): ${err.message}\n`);
         if (!shuttingDown) {
           shutdown('ERROR', 1);
-        } else if (finalExitCode === 0) {
+        } else if (!isUserShutdownReason(shutdownReason) && finalExitCode === 0) {
           finalExitCode = 1;
-          process.exitCode = 1;
         }
         if (children.size === 0) {
           finish(finalExitCode);
         }
       });
 
-      child.on('exit', (code, signal) => {
+      // Listen for `close` (after stdout/stderr pipes have fully drained) rather than `exit`
+      // so trailing crash/panic error logs are never truncated before shutdown completes.
+      child.on('close', (code, signal) => {
+        if (!children.has(svc.name)) return;
         children.delete(svc.name);
         if (!shuttingDown) {
           const reason = signal ? `signal ${signal}` : `exit code ${code ?? 0}`;

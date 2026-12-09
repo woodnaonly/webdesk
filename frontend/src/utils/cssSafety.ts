@@ -1,4 +1,5 @@
 import { API_BASE_PATH, UPLOADS_BASE_PATH } from '@webdesk/shared';
+import { registerCssSafetyRuntime } from './cssSafetyBridge.ts';
 import { escapeCssUrl, isIdbAssetUrl, sanitizeHttpUrl } from './urlSafety.ts';
 
 export const MAX_CUSTOM_CSS_LENGTH = 65_536;
@@ -694,3 +695,8 @@ export function applyCustomCssToDom(rawCss: string | undefined | null, enabled =
   }
   return sanitized;
 }
+
+registerCssSafetyRuntime({
+  sanitizeCustomCss,
+  applyCustomCssToDom,
+});

@@ -9,22 +9,22 @@
 [![CI](https://github.com/woodnaonly/webdesk/actions/workflows/ci.yml/badge.svg)](https://github.com/woodnaonly/webdesk/actions/workflows/ci.yml)
 [![GHCR](https://img.shields.io/badge/GHCR-ghcr.io%2Fwoodnaonly%2Fwebdesk-2496ED?logo=docker&logoColor=white)](https://github.com/woodnaonly/webdesk/pkgs/container/webdesk)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22C55E.svg)](LICENSE)
-[![Node >= 22](https://img.shields.io/badge/Node-%3E%3D22-339933?logo=node.js&logoColor=white)](package.json)
+[![Node >= 22.16.0](https://img.shields.io/badge/Node-%3E%3D22.16.0-339933?logo=node.js&logoColor=white)](.node-version)
 [![Rust 1.99.0](https://img.shields.io/badge/Rust-1.99.0-CE422B?logo=rust&logoColor=white)](rust-toolchain.toml)
 
 </div>
 
 ---
 
-WebDesk is a full-stack personal cloud desktop and browser New Tab suite consisting of a **React 19 Web SPA**, a **Chrome / Edge Manifest V3 Extension**, and a **single-binary Rust (Axum + SQLite WAL) sync backend**. It works **local-first** out of the box with optional self-hosted cloud sync, packaged as a minimal hardened Docker image serving the API, SQLite WAL database, CSP-sandboxed `/uploads`, and frontend assets in one container.
+WebDesk is a full-stack personal cloud desktop and browser New Tab suite consisting of a **React 19 Web SPA**, a **Chrome / Edge / Firefox Manifest V3 Extension**, and a **single-binary Rust (Axum + SQLite WAL) sync backend**. It features built-in **Simplified Chinese / English bilingual i18n**, works **local-first** out of the box with optional self-hosted cloud sync, and ships as both a hardened Debian Slim image and a zero-shell **Distroless rootless** image.
 
 ## Key Features
 
-- **Frosted-Glass Desktop & Multi-Size Tiles**: `1x1` / `2x1` / `1x2` / `2x2` / `4x2` tiles, multi-page workspace, drag-and-drop sorting & folder merging, customizable Dock, 4 themes (`light` / `dark` / `auto` / `sunset`), and double-click clock toggle for minimal mode.
+- **Frosted-Glass Desktop, Multi-Size Tiles & Bilingual i18n**: `1x1` / `2x1` / `1x2` / `2x2` / `4x2` tiles, multi-page workspace, drag-and-drop sorting & folder merging, customizable Dock, 4 themes (`light` / `dark` / `auto` / `sunset`), built-in **Simplified Chinese (`zh-CN`) / English (`en-US`)** UI switching, and double-click clock toggle for minimal mode.
 - **In-Page Mini-Window Quick Peek**: Server-side `/api/v1/directory/check-embed` response header precheck lets you preview embeddable sites in floating windows and falls back gracefully to a new tab when blocked by `X-Frame-Options` / `CSP`.
 - **9 Built-In Widgets & Productivity Tools**: Weather, To-Do, Sticky Notes, Pomodoro, Quick Translate, World Clock, Countdown, Multi-Source Hotlist, and Daily Quote — plus JSON Formatter, QR Code Generator, Chrome Bookmarks Manager, Extension Manager, and a curated 17-category / 161-site directory.
 - **Sign-In-Free 6-Character Quick Share**: Transfer sanitized desktop layouts across devices with expiring 6-character share codes (`15m` / `24h` / `7d`) stored in a dedicated watermark-protected `shares` table (optionally gated behind auth via `SHARE_REQUIRE_AUTH=true`).
-- **Production-Grade Security & Reliability**: Argon2id password hashing, instant multi-device revocation via `token_version`, self-service account deletion (`DELETE /api/v1/user/me`), DNS-level SSRF protection (`.no_proxy()` + FQDN trailing-dot stripping), upload magic-byte & deep SVG sanitization, optimistic-lock cloud sync, and grouped backup snapshots (`manual` / `auto` / `pre-restore` / `pre-reset`).
+- **Production-Grade Security, Multi-Device Sessions & Reliability**: Argon2id password hashing, **multi-device active session management** (`GET /api/v1/auth/sessions`, single-session revoke & revoke-others), instant full-account revocation via `token_version`, self-service account deletion (`DELETE /api/v1/user/me`), DNS-level SSRF protection (`.no_proxy()` + FQDN trailing-dot stripping), upload magic-byte & deep SVG sanitization, optimistic-lock cloud sync, and grouped backup snapshots (`manual` / `auto` / `pre-restore` / `pre-reset`).
 
 ## Architecture
 
@@ -44,7 +44,7 @@ WebDesk is a full-stack personal cloud desktop and browser New Tab suite consist
 └─────────────────────────────────┬──────────────────────────────────────┘
                                   ▼ Local Disk (WAL Dual-Pool)
                    ┌──────────────────────────────┐
-                   │   SQLite WAL (10 Core Tables) │
+                   │   SQLite WAL (11 Core Tables) │
                    │   + ./data/uploads            │
                    └──────────────────────────────┘
 ```
@@ -63,7 +63,7 @@ The default `docker-compose.yml` pulls the official multi-architecture GHCR imag
 ### Step 1: Generate `.env` with Cryptographically Strong Secrets
 
 ```bash
-# Recommended: cross-platform zero-dependency initializer (Node.js >= 22)
+# Recommended: cross-platform zero-dependency initializer (Node.js >= 22.16.0)
 node scripts/init-env.mjs
 
 # Common presets:
@@ -71,7 +71,20 @@ node scripts/init-env.mjs
 node scripts/init-env.mjs --bind-loopback --origin=https://desk.example.com
 # - Local / LAN pure HTTP testing on a custom port (sets COOKIE_SECURE=false & syncs PORT / CORS_ORIGINS):
 node scripts/init-env.mjs --http-local --port=8080
+# - Populate only an empty JWT_SECRET in an existing .env without overwriting other keys:
+node scripts/init-env.mjs --fill-missing
 ```
+
+All `scripts/init-env.mjs` options:
+- `--template=<path>`: Source template file (default `./.env.example`)
+- `--out=<path>`: Destination `.env` path (default `./.env`, `0600` on POSIX)
+- `--port=<port>`: Host `PORT` (`1-65535`); also syncs localhost `CORS_ORIGINS` unless `--origin` is set
+- `--origin=<url>`: Production `CORS_ORIGINS` (single or comma-separated `http(s)://` origins; wildcard `*` forbidden)
+- `--http-local`: Sets `COOKIE_SECURE=false` for local/LAN plain HTTP testing
+- `--bind-loopback`: Sets `BIND_HOST=127.0.0.1` for same-host reverse-proxy deployments
+- `--fill-missing`: Fill only a blank `JWT_SECRET` when destination `.env` already exists
+- `--force`: Overwrite an existing destination `.env`
+- `--dry-run`: Preview changes and safety notices without writing to disk
 
 Without Node.js on the host, copy `.env.example` to `.env` and populate `JWT_SECRET` with an `openssl rand -hex 32` value.
 
@@ -94,17 +107,23 @@ curl -fsS http://127.0.0.1:3000/api/v1/health
 docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 ```
 
-### Optional: Strictly Rootless Target (Kubernetes / Zero Capabilities)
+### Optional: Distroless Rootless Target, Kubernetes & Prometheus Templates
 
-`Dockerfile` keeps the `runtime` stage (`setpriv` privilege drop) as the final default stage so plain `docker build .` works seamlessly with default host volumes, while providing a named `runtime-rootless` stage (`USER 1000:1000`) and publishing matching `-rootless` multi-arch tags to GHCR (e.g. `ghcr.io/woodnaonly/webdesk:latest-rootless`). `docker-entrypoint.sh` automatically runs `test -r -w -x` preflight checks with clear remediation guidance when started as non-root:
+`Dockerfile` keeps the `runtime` stage (`debian:bookworm-slim` + `setpriv` privilege drop) as the final default stage so plain `docker build .` works seamlessly with default host volumes, while providing a zero-shell **`gcr.io/distroless/cc-debian12:nonroot`** `runtime-rootless` stage (`USER 1000:1000`, minimal `/etc/passwd` + `HOME=/app`, zero capabilities, exec-form `HEALTHCHECK`) published to GHCR under matching `-rootless` multi-arch tags (e.g. `ghcr.io/woodnaonly/webdesk:2.0.0-rootless`):
 
 ```bash
-mkdir -p ./data/uploads ./data/.uploads_tmp
+mkdir -p ./data
 chown -R 1000:1000 ./data
-# Pull prebuilt GHCR rootless image via WEBDESK_IMAGE=ghcr.io/woodnaonly/webdesk:latest-rootless
+# Recommended: switch to Distroless rootless and drop all cap_add via the companion override
+# (Rust backend auto-creates uploads/ and .uploads_tmp/ inside an empty ./data volume):
+docker compose -f docker-compose.yml -f docker-compose.rootless.yml up -d
 # Or build locally from source:
-DOCKER_TARGET=runtime-rootless docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
+DOCKER_TARGET=runtime-rootless docker compose -f docker-compose.yml -f docker-compose.build.yml -f docker-compose.rootless.yml up -d --build
 ```
+
+Ready-to-use production operations templates:
+- **Kubernetes Distroless Rootless Manifest** (Deployment + RWO PVC + Service + Secret volume mount + minimal `NetworkPolicy`, `readOnlyRootFilesystem: true`, `capabilities.drop: [ALL]`, `runAsUser: 1000`, `fsGroup: 1000`, zero-I/O `/api/v1/livez` liveness probe and `/api/v1/health` startup/readiness probes): [docs/deploy/kubernetes-rootless.yaml](docs/deploy/kubernetes-rootless.yaml)
+- **Prometheus Scrape Config & Alerting Rules** (split into standalone files validatable directly with `promtool check config` / `promtool check rules`, Bearer token auth for `/metrics`, plus alerts for downtime, 5xx spikes, async log drops `webdesk_logs_dropped_total`, and rate-limit spikes): [docs/deploy/prometheus/prometheus.yml](docs/deploy/prometheus/prometheus.yml) · [docs/deploy/prometheus/alerts.yml](docs/deploy/prometheus/alerts.yml)
 
 ---
 
@@ -112,9 +131,9 @@ DOCKER_TARGET=runtime-rootless docker compose -f docker-compose.yml -f docker-co
 
 | Variable | Default (Compose) | Required | Description |
 | --- | --- | --- | --- |
-| `WEBDESK_IMAGE` | `ghcr.io/woodnaonly/webdesk:latest` | No | Container image ref (pin a version tag like `:1.0.0` in production) |
+| `WEBDESK_IMAGE` | `ghcr.io/woodnaonly/webdesk:latest` | No | Container image ref (pin a version tag like `:2.0.0` or `:2.0.0-rootless` in production) |
 | `BIND_HOST` | `0.0.0.0` | No | Host bind address; set to `127.0.0.1` behind a same-host reverse proxy |
-| `HOST` | `0.0.0.0` (`127.0.0.1` locally) | No | Backend listen address; binding a non-loopback address enables strict secret validation |
+| `HOST` | Fixed `0.0.0.0` in container (`127.0.0.1` locally) | No | Fixed to `0.0.0.0` inside `docker-compose.yml`; configure `BIND_HOST` to control the host interface |
 | `PORT` | `3000` | No | Published host port (container listens on `3000`) |
 | `MEM_LIMIT` | `512m` | No | Container memory limit |
 | `WEBDESK_ENV` | `production` | Rec. | Enables strict production secret enforcement and blocks `DEV_MODE=true` |
@@ -136,12 +155,13 @@ DOCKER_TARGET=runtime-rootless docker compose -f docker-compose.yml -f docker-co
 | `ARGON2_MAX_CONCURRENCY` | `6` | No | Max concurrent Argon2id hash/verify tasks (`1..=64`) |
 | `SHARE_REQUIRE_AUTH` | `false` | No | Require sign-in to create 6-character quick share codes via `POST /api/v1/share` |
 | `DIRECTORY_PROXY_RATE_LIMIT_PER_MIN` | `60` | No | Per-IP icon fetch & embed-check requests per minute |
+| `DIRECTORY_PROXY_REQUIRE_AUTH` | `false` | No | Require sign-in for `/api/v1/directory/fetch-icon` and `check-embed` proxy endpoints (`true` recommended for private public-facing instances) |
 | `DAILY_HOT_API_URL` | *(empty)* | No | Optional external `DailyHotApi` endpoint (allows Docker/private containers like `http://dailyhot:6688`, still blocks cloud metadata IPs; falls back to native Rust fetchers) |
 | `DATABASE_URL` | `sqlite:/app/data/webdesk.db?mode=rwc` | No | SQLite DSN (entrypoint dynamically derives data dir & DB prefix ownership) |
 | `UPLOAD_DIR` | `/app/data/uploads` | No | Upload directory (entrypoint also manages sibling `.<basename>_tmp` staging dir) |
 | `RUST_LOG` | `info` | No | Structured log filter (`trace \| debug \| info \| warn \| error`) |
 | `LOG_FORMAT` | `text` | No | Log format: `text` (default) or `json` (single-line structured JSON) |
-| `METRICS_TOKEN` | *(disabled)* | No | Optional token enabling Prometheus `/metrics` & `/api/v1/metrics` (`404` when unset; requires >= 32 bytes in production/strict mode) |
+| `METRICS_TOKEN` / `METRICS_TOKEN_FILE` | *(disabled)* | No | Optional token enabling Prometheus `/metrics` & `/api/v1/metrics` (supports Docker/K8s Secret files via `*_FILE`; `404` when unset; requires >= 32 bytes in production/strict mode) |
 
 ### Built-in Rust Ops CLI & Docker Secrets
 
@@ -155,8 +175,17 @@ docker compose exec -u 1000:1000 webdesk /app/webdesk-backend --backup /app/data
 docker compose exec -u 1000:1000 -e WEBDESK_NEW_PASSWORD='NewStrongPassword!' webdesk \
   /app/webdesk-backend --reset-password alice
 
-# 3. Generate a .env file with high-entropy secrets (equivalent to node scripts/init-env.mjs)
-docker run --rm -v "$PWD:/out" ghcr.io/woodnaonly/webdesk:latest --init-env /out/.env
+# 3. Generate a .env file with high-entropy secrets (full parity with scripts/init-env.mjs:
+#    supports [<output_path>], --out <path>, --http-local, --bind-loopback, --port <port>, --origin <url>, --fill-missing, --force)
+#    Tip: Run `--init-env` with the standard `:2.0.0` image (auto-aligns host UID:GID via docker-entrypoint.sh);
+#    if using `:2.0.0-rootless`, ensure the mounted output directory is writable by UID 1000.
+docker run --rm -v "$PWD:/out" ghcr.io/woodnaonly/webdesk:2.0.0 --init-env /out/.env
+# Same-host reverse-proxy initialization example:
+docker run --rm -v "$PWD:/out" ghcr.io/woodnaonly/webdesk:2.0.0 \
+  --init-env /out/.env --bind-loopback --origin=https://desk.example.com --force
+# Local pure-HTTP custom-port initialization example:
+docker run --rm -v "$PWD:/out" ghcr.io/woodnaonly/webdesk:2.0.0 \
+  --init-env /out/.env --http-local --port=8080 --fill-missing
 
 # 4. Run the built-in healthcheck probe (exits 0 only on HTTP 200)
 docker compose exec -u 1000:1000 webdesk /app/webdesk-backend --healthcheck
@@ -281,7 +310,9 @@ node scripts/restore-sqlite.mjs \
   --target-dir=./data \
   --apply --force
 
-# 3. Pin WEBDESK_IMAGE in .env back to the previous tag and start
+# 3. Pin WEBDESK_IMAGE in .env back to the previous tag (e.g. ghcr.io/woodnaonly/webdesk:2.0.0) and start
+#    Tip: For Distroless `runtime-rootless`, run `chown -R 1000:1000 ./data` before starting;
+#    for large archives, pass `--staging-dir=./data/.restore-stage` to avoid filling `/tmp` tmpfs.
 docker compose up -d
 ```
 
@@ -301,7 +332,7 @@ node scripts/restore-sqlite.mjs --archive=./backups/webdesk-full-YYYYMMDD-HHMMSS
 
 ### Linux / macOS Crontab
 
-> **Permissions & Logging Note**: The container runs as UID `1000` (`webdesk`), which owns `./data/webdesk.db` and its `-wal`/`-shm` sidecars. Run the backup cron under **UID `1000`** whenever possible so file ownership stays aligned and SQLite does not create root-owned sidecars; if you must run as `root`, verify `./data` permissions or invoke the container's built-in `--backup` CLI instead. On Node.js 22, pass `--no-warnings=ExperimentalWarning` so `node:sqlite` experimental notices do not clutter cron logs.
+> **Permissions & Logging Note**: The container runs as UID `1000` (`webdesk`), which owns `./data/webdesk.db` and its `-wal`/`-shm` sidecars. On POSIX hosts, `scripts/backup-sqlite.mjs` refuses to run as `root (UID 0)` against a non-root-owned SQLite DB by default so SQLite never creates root-owned `-wal`/`-shm` sidecars; run the cron job under **UID `1000`** or invoke `docker compose exec -u 1000:1000 webdesk /app/webdesk-backend --backup ...` instead (pass `--allow-uid-mismatch` only if you plan to fix ownership afterward). On Node.js 22, pass `--no-warnings=ExperimentalWarning` so `node:sqlite` experimental notices do not clutter cron logs.
 
 ```cron
 # Daily at 03:15 — hot backup with 14-day retention
@@ -324,7 +355,7 @@ Register-ScheduledTask -TaskName "WebDesk-SQLite-Backup" -Action $action -Trigge
 
 ### Prerequisites
 
-- **Node.js** `>= 22.0.0`
+- **Node.js** `>= 22.16.0` (pinned in [.node-version](.node-version))
 - **pnpm** `>= 10.0.0` (pinned to `pnpm@10.32.1` via `packageManager`; enable Corepack with `corepack enable`)
 - **Rust** matching [rust-toolchain.toml](rust-toolchain.toml) (with `rustfmt` and `clippy`)
 
@@ -345,7 +376,7 @@ pnpm dev
 pnpm dev -- --with-extension
 ```
 
-On Windows, `scripts/dev-all.mjs` and `scripts/run-cargo.mjs` automatically detect `%USERPROFILE%\.cargo\bin` and inject it into child `PATH` without Node 22 `DEP0190` warnings; on POSIX, `dev-all.mjs` spawns detached process groups and guarantees clean teardown with a 5-second `SIGKILL` fallback.
+On Windows, `scripts/dev-all.mjs` and `scripts/run-cargo.mjs` automatically detect `%USERPROFILE%\.cargo\bin` and inject it into child `PATH` without Node 22 `DEP0190` warnings, granting console children a 2-second graceful `Ctrl+C` window for SQLite `wal_checkpoint` and log flushing before force-killing; on POSIX, `dev-all.mjs` spawns detached process groups and guarantees clean teardown with a 5-second `SIGKILL` fallback.
 
 ### Common Workspace Commands
 
@@ -356,14 +387,14 @@ On Windows, `scripts/dev-all.mjs` and `scripts/run-cargo.mjs` automatically dete
 | `pnpm backup:db` / `pnpm restore:db` | Run SQLite WAL online hot backup and backup verification / guided restore |
 | `pnpm dev` / `pnpm dev:backend` / `pnpm dev:frontend` / `pnpm dev:extension` | Start full-stack or single-service dev servers |
 | `pnpm check:presets` / `pnpm sync:presets` | Verify or regenerate frontend boot presets from `docs/presets.json` |
-| `pnpm check:constants` | Verify cross-language constant parity between `packages/shared/src/` and `backend/src/` |
-| `pnpm lint:web` | Check UTF-8 no-BOM, `.sh` LF-only, pnpm `catalog:`, 6-way Rust version parity, Dockerfile `include_str!` embedded assets, and static safety rules |
-| `pnpm lint:biome` / `pnpm format:check` | Run Biome lint gate and formatting check |
+| `pnpm check:constants` | Verify `packages/shared/constants.json` <-> `constants.ts` <-> `backend/src/` cross-language constant parity |
+| `pnpm lint:web` | Check UTF-8 no-BOM, `.sh` LF-only, dynamic pnpm `catalog:`, Rust toolchain parity, `.env.example` sync, extension boundary isolation, and static safety rules |
+| `pnpm lint:biome` / `pnpm format:check` | Run Biome lint gate (including `frontend/public/sw.js`) and formatting check |
 | `pnpm lint:backend` / `pnpm fmt:backend` | Run `cargo clippy --locked --all-targets -- -D warnings` and `cargo fmt --check` |
 | `pnpm typecheck` / `pnpm test` / `pnpm build` | Full monorepo typecheck, unit + DOM tests (`--locked` backend tests), and builds |
-| `pnpm pack:extension` | Build, audit MV3 manifest/CSP/dist, and produce a deterministic extension ZIP |
-| `pnpm build:firefox` / `pnpm audit:firefox` | Build and audit the experimental Firefox MV3 extension bundle (Firefox `>= 128.0`) |
-| `pnpm check` | **Full quality gate**: presets, constants, rustfmt, lint, typecheck, tests, build, and extension audit |
+| `pnpm pack:extension` | Build, audit MV3 manifest/CSP/dist, and produce a deterministic Chrome Web Store ZIP |
+| `pnpm pack:firefox` / `pnpm build:firefox` / `pnpm audit:firefox` / `pnpm zip:firefox` | Build (including base extension compile), audit, and package the Firefox MV3 release ZIP (Firefox `>= 128.0`) |
+| `pnpm check` | **Full quality gate**: presets, constants, rustfmt, lint, typecheck, tests, build, and Chrome/Firefox extension audits |
 
 ---
 
@@ -377,19 +408,21 @@ pnpm pack:extension
 
 The unpacked extension bundle is emitted to `extension/dist/`, and the deterministic Chrome Web Store ZIP archive is emitted to `extension/release/webdesk-extension-v<version>.zip`. Open `chrome://extensions/` or `edge://extensions/`, enable **Developer mode**, click **Load unpacked**, and select `extension/dist/`.
 
-### Firefox (Experimental MV3 Support, Firefox >= 128.0)
+### Firefox (MV3 Support, Firefox >= 128.0)
 
 ```bash
-pnpm build:firefox && pnpm audit:firefox
+pnpm pack:firefox
 ```
 
-The Firefox MV3 bundle is emitted to `extension/dist-firefox/` (with `browser_specific_settings.gecko` and `background.scripts`). Open `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on...**, and select `extension/dist-firefox/manifest.json`.
+The Firefox MV3 bundle is emitted to `extension/dist-firefox/` (with `browser_specific_settings.gecko` and `background.scripts`), and the deterministic AMO release archive is emitted to `extension/release/webdesk-extension-firefox-v<version>.zip` (GitHub Releases attach both Chrome and Firefox ZIPs together with `SHA256SUMS.txt`). For local testing, open `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on...**, and select `extension/dist-firefox/manifest.json`.
 
 ---
 
 ## Documentation & Governance
 
-- Authoritative API Contract & 10-Table SQLite DDL: [docs/api-contract.md](docs/api-contract.md)
+- Authoritative API Contract & SQLite DDL: [docs/api-contract.md](docs/api-contract.md)
+- Kubernetes Distroless Rootless Manifest: [docs/deploy/kubernetes-rootless.yaml](docs/deploy/kubernetes-rootless.yaml)
+- Prometheus Scrape Config & Alerting Rules: [docs/deploy/prometheus/prometheus.yml](docs/deploy/prometheus/prometheus.yml) · [docs/deploy/prometheus/alerts.yml](docs/deploy/prometheus/alerts.yml)
 - Design System, Context Menu & Presets Spec: [docs/design-and-presets.md](docs/design-and-presets.md)
 - Chrome Web Store Bilingual Privacy Policy: [docs/privacy-policy.html](docs/privacy-policy.html)
 - Browser Extension Guide: [extension/README.md](extension/README.md)

@@ -1,10 +1,42 @@
-import type { UserSettings } from '../../types/index.ts';
-import { applyCustomCssToDom } from '../../utils/cssSafety.ts';
+import type { PotatoModePref, ThemeMode, UserSettings } from '../../types/index.ts';
+import { applyCustomCssLazy } from '../../utils/cssSafetyBridge.ts';
 import { applyCustomFont } from '../../utils/fontLoader.ts';
 import { applyPotatoMode } from '../../utils/potatoMode.ts';
-import { applyDomThemeTokens, resolveSunsetIsDark } from '../../utils/themeTokens.ts';
+import {
+  applyThemeColorMeta,
+  applyWallpaperCssTokens,
+  computeDotsBottomOffset,
+  resolveDomThemeAttributes,
+  resolveSunsetIsDark,
+  resolveThemeMetaColor,
+} from '../../utils/themeTokens.ts';
 
-let lastAppliedAppearanceSig: string | null = null;
+interface AppliedDomAppearanceCache {
+  wallpaperSig: string | null;
+  dockSig: string | null;
+  themeSig: string | null;
+  potatoSig: string | null;
+  fontSig: string | null;
+  cssSig: string | null;
+}
+
+const appliedCache: AppliedDomAppearanceCache = {
+  wallpaperSig: null,
+  dockSig: null,
+  themeSig: null,
+  potatoSig: null,
+  fontSig: null,
+  cssSig: null,
+};
+
+export function resetDomAppearanceCache(): void {
+  appliedCache.wallpaperSig = null;
+  appliedCache.dockSig = null;
+  appliedCache.themeSig = null;
+  appliedCache.potatoSig = null;
+  appliedCache.fontSig = null;
+  appliedCache.cssSig = null;
+}
 
 export function computeAppearanceSignature(
   settings: UserSettings,
@@ -27,30 +59,116 @@ export function computeAppearanceSignature(
   ].join('|');
 }
 
+export function syncWallpaperTokensEffect(blur: number, maskOpacity: number, force = false): void {
+  const nextSig = `${blur}|${maskOpacity}`;
+  if (!force && appliedCache.wallpaperSig === nextSig) return;
+  appliedCache.wallpaperSig = nextSig;
+  applyWallpaperCssTokens({ blur, maskOpacity });
+}
+
+export function syncDockOffsetEffect(
+  visible: boolean,
+  autoHide: boolean,
+  iconSize: number,
+  force = false,
+): void {
+  const nextSig = `${visible ? '1' : '0'}|${autoHide ? '1' : '0'}|${iconSize}`;
+  if (!force && appliedCache.dockSig === nextSig) return;
+  appliedCache.dockSig = nextSig;
+  if (typeof document === 'undefined') return;
+  document.documentElement.style.setProperty(
+    '--dots-bottom',
+    `${computeDotsBottomOffset({ visible, autoHide, iconSize })}px`,
+  );
+}
+
+export function syncThemeEffect(theme: ThemeMode, force = false): void {
+  const prefersDark =
+    typeof window !== 'undefined' &&
+    Boolean(window.matchMedia?.('(prefers-color-scheme: dark)').matches);
+  const { isDark, dataTheme } = resolveDomThemeAttributes(theme, prefersDark);
+  const nextSig = `${theme}|${dataTheme}|${isDark ? '1' : '0'}`;
+  if (!force && appliedCache.themeSig === nextSig) return;
+  appliedCache.themeSig = nextSig;
+
+  if (typeof document === 'undefined') return;
+  const root = document.documentElement;
+  root.classList.toggle('dark', isDark);
+  root.setAttribute('data-theme', dataTheme);
+  if (root.style) {
+    root.style.colorScheme = isDark ? 'dark' : 'light';
+    root.style.removeProperty?.('background-color');
+    if (root.style.backgroundColor) {
+      root.style.backgroundColor = '';
+    }
+    root.style.removeProperty?.('--webdesk-boot-poster');
+    root.style.removeProperty?.('--webdesk-boot-bg-image');
+  }
+  applyThemeColorMeta(resolveThemeMetaColor(dataTheme, isDark));
+}
+
+export function syncPotatoModeEffect(potatoMode: PotatoModePref | undefined, force = false): void {
+  const resolved = potatoMode ?? 'auto';
+  if (!force && appliedCache.potatoSig === resolved) return;
+  appliedCache.potatoSig = resolved;
+  applyPotatoMode(resolved);
+}
+
+export function syncCustomFontEffect(
+  fontFamily: string | undefined,
+  fontUrl: string | undefined,
+  allowExternalFont: boolean,
+  force = false,
+): void {
+  const effectiveUrl = allowExternalFont ? (fontUrl ?? '') : '';
+  const nextSig = `${fontFamily ?? ''}|${effectiveUrl}`;
+  if (!force && appliedCache.fontSig === nextSig) return;
+  appliedCache.fontSig = nextSig;
+  applyCustomFont(fontFamily, allowExternalFont ? fontUrl : undefined);
+}
+
+export function syncCustomCssEffect(
+  customCss: string | undefined,
+  allowCustomCss: boolean,
+  force = false,
+): void {
+  const effectiveCss = allowCustomCss ? (customCss ?? '') : '';
+  const nextSig = `${allowCustomCss ? '1' : '0'}|${effectiveCss}`;
+  if (!force && appliedCache.cssSig === nextSig) return;
+  appliedCache.cssSig = nextSig;
+  applyCustomCssLazy(customCss, allowCustomCss, () => {
+    // Allow subsequent retries when lazy-loading `cssSafety.ts` fails transiently
+    if (appliedCache.cssSig === nextSig) {
+      appliedCache.cssSig = null;
+    }
+  });
+}
+
 /**
  * Synchronously apply theme tokens, low-spec `.potato` degradation, custom font,
- * and sanitized custom CSS to the DOM.
- * Invoked once during initial store hydration (preventing FOUC before React mounts)
- * and on sandbox preview transitions; runtime edits are driven reactively by fine-grained
- * `useEffect` hooks in `App.tsx` so high-frequency keystrokes (`updateNote`, `addTodo`)
- * incur zero DOM appearance overhead.
+ * and on-demand sanitized custom CSS to the DOM.
+ * Shares a single per-property signature cache with `DomEffectsSync.tsx` so initial mount
+ * never double-applies DOM writes and reactive updates stay strictly in sync.
  */
 export function applyAllDomAppearanceEffects(
   settings: UserSettings,
   allowCustomCss: boolean,
   force = false,
 ): void {
-  const nextSig = computeAppearanceSignature(settings, allowCustomCss);
-  if (!force && nextSig === lastAppliedAppearanceSig) {
-    return;
-  }
-  lastAppliedAppearanceSig = nextSig;
-
-  applyDomThemeTokens(settings);
-  applyPotatoMode(settings.layout.potatoMode ?? 'auto');
-  applyCustomFont(
-    settings.layout.customFontFamily,
-    allowCustomCss ? settings.layout.customFontUrl : undefined,
+  syncWallpaperTokensEffect(settings.wallpaper.blur, settings.wallpaper.maskOpacity, force);
+  syncDockOffsetEffect(
+    settings.dock.visible,
+    settings.dock.autoHide,
+    settings.dock.iconSize,
+    force,
   );
-  applyCustomCssToDom(settings.layout.customCss, allowCustomCss);
+  syncThemeEffect(settings.layout.theme, force);
+  syncPotatoModeEffect(settings.layout.potatoMode, force);
+  syncCustomFontEffect(
+    settings.layout.customFontFamily,
+    settings.layout.customFontUrl,
+    allowCustomCss,
+    force,
+  );
+  syncCustomCssEffect(settings.layout.customCss, allowCustomCss, force);
 }

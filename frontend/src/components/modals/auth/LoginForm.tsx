@@ -1,6 +1,7 @@
 import type React from 'react';
 import { useId, useState } from 'react';
 import { Loader2, Lock, User } from 'lucide-react';
+import { useI18n } from '@/i18n';
 import { validateLoginInput } from './authValidation';
 
 export interface LoginFormProps {
@@ -18,6 +19,7 @@ export const LoginForm: React.FC<LoginFormProps> = ({
   onError,
   onClearMessages,
 }) => {
+  const { t } = useI18n();
   const [account, setAccount] = useState('');
   const [password, setPassword] = useState('');
   const accountInputId = useId();
@@ -47,7 +49,7 @@ export const LoginForm: React.FC<LoginFormProps> = ({
           htmlFor={accountInputId}
           className="text-xs font-medium text-[var(--mac-text-primary)]"
         >
-          用户名或邮箱
+          {t('auth.login.accountLabel')}
         </label>
         <div className="relative">
           <User className="w-4 h-4 text-[var(--mac-text-secondary)] absolute left-3 top-1/2 -translate-y-1/2" />
@@ -57,8 +59,8 @@ export const LoginForm: React.FC<LoginFormProps> = ({
             autoComplete="username"
             value={account}
             onChange={(e) => setAccount(e.target.value)}
-            placeholder="请输入用户名或注册邮箱"
-            className="w-full pl-9 pr-3 py-2.5 rounded-xl text-xs bg-white/85 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[#1890ff]/50"
+            placeholder={t('auth.login.accountPlaceholder')}
+            className="w-full pl-9 pr-3 py-2.5 rounded-xl text-xs bg-white/85 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--p-c)]/50"
           />
         </div>
       </div>
@@ -68,7 +70,7 @@ export const LoginForm: React.FC<LoginFormProps> = ({
           htmlFor={passwordInputId}
           className="text-xs font-medium text-[var(--mac-text-primary)]"
         >
-          登录密码
+          {t('auth.login.passwordLabel')}
         </label>
         <div className="relative">
           <Lock className="w-4 h-4 text-[var(--mac-text-secondary)] absolute left-3 top-1/2 -translate-y-1/2" />
@@ -78,8 +80,8 @@ export const LoginForm: React.FC<LoginFormProps> = ({
             autoComplete="current-password"
             value={password}
             onChange={(e) => setPassword(e.target.value)}
-            placeholder="请输入密码"
-            className="w-full pl-9 pr-3 py-2.5 rounded-xl text-xs bg-white/85 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[#1890ff]/50"
+            placeholder={t('auth.login.passwordPlaceholder')}
+            className="w-full pl-9 pr-3 py-2.5 rounded-xl text-xs bg-white/85 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--p-c)]/50"
           />
         </div>
       </div>
@@ -87,10 +89,10 @@ export const LoginForm: React.FC<LoginFormProps> = ({
       <button
         type="submit"
         disabled={isLoading}
-        className="w-full py-2.5 rounded-xl text-xs font-semibold bg-[#1890ff] hover:bg-[#1677ff] text-white shadow-sm transition-colors flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60"
+        className="w-full py-2.5 rounded-xl text-xs font-semibold bg-[var(--p-c)] hover:brightness-95 text-white shadow-sm transition-all flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60"
       >
         {isLoading && <Loader2 className="w-4 h-4 animate-spin" />}
-        {isLoading ? '正在登录...' : '立即登录'}
+        {isLoading ? t('auth.login.submitting') : t('auth.loginBtn')}
       </button>
     </form>
   );

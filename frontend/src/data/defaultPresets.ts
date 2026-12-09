@@ -426,12 +426,7 @@ export const DEFAULT_DOCK: DockItem[] = bootDefaults.defaultDock;
  */
 export function loadPresetsAsync(): Promise<PresetsFile> {
   if (!cachedPresetsPromise) {
-    cachedPresetsPromise = import('@presets/presets.json')
-      .catch(() => {
-        // Fallback for Node native test runner where Vite `@presets` alias is unavailable
-        const nodeFallback = ['..', '..', '..', 'docs', 'presets.json'].join('/');
-        return import(/* @vite-ignore */ nodeFallback, { with: { type: 'json' } });
-      })
+    cachedPresetsPromise = import('../../../docs/presets.json', { with: { type: 'json' } })
       .then((mod) => {
         const loaded = (mod?.default ?? mod) as unknown as RawFullPresetsShape;
         const typedBoot = buildBootTypedDefaults(loaded);

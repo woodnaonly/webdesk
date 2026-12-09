@@ -35,8 +35,8 @@ export const IconSettingsPanel: React.FC = () => {
                   onClick={() => updateSettings({ icon: { borderRadius: p.radius } })}
                   className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition-all cursor-pointer ${
                     active
-                      ? 'bg-[#1890ff] text-white border-[#1890ff]'
-                      : 'bg-white/60 dark:bg-white/10 text-[var(--mac-text-primary)] border-[var(--mac-card-border)] hover:border-[#1890ff]/50'
+                      ? 'bg-[var(--p-c)] text-white border-[var(--p-c)]'
+                      : 'bg-white/60 dark:bg-white/10 text-[var(--mac-text-primary)] border-[var(--mac-card-border)] hover:border-[var(--p-c)]/50'
                   }`}
                 >
                   <span

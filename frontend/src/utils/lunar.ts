@@ -2,6 +2,7 @@
  * Accurate Chinese Lunar Calendar converter (1900–2100) & date/clock formatters.
  * Base epoch: 1900-01-31 (Lunar 1900-01-01).
  */
+import { type AppLocale, getLocale } from '../i18n/core.ts';
 
 const LUNAR_INFO: readonly number[] = [
   0x04bd8, 0x04ae0, 0x0a570, 0x054d5, 0x0d260, 0x0d950, 0x16554, 0x056a0, 0x09ad0, 0x055d2, 0x04ae0,
@@ -29,6 +30,21 @@ const LUNAR_MONTHS = ['正', '二', '三', '四', '五', '六', '七', '八', '�
 const LUNAR_DAY_PREFIX = ['初', '十', '廿', '三'];
 const LUNAR_DIGITS = ['日', '一', '二', '三', '四', '五', '六', '七', '八', '九', '十'];
 const WEEKDAYS = ['星期日', '星期一', '星期二', '星期三', '星期四', '星期五', '星期六'];
+const WEEKDAYS_EN = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+const MONTHS_EN = [
+  'Jan',
+  'Feb',
+  'Mar',
+  'Apr',
+  'May',
+  'Jun',
+  'Jul',
+  'Aug',
+  'Sep',
+  'Oct',
+  'Nov',
+  'Dec',
+];
 const GAN = ['甲', '乙', '丙', '丁', '戊', '己', '庚', '辛', '壬', '癸'];
 const ZHI = ['子', '丑', '寅', '卯', '辰', '巳', '午', '未', '申', '酉', '戌', '亥'];
 const ZODIAC = ['鼠', '牛', '虎', '兔', '龙', '蛇', '马', '羊', '猴', '鸡', '狗', '猪'];
@@ -152,11 +168,14 @@ export function formatLunarShort(date: Date = new Date()): string {
   return getLunarDate(date).shortText;
 }
 
-export function formatWeekday(date: Date = new Date()): string {
-  return WEEKDAYS[date.getDay()];
+export function formatWeekday(date: Date = new Date(), locale: AppLocale = getLocale()): string {
+  return locale === 'en-US' ? WEEKDAYS_EN[date.getDay()] : WEEKDAYS[date.getDay()];
 }
 
-export function formatMonthDay(date: Date = new Date()): string {
+export function formatMonthDay(date: Date = new Date(), locale: AppLocale = getLocale()): string {
+  if (locale === 'en-US') {
+    return `${MONTHS_EN[date.getMonth()]} ${date.getDate()}`;
+  }
   return `${date.getMonth() + 1}月${date.getDate()}日`;
 }
 

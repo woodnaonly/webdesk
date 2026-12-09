@@ -1,0 +1,364 @@
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { authApi, searchApi } from '@/api/endpoints';
+import { TopBar } from '@/components/desktop/TopBar';
+import { AuthModal } from '@/components/modals/AuthModal';
+import { ConfirmDialogModal } from '@/components/modals/ConfirmDialogModal';
+import { SettingsModal } from '@/components/modals/SettingsModal';
+import { AccountSessionsPanel } from '@/components/modals/auth/AccountSessionsPanel';
+import { QuickTranslateWidget } from '@/components/widgets/QuickTranslateWidget';
+import { createDefaultDesktopConfig } from '@/data/defaultPresets';
+import { LOCALE_STORAGE_KEY, setLocale } from '@/i18n';
+import { useAuthStore } from '@/store/useAuthStore';
+import { useDesktopStore } from '@/store/useDesktopStore';
+import { useModalStore } from '@/store/useModalStore';
+
+describe('TopBar A11y, SettingsModal i18n/version, AccountSessionsPanel, and QuickTranslateWidget IME', () => {
+  beforeEach(() => {
+    localStorage.clear();
+    setLocale('zh-CN');
+    const defaults = createDefaultDesktopConfig();
+    useDesktopStore.setState({
+      pages: defaults.pages,
+      currentPage: 0,
+      dock: defaults.dock,
+      searchEngines: defaults.searchEngines,
+      activeEngineId: defaults.searchEngines[0]?.id ?? 'baidu',
+      settings: defaults.settings,
+      widgetData: defaults.widgetData,
+      isEditMode: false,
+      isPreviewMode: false,
+      cloudSyncEnabled: false,
+    });
+    useAuthStore.setState({
+      isAuthenticated: true,
+      user: {
+        id: 'u-1',
+        username: 'alice',
+        nickname: 'Alice',
+        email: 'alice@example.com',
+        avatar: null,
+        createdAt: '2026-01-01T00:00:00.000Z',
+      },
+      isLoading: false,
+      pendingMerge: null,
+    });
+    useModalStore.setState({
+      activeModal: null,
+      settingsTab: 'layout',
+      openFolderId: null,
+      contextMenu: null,
+      iframePreview: null,
+      confirmDialog: null,
+    });
+  });
+
+  afterEach(() => {
+    localStorage.clear();
+    setLocale('zh-CN');
+    vi.restoreAllMocks();
+  });
+
+  it('TopBar mobile menu supports ArrowDown/ArrowUp/Home/End/Escape keyboard navigation and focus restoration', async () => {
+    const user = userEvent.setup();
+    render(<TopBar />);
+
+    const moreBtn = screen.getByRole('button', { name: '更多操作' });
+    await user.click(moreBtn);
+
+    const menu = screen.getByRole('menu', { name: '更多操作' });
+    const items = Array.from(menu.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'));
+    expect(items.length).toBeGreaterThanOrEqual(4);
+
+    // Auto-focuses first menu item on open
+    await waitFor(() => {
+      expect(document.activeElement).toBe(items[0]);
+    });
+
+    fireEvent.keyDown(menu, { key: 'ArrowDown' });
+    expect(document.activeElement).toBe(items[1]);
+
+    fireEvent.keyDown(menu, { key: 'End' });
+    expect(document.activeElement).toBe(items[items.length - 1]);
+
+    fireEvent.keyDown(menu, { key: 'Home' });
+    expect(document.activeElement).toBe(items[0]);
+
+    fireEvent.keyDown(menu, { key: 'ArrowUp' });
+    expect(document.activeElement).toBe(items[items.length - 1]);
+
+    // Escape closes menu and restores focus to trigger button
+    fireEvent.keyDown(menu, { key: 'Escape' });
+    expect(screen.queryByRole('menu', { name: '更多操作' })).toBeNull();
+    expect(document.activeElement).toBe(moreBtn);
+  });
+
+  it('SettingsModal marks active tab with aria-current="page", switches zh-CN/en-US live, exposes tabSwitchEngine toggle, and renders injected app version', async () => {
+    const user = userEvent.setup();
+    render(<SettingsModal open onClose={() => undefined} />);
+
+    // Active tab ("界面与布局") has aria-current="page"
+    const layoutTab = screen.getByRole('button', { name: /界面与布局/ });
+    expect(layoutTab.getAttribute('aria-current')).toBe('page');
+
+    // Switch language to English
+    const enRadio = screen.getByRole('radio', { name: 'English' });
+    await user.click(enRadio);
+
+    expect(localStorage.getItem(LOCALE_STORAGE_KEY)).toBe('en-US');
+    expect(document.documentElement.lang).toBe('en-US');
+    expect(screen.getByRole('dialog', { name: 'Settings' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /Appearance & Layout/ })).toBeTruthy();
+
+    // Switch back to Simplified Chinese
+    const zhRadio = screen.getByRole('radio', { name: '简体中文' });
+    await user.click(zhRadio);
+    expect(document.documentElement.lang).toBe('zh-CN');
+    expect(screen.getByRole('dialog', { name: '设置' })).toBeTruthy();
+
+    // Verify SearchBar tabSwitchEngine toggle defaults to false and can be toggled on
+    const nav = screen.getByRole('navigation', { name: '设置分类导航' });
+    await user.click(within(nav).getByRole('button', { name: '搜索栏' }));
+    const tabSwitch = await screen.findByRole('switch', { name: '允许 Tab 键切换搜索引擎' });
+    expect(tabSwitch.getAttribute('aria-checked')).toBe('false');
+    await user.click(tabSwitch);
+    expect(useDesktopStore.getState().settings.searchBar.tabSwitchEngine).toBe(true);
+
+    // Verify About panel renders injected version (not hardcoded v1.2.0)
+    await user.click(within(nav).getByRole('button', { name: '关于 WebDesk' }));
+    const expectedVersion = `v${__WEBDESK_APP_VERSION__}`;
+    expect(await screen.findByText(new RegExp(expectedVersion))).toBeTruthy();
+  });
+
+  it('AuthModal Devices tab lists signed-in sessions, revokes single device, and revokes all other devices', async () => {
+    const user = userEvent.setup();
+    const getSessionsSpy = vi.spyOn(authApi, 'getSessions').mockResolvedValue({
+      items: [
+        {
+          id: 'sess-current',
+          deviceLabel: 'Chrome · Windows',
+          userAgent: 'Mozilla/5.0 Chrome',
+          ipPrefix: '192.168.1.0/24',
+          createdAt: '2026-04-01T08:00:00.000Z',
+          lastSeenAt: '2026-04-02T09:00:00.000Z',
+          expiresAt: '2026-05-01T08:00:00.000Z',
+          isCurrent: true,
+        },
+        {
+          id: 'sess-phone',
+          deviceLabel: 'Safari · iOS',
+          userAgent: 'Mozilla/5.0 iPhone Safari',
+          ipPrefix: '10.0.0.0/24',
+          createdAt: '2026-03-30T08:00:00.000Z',
+          lastSeenAt: '2026-04-01T21:00:00.000Z',
+          expiresAt: '2026-04-30T08:00:00.000Z',
+          isCurrent: false,
+        },
+        {
+          id: 'sess-laptop',
+          deviceLabel: 'Firefox · macOS',
+          userAgent: 'Mozilla/5.0 Firefox',
+          ipPrefix: '172.16.0.0/24',
+          createdAt: '2026-03-29T08:00:00.000Z',
+          lastSeenAt: '2026-04-01T15:00:00.000Z',
+          expiresAt: '2026-04-29T08:00:00.000Z',
+          isCurrent: false,
+        },
+      ],
+    });
+    const revokeOneSpy = vi
+      .spyOn(authApi, 'revokeSession')
+      .mockResolvedValue({ deleted: true, id: 'sess-phone' });
+    const revokeOthersSpy = vi
+      .spyOn(authApi, 'revokeOtherSessions')
+      .mockResolvedValue({ revokedCount: 1 });
+
+    const ConfirmHost = () => {
+      const confirmDialog = useModalStore((s) => s.confirmDialog);
+      const closeConfirmDialog = useModalStore((s) => s.closeConfirmDialog);
+      return <ConfirmDialogModal request={confirmDialog} onClose={closeConfirmDialog} />;
+    };
+
+    render(
+      <>
+        <AuthModal open onClose={() => undefined} />
+        <ConfirmHost />
+      </>,
+    );
+
+    const devicesTab = screen.getByRole('tab', { name: /登录设备/ });
+    await user.click(devicesTab);
+
+    await waitFor(() => {
+      expect(getSessionsSpy).toHaveBeenCalledTimes(1);
+      expect(screen.getByText('Chrome · Windows')).toBeTruthy();
+      expect(screen.getByText('当前设备')).toBeTruthy();
+      expect(screen.getByText('Safari · iOS')).toBeTruthy();
+      expect(screen.getByText('Firefox · macOS')).toBeTruthy();
+    });
+
+    // Kick single non-current device
+    const kickButtons = screen.getAllByRole('button', { name: '踢下线' });
+    expect(kickButtons).toHaveLength(2);
+    await user.click(kickButtons[0]);
+
+    await waitFor(() => {
+      expect(revokeOneSpy).toHaveBeenCalledWith('sess-phone');
+      expect(screen.queryByText('Safari · iOS')).toBeNull();
+    });
+
+    // Clicking "退出其他所有设备" opens ConfirmDialogModal instead of revoking immediately
+    const revokeAllBtn = screen.getByRole('button', { name: /退出其他所有设备/ });
+    await user.click(revokeAllBtn);
+    expect(revokeOthersSpy).not.toHaveBeenCalled();
+
+    const alertDialog = await screen.findByRole('alertdialog', { name: '退出其他所有设备' });
+    expect(alertDialog).toBeTruthy();
+
+    // Cancelling keeps the remaining session intact
+    const cancelBtn = within(alertDialog).getByRole('button', { name: '取消' });
+    await waitFor(() => {
+      expect(document.activeElement).toBe(cancelBtn);
+    });
+    await user.click(cancelBtn);
+    expect(revokeOthersSpy).not.toHaveBeenCalled();
+    expect(screen.getByText('Firefox · macOS')).toBeTruthy();
+
+    // Confirming revokes all other devices
+    await user.click(revokeAllBtn);
+    const confirmDialog = await screen.findByRole('alertdialog', { name: '退出其他所有设备' });
+    await user.click(within(confirmDialog).getByRole('button', { name: '确认退出其他设备' }));
+
+    await waitFor(() => {
+      expect(revokeOthersSpy).toHaveBeenCalledTimes(1);
+      expect(screen.queryByText('Firefox · macOS')).toBeNull();
+      expect(screen.getByText('Chrome · Windows')).toBeTruthy();
+    });
+  });
+
+  it('AccountSessionsPanel ignores stale confirm & in-flight revokeOtherSessions after unmount without cross-talk', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(authApi, 'getSessions').mockResolvedValue({
+      items: [
+        {
+          id: 'sess-current',
+          deviceLabel: 'Chrome · Windows',
+          userAgent: 'Mozilla/5.0 Chrome',
+          ipPrefix: '192.168.1.0/24',
+          createdAt: '2026-04-01T08:00:00.000Z',
+          lastSeenAt: '2026-04-02T09:00:00.000Z',
+          expiresAt: '2026-05-01T08:00:00.000Z',
+          isCurrent: true,
+        },
+        {
+          id: 'sess-other',
+          deviceLabel: 'Safari · iPad',
+          userAgent: 'Mozilla/5.0 iPad Safari',
+          ipPrefix: '10.0.0.0/24',
+          createdAt: '2026-03-30T08:00:00.000Z',
+          lastSeenAt: '2026-04-01T21:00:00.000Z',
+          expiresAt: '2026-04-30T08:00:00.000Z',
+          isCurrent: false,
+        },
+      ],
+    });
+
+    const onSuccessA = vi.fn();
+    const onErrorA = vi.fn();
+    const revokeOthersSpy = vi.spyOn(authApi, 'revokeOtherSessions');
+
+    // Case 1: Panel unmounts BEFORE user confirms the opened ConfirmDialogModal
+    const firstRender = render(<AccountSessionsPanel onSuccess={onSuccessA} onError={onErrorA} />);
+    await screen.findByText('Safari · iPad');
+
+    await user.click(screen.getByRole('button', { name: /退出其他所有设备/ }));
+    const pendingConfirm = useModalStore.getState().confirmDialog;
+    expect(pendingConfirm).not.toBeNull();
+
+    firstRender.unmount();
+    pendingConfirm?.onConfirm();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(revokeOthersSpy).not.toHaveBeenCalled();
+    expect(onSuccessA).not.toHaveBeenCalled();
+    expect(onErrorA).not.toHaveBeenCalled();
+
+    // Case 2: Panel unmounts WHILE revokeOtherSessions() is in-flight
+    useModalStore.setState({ confirmDialog: null });
+    const deferred: { resolve: ((val: { revokedCount: number }) => void) | null } = {
+      resolve: null,
+    };
+    revokeOthersSpy.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          deferred.resolve = resolve;
+        }),
+    );
+
+    const onSuccessB = vi.fn();
+    const onErrorB = vi.fn();
+    const secondRender = render(<AccountSessionsPanel onSuccess={onSuccessB} onError={onErrorB} />);
+    await screen.findByText('Safari · iPad');
+
+    await user.click(screen.getByRole('button', { name: /退出其他所有设备/ }));
+    useModalStore.getState().confirmDialog?.onConfirm();
+
+    await waitFor(() => {
+      expect(revokeOthersSpy).toHaveBeenCalledTimes(1);
+    });
+
+    secondRender.unmount();
+    deferred.resolve?.({ revokedCount: 1 });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(onSuccessB).not.toHaveBeenCalled();
+    expect(onErrorB).not.toHaveBeenCalled();
+  });
+
+  it('QuickTranslateWidget blocks Enter during IME composition and translates on normal Enter', async () => {
+    const user = userEvent.setup();
+    const translateSpy = vi.spyOn(searchApi, 'translate').mockResolvedValue({
+      text: '你好',
+      translatedText: 'Hello',
+      detectedLang: 'zh',
+      targetLang: 'en',
+      provider: 'google',
+      fallbackUsed: false,
+      externalLinks: {
+        baidu: 'https://fanyi.baidu.com',
+        google: 'https://translate.google.com',
+        deepl: 'https://www.deepl.com/translator',
+        youdao: 'https://fanyi.youdao.com',
+      },
+    });
+
+    render(
+      <QuickTranslateWidget
+        item={{
+          id: 'w-translate-1',
+          type: 'widget',
+          widgetType: 'translate',
+          name: '快捷翻译',
+          size: '2x2',
+        }}
+        width={200}
+        height={200}
+      />,
+    );
+
+    const textarea = screen.getByPlaceholderText('输入中文或英文，回车翻译...');
+    await user.click(textarea);
+    await user.type(textarea, '你好');
+
+    // IME composing Enter must NOT trigger translate API
+    fireEvent.keyDown(textarea, { key: 'Enter', isComposing: true });
+    fireEvent.keyDown(textarea, { key: 'Enter', keyCode: 229 });
+    expect(translateSpy).not.toHaveBeenCalled();
+
+    // Non-composing Enter triggers translate API
+    fireEvent.keyDown(textarea, { key: 'Enter', isComposing: false });
+    await waitFor(() => {
+      expect(translateSpy).toHaveBeenCalledTimes(1);
+      expect(screen.getByText('Hello')).toBeTruthy();
+    });
+  });
+});

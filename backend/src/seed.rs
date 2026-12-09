@@ -1,6 +1,10 @@
 use sqlx::SqlitePool;
 
 use crate::{
+    db::{
+        is_seed_initialized, mark_seed_initialized, SEED_FLAG_DIRECTORY_CATEGORIES,
+        SEED_FLAG_DIRECTORY_LINKS, SEED_FLAG_WALLPAPERS,
+    },
     error::AppError,
     models::{load_presets_file, PresetsFile, RoleCategory},
 };
@@ -30,6 +34,10 @@ pub async fn seed_if_needed_with_presets(
     pool: &SqlitePool,
     presets: &PresetsFile,
 ) -> Result<(), AppError> {
+    let cat_seeded = is_seed_initialized(pool, SEED_FLAG_DIRECTORY_CATEGORIES).await?;
+    let link_seeded = is_seed_initialized(pool, SEED_FLAG_DIRECTORY_LINKS).await?;
+    let wall_seeded = is_seed_initialized(pool, SEED_FLAG_WALLPAPERS).await?;
+
     let cat_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM directory_categories")
         .fetch_one(pool)
         .await?;
@@ -40,11 +48,25 @@ pub async fn seed_if_needed_with_presets(
         .fetch_one(pool)
         .await?;
 
-    if cat_count > 0 && link_count > 0 && wall_count > 0 {
+    if cat_count > 0 && !cat_seeded {
+        mark_seed_initialized(pool, SEED_FLAG_DIRECTORY_CATEGORIES).await?;
+    }
+    if link_count > 0 && !link_seeded {
+        mark_seed_initialized(pool, SEED_FLAG_DIRECTORY_LINKS).await?;
+    }
+    if wall_count > 0 && !wall_seeded {
+        mark_seed_initialized(pool, SEED_FLAG_WALLPAPERS).await?;
+    }
+
+    let need_cat = cat_count == 0 && !cat_seeded;
+    let need_link = link_count == 0 && !link_seeded;
+    let need_wall = wall_count == 0 && !wall_seeded;
+
+    if !need_cat && !need_link && !need_wall {
         return Ok(());
     }
 
-    if cat_count == 0 {
+    if need_cat {
         let mut tx = pool.begin().await?;
         for (idx, cat) in presets.categories.iter().enumerate() {
             let sort_order = if cat.sort_order > 0 {
@@ -89,6 +111,7 @@ pub async fn seed_if_needed_with_presets(
         }
 
         tx.commit().await?;
+        mark_seed_initialized(pool, SEED_FLAG_DIRECTORY_CATEGORIES).await?;
         tracing::info!(
             categories = presets.categories.len(),
             roles = roles.len(),
@@ -96,7 +119,7 @@ pub async fn seed_if_needed_with_presets(
         );
     }
 
-    if link_count == 0 {
+    if need_link {
         let mut tx = pool.begin().await?;
         for (idx, link) in presets.directory_links.iter().enumerate() {
             let sort_order = (idx + 1) as i64;
@@ -122,13 +145,14 @@ pub async fn seed_if_needed_with_presets(
         }
 
         tx.commit().await?;
+        mark_seed_initialized(pool, SEED_FLAG_DIRECTORY_LINKS).await?;
         tracing::info!(
             links = presets.directory_links.len(),
             "Seeded directory_links"
         );
     }
 
-    if wall_count == 0 {
+    if need_wall {
         let mut tx = pool.begin().await?;
         for (idx, wp) in presets.solid_wallpapers.iter().enumerate() {
             let sort_order = (idx + 1) as i64;
@@ -175,6 +199,7 @@ pub async fn seed_if_needed_with_presets(
         }
 
         tx.commit().await?;
+        mark_seed_initialized(pool, SEED_FLAG_WALLPAPERS).await?;
         tracing::info!(
             solid = presets.solid_wallpapers.len(),
             curated = presets.curated_wallpapers.len(),

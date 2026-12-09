@@ -10,12 +10,13 @@ use axum::{
     Json, Router,
 };
 use chrono::Utc;
+use serde::Deserialize;
 use tokio::{fs, io::AsyncWriteExt};
 use uuid::Uuid;
 
 use crate::{
     db,
-    error::{AppError, AppMultipart, AppResult},
+    error::{AppError, AppMultipart, AppQuery, AppResult},
     middleware::auth::AuthUser,
     models::{
         ApiResponse, AppState, DeleteIdResponse, UploadListItem, UploadListResponse,
@@ -26,16 +27,18 @@ use crate::{
 mod raster;
 mod svg;
 pub use raster::{
-    parse_jpeg_dimensions_from_file, validate_raster_dimensions, validate_raster_file_dimensions,
-    MAX_RASTER_IMAGE_DIMENSION, MAX_RASTER_IMAGE_PIXELS,
+    parse_jpeg_dimensions_from_file, validate_ico_file_dimensions, validate_raster_dimensions,
+    validate_raster_file_dimensions, MAX_RASTER_IMAGE_DIMENSION, MAX_RASTER_IMAGE_PIXELS,
+    RASTER_HEADER_INSPECT_BYTES,
 };
 pub use svg::validate_safe_svg;
 
-use raster::{check_raster_magic_prefix, validate_magic_bytes, RASTER_HEADER_INSPECT_BYTES};
+use raster::{check_raster_magic_prefix, validate_magic_bytes};
 
 const MAX_UPLOAD_BYTES: usize = 10 * 1024 * 1024; // 10 MB file size cap for raster images
 pub const MAX_SVG_UPLOAD_BYTES: usize = 256 * 1024; // 256 KB file size cap for SVG icons
 pub const UPLOAD_BODY_LIMIT_BYTES: usize = 12 * 1024 * 1024; // 12 MB multipart body cap
+pub const MAX_UPLOAD_FILES_PER_USER: i64 = 1000;
 const MAX_PURPOSE_FIELD_BYTES: usize = 64;
 const UPLOAD_DELETE_RATE_LIMIT_PER_MIN: usize = 60;
 
@@ -72,24 +75,33 @@ impl TempUploadGuard {
         self.path.take()
     }
 
-    /// Persist the staged temporary file to `dest` via atomic rename (falling back to copy + remove
-    /// across mount boundaries), disarming automatic cleanup on success.
-    pub async fn persist(mut self, dest: &Path) -> Result<(), std::io::Error> {
-        let Some(src) = self.path.as_ref() else {
+    /// Move the staged file to `dest` via atomic rename (falling back to copy + remove across mount
+    /// boundaries), updating the guard to track `dest` so `Drop` automatically deletes `dest` if a
+    /// subsequent DB transaction fails or is cancelled. Call [`Self::disarm`] once committed.
+    pub async fn move_to(&mut self, dest: &Path) -> Result<(), std::io::Error> {
+        let Some(src) = self.path.clone() else {
             return Ok(());
         };
-        match fs::rename(src, dest).await {
+        match fs::rename(&src, dest).await {
             Ok(()) => {
-                self.path = None;
+                self.path = Some(dest.to_path_buf());
                 Ok(())
             }
             Err(rename_err) => {
-                fs::copy(src, dest).await.map_err(|_| rename_err)?;
-                let _ = fs::remove_file(src).await;
-                self.path = None;
+                fs::copy(&src, dest).await.map_err(|_| rename_err)?;
+                self.path = Some(dest.to_path_buf());
+                let _ = fs::remove_file(&src).await;
                 Ok(())
             }
         }
+    }
+
+    /// Persist the staged temporary file to `dest` via atomic rename (falling back to copy + remove
+    /// across mount boundaries), disarming automatic cleanup on success.
+    pub async fn persist(mut self, dest: &Path) -> Result<(), std::io::Error> {
+        self.move_to(dest).await?;
+        self.disarm();
+        Ok(())
     }
 }
 
@@ -233,27 +245,50 @@ fn precheck_image_extension_and_mime(
     Ok(resolved)
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct UploadListQuery {
+    #[serde(default)]
+    limit: Option<i64>,
+    #[serde(default)]
+    offset: Option<i64>,
+}
+
 async fn list_uploads(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
+    AppQuery(params): AppQuery<UploadListQuery>,
 ) -> AppResult<Json<ApiResponse<UploadListResponse>>> {
+    let limit = params
+        .limit
+        .unwrap_or(MAX_UPLOAD_FILES_PER_USER)
+        .clamp(1, MAX_UPLOAD_FILES_PER_USER);
+    let offset = params.offset.unwrap_or(0).max(0);
+
+    let (total, used_bytes): (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM uploads WHERE user_id = ?1",
+    )
+    .bind(&auth.user_id)
+    .fetch_one(&state.read_db)
+    .await?;
+
     let rows: Vec<UploadRow> = sqlx::query_as(
         r#"
         SELECT id, user_id, purpose, filename, original_name, mime_type, size_bytes, created_at
         FROM uploads
         WHERE user_id = ?1
         ORDER BY created_at DESC, rowid DESC
+        LIMIT ?2 OFFSET ?3
         "#,
     )
     .bind(&auth.user_id)
+    .bind(limit)
+    .bind(offset)
     .fetch_all(&state.read_db)
     .await?;
 
-    let mut used_bytes: i64 = 0;
     let items: Vec<UploadListItem> = rows
         .into_iter()
         .map(|row| {
-            used_bytes = used_bytes.saturating_add(row.size_bytes);
             let url = format!("/uploads/{}", row.filename);
             UploadListItem {
                 id: row.id,
@@ -268,12 +303,17 @@ async fn list_uploads(
         })
         .collect();
 
-    let quota_bytes = (state.config.max_upload_quota_mb as i64).saturating_mul(1024 * 1024);
+    let max_upload_quota_mb = state.runtime_settings.read().await.max_upload_quota_mb;
+    let quota_bytes = (max_upload_quota_mb as i64).saturating_mul(1024 * 1024);
 
     Ok(ApiResponse::ok(UploadListResponse {
         items,
         used_bytes,
         quota_bytes,
+        total,
+        limit,
+        offset,
+        max_files: MAX_UPLOAD_FILES_PER_USER,
     }))
 }
 
@@ -305,12 +345,14 @@ async fn stage_svg_field(
     let mut buf = Vec::new();
     while let Some(chunk) = field.chunk().await.map_err(|e| {
         let msg = e.to_string();
-        if msg.to_ascii_lowercase().contains("length limit")
+        tracing::debug!(error = %e, "Failed to read SVG multipart field chunk");
+        if e.status() == axum::http::StatusCode::PAYLOAD_TOO_LARGE
+            || msg.to_ascii_lowercase().contains("length limit")
             || msg.to_ascii_lowercase().contains("too large")
         {
             AppError::PayloadTooLarge("SVG 图标文件大小不能超过 256KB".to_string())
         } else {
-            AppError::BadRequest(format!("读取上传文件失败: {e}"))
+            AppError::BadRequest("读取上传文件失败，请检查表单格式后重试".to_string())
         }
     })? {
         if buf.len().saturating_add(chunk.len()) > MAX_SVG_UPLOAD_BYTES {
@@ -321,7 +363,7 @@ async fn stage_svg_field(
         if initial_used_bytes.saturating_add(buf.len().saturating_add(chunk.len()) as i64)
             > quota_bytes
         {
-            return Err(AppError::PayloadTooLarge(format!(
+            return Err(AppError::quota_exceeded(format!(
                 "上传存储配额已满（上限 {max_upload_quota_mb}MB），请删除旧上传文件后再试"
             )));
         }
@@ -354,12 +396,14 @@ async fn stage_raster_field(
 
         while let Some(chunk) = field.chunk().await.map_err(|e| {
             let msg = e.to_string();
-            if msg.to_ascii_lowercase().contains("length limit")
+            tracing::debug!(error = %e, "Failed to read raster multipart field chunk");
+            if e.status() == axum::http::StatusCode::PAYLOAD_TOO_LARGE
+                || msg.to_ascii_lowercase().contains("length limit")
                 || msg.to_ascii_lowercase().contains("too large")
             {
                 AppError::PayloadTooLarge("上传文件大小不能超过 10MB".to_string())
             } else {
-                AppError::BadRequest(format!("读取上传文件失败: {e}"))
+                AppError::BadRequest("读取上传文件失败，请检查表单格式后重试".to_string())
             }
         })? {
             let next_size = total_size.saturating_add(chunk.len());
@@ -369,7 +413,7 @@ async fn stage_raster_field(
                 ));
             }
             if initial_used_bytes.saturating_add(next_size as i64) > quota_bytes {
-                return Err(AppError::PayloadTooLarge(format!(
+                return Err(AppError::quota_exceeded(format!(
                     "上传存储配额已满（上限 {max_upload_quota_mb}MB），请删除旧上传文件后再试"
                 )));
             }
@@ -443,20 +487,22 @@ async fn parse_upload_multipart(
     let mut original_name = "upload".to_string();
     let mut resolved_type: Option<(&'static str, &'static str)> = None;
 
-    while let Some(mut field) = multipart
-        .next_field()
-        .await
-        .map_err(|e| AppError::BadRequest(format!("解析上传表单失败: {e}")))?
-    {
+    while let Some(mut field) = multipart.next_field().await.map_err(|e| {
+        tracing::debug!(error = %e, "Failed to read next multipart form field");
+        if e.status() == axum::http::StatusCode::PAYLOAD_TOO_LARGE {
+            AppError::PayloadTooLarge("上传请求体大小超过限制".to_string())
+        } else {
+            AppError::BadRequest("解析上传表单失败，请检查请求格式".to_string())
+        }
+    })? {
         let field_name = field.name().unwrap_or("").to_string();
         match field_name.as_str() {
             "purpose" => {
                 let mut purpose_bytes = Vec::with_capacity(MAX_PURPOSE_FIELD_BYTES);
-                while let Some(chunk) = field
-                    .chunk()
-                    .await
-                    .map_err(|e| AppError::BadRequest(format!("读取 purpose 字段失败: {e}")))?
-                {
+                while let Some(chunk) = field.chunk().await.map_err(|e| {
+                    tracing::debug!(error = %e, "Failed to read purpose multipart field chunk");
+                    AppError::BadRequest("读取 purpose 字段失败，请检查请求格式".to_string())
+                })? {
                     if purpose_bytes.len().saturating_add(chunk.len()) > MAX_PURPOSE_FIELD_BYTES {
                         return Err(AppError::BadRequest(format!(
                             "purpose 字段长度不能超过 {MAX_PURPOSE_FIELD_BYTES} 字节"
@@ -546,19 +592,19 @@ async fn parse_upload_multipart(
     })
 }
 
-async fn persist_staged_upload_atomically(
+async fn stage_upload_to_guarded_target(
     staged_upload: StagedUpload,
     temp_dir: &Path,
     file_path: &Path,
     ext: &str,
-) -> AppResult<()> {
+) -> AppResult<TempUploadGuard> {
     match staged_upload {
         StagedUpload::InMemory(bytes) => {
             fs::create_dir_all(temp_dir)
                 .await
                 .map_err(|e| AppError::Internal(format!("create temp upload dir failed: {e}")))?;
             let tmp_path = temp_dir.join(format!(".tmp-{}.{ext}", Uuid::new_v4()));
-            let tmp_guard = TempUploadGuard::new(tmp_path.clone());
+            let mut tmp_guard = TempUploadGuard::new(tmp_path.clone());
             {
                 let mut file = fs::File::create(&tmp_path).await.map_err(|e| {
                     AppError::Internal(format!("create staged svg file failed: {e}"))
@@ -571,25 +617,28 @@ async fn persist_staged_upload_atomically(
                 })?;
             }
             tmp_guard
-                .persist(file_path)
+                .move_to(file_path)
                 .await
                 .map_err(|e| AppError::Internal(format!("finalize uploaded svg failed: {e}")))?;
+            Ok(tmp_guard)
         }
-        StagedUpload::TempFile { guard, .. } => {
+        StagedUpload::TempFile { mut guard, .. } => {
             guard
-                .persist(file_path)
+                .move_to(file_path)
                 .await
                 .map_err(|e| AppError::Internal(format!("finalize uploaded file failed: {e}")))?;
+            Ok(guard)
         }
     }
-    Ok(())
 }
 
-/// Two-phase decoupled upload commit:
-/// Phase 1: short `BEGIN IMMEDIATE` transaction checks quota and inserts the metadata row, then commits immediately
-///          so disk I/O never holds the global SQLite write lock.
-/// Phase 2: atomically persist the staged file into `upload_dir` outside the transaction; if disk persist fails,
-///          compensate by deleting the DB row so quota and storage stay strictly consistent.
+/// Two-phase race-free upload commit:
+/// Phase 1: atomically rename staged file to `upload_dir/{id}.{ext}` OUTSIDE SQLite lock while keeping
+///          an active `TempUploadGuard` pointing to `file_path` (auto-deletes on any DB error, quota
+///          rejection, or client disconnect). Because the UUID row is not in DB yet, concurrent list
+///          or delete requests can never observe a 404 window or race-create a ghost file.
+/// Phase 2: short `BEGIN IMMEDIATE` transaction validates byte quota + 1,000 file limit and inserts the
+///          DB row; only after `tx.commit()` succeeds is `file_guard.disarm()` called.
 #[allow(clippy::too_many_arguments)]
 async fn commit_upload_two_phase(
     state: &AppState,
@@ -606,21 +655,33 @@ async fn commit_upload_two_phase(
     temp_dir: &Path,
     file_path: &Path,
 ) -> AppResult<()> {
+    // Phase 1: atomic disk placement outside SQLite write lock, guarded by `TempUploadGuard`
+    let mut file_guard =
+        stage_upload_to_guarded_target(staged_upload, temp_dir, file_path, ext).await?;
+
     let created_at = db::format_utc_rfc3339(Utc::now());
 
-    // Phase 1: short exclusive write transaction for TOCTOU-safe quota check + metadata reservation
+    // Phase 2: short exclusive write transaction for TOCTOU-safe quota & file-count check + metadata insert
     let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
-    let used_bytes: i64 =
-        sqlx::query_scalar("SELECT COALESCE(SUM(size_bytes), 0) FROM uploads WHERE user_id = ?1")
-            .bind(user_id)
-            .fetch_one(&mut *tx)
-            .await?;
+    let (file_count, used_bytes): (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM uploads WHERE user_id = ?1",
+    )
+    .bind(user_id)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    if file_count >= MAX_UPLOAD_FILES_PER_USER {
+        let _ = tx.rollback().await;
+        return Err(AppError::quota_exceeded(format!(
+            "上传文件数量已达上限（最多 {MAX_UPLOAD_FILES_PER_USER} 个），请删除旧上传文件后再试"
+        )));
+    }
 
     if used_bytes.saturating_add(size_bytes) > quota_bytes {
         let _ = tx.rollback().await;
-        return Err(AppError::PayloadTooLarge(format!(
-            "上传存储配额已满（上限 {}MB），请删除旧上传文件后再试",
-            state.config.max_upload_quota_mb
+        let max_mb = (quota_bytes / (1024 * 1024)).max(1);
+        return Err(AppError::quota_exceeded(format!(
+            "上传存储配额已满（上限 {max_mb}MB），请删除旧上传文件后再试"
         )));
     }
 
@@ -642,27 +703,7 @@ async fn commit_upload_two_phase(
     .await?;
 
     tx.commit().await?;
-
-    // Phase 2: atomic disk persistence OUTSIDE SQLite write lock; compensate DB row on failure
-    if let Err(persist_err) =
-        persist_staged_upload_atomically(staged_upload, temp_dir, file_path, ext).await
-    {
-        let _ = fs::remove_file(file_path).await;
-        if let Err(comp_err) = sqlx::query("DELETE FROM uploads WHERE id = ?1 AND user_id = ?2")
-            .bind(id)
-            .bind(user_id)
-            .execute(&state.db)
-            .await
-        {
-            tracing::warn!(
-                error = %comp_err,
-                upload_id = %id,
-                user_id = %user_id,
-                "Failed to compensate DB upload record after disk persist error"
-            );
-        }
-        return Err(persist_err);
-    }
+    file_guard.disarm();
 
     Ok(())
 }
@@ -690,18 +731,38 @@ async fn upload_image(
         ));
     }
 
-    // 2. Fast quota precheck on read_db BEFORE reading multipart body or creating any temp file
-    let quota_bytes = (state.config.max_upload_quota_mb as i64).saturating_mul(1024 * 1024);
-    let initial_used_bytes: i64 =
-        sqlx::query_scalar("SELECT COALESCE(SUM(size_bytes), 0) FROM uploads WHERE user_id = ?1")
-            .bind(&auth.user_id)
-            .fetch_one(&state.read_db)
-            .await?;
+    // 1b. Per-user concurrent in-flight upload cap (prevents 20x concurrent temp-disk amplification)
+    let Some(_concurrency_guard) = state.try_acquire_user_upload_slot(&auth.user_id) else {
+        tracing::warn!(
+            event = "upload.concurrency_limited",
+            user_id = %auth.user_id,
+            username = %auth.username,
+            "Concurrent per-user upload limit exceeded (429)"
+        );
+        return Err(AppError::TooManyRequests(
+            "当前并发上传任务过多，请等待部分文件完成后再试".to_string(),
+        ));
+    };
+
+    // 2. Fast quota & file-count precheck on read_db BEFORE reading multipart body or creating any temp file
+    let max_upload_quota_mb = state.runtime_settings.read().await.max_upload_quota_mb;
+    let quota_bytes = (max_upload_quota_mb as i64).saturating_mul(1024 * 1024);
+    let (initial_file_count, initial_used_bytes): (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM uploads WHERE user_id = ?1",
+    )
+    .bind(&auth.user_id)
+    .fetch_one(&state.read_db)
+    .await?;
+
+    if initial_file_count >= MAX_UPLOAD_FILES_PER_USER {
+        return Err(AppError::quota_exceeded(format!(
+            "上传文件数量已达上限（最多 {MAX_UPLOAD_FILES_PER_USER} 个），请删除旧上传文件后再试"
+        )));
+    }
 
     if initial_used_bytes >= quota_bytes {
-        return Err(AppError::PayloadTooLarge(format!(
-            "上传存储配额已满（上限 {}MB），请删除旧上传文件后再试",
-            state.config.max_upload_quota_mb
+        return Err(AppError::quota_exceeded(format!(
+            "上传存储配额已满（上限 {max_upload_quota_mb}MB），请删除旧上传文件后再试"
         )));
     }
 
@@ -713,7 +774,7 @@ async fn upload_image(
         &temp_dir,
         initial_used_bytes,
         quota_bytes,
-        state.config.max_upload_quota_mb,
+        max_upload_quota_mb,
     )
     .await?;
 
@@ -760,16 +821,22 @@ async fn upload_image(
     let size_bytes = file_len as i64;
 
     // Fresh pre-check before touching final path so clearly over-quota requests fail fast
-    let precheck_used_bytes: i64 =
-        sqlx::query_scalar("SELECT COALESCE(SUM(size_bytes), 0) FROM uploads WHERE user_id = ?1")
-            .bind(&auth.user_id)
-            .fetch_one(&state.read_db)
-            .await?;
+    let (precheck_file_count, precheck_used_bytes): (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM uploads WHERE user_id = ?1",
+    )
+    .bind(&auth.user_id)
+    .fetch_one(&state.read_db)
+    .await?;
+
+    if precheck_file_count >= MAX_UPLOAD_FILES_PER_USER {
+        return Err(AppError::quota_exceeded(format!(
+            "上传文件数量已达上限（最多 {MAX_UPLOAD_FILES_PER_USER} 个），请删除旧上传文件后再试"
+        )));
+    }
 
     if precheck_used_bytes.saturating_add(size_bytes) > quota_bytes {
-        return Err(AppError::PayloadTooLarge(format!(
-            "上传存储配额已满（上限 {}MB），请删除旧上传文件后再试",
-            state.config.max_upload_quota_mb
+        return Err(AppError::quota_exceeded(format!(
+            "上传存储配额已满（上限 {max_upload_quota_mb}MB），请删除旧上传文件后再试"
         )));
     }
 

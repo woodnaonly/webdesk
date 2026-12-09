@@ -1,5 +1,5 @@
 import type React from 'react';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { wallpaperApi } from '@/api/endpoints';
 import { useIdbAssetUrl } from '@/hooks/useIdbAssetUrl';
 import { useDesktopStore } from '@/store/useDesktopStore';
@@ -14,7 +14,8 @@ import {
 
 const DEFAULT_FALLBACK_GRADIENT = 'linear-gradient(135deg, #1d2671 0%, #c33764 55%, #f2994a 100%)';
 
-const BING_ROTATE_DATE_KEY = 'webdesk_last_bing_rotate_date';
+export const BING_ROTATE_DATE_KEY = 'webdesk_last_bing_rotate_date';
+export const FAVORITE_ROTATE_INDEX_KEY = 'webdesk_favorite_wallpaper_rotate_idx';
 const HIGH_BLUR_SMALL_TEXTURE_THRESHOLD = 15;
 const IDLE_CACHE_TIMEOUT_MS = 4000;
 const IDLE_CACHE_FALLBACK_DELAY_MS = 1500;
@@ -146,18 +147,75 @@ interface DisplayedWallpaperState {
   imageUrl: string;
 }
 
+export function markBingRotationSkippedForToday(): void {
+  writeLocalStorageSafe(BING_ROTATE_DATE_KEY, formatLocalCalendarDate());
+}
+
 export const WallpaperLayer: React.FC = () => {
-  const wallpaper = useDesktopStore((s) => s.settings.wallpaper);
+  const wallpaperType = useDesktopStore((s) => s.settings.wallpaper.type);
+  const wallpaperValue = useDesktopStore((s) => s.settings.wallpaper.value);
+  const autoRotateBing = useDesktopStore((s) => s.settings.wallpaper.autoRotateBing);
+  const rotateFavorites = useDesktopStore((s) => Boolean(s.settings.wallpaper.rotateFavorites));
+  const isHighBlur = useDesktopStore(
+    (s) => s.settings.wallpaper.blur >= HIGH_BLUR_SMALL_TEXTURE_THRESHOLD,
+  );
+  const hasBlur = useDesktopStore((s) => s.settings.wallpaper.blur > 0);
   const setWallpaper = useDesktopStore((s) => s.setWallpaper);
 
+  const favoriteRotatedRef = useRef(false);
+
+  // Rotate through favorite wallpapers once per session / new tab when `rotateFavorites` is enabled
+  useEffect(() => {
+    if (!rotateFavorites || favoriteRotatedRef.current) return;
+    const state = useDesktopStore.getState();
+    if (state.isPreviewMode) return;
+    const favs = state.favoriteWallpapers.filter(
+      (entry) => typeof entry === 'string' && entry.trim(),
+    );
+    if (favs.length < 2) return;
+    favoriteRotatedRef.current = true;
+
+    const currentIdx = favs.indexOf(state.settings.wallpaper.value);
+    const savedRaw = readLocalStorageSafe(FAVORITE_ROTATE_INDEX_KEY);
+    const savedIdx = savedRaw !== null ? Number.parseInt(savedRaw, 10) : -1;
+    const baseIdx =
+      currentIdx >= 0
+        ? currentIdx
+        : Number.isInteger(savedIdx) && savedIdx >= 0
+          ? savedIdx % favs.length
+          : -1;
+    const nextIdx = (baseIdx + 1) % favs.length;
+    const nextVal = favs[nextIdx];
+    if (!nextVal || nextVal === state.settings.wallpaper.value) return;
+
+    writeLocalStorageSafe(FAVORITE_ROTATE_INDEX_KEY, String(nextIdx));
+    const lower = nextVal.trim().toLowerCase();
+    const inferredType =
+      lower.startsWith('linear-gradient') ||
+      lower.startsWith('radial-gradient') ||
+      lower.startsWith('conic-gradient')
+        ? 'gradient'
+        : lower.startsWith('#') || lower.startsWith('rgb') || lower.startsWith('hsl')
+          ? 'solid'
+          : 'image';
+    setWallpaper({
+      type: inferredType,
+      value: nextVal,
+      thumbnail: nextVal,
+      autoRotateBing: false,
+    });
+  }, [rotateFavorites, setWallpaper]);
+
+  const [calendarDate, setCalendarDate] = useState<string>(() => formatLocalCalendarDate());
+
   const isImageMode =
-    (wallpaper.type === 'image' || wallpaper.type === 'bing') &&
-    Boolean(wallpaper.value) &&
-    !isGradientOrColor(wallpaper.value);
+    (wallpaperType === 'image' || wallpaperType === 'bing') &&
+    Boolean(wallpaperValue) &&
+    !isGradientOrColor(wallpaperValue);
 
-  const preferSmallTexture = wallpaper.blur >= HIGH_BLUR_SMALL_TEXTURE_THRESHOLD;
+  const preferSmallTexture = isHighBlur;
 
-  const rawResolvedUrl = isImageMode ? resolveAssetUrl(wallpaper.value) : '';
+  const rawResolvedUrl = isImageMode ? resolveAssetUrl(wallpaperValue) : '';
   const directIsIdb = isIdbAssetUrl(rawResolvedUrl);
 
   // 0ms synchronous URL-scoped tiny poster from localStorage to eliminate cold-boot flash
@@ -172,11 +230,14 @@ export const WallpaperLayer: React.FC = () => {
   // Keep previously loaded image mounted until the next candidate finishes onload,
   // eliminating the https -> blob swap flicker completely.
   const [displayedImage, setDisplayedImage] = useState<DisplayedWallpaperState | null>(null);
+  // Monotonic sequence guard preventing stale image/cache callbacks from overwriting newer wallpaper selections
+  const wallpaperReqSeqRef = useRef(0);
 
   // Refresh tiny poster whenever wallpaper value or mode changes (e.g. account switch, reset, or new upload)
   useEffect(() => {
     setTinyPoster(isImageMode && rawResolvedUrl ? getTinyWallpaperPoster(rawResolvedUrl) : null);
     if (!isImageMode) {
+      wallpaperReqSeqRef.current += 1;
       setDisplayedImage(null);
     }
   }, [isImageMode, rawResolvedUrl]);
@@ -189,14 +250,20 @@ export const WallpaperLayer: React.FC = () => {
     }
 
     let cancelled = false;
-    void findCachedRemoteWallpaperHandle(rawResolvedUrl).then((handle) => {
-      if (cancelled) return;
-      if (handle) {
-        setCachedRemoteHandle({ sourceUrl: rawResolvedUrl, idbHandle: handle });
-      } else {
-        setCachedRemoteHandle(null);
-      }
-    });
+    void findCachedRemoteWallpaperHandle(rawResolvedUrl)
+      .then((handle) => {
+        if (cancelled) return;
+        if (handle) {
+          setCachedRemoteHandle({ sourceUrl: rawResolvedUrl, idbHandle: handle });
+        } else {
+          setCachedRemoteHandle(null);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setCachedRemoteHandle(null);
+        }
+      });
 
     return () => {
       cancelled = true;
@@ -209,7 +276,7 @@ export const WallpaperLayer: React.FC = () => {
       ? cachedRemoteHandle.idbHandle
       : '';
 
-  const resolvedIdbBlobUrl = useIdbAssetUrl(activeIdbHandle, preferSmallTexture);
+  const resolvedIdbBlobUrl = useIdbAssetUrl(activeIdbHandle, preferSmallTexture, true);
 
   // Prefer resolved IndexedDB blob URL (supports dual-res smallBlob when blur >= 15); otherwise fall back to sanitized remote URL
   const candidateUrl = directIsIdb ? resolvedIdbBlobUrl : resolvedIdbBlobUrl || rawResolvedUrl;
@@ -220,6 +287,7 @@ export const WallpaperLayer: React.FC = () => {
   // Preload image wallpaper & swap displayedImageUrl only after onload succeeds;
   // defer remote IDB caching to browser idle time and skip non-CORS image hosts.
   useEffect(() => {
+    const reqSeq = ++wallpaperReqSeqRef.current;
     if (!targetImageUrl) return;
 
     let cancelled = false;
@@ -227,7 +295,7 @@ export const WallpaperLayer: React.FC = () => {
     const img = new Image();
 
     img.onload = () => {
-      if (cancelled) return;
+      if (cancelled || reqSeq !== wallpaperReqSeqRef.current) return;
       setDisplayedImage((prev) =>
         prev?.sourceUrl === rawResolvedUrl && prev.imageUrl === targetImageUrl
           ? prev
@@ -243,38 +311,40 @@ export const WallpaperLayer: React.FC = () => {
         shouldAttemptRemoteWallpaperCache(rawResolvedUrl)
       ) {
         cancelIdleCache = scheduleIdleTask(() => {
-          if (cancelled) return;
-          void cacheRemoteWallpaperFrame(rawResolvedUrl).then((cached) => {
-            if (cancelled) return;
-            if (!cached) {
-              try {
-                const origin = new URL(
-                  rawResolvedUrl,
-                  typeof window !== 'undefined' ? window.location.origin : undefined,
-                ).origin;
-                if (typeof window === 'undefined' || origin !== window.location.origin) {
-                  failedCorsCacheOrigins.add(origin);
+          if (cancelled || reqSeq !== wallpaperReqSeqRef.current) return;
+          void cacheRemoteWallpaperFrame(rawResolvedUrl)
+            .then((cached) => {
+              if (cancelled || reqSeq !== wallpaperReqSeqRef.current) return;
+              if (!cached) {
+                try {
+                  const origin = new URL(
+                    rawResolvedUrl,
+                    typeof window !== 'undefined' ? window.location.origin : undefined,
+                  ).origin;
+                  if (typeof window === 'undefined' || origin !== window.location.origin) {
+                    failedCorsCacheOrigins.add(origin);
+                  }
+                } catch {
+                  // Ignore URL parse error
                 }
-              } catch {
-                // Ignore URL parse error
+                return;
               }
-              return;
-            }
-            if (cached.tinyPoster) {
-              setTinyPoster(cached.tinyPoster);
-            }
-            setCachedRemoteHandle((prev) =>
-              prev?.idbHandle === cached.idbUrl
-                ? prev
-                : { sourceUrl: rawResolvedUrl, idbHandle: cached.idbUrl },
-            );
-          });
+              if (cached.tinyPoster) {
+                setTinyPoster(cached.tinyPoster);
+              }
+              setCachedRemoteHandle((prev) =>
+                prev?.idbHandle === cached.idbUrl
+                  ? prev
+                  : { sourceUrl: rawResolvedUrl, idbHandle: cached.idbUrl },
+              );
+            })
+            .catch(() => {});
         });
       }
     };
 
     img.onerror = () => {
-      if (cancelled) return;
+      if (cancelled || reqSeq !== wallpaperReqSeqRef.current) return;
       // Clear stale image from a previous wallpaper on failure, but preserve an already-loaded
       // fallback URL for the exact same wallpaper (e.g. if a transient blob decode fails).
       setDisplayedImage((prev) => (prev?.sourceUrl === rawResolvedUrl ? prev : null));
@@ -291,21 +361,47 @@ export const WallpaperLayer: React.FC = () => {
     };
   }, [directIsIdb, rawResolvedUrl, targetImageUrl]);
 
-  // Optional auto-rotate daily Bing wallpaper once per calendar day
+  // Track local calendar rollover so Bing daily rotation only runs on mount / new day / explicit opt-in
   useEffect(() => {
-    if (!wallpaper.autoRotateBing && wallpaper.type !== 'bing') return;
-    const today = formatLocalCalendarDate();
+    if (!autoRotateBing && wallpaperType !== 'bing') return;
+    if (typeof window === 'undefined') return;
+    const syncDate = () => {
+      const next = formatLocalCalendarDate();
+      setCalendarDate((prev) => (prev === next ? prev : next));
+    };
+    const intervalId = window.setInterval(syncDate, 15 * 60_000);
+    const onVisibility = () => {
+      if (typeof document !== 'undefined' && !document.hidden) {
+        syncDate();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [autoRotateBing, wallpaperType]);
+
+  // Optional auto-rotate daily Bing wallpaper once per calendar day.
+  // Deliberately excludes `wallpaperValue` from deps so picking a custom wallpaper never triggers Bing overwrite.
+  useEffect(() => {
+    if (!autoRotateBing && wallpaperType !== 'bing') return;
+    const currentWp = useDesktopStore.getState().settings.wallpaper;
+    const today = calendarDate;
     const lastRotated = readLocalStorageSafe(BING_ROTATE_DATE_KEY);
-    if (wallpaper.type !== 'bing' && lastRotated === today) return;
-    if (wallpaper.type === 'bing' && wallpaper.value && lastRotated === today) return;
+    if (currentWp.type !== 'bing' && lastRotated === today) return;
+    if (currentWp.type === 'bing' && currentWp.value && lastRotated === today) return;
 
     let cancelled = false;
     wallpaperApi
       .getList('bing')
       .then((res) => {
         if (cancelled || !res.items.length) return;
+        const latestWp = useDesktopStore.getState().settings.wallpaper;
+        // Re-check latest user choice in case user manually picked a non-Bing wallpaper while request was in flight
+        if (!latestWp.autoRotateBing && latestWp.type !== 'bing') return;
         const latest = res.items[0];
-        if (latest?.url && latest.url !== wallpaper.value) {
+        if (latest?.url && latest.url !== latestWp.value) {
           setWallpaper({
             type: 'bing',
             value: latest.url,
@@ -321,7 +417,7 @@ export const WallpaperLayer: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [wallpaper.autoRotateBing, wallpaper.type, wallpaper.value, setWallpaper]);
+  }, [autoRotateBing, wallpaperType, calendarDate, setWallpaper]);
 
   const displayedImageUrl = isImageMode ? (displayedImage?.imageUrl ?? null) : null;
   const safeCssImageUrl = displayedImageUrl ? escapeCssUrl(displayedImageUrl) : '';
@@ -340,12 +436,10 @@ export const WallpaperLayer: React.FC = () => {
         }
     : {
         background:
-          wallpaper.value && isSafeColorOrGradient(wallpaper.value)
-            ? wallpaper.value
+          wallpaperValue && isSafeColorOrGradient(wallpaperValue)
+            ? wallpaperValue
             : DEFAULT_FALLBACK_GRADIENT,
       };
-
-  const hasBlur = wallpaper.blur > 0;
 
   return (
     <div className="pointer-events-none fixed inset-0 -z-10 overflow-hidden select-none">

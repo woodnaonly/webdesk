@@ -1,5 +1,6 @@
 import type React from 'react';
 import { Check, CornerUpLeft, Plus, Sparkles } from 'lucide-react';
+import { useI18n } from '@/i18n';
 import { DesktopTile } from '../DesktopTile';
 import { TileIconVisual } from '../TileVisual';
 import { WidgetDragPreview } from '../WidgetDragPreview';
@@ -47,7 +48,7 @@ export const DesktopDragOverlayContent: React.FC<DesktopDragOverlayContentProps>
     return (
       <div className="pointer-events-none relative flex scale-105 flex-col items-center opacity-95 drop-shadow-2xl">
         {isDraggingOutOfFolder && (
-          <div className="mb-1.5 flex items-center gap-1 rounded-full bg-[#1890ff] px-2.5 py-0.5 text-[11px] font-medium whitespace-nowrap text-white shadow-lg">
+          <div className="mb-1.5 flex items-center gap-1 rounded-full bg-[var(--p-c)] px-2.5 py-0.5 text-[11px] font-medium whitespace-nowrap text-white shadow-lg">
             <CornerUpLeft className="h-3 w-3" />
             <span>松手移出到桌面</span>
           </div>
@@ -103,35 +104,37 @@ export interface EditModeFloatingBarProps {
 export const EditModeFloatingBar: React.FC<EditModeFloatingBarProps> = ({
   onAddIcon,
   onFinishEditMode,
-}) => (
-  <div
-    role="toolbar"
-    aria-label="桌面整理模式操作栏"
-    onPointerDown={(e) => e.stopPropagation()}
-    onClick={(e) => e.stopPropagation()}
-    style={{ bottom: 'calc(var(--dots-bottom) + 36px)' }}
-    className="animate-modal-in fixed left-1/2 z-40 flex -translate-x-1/2 items-center gap-2 rounded-full border border-white/30 bg-zinc-900/84 px-3.5 py-1.5 text-xs text-white shadow-[0_12px_32px_rgba(0,0,0,0.35)] backdrop-blur-xl select-none"
-  >
-    <Sparkles className="h-3.5 w-3.5 shrink-0 text-sky-300" />
-    <span className="hidden text-white/90 sm:inline">
-      整理模式 · 拖拽排序 / 右下角缩放 / 右上角删除
-    </span>
-    <span className="text-white/90 sm:hidden">整理桌面中</span>
-    <button
-      type="button"
-      onClick={onAddIcon}
-      className="flex cursor-pointer items-center gap-1 rounded-full bg-white/14 px-2.5 py-1 text-[11px] font-medium text-white transition-colors hover:bg-white/24"
+}) => {
+  const { t } = useI18n();
+  return (
+    // biome-ignore lint/a11y/useKeyWithClickEvents: Pointer-only propagation guard; interactive controls inside are semantic buttons
+    <div
+      role="toolbar"
+      aria-label={t('topBar.editModeBarAria')}
+      onPointerDown={(e) => e.stopPropagation()}
+      onClick={(e) => e.stopPropagation()}
+      style={{ bottom: 'calc(var(--dots-bottom) + 36px)' }}
+      className="animate-modal-in fixed left-1/2 z-40 flex -translate-x-1/2 items-center gap-2 rounded-full border border-white/30 bg-zinc-900/84 px-3.5 py-1.5 text-xs text-white shadow-[0_12px_32px_rgba(0,0,0,0.35)] backdrop-blur-xl select-none"
     >
-      <Plus className="h-3 w-3" />
-      <span>添加</span>
-    </button>
-    <button
-      type="button"
-      onClick={onFinishEditMode}
-      className="flex cursor-pointer items-center gap-1 rounded-full bg-[#1890ff] px-3 py-1 text-[11px] font-semibold text-white shadow transition-colors hover:bg-[#1677ff]"
-    >
-      <Check className="h-3 w-3" />
-      <span>完成整理 (Esc)</span>
-    </button>
-  </div>
-);
+      <Sparkles className="h-3.5 w-3.5 shrink-0 text-sky-300" />
+      <span className="hidden text-white/90 sm:inline">{t('topBar.editModeHint')}</span>
+      <span className="text-white/90 sm:hidden">{t('topBar.editModeHintShort')}</span>
+      <button
+        type="button"
+        onClick={onAddIcon}
+        className="flex cursor-pointer items-center gap-1 rounded-full bg-white/14 px-2.5 py-1 text-[11px] font-medium text-white transition-colors hover:bg-white/24"
+      >
+        <Plus className="h-3 w-3" />
+        <span>{t('common.add')}</span>
+      </button>
+      <button
+        type="button"
+        onClick={onFinishEditMode}
+        className="flex cursor-pointer items-center gap-1 rounded-full bg-[var(--p-c)] px-3 py-1 text-[11px] font-semibold text-white shadow transition-all hover:brightness-95"
+      >
+        <Check className="h-3 w-3" />
+        <span>{t('topBar.editModeDone')} (Esc)</span>
+      </button>
+    </div>
+  );
+};

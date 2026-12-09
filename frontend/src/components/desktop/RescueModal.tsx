@@ -3,6 +3,7 @@ import { useEffect, useRef } from 'react';
 import { Download, Gauge, LifeBuoy, LogOut, ShieldOff, Type, X } from 'lucide-react';
 import { useModalStackLayer } from '@/components/modals/modalStack';
 import { useFocusTrap } from '@/components/modals/useFocusTrap';
+import { syncCustomCssEffect, syncCustomFontEffect } from '@/store/desktop/domAppearance';
 import {
   GUEST_CONFIG_STORAGE_KEY,
   getConfigStorageKeyForUser,
@@ -10,8 +11,6 @@ import {
 } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
 import { downloadTextFile, exportConfigToJson } from '@/utils/bookmarks';
-import { applyCustomCssToDom } from '@/utils/cssSafety';
-import { applyCustomFont } from '@/utils/fontLoader';
 import { applyPotatoMode } from '@/utils/potatoMode';
 import { toast } from './ToastContainer';
 
@@ -66,7 +65,7 @@ export const RescueModal: React.FC = () => {
   };
 
   const handleDisableCustomCss = () => {
-    applyCustomCssToDom('', false);
+    syncCustomCssEffect('', false, true);
     updateSettings({
       layout: {
         customCss: '',
@@ -76,7 +75,7 @@ export const RescueModal: React.FC = () => {
   };
 
   const handleResetCustomFont = () => {
-    applyCustomFont('', '');
+    syncCustomFontEffect('', '', false, true);
     updateSettings({
       layout: {
         customFontFamily: '',
@@ -132,6 +131,7 @@ export const RescueModal: React.FC = () => {
   };
 
   return (
+    // biome-ignore lint/a11y/useKeyWithClickEvents: Backdrop click dismissal; Escape key is handled by modal focus-trap listener
     <div
       ref={dialogRef}
       tabIndex={-1}
@@ -150,6 +150,7 @@ export const RescueModal: React.FC = () => {
         padding: '16px',
       }}
     >
+      {/* biome-ignore lint/a11y/useKeyWithClickEvents: Pointer-only propagation guard inside dialog */}
       <div
         onClick={(e) => e.stopPropagation()}
         style={{

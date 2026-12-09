@@ -1,5 +1,8 @@
 use std::{env, fmt, net::IpAddr, path::Path};
 
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
 pub use crate::infra::ip_net::{
     default_trusted_proxies, parse_trusted_proxies, parse_trusted_proxies_strict, IpNet,
 };
@@ -11,29 +14,108 @@ pub const DEFAULT_UPLOAD_RATE_LIMIT_PER_MIN: usize = 20;
 pub const DEFAULT_DIRECTORY_PROXY_RATE_LIMIT_PER_MIN: usize = 60;
 pub const DEFAULT_ARGON2_MAX_CONCURRENCY: usize = 6;
 pub const DEFAULT_ALLOW_REGISTRATION: bool = true;
+pub const DEFAULT_REGISTRATION_MODE: RegistrationMode = RegistrationMode::Open;
 pub const DEFAULT_SHARE_REQUIRE_AUTH: bool = false;
+pub const DEFAULT_DIRECTORY_PROXY_REQUIRE_AUTH: bool = false;
 pub const MIN_JWT_EXPIRES_DAYS: i64 = 1;
 pub const MAX_JWT_EXPIRES_DAYS: i64 = 365;
 pub const MIN_METRICS_TOKEN_BYTES: usize = 32;
+
+const WEAK_PLACEHOLDER_PATTERNS: &[&str] = &[
+    "replace_with_",
+    "replace-with-",
+    "<replace",
+    "changeme",
+    "change-me",
+    "change_me",
+    "change-in-production",
+    "change_in_production",
+    "your-secret",
+    "your_secret",
+    "placeholder",
+    "example-secret",
+    "example_secret",
+    "insecure-default",
+    "dummy-secret",
+];
+
+/// Detect well-known public template / placeholder secrets that must never be accepted as real credentials.
+pub fn is_weak_placeholder_secret(secret: &str) -> bool {
+    let lower = secret.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return true;
+    }
+    WEAK_PLACEHOLDER_PATTERNS
+        .iter()
+        .any(|pat| lower.contains(pat))
+}
+
+/// Three-state site registration mode (`open` | `invite_only` | `closed`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RegistrationMode {
+    #[default]
+    Open,
+    InviteOnly,
+    Closed,
+}
+
+impl RegistrationMode {
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "open" => Some(Self::Open),
+            "invite_only" => Some(Self::InviteOnly),
+            "closed" => Some(Self::Closed),
+            _ => None,
+        }
+    }
+
+    pub fn from_allow_registration(allow: bool) -> Self {
+        if allow {
+            Self::Open
+        } else {
+            Self::Closed
+        }
+    }
+
+    pub fn allows_registration(self) -> bool {
+        !matches!(self, Self::Closed)
+    }
+
+    pub fn requires_invite_code(self) -> bool {
+        matches!(self, Self::InviteOnly)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::InviteOnly => "invite_only",
+            Self::Closed => "closed",
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct AppConfig {
     pub host: String,
     pub port: u16,
+    pub environment: String,
     pub dev_mode: bool,
     pub database_url: String,
     pub upload_dir: String,
     pub frontend_dist_dir: String,
     pub presets_path: String,
-    pub jwt_secret: String,
-    pub jwt_secret_previous: Option<String>,
+    pub jwt_secret: Zeroizing<String>,
+    pub jwt_secret_previous: Option<Zeroizing<String>>,
     pub jwt_expires_days: i64,
     pub cookie_secure: bool,
     pub cors_origins: Vec<String>,
     pub allowed_extension_ids: Vec<String>,
+    pub registration_mode: RegistrationMode,
     pub allow_registration: bool,
     pub max_users: Option<u64>,
     pub share_require_auth: bool,
+    pub directory_proxy_require_auth: bool,
     pub daily_hot_api_url: Option<String>,
     pub trust_proxy_headers: bool,
     pub trusted_proxies: Vec<IpNet>,
@@ -42,7 +124,8 @@ pub struct AppConfig {
     pub directory_proxy_rate_limit_per_min: usize,
     pub argon2_max_concurrency: usize,
     pub log_format: String,
-    pub metrics_token: Option<String>,
+    pub metrics_token: Option<Zeroizing<String>>,
+    pub admin_users: Vec<String>,
 }
 
 impl fmt::Debug for AppConfig {
@@ -50,6 +133,7 @@ impl fmt::Debug for AppConfig {
         f.debug_struct("AppConfig")
             .field("host", &self.host)
             .field("port", &self.port)
+            .field("environment", &self.environment)
             .field("dev_mode", &self.dev_mode)
             .field("database_url", &self.database_url)
             .field("upload_dir", &self.upload_dir)
@@ -64,9 +148,14 @@ impl fmt::Debug for AppConfig {
             .field("cookie_secure", &self.cookie_secure)
             .field("cors_origins", &self.cors_origins)
             .field("allowed_extension_ids", &self.allowed_extension_ids)
+            .field("registration_mode", &self.registration_mode)
             .field("allow_registration", &self.allow_registration)
             .field("max_users", &self.max_users)
             .field("share_require_auth", &self.share_require_auth)
+            .field(
+                "directory_proxy_require_auth",
+                &self.directory_proxy_require_auth,
+            )
             .field("daily_hot_api_url", &self.daily_hot_api_url)
             .field("trust_proxy_headers", &self.trust_proxy_headers)
             .field("trusted_proxies", &self.trusted_proxies)
@@ -82,6 +171,7 @@ impl fmt::Debug for AppConfig {
                 "metrics_token",
                 &self.metrics_token.as_ref().map(|_| "[REDACTED]"),
             )
+            .field("admin_users", &self.admin_users)
             .finish()
     }
 }
@@ -90,7 +180,7 @@ fn read_secret_from_env_or_file<F>(
     get_var: &F,
     direct_names: &[&str],
     file_var_name: &str,
-) -> Result<Option<String>, String>
+) -> Result<Option<Zeroizing<String>>, String>
 where
     F: Fn(&str) -> Option<String>,
 {
@@ -99,7 +189,7 @@ where
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
         {
-            return Ok(Some(val));
+            return Ok(Some(Zeroizing::new(val)));
         }
     }
 
@@ -107,18 +197,18 @@ where
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
     {
-        let content = std::fs::read_to_string(&file_path).map_err(|err| {
+        let content = Zeroizing::new(std::fs::read_to_string(&file_path).map_err(|err| {
             format!(
                 "安全启动校验失败：无法读取 {file_var_name} 指定的密钥文件（{file_path}）: {err}"
             )
-        })?;
+        })?);
         let trimmed = content.trim().to_string();
         if trimmed.is_empty() {
             return Err(format!(
                 "安全启动校验失败：{file_var_name} 指定的密钥文件内容为空（{file_path}）"
             ));
         }
-        return Ok(Some(trimmed));
+        return Ok(Some(Zeroizing::new(trimmed)));
     }
 
     Ok(None)
@@ -186,7 +276,7 @@ fn normalize_and_validate_cors_origin(raw: &str) -> Result<String, String> {
             "安全启动校验失败：CORS_ORIGINS 不能包含路径、查询参数、锚点或凭据（非法值：\"{raw}\"）"
         ));
     }
-    Ok(trimmed.to_string())
+    Ok(parsed.origin().ascii_serialization())
 }
 
 pub fn is_loopback_host(host: &str) -> bool {
@@ -226,10 +316,15 @@ impl AppConfig {
     where
         F: Fn(&str) -> Option<String>,
     {
-        let host = get_var("HOST")
+        let raw_host = get_var("HOST")
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "127.0.0.1".to_string());
+        let host = if raw_host.eq_ignore_ascii_case("localhost") {
+            "127.0.0.1".to_string()
+        } else {
+            raw_host
+        };
 
         let webdesk_env = get_var("WEBDESK_ENV").unwrap_or_default();
         let is_prod_env = matches!(
@@ -281,13 +376,14 @@ impl AppConfig {
         let jwt_secret_env =
             read_secret_from_env_or_file(&get_var, &["JWT_SECRET"], "JWT_SECRET_FILE")?;
         let using_default_jwt = jwt_secret_env.is_none();
-        let jwt_secret = jwt_secret_env.unwrap_or_else(|| DEFAULT_DEV_JWT_SECRET.to_string());
+        let jwt_secret =
+            jwt_secret_env.unwrap_or_else(|| Zeroizing::new(DEFAULT_DEV_JWT_SECRET.to_string()));
         let jwt_secret_previous = read_secret_from_env_or_file(
             &get_var,
             &["JWT_SECRET_PREVIOUS"],
             "JWT_SECRET_PREVIOUS_FILE",
         )?
-        .filter(|prev| prev != &jwt_secret);
+        .filter(|prev| prev.as_str() != jwt_secret.as_str());
 
         let jwt_expires_days = match get_var("JWT_EXPIRES_DAYS") {
             Some(raw) if !raw.trim().is_empty() => match raw.trim().parse::<i64>() {
@@ -315,39 +411,81 @@ impl AppConfig {
 
         let cookie_secure = parse_bool_strict(&get_var, "COOKIE_SECURE", false, strict_env)?;
 
-        let cors_raw = get_var("CORS_ORIGINS")
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| get_var("CORS_ORIGIN").filter(|s| !s.trim().is_empty()))
-            .unwrap_or_else(|| "http://localhost:5173,http://127.0.0.1:5173".to_string());
-
+        // Distinguish unset (`None` -> default local dev origins) from explicit empty (`Some("")` -> `vec![]`)
         let mut cors_origins = Vec::new();
-        for token in cors_raw.split(',') {
-            let trimmed = token.trim();
-            if trimmed.is_empty() {
-                continue;
+        match get_var("CORS_ORIGINS").or_else(|| get_var("CORS_ORIGIN")) {
+            None => {
+                cors_origins.push("http://localhost:5173".to_string());
+                cors_origins.push("http://127.0.0.1:5173".to_string());
             }
-            let normalized = normalize_and_validate_cors_origin(trimmed)?;
-            if !cors_origins.contains(&normalized) {
-                cors_origins.push(normalized);
+            Some(cors_raw) => {
+                for token in cors_raw.split(',') {
+                    let trimmed = token.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let normalized = normalize_and_validate_cors_origin(trimmed)?;
+                    if !cors_origins.contains(&normalized) {
+                        cors_origins.push(normalized);
+                    }
+                }
             }
         }
 
-        let ext_ids_raw = get_var("ALLOWED_EXTENSION_IDS")
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| DEFAULT_EXTENSION_ID.to_string());
+        // Distinguish unset (`None` -> default official extension ID) from explicit empty (`Some("")` -> `vec![]`, disables extensions)
+        let allowed_extension_ids: Vec<String> = match get_var("ALLOWED_EXTENSION_IDS") {
+            None => vec![DEFAULT_EXTENSION_ID.to_string()],
+            Some(ext_ids_raw) => ext_ids_raw
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
+        };
+        if strict_env {
+            for ext_id in &allowed_extension_ids {
+                if !crate::is_valid_extension_id_token(ext_id) {
+                    return Err(format!(
+                        "安全启动校验失败：ALLOWED_EXTENSION_IDS 包含非法扩展 ID（{ext_id:?}）"
+                    ));
+                }
+            }
+        }
 
-        let allowed_extension_ids = ext_ids_raw
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-
-        let allow_registration = parse_bool_strict(
-            &get_var,
-            "ALLOW_REGISTRATION",
-            DEFAULT_ALLOW_REGISTRATION,
-            strict_env,
-        )?;
+        let registration_mode = match get_var("REGISTRATION_MODE") {
+            Some(raw) if !raw.trim().is_empty() => match RegistrationMode::parse_str(&raw) {
+                Some(mode) => mode,
+                None if strict_env => {
+                    return Err(format!(
+                        "安全启动校验失败：REGISTRATION_MODE 环境变量值无效（{raw:?}），仅支持 open、invite_only 或 closed"
+                    ));
+                }
+                None => {
+                    let fallback_allow = parse_bool_strict(
+                        &get_var,
+                        "ALLOW_REGISTRATION",
+                        DEFAULT_ALLOW_REGISTRATION,
+                        strict_env,
+                    )?;
+                    let fallback = RegistrationMode::from_allow_registration(fallback_allow);
+                    tracing::warn!(
+                        value = %raw,
+                        fallback = fallback.as_str(),
+                        "Invalid REGISTRATION_MODE env value, falling back"
+                    );
+                    fallback
+                }
+            },
+            _ => {
+                let legacy_allow = parse_bool_strict(
+                    &get_var,
+                    "ALLOW_REGISTRATION",
+                    DEFAULT_ALLOW_REGISTRATION,
+                    strict_env,
+                )?;
+                RegistrationMode::from_allow_registration(legacy_allow)
+            }
+        };
+        let allow_registration = registration_mode.allows_registration();
 
         let max_users = match get_var("MAX_USERS") {
             Some(raw) if !raw.trim().is_empty() => match raw.trim().parse::<u64>() {
@@ -369,6 +507,13 @@ impl AppConfig {
             &get_var,
             "SHARE_REQUIRE_AUTH",
             DEFAULT_SHARE_REQUIRE_AUTH,
+            strict_env,
+        )?;
+
+        let directory_proxy_require_auth = parse_bool_strict(
+            &get_var,
+            "DIRECTORY_PROXY_REQUIRE_AUTH",
+            DEFAULT_DIRECTORY_PROXY_REQUIRE_AUTH,
             strict_env,
         )?;
 
@@ -466,6 +611,11 @@ impl AppConfig {
             .filter(|s| !s.is_empty())
         {
             Some(ref fmt) if matches!(fmt.as_str(), "json" | "text") => fmt.clone(),
+            Some(other) if strict_env => {
+                return Err(format!(
+                    "安全启动校验失败：LOG_FORMAT 环境变量值无效（{other:?}），仅支持 text 或 json"
+                ));
+            }
             Some(other) => {
                 tracing::warn!(
                     value = %other,
@@ -476,13 +626,42 @@ impl AppConfig {
             None => "text".to_string(),
         };
 
-        let metrics_token = get_var("METRICS_TOKEN")
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        let metrics_token =
+            read_secret_from_env_or_file(&get_var, &["METRICS_TOKEN"], "METRICS_TOKEN_FILE")?;
+
+        let admin_users: Vec<String> = match get_var("ADMIN_USERS") {
+            Some(raw) => {
+                let mut list = Vec::new();
+                for token in raw.split(',') {
+                    let trimmed = token.trim();
+                    if !trimmed.is_empty()
+                        && !list
+                            .iter()
+                            .any(|existing: &String| existing.eq_ignore_ascii_case(trimmed))
+                    {
+                        list.push(trimmed.to_string());
+                    }
+                }
+                list
+            }
+            None => Vec::new(),
+        };
+
+        let environment = {
+            let trimmed = webdesk_env.trim().to_ascii_lowercase();
+            if !trimmed.is_empty() {
+                trimmed
+            } else if dev_mode {
+                "development".to_string()
+            } else {
+                "production".to_string()
+            }
+        };
 
         let cfg = Self {
             host,
             port,
+            environment,
             dev_mode,
             database_url,
             upload_dir,
@@ -494,9 +673,11 @@ impl AppConfig {
             cookie_secure,
             cors_origins,
             allowed_extension_ids,
+            registration_mode,
             allow_registration,
             max_users,
             share_require_auth,
+            directory_proxy_require_auth,
             daily_hot_api_url,
             trust_proxy_headers,
             trusted_proxies,
@@ -506,11 +687,12 @@ impl AppConfig {
             argon2_max_concurrency,
             log_format,
             metrics_token,
+            admin_users,
         };
 
         cfg.validate_security(is_prod_env)?;
 
-        if using_default_jwt || cfg.jwt_secret == DEFAULT_DEV_JWT_SECRET {
+        if using_default_jwt || cfg.jwt_secret.as_str() == DEFAULT_DEV_JWT_SECRET {
             tracing::warn!(
                 "Using default development JWT_SECRET; set a strong >=32-byte JWT_SECRET before exposing this server."
             );
@@ -553,6 +735,36 @@ impl AppConfig {
             ));
         }
 
+        if self.jwt_secret.as_str() != DEFAULT_DEV_JWT_SECRET
+            && is_weak_placeholder_secret(&self.jwt_secret)
+        {
+            return Err(
+                "安全启动校验失败：JWT_SECRET 包含公开模板占位符或弱默认模式，请使用强随机密钥（如 openssl rand -hex 32）"
+                    .to_string(),
+            );
+        }
+
+        if let Some(ref prev_secret) = self.jwt_secret_previous {
+            if prev_secret.trim().is_empty()
+                || prev_secret.as_str() == DEFAULT_DEV_JWT_SECRET
+                || is_weak_placeholder_secret(prev_secret)
+            {
+                return Err(
+                    "安全启动校验失败：JWT_SECRET_PREVIOUS 严禁为空、使用默认开发密钥或公开占位符"
+                        .to_string(),
+                );
+            }
+        }
+
+        if let Some(ref metrics_token) = self.metrics_token {
+            if is_weak_placeholder_secret(metrics_token) {
+                return Err(
+                    "安全启动校验失败：METRICS_TOKEN 严禁使用公开模板占位符或弱默认模式，请使用强随机令牌"
+                        .to_string(),
+                );
+            }
+        }
+
         let non_loopback = !is_loopback_host(&self.host);
         let requires_strict_secrets = non_loopback || is_production_env || self.trust_proxy_headers;
 
@@ -567,13 +779,31 @@ impl AppConfig {
         }
 
         if self.jwt_secret.trim().is_empty()
-            || self.jwt_secret == DEFAULT_DEV_JWT_SECRET
+            || self.jwt_secret.as_str() == DEFAULT_DEV_JWT_SECRET
             || self.jwt_secret.len() < 32
+            || is_weak_placeholder_secret(&self.jwt_secret)
         {
             return Err(
-                "安全启动校验失败：生产环境或非本机回环监听模式下，必须设置长度不少于 32 字节的非默认 JWT_SECRET 环境变量"
+                "安全启动校验失败：生产环境或非本机回环监听模式下，必须设置长度不少于 32 字节的非默认强随机 JWT_SECRET 环境变量"
                     .to_string(),
             );
+        }
+
+        if let Some(ref prev_secret) = self.jwt_secret_previous {
+            if prev_secret.len() < 32 {
+                return Err(
+                    "安全启动校验失败：生产环境或严格模式下，已配置的 JWT_SECRET_PREVIOUS 长度不能少于 32 字节"
+                        .to_string(),
+                );
+            }
+        }
+
+        for ext_id in &self.allowed_extension_ids {
+            if !crate::is_valid_extension_id_token(ext_id) {
+                return Err(format!(
+                    "安全启动校验失败：生产环境或严格模式下，ALLOWED_EXTENSION_IDS 包含非法扩展 ID（{ext_id:?}）"
+                ));
+            }
         }
 
         if let Some(ref metrics_token) = self.metrics_token {
@@ -601,6 +831,23 @@ impl AppConfig {
             self.dev_mode,
         )
     }
+
+    pub fn is_bootstrap_admin(&self, username: &str, email: Option<&str>) -> bool {
+        self.admin_users.iter().any(|ident| {
+            ident.eq_ignore_ascii_case(username)
+                || email.is_some_and(|em| ident.eq_ignore_ascii_case(em))
+        })
+    }
+
+    /// Resolve effective initial registration mode, preserving backward compatibility when
+    /// callers/tests mutate `cfg.allow_registration = false` directly on `AppConfig::default()`.
+    pub fn effective_registration_mode(&self) -> RegistrationMode {
+        if !self.allow_registration {
+            RegistrationMode::Closed
+        } else {
+            self.registration_mode
+        }
+    }
 }
 
 impl Default for AppConfig {
@@ -608,12 +855,13 @@ impl Default for AppConfig {
         Self {
             host: "127.0.0.1".to_string(),
             port: 3000,
+            environment: "development".to_string(),
             dev_mode: false,
             database_url: "sqlite:data/webdesk.db?mode=rwc".to_string(),
             upload_dir: "data/uploads".to_string(),
             frontend_dist_dir: resolve_default_path("../frontend/dist", "frontend/dist"),
             presets_path: resolve_default_path("../docs/presets.json", "docs/presets.json"),
-            jwt_secret: DEFAULT_DEV_JWT_SECRET.to_string(),
+            jwt_secret: Zeroizing::new(DEFAULT_DEV_JWT_SECRET.to_string()),
             jwt_secret_previous: None,
             jwt_expires_days: 7,
             cookie_secure: false,
@@ -622,9 +870,11 @@ impl Default for AppConfig {
                 "http://127.0.0.1:5173".to_string(),
             ],
             allowed_extension_ids: vec![DEFAULT_EXTENSION_ID.to_string()],
+            registration_mode: DEFAULT_REGISTRATION_MODE,
             allow_registration: DEFAULT_ALLOW_REGISTRATION,
             max_users: None,
             share_require_auth: DEFAULT_SHARE_REQUIRE_AUTH,
+            directory_proxy_require_auth: DEFAULT_DIRECTORY_PROXY_REQUIRE_AUTH,
             daily_hot_api_url: None,
             trust_proxy_headers: false,
             trusted_proxies: default_trusted_proxies(),
@@ -634,6 +884,7 @@ impl Default for AppConfig {
             argon2_max_concurrency: DEFAULT_ARGON2_MAX_CONCURRENCY,
             log_format: "text".to_string(),
             metrics_token: None,
+            admin_users: Vec::new(),
         }
     }
 }
@@ -677,11 +928,11 @@ mod tests {
         cfg.dev_mode = false;
 
         // Short JWT secret (< 32 bytes) -> fail
-        cfg.jwt_secret = "too-short-jwt-secret".to_string();
+        cfg.jwt_secret = Zeroizing::new("too-short-jwt-secret".to_string());
         assert!(cfg.validate_security(false).is_err());
 
         // Valid >= 32-byte JWT secret + out-of-bounds jwt_expires_days -> fail
-        cfg.jwt_secret = "0123456789abcdef0123456789abcdef-strong".to_string();
+        cfg.jwt_secret = Zeroizing::new("0123456789abcdef0123456789abcdef-strong".to_string());
         cfg.jwt_expires_days = 366;
         assert!(cfg.validate_security(false).is_err());
         cfg.jwt_expires_days = 0;
@@ -689,12 +940,14 @@ mod tests {
         cfg.jwt_expires_days = 7;
 
         // Short METRICS_TOKEN (< 32 bytes) in strict mode -> fail
-        cfg.metrics_token = Some("short-metrics-token".to_string());
+        cfg.metrics_token = Some(Zeroizing::new("short-metrics-token".to_string()));
         assert!(cfg.validate_security(false).is_err());
         assert!(cfg.validate_security(true).is_err());
 
         // Strong METRICS_TOKEN (>= 32 bytes) -> pass
-        cfg.metrics_token = Some("metrics-token-strong-secret-at-least-32-bytes".to_string());
+        cfg.metrics_token = Some(Zeroizing::new(
+            "metrics-token-strong-secret-at-least-32-bytes".to_string(),
+        ));
         assert!(cfg.validate_security(false).is_ok());
         assert!(cfg.validate_security(true).is_ok());
 
@@ -793,5 +1046,63 @@ mod tests {
         let keep_primary =
             resolve_default_path("__nonexistent_primary__", "__nonexistent_fallback__");
         assert_eq!(keep_primary, "__nonexistent_primary__");
+    }
+
+    #[test]
+    fn test_registration_mode_env_precedence_and_legacy_fallback() {
+        // Default: Open
+        let default_cfg = AppConfig::try_from_lookup(|_| None).unwrap();
+        assert_eq!(default_cfg.registration_mode, RegistrationMode::Open);
+        assert!(default_cfg.allow_registration);
+
+        // Legacy ALLOW_REGISTRATION=false -> Closed
+        let legacy_closed = AppConfig::try_from_lookup(|k| match k {
+            "ALLOW_REGISTRATION" => Some("false".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(legacy_closed.registration_mode, RegistrationMode::Closed);
+        assert!(!legacy_closed.allow_registration);
+
+        // REGISTRATION_MODE takes precedence over legacy ALLOW_REGISTRATION
+        let invite_override = AppConfig::try_from_lookup(|k| match k {
+            "REGISTRATION_MODE" => Some("invite_only".to_string()),
+            "ALLOW_REGISTRATION" => Some("false".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(
+            invite_override.registration_mode,
+            RegistrationMode::InviteOnly
+        );
+        assert!(invite_override.allow_registration);
+
+        let closed_override = AppConfig::try_from_lookup(|k| match k {
+            "REGISTRATION_MODE" => Some("closed".to_string()),
+            "ALLOW_REGISTRATION" => Some("true".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(closed_override.registration_mode, RegistrationMode::Closed);
+        assert!(!closed_override.allow_registration);
+
+        // Strict env rejects invalid REGISTRATION_MODE
+        let invalid_strict = AppConfig::try_from_lookup(|k| match k {
+            "WEBDESK_ENV" => Some("production".to_string()),
+            "JWT_SECRET" => Some("strong-jwt-secret-key-at-least-32-bytes!!".to_string()),
+            "REGISTRATION_MODE" => Some("bogus".to_string()),
+            _ => None,
+        });
+        assert!(invalid_strict.is_err());
+
+        // Non-strict env falls back to ALLOW_REGISTRATION when REGISTRATION_MODE is invalid
+        let invalid_dev = AppConfig::try_from_lookup(|k| match k {
+            "REGISTRATION_MODE" => Some("bogus".to_string()),
+            "ALLOW_REGISTRATION" => Some("false".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(invalid_dev.registration_mode, RegistrationMode::Closed);
+        assert!(!invalid_dev.allow_registration);
     }
 }

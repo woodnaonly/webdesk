@@ -105,6 +105,14 @@ impl BoundedMemoryCache {
         self.entries.get(key)
     }
 
+    pub fn clear(&mut self) -> usize {
+        let removed = self.entries.len();
+        self.entries.clear();
+        self.lru_heap.clear();
+        self.total_bytes = 0;
+        removed
+    }
+
     fn rebuild_heap(&mut self) {
         self.lru_heap.clear();
         for (k, entry) in &self.entries {

@@ -24,6 +24,8 @@ pub const MAX_LOGIN_GLOBAL_ACCOUNT_FAILURES_PER_WINDOW: usize = 30;
 pub const MAX_PASSWORD_FAILURES_PER_WINDOW: usize = 10;
 const REGISTER_WINDOW: Duration = Duration::from_secs(60);
 pub const MAX_REGISTERS_PER_WINDOW: usize = 15;
+const LOGIN_SUCCESS_WINDOW: Duration = Duration::from_secs(60);
+pub const AUTH_LOGIN_SUCCESS_RATE_LIMIT_PER_MIN: usize = 20;
 pub const SHARE_WINDOW: Duration = Duration::from_secs(3600);
 pub const MAX_SHARES_PER_WINDOW: usize = 10;
 
@@ -370,10 +372,28 @@ pub struct LoginAttemptGuard<'a> {
     ip_token: Instant,
     acct_token: Instant,
     global_acct_token: Instant,
+    user_id_global_key: Option<String>,
+    user_id_global_token: Option<Instant>,
     committed: bool,
 }
 
 impl<'a> LoginAttemptGuard<'a> {
+    /// Attach and enforce a cross-IP global failure bucket keyed by canonical `user.id`
+    /// after resolving `UserRow`, preventing username + email dual-entrypoint budget doubling.
+    pub fn attach_user_id(&mut self, user_id: &str) -> bool {
+        let key = format!("login_uid:{user_id}");
+        let Some(token) = self.limiter.login_global_account_failures.try_reserve_slot(
+            &key,
+            LOGIN_WINDOW,
+            MAX_LOGIN_GLOBAL_ACCOUNT_FAILURES_PER_WINDOW,
+        ) else {
+            return false;
+        };
+        self.user_id_global_key = Some(key);
+        self.user_id_global_token = Some(token);
+        true
+    }
+
     /// Keep the pre-reserved failure slots recorded on failed authentication.
     pub fn commit_failure(mut self) {
         self.committed = true;
@@ -388,6 +408,13 @@ impl<'a> LoginAttemptGuard<'a> {
         self.limiter
             .login_global_account_failures
             .rollback_slot(&self.global_acct_key, self.global_acct_token);
+        if let (Some(uid_key), Some(uid_tok)) =
+            (&self.user_id_global_key, self.user_id_global_token)
+        {
+            self.limiter
+                .login_global_account_failures
+                .rollback_slot(uid_key, uid_tok);
+        }
         self.limiter.login_failures.remove(&self.acct_key);
     }
 }
@@ -404,6 +431,13 @@ impl Drop for LoginAttemptGuard<'_> {
             self.limiter
                 .login_global_account_failures
                 .rollback_slot(&self.global_acct_key, self.global_acct_token);
+            if let (Some(uid_key), Some(uid_tok)) =
+                (&self.user_id_global_key, self.user_id_global_token)
+            {
+                self.limiter
+                    .login_global_account_failures
+                    .rollback_slot(uid_key, uid_tok);
+            }
         }
     }
 }
@@ -457,6 +491,7 @@ pub struct AuthRateLimiter {
     login_ip_failures: ShardedRateLimiter,
     login_failures: ShardedRateLimiter,
     login_global_account_failures: ShardedRateLimiter,
+    login_successes: ShardedRateLimiter,
     password_failures: ShardedRateLimiter,
     register_attempts: ShardedRateLimiter,
 }
@@ -473,6 +508,7 @@ impl AuthRateLimiter {
             login_ip_failures: ShardedRateLimiter::new(shard_count, total_capacity),
             login_failures: ShardedRateLimiter::new(shard_count, total_capacity),
             login_global_account_failures: ShardedRateLimiter::new(shard_count, total_capacity),
+            login_successes: ShardedRateLimiter::new(shard_count, total_capacity),
             password_failures: ShardedRateLimiter::new(shard_count, total_capacity),
             register_attempts: ShardedRateLimiter::new(shard_count, total_capacity),
         }
@@ -526,6 +562,8 @@ impl AuthRateLimiter {
             ip_token,
             acct_token,
             global_acct_token,
+            user_id_global_key: None,
+            user_id_global_token: None,
             committed: false,
         })
     }
@@ -644,10 +682,22 @@ impl AuthRateLimiter {
             .check_and_record(&key, REGISTER_WINDOW, MAX_REGISTERS_PER_WINDOW)
     }
 
+    /// Enforce per-user successful login issuance rate limit (`AUTH_LOGIN_SUCCESS_RATE_LIMIT_PER_MIN` / min)
+    /// so compromised credentials cannot flood `user_sessions` or churn JWTs unboundedly.
+    pub fn check_and_record_login_success(&self, user_id: &str) -> bool {
+        let key = format!("login_ok:{user_id}");
+        self.login_successes.check_and_record(
+            &key,
+            LOGIN_SUCCESS_WINDOW,
+            AUTH_LOGIN_SUCCESS_RATE_LIMIT_PER_MIN,
+        )
+    }
+
     pub fn prune_expired(&self) {
         self.login_ip_failures.prune_expired();
         self.login_failures.prune_expired();
         self.login_global_account_failures.prune_expired();
+        self.login_successes.prune_expired();
         self.password_failures.prune_expired();
         self.register_attempts.prune_expired();
     }
@@ -666,6 +716,7 @@ impl AuthRateLimiter {
         self.login_ip_failures.len()
             + self.login_failures.len()
             + self.login_global_account_failures.len()
+            + self.login_successes.len()
             + self.password_failures.len()
             + self.register_attempts.len()
     }

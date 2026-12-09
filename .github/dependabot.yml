@@ -15,12 +15,11 @@ updates:
     commit-message:
       prefix: "chore(deps)"
 
+  # Root workspace manages root devDependencies (@biomejs/biome), pnpm-workspace.yaml catalog,
+  # and pnpm-lock.yaml security patches. Subpackages (`frontend/`, `packages/shared/`) reference
+  # shared deps exclusively via `catalog:` and must not be updated independently.
   - package-ecosystem: "npm"
-    directories:
-      - "/"
-      - "/frontend"
-      - "/extension"
-      - "/packages/shared"
+    directory: "/"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
@@ -34,6 +33,9 @@ updates:
           - "@tailwindcss/*"
           - "typescript"
           - "@types/*"
+        update-types:
+          - "minor"
+          - "patch"
       react-and-ui:
         patterns:
           - "react"
@@ -41,6 +43,32 @@ updates:
           - "@dnd-kit/*"
           - "lucide-react"
           - "zustand"
+          - "clsx"
+          - "tailwind-merge"
+          - "qrcode"
+        update-types:
+          - "minor"
+          - "patch"
+      testing-tooling:
+        patterns:
+          - "vitest"
+          - "happy-dom"
+          - "@testing-library/*"
+        update-types:
+          - "minor"
+          - "patch"
+    commit-message:
+      prefix: "chore(deps)"
+
+  # Extension-only non-catalog dependency (@types/chrome); ignore all catalog-managed packages
+  # so Dependabot PRs never drift against pnpm-workspace.yaml catalog enforcement.
+  - package-ecosystem: "npm"
+    directory: "/extension"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 2
+    allow:
+      - dependency-name: "@types/chrome"
     commit-message:
       prefix: "chore(deps)"
 
@@ -48,11 +76,23 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 3
+    ignore:
+      # Rust toolchain version is locked across rust-toolchain.toml, Dockerfile & README badges;
+      # bump Rust toolchain intentionally via a coordinated PR so checkRustToolchainParity stays green.
+      - dependency-name: "rust"
+      # Pin Node builder base image to the Node 22 LTS line aligned with .node-version & engines.node
+      # while still receiving 22.x minor/patch and security updates.
+      - dependency-name: "node"
+        update-types:
+          - "version-update:semver-major"
     groups:
       docker-base-images:
         patterns:
           - "*"
+        update-types:
+          - "minor"
+          - "patch"
     commit-message:
       prefix: "chore(docker)"
 

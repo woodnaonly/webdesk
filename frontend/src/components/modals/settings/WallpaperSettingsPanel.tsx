@@ -1,6 +1,7 @@
 import type React from 'react';
 import { Image as ImageIcon, Monitor, Moon, Sun, Sunrise } from 'lucide-react';
 import { useIdbAssetUrl } from '@/hooks/useIdbAssetUrl';
+import { type I18nKey, useI18n } from '@/i18n';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
 import type { ThemeMode } from '@/types';
@@ -11,16 +12,17 @@ import { CardGroup, Row, SliderRow } from './SettingsShared';
 
 const THEME_OPTIONS: ReadonlyArray<{
   id: ThemeMode;
-  label: string;
+  labelKey: I18nKey;
   icon: React.ComponentType<{ className?: string }>;
 }> = [
-  { id: 'auto', label: '跟随系统', icon: Monitor },
-  { id: 'sunset', label: '日出日落', icon: Sunrise },
-  { id: 'light', label: '浅色', icon: Sun },
-  { id: 'dark', label: '深色', icon: Moon },
+  { id: 'auto', labelKey: 'settings.layout.themeAuto', icon: Monitor },
+  { id: 'sunset', labelKey: 'settings.layout.themeSunset', icon: Sunrise },
+  { id: 'light', labelKey: 'settings.layout.themeLight', icon: Sun },
+  { id: 'dark', labelKey: 'settings.layout.themeDark', icon: Moon },
 ];
 
 export const WallpaperSettingsPanel: React.FC = () => {
+  const { t } = useI18n();
   const wp = useDesktopStore((s) => s.settings.wallpaper);
   const theme = useDesktopStore((s) => s.settings.layout.theme);
   const updateSettings = useDesktopStore((s) => s.updateSettings);
@@ -67,40 +69,40 @@ export const WallpaperSettingsPanel: React.FC = () => {
             <button
               type="button"
               onClick={() => openModal('wallpaper')}
-              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium bg-[#1890ff] hover:bg-[#1677ff] text-white transition-colors cursor-pointer shadow-sm"
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium bg-[var(--p-c)] hover:brightness-95 text-white transition-all cursor-pointer shadow-sm"
             >
               <ImageIcon className="w-3.5 h-3.5" />
-              更换壁纸
+              {t('topBar.wallpaper')}
             </button>
           </div>
         </div>
       </CardGroup>
 
-      <CardGroup title="界面主题模式（支持日出日落自动昼夜）">
+      <CardGroup title={t('settings.layout.themeTitle')}>
         <div className="p-3.5 grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-          {THEME_OPTIONS.map((t) => {
-            const Icon = t.icon;
-            const active = theme === t.id;
+          {THEME_OPTIONS.map((opt) => {
+            const Icon = opt.icon;
+            const active = theme === opt.id;
             return (
               <button
-                key={t.id}
+                key={opt.id}
                 type="button"
-                onClick={() => updateSettings({ layout: { theme: t.id } })}
+                onClick={() => updateSettings({ layout: { theme: opt.id } })}
                 className={`flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl border text-xs font-medium transition-all cursor-pointer ${
                   active
-                    ? 'bg-[#1890ff] text-white border-[#1890ff] shadow-sm'
-                    : 'bg-white/60 dark:bg-white/8 text-[var(--mac-text-primary)] border-[var(--mac-card-border)] hover:border-[#1890ff]/50'
+                    ? 'bg-[var(--p-c)] text-white border-[var(--p-c)] shadow-sm'
+                    : 'bg-white/60 dark:bg-white/8 text-[var(--mac-text-primary)] border-[var(--mac-card-border)] hover:border-[var(--p-c)]/50'
                 }`}
               >
                 <Icon className="w-4 h-4 shrink-0" />
-                <span>{t.label}</span>
+                <span>{t(opt.labelKey)}</span>
               </button>
             );
           })}
         </div>
         {theme === 'sunset' && (
           <div className="px-4 py-2.5 text-[11px] text-[var(--mac-text-secondary)]">
-            落日暖琥珀模式已开启：白天呈现温润暖调琥珀外观，日落后自动切换深色琥珀暮光护眼主题。
+            {t('settings.layout.themeSunsetDesc')}
           </div>
         )}
       </CardGroup>
@@ -130,6 +132,19 @@ export const WallpaperSettingsPanel: React.FC = () => {
           <MacSwitch
             checked={wp.autoRotateBing}
             onChange={(val) => updateSettings({ wallpaper: { autoRotateBing: val } })}
+          />
+        </Row>
+        <Row label="收藏壁纸轮播" desc="每次打开新标签页时按序轮播您收藏的壁纸（至少 2 张生效）">
+          <MacSwitch
+            checked={Boolean(wp.rotateFavorites)}
+            onChange={(val) =>
+              updateSettings({
+                wallpaper: {
+                  rotateFavorites: val,
+                  ...(val ? { autoRotateBing: false } : {}),
+                },
+              })
+            }
           />
         </Row>
       </CardGroup>

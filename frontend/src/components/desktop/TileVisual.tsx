@@ -231,7 +231,7 @@ export const TileIconVisual: React.FC<TileIconVisualProps> = memo(
           width: size,
           height: size,
           borderRadius: clampedRadius,
-          backgroundColor: showImage
+          background: showImage
             ? isTransparentBg
               ? 'rgba(255,255,255,0.88)'
               : '#ffffff'

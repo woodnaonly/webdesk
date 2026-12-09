@@ -1,9 +1,21 @@
 import type React from 'react';
 import { useMemo, useState } from 'react';
-import { Cloud, Laptop, GitMerge, Loader2, Sparkles } from 'lucide-react';
+import {
+  AlertTriangle,
+  ChevronDown,
+  ChevronUp,
+  Cloud,
+  GitCompare,
+  GitMerge,
+  Laptop,
+  Loader2,
+  Sparkles,
+} from 'lucide-react';
+import { useI18n } from '@/i18n';
 import { type ConfigMergeStrategy, useAuthStore } from '@/store/useAuthStore';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import type { DesktopPage } from '@/types';
+import { computeDesktopConfigDiff } from '@/utils/configDiff';
 import { toast } from '@/utils/toastBus';
 import { ModalShell, formatDateTime } from './ModalShell';
 
@@ -22,11 +34,14 @@ function countLinks(pages: DesktopPage[]): number {
 }
 
 export const ConfigMergeModal: React.FC = () => {
+  const { t } = useI18n();
   const pendingMerge = useAuthStore((s) => s.pendingMerge);
   const resolveConfigMerge = useAuthStore((s) => s.resolveConfigMerge);
   const localPages = useDesktopStore((s) => s.pages);
+  const getDesktopConfig = useDesktopStore((s) => s.getDesktopConfig);
 
   const [busyStrategy, setBusyStrategy] = useState<ConfigMergeStrategy | null>(null);
+  const [showDiffDetails, setShowDiffDetails] = useState(true);
 
   const stats = useMemo(() => {
     if (!pendingMerge) return null;
@@ -38,7 +53,15 @@ export const ConfigMergeModal: React.FC = () => {
     };
   }, [pendingMerge, localPages]);
 
+  const diffSummary = useMemo(() => {
+    if (!pendingMerge) return null;
+    return computeDesktopConfigDiff(getDesktopConfig(), pendingMerge.remoteConfig);
+  }, [getDesktopConfig, pendingMerge]);
+
   if (!pendingMerge || !stats) return null;
+
+  const isVersionConflict = pendingMerge.reason === 'version_conflict';
+  const formattedTime = formatDateTime(pendingMerge.remoteUpdatedAt);
 
   const handleChoose = async (strategy: ConfigMergeStrategy) => {
     setBusyStrategy(strategy);
@@ -46,9 +69,7 @@ export const ConfigMergeModal: React.FC = () => {
       await resolveConfigMerge(strategy);
     } catch (err) {
       const message =
-        err instanceof Error && err.message
-          ? err.message
-          : '同步云端配置失败，请检查网络后点击重试';
+        err instanceof Error && err.message ? err.message : t('merge.syncFailedFallback');
       toast.error(message);
     } finally {
       setBusyStrategy(null);
@@ -62,30 +83,69 @@ export const ConfigMergeModal: React.FC = () => {
     recommended?: boolean;
     icon: React.ComponentType<{ className?: string }>;
     accent: string;
-  }> = [
-    {
-      strategy: 'mergeIcons',
-      title: '合并图标保留两份',
-      desc: '以云端外观设置为基准，并将您刚才在访客模式下新增的本地图标自动合并追加进来，不丢任何收藏。',
-      recommended: true,
-      icon: GitMerge,
-      accent: 'text-[#1890ff] bg-[#1890ff]/12',
-    },
-    {
-      strategy: 'useRemote',
-      title: '使用云端配置',
-      desc: `放弃当前浏览器未同步的访客改动，直接恢复云端桌面（${stats.remotePageCount} 页 / ${stats.remoteCount} 项）。`,
-      icon: Cloud,
-      accent: 'text-emerald-600 dark:text-emerald-400 bg-emerald-500/12',
-    },
-    {
-      strategy: 'useLocal',
-      title: '使用本地配置覆盖云端',
-      desc: `将当前本地桌面（${stats.localPageCount} 页 / ${stats.localCount} 项）立即推送并覆盖云端配置。`,
-      icon: Laptop,
-      accent: 'text-amber-600 dark:text-amber-400 bg-amber-500/12',
-    },
-  ];
+  }> = isVersionConflict
+    ? [
+        {
+          strategy: 'mergeIcons',
+          title: t('merge.conflict.mergeTitle'),
+          desc: t('merge.conflict.mergeDesc'),
+          recommended: true,
+          icon: GitMerge,
+          accent: 'text-[var(--p-c)] bg-[var(--p-c)]/12',
+        },
+        {
+          strategy: 'useRemote',
+          title: t('merge.conflict.useRemoteTitle'),
+          desc: t('merge.conflict.useRemoteDesc', {
+            version: pendingMerge.remoteVersion,
+            pages: stats.remotePageCount,
+            items: stats.remoteCount,
+          }),
+          icon: Cloud,
+          accent: 'text-emerald-600 dark:text-emerald-400 bg-emerald-500/12',
+        },
+        {
+          strategy: 'useLocal',
+          title: t('merge.conflict.useLocalTitle'),
+          desc: t('merge.conflict.useLocalDesc', {
+            version: pendingMerge.remoteVersion,
+            pages: stats.localPageCount,
+            items: stats.localCount,
+          }),
+          icon: Laptop,
+          accent: 'text-amber-600 dark:text-amber-400 bg-amber-500/12',
+        },
+      ]
+    : [
+        {
+          strategy: 'mergeIcons',
+          title: t('merge.guest.mergeTitle'),
+          desc: t('merge.guest.mergeDesc'),
+          recommended: true,
+          icon: GitMerge,
+          accent: 'text-[var(--p-c)] bg-[var(--p-c)]/12',
+        },
+        {
+          strategy: 'useRemote',
+          title: t('merge.guest.useRemoteTitle'),
+          desc: t('merge.guest.useRemoteDesc', {
+            pages: stats.remotePageCount,
+            items: stats.remoteCount,
+          }),
+          icon: Cloud,
+          accent: 'text-emerald-600 dark:text-emerald-400 bg-emerald-500/12',
+        },
+        {
+          strategy: 'useLocal',
+          title: t('merge.guest.useLocalTitle'),
+          desc: t('merge.guest.useLocalDesc', {
+            pages: stats.localPageCount,
+            items: stats.localCount,
+          }),
+          icon: Laptop,
+          accent: 'text-amber-600 dark:text-amber-400 bg-amber-500/12',
+        },
+      ];
 
   return (
     <ModalShell
@@ -94,25 +154,86 @@ export const ConfigMergeModal: React.FC = () => {
       closeOnBackdrop={false}
       closeOnEscape={false}
       zIndexClass="z-[60]"
-      ariaLabel="检测到本地与云端配置冲突"
+      ariaLabel={t('merge.ariaLabel')}
       className="w-[540px] max-w-[94vw] mac-window-content"
     >
       <div className="px-5 py-4 border-b border-[var(--mac-divider)] flex items-center gap-3">
-        <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-[#1890ff] to-indigo-500 text-white flex items-center justify-center shadow-sm shrink-0">
-          <Sparkles className="w-5 h-5" />
+        <div
+          className={`w-9 h-9 rounded-xl text-white flex items-center justify-center shadow-sm shrink-0 ${
+            isVersionConflict
+              ? 'bg-gradient-to-br from-amber-500 to-orange-500'
+              : 'bg-gradient-to-br from-[var(--p-c)] to-indigo-500'
+          }`}
+        >
+          {isVersionConflict ? (
+            <AlertTriangle className="w-5 h-5" />
+          ) : (
+            <Sparkles className="w-5 h-5" />
+          )}
         </div>
-        <div>
+        <div className="min-w-0">
           <h2 className="text-[15px] font-bold text-[var(--mac-text-primary)]">
-            同步您的云端桌面配置
+            {isVersionConflict ? t('merge.conflict.title') : t('merge.guest.title')}
           </h2>
           <p className="text-xs text-[var(--mac-text-secondary)]">
-            检测到本地访客配置与云端快照（更新于 {formatDateTime(pendingMerge.remoteUpdatedAt)}
-            ）均存在自定义修改
+            {isVersionConflict
+              ? t('merge.conflict.subtitle', {
+                  version: pendingMerge.remoteVersion,
+                  time: formattedTime,
+                })
+              : t('merge.guest.subtitle', { time: formattedTime })}
           </p>
         </div>
       </div>
 
-      <div className="p-5 space-y-3">
+      <div className="p-5 space-y-3 max-h-[75vh] overflow-y-auto mac-scrollbar">
+        {isVersionConflict && (
+          <div className="px-3 py-2 rounded-lg bg-amber-500/10 border border-amber-500/25 text-[11px] font-medium text-amber-800 dark:text-amber-200">
+            {t('merge.conflict.diffSummary', {
+              localPages: stats.localPageCount,
+              localItems: stats.localCount,
+              remotePages: stats.remotePageCount,
+              remoteItems: stats.remoteCount,
+            })}
+          </div>
+        )}
+
+        {diffSummary && (
+          <div className="rounded-xl border border-[var(--mac-card-border)] bg-black/[0.03] dark:bg-white/[0.04] overflow-hidden">
+            <button
+              type="button"
+              onClick={() => setShowDiffDetails((v) => !v)}
+              className="w-full px-3 py-2 flex items-center justify-between gap-2 text-[11px] font-semibold text-[var(--mac-text-primary)] hover:bg-black/[0.03] dark:hover:bg-white/[0.04] cursor-pointer"
+            >
+              <span className="flex items-center gap-1.5">
+                <GitCompare className="w-3.5 h-3.5 text-[var(--p-c)]" />
+                <span>
+                  本地与云端差异对比（
+                  {diffSummary.hasChanges
+                    ? `${diffSummary.summaryLines.length} 项变化`
+                    : '无明显变化'}
+                  ）
+                </span>
+              </span>
+              {showDiffDetails ? (
+                <ChevronUp className="w-3.5 h-3.5 text-[var(--mac-text-secondary)]" />
+              ) : (
+                <ChevronDown className="w-3.5 h-3.5 text-[var(--mac-text-secondary)]" />
+              )}
+            </button>
+            {showDiffDetails && (
+              <ul className="px-3 pb-2.5 space-y-1 text-[11px] text-[var(--mac-text-secondary)] border-t border-[var(--mac-divider)] pt-2">
+                {diffSummary.summaryLines.map((line) => (
+                  <li key={line} className="flex items-start gap-1.5 leading-snug">
+                    <span className="mt-1 h-1.5 w-1.5 rounded-full bg-[var(--p-c)] shrink-0" />
+                    <span>{line}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
+
         {options.map((opt) => {
           const Icon = opt.icon;
           const isBusy = busyStrategy === opt.strategy;
@@ -124,8 +245,8 @@ export const ConfigMergeModal: React.FC = () => {
               onClick={() => void handleChoose(opt.strategy)}
               className={`w-full text-left p-4 rounded-xl border transition-all cursor-pointer flex items-start gap-3.5 disabled:opacity-60 ${
                 opt.recommended
-                  ? 'border-[#1890ff] bg-[#1890ff]/6 hover:bg-[#1890ff]/10 shadow-sm'
-                  : 'border-[var(--mac-card-border)] bg-mac hover:border-[#1890ff]/60'
+                  ? 'border-[var(--p-c)] bg-[var(--p-c)]/6 hover:bg-[var(--p-c)]/10 shadow-sm'
+                  : 'border-[var(--mac-card-border)] bg-mac hover:border-[var(--p-c)]/60'
               }`}
             >
               <div
@@ -143,8 +264,8 @@ export const ConfigMergeModal: React.FC = () => {
                     {opt.title}
                   </span>
                   {opt.recommended && (
-                    <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-[#1890ff] text-white">
-                      推荐
+                    <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-[var(--p-c)] text-white">
+                      {t('common.recommended')}
                     </span>
                   )}
                 </div>

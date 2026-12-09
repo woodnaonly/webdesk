@@ -1,6 +1,7 @@
 import type React from 'react';
 import { useId, useRef, useState } from 'react';
 import { Camera, KeyRound, Loader2, LogOut, ShieldCheck } from 'lucide-react';
+import { useI18n } from '@/i18n';
 import type { UserProfile } from '@/types';
 import { resolveAssetUrl } from '@/utils/extensionBridge';
 import { sanitizeHttpUrl } from '@/utils/urlSafety';
@@ -39,6 +40,7 @@ export const ProfilePanel: React.FC<ProfilePanelProps> = ({
   onClearMessages,
   defaultShowPasswordPanel = false,
 }) => {
+  const { t } = useI18n();
   const [editNickname, setEditNickname] = useState(user.nickname || '');
   const [editEmail, setEditEmail] = useState(user.email || '');
   const [uploadingAvatar, setUploadingAvatar] = useState(false);
@@ -63,7 +65,7 @@ export const ProfilePanel: React.FC<ProfilePanelProps> = ({
         nickname: editNickname.trim() || user.username,
         email: trimmedEmail || null,
       });
-      onSuccess('个人资料已更新');
+      onSuccess(t('auth.profile.updatedSuccess'));
     } catch {
       // storeError is already set by auth store
     }
@@ -78,9 +80,9 @@ export const ProfilePanel: React.FC<ProfilePanelProps> = ({
     try {
       const uploaded = await onUploadAvatar(file);
       await onUpdateProfile({ avatar: uploaded.url });
-      onSuccess('头像已更新');
+      onSuccess(t('auth.profile.avatarUpdated'));
     } catch (err) {
-      onError(err instanceof Error ? err.message : '头像上传失败');
+      onError(err instanceof Error ? err.message : t('auth.profile.avatarFailed'));
     } finally {
       setUploadingAvatar(false);
     }
@@ -98,7 +100,7 @@ export const ProfilePanel: React.FC<ProfilePanelProps> = ({
               className="w-14 h-14 rounded-full object-cover border-2 border-white/60 shadow"
             />
           ) : (
-            <div className="w-14 h-14 rounded-full bg-gradient-to-br from-[#1890ff] to-indigo-500 text-white flex items-center justify-center text-lg font-bold shadow">
+            <div className="w-14 h-14 rounded-full bg-gradient-to-br from-[var(--p-c)] to-indigo-500 text-white flex items-center justify-center text-lg font-bold shadow">
               {(user.nickname || user.username).slice(0, 1).toUpperCase()}
             </div>
           )}
@@ -106,7 +108,8 @@ export const ProfilePanel: React.FC<ProfilePanelProps> = ({
             type="button"
             disabled={uploadingAvatar}
             onClick={() => avatarInputRef.current?.click()}
-            title="更换头像"
+            title={t('auth.profile.changeAvatar')}
+            aria-label={t('auth.profile.changeAvatar')}
             className="absolute inset-0 rounded-full bg-black/45 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center text-white cursor-pointer"
           >
             {uploadingAvatar ? (
@@ -131,7 +134,7 @@ export const ProfilePanel: React.FC<ProfilePanelProps> = ({
           <div className="text-xs text-[var(--mac-text-secondary)] truncate">@{user.username}</div>
           <div className="text-[11px] text-[var(--mac-text-secondary)] mt-0.5 flex items-center gap-1">
             <ShieldCheck className="w-3.5 h-3.5 text-emerald-500" />
-            注册于 {formatDateTime(user.createdAt)}
+            {t('auth.profile.registeredAt', { time: formatDateTime(user.createdAt) })}
           </div>
         </div>
       </div>
@@ -143,15 +146,15 @@ export const ProfilePanel: React.FC<ProfilePanelProps> = ({
             htmlFor={nicknameInputId}
             className="text-xs font-medium text-[var(--mac-text-primary)]"
           >
-            昵称
+            {t('auth.profile.nicknameLabel')}
           </label>
           <input
             id={nicknameInputId}
             type="text"
             value={editNickname}
             onChange={(e) => setEditNickname(e.target.value)}
-            placeholder="输入展示昵称"
-            className="w-full px-3 py-2 rounded-lg text-xs bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[#1890ff]/50"
+            placeholder={t('auth.profile.nicknamePlaceholder')}
+            className="w-full px-3 py-2 rounded-lg text-xs bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--p-c)]/50"
           />
         </div>
         <div className="space-y-1">
@@ -159,32 +162,34 @@ export const ProfilePanel: React.FC<ProfilePanelProps> = ({
             htmlFor={emailInputId}
             className="text-xs font-medium text-[var(--mac-text-primary)]"
           >
-            电子邮箱
+            {t('auth.profile.emailLabel')}
           </label>
           <input
             id={emailInputId}
             type="email"
             value={editEmail}
             onChange={(e) => setEditEmail(e.target.value)}
-            placeholder="可选，用于登录与账号找回"
-            className="w-full px-3 py-2 rounded-lg text-xs bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[#1890ff]/50"
+            placeholder={t('auth.profile.emailPlaceholder')}
+            className="w-full px-3 py-2 rounded-lg text-xs bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--p-c)]/50"
           />
         </div>
         <div className="flex items-center justify-between pt-1">
           <button
             type="button"
             onClick={() => setShowPwdPanel((v) => !v)}
-            className="inline-flex items-center gap-1 text-xs text-[#1890ff] hover:underline cursor-pointer"
+            className="inline-flex items-center gap-1 text-xs text-[var(--p-c)] hover:underline cursor-pointer"
           >
             <KeyRound className="w-3.5 h-3.5" />
-            {showPwdPanel ? '收起修改密码' : '修改登录密码'}
+            {showPwdPanel
+              ? t('auth.profile.hidePasswordPanel')
+              : t('auth.profile.showPasswordPanel')}
           </button>
           <button
             type="submit"
             disabled={isLoading}
-            className="px-4 py-1.5 rounded-lg text-xs font-medium bg-[#1890ff] hover:bg-[#1677ff] text-white transition-colors cursor-pointer disabled:opacity-60"
+            className="px-4 py-1.5 rounded-lg text-xs font-medium bg-[var(--p-c)] hover:brightness-95 text-white transition-all cursor-pointer disabled:opacity-60"
           >
-            {isLoading ? '保存中...' : '保存资料'}
+            {isLoading ? t('common.saving') : t('auth.profile.saveBtn')}
           </button>
         </div>
       </form>
@@ -208,7 +213,7 @@ export const ProfilePanel: React.FC<ProfilePanelProps> = ({
         className="w-full py-2.5 rounded-xl text-xs font-medium border border-red-500/35 bg-red-500/10 text-red-600 dark:text-red-300 hover:bg-red-500/18 inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
       >
         <LogOut className="w-3.5 h-3.5" />
-        退出当前账号
+        {t('auth.logoutBtn')}
       </button>
     </div>
   );

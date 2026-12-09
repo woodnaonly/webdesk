@@ -810,7 +810,12 @@ describe('@webdesk/shared P3: lock ordering, dedup counting, getByPrefix fallbac
   it('exports canonical SESSION_PRIVACY_PREFIXES & WebDeskPreloadPayload and excludes removed AI contracts', () => {
     assert.deepEqual(
       [...SESSION_PRIVACY_PREFIXES],
-      [WEB_STORAGE_KEYS.USER_CONFIG_PREFIX, WEB_STORAGE_KEYS.CLOUD_DIRTY_USER_PREFIX],
+      [
+        WEB_STORAGE_KEYS.GUEST_CONFIG_USER_PREFIX,
+        WEB_STORAGE_KEYS.CONFIG_META_USER_PREFIX,
+        WEB_STORAGE_KEYS.USER_CONFIG_PREFIX,
+        WEB_STORAGE_KEYS.CLOUD_DIRTY_USER_PREFIX,
+      ],
     );
     assert.equal((WIDGET_TYPES as readonly string[]).includes('ai'), false);
     assert.equal((SYSTEM_ACTIONS as readonly string[]).includes('ai-chat'), false);
@@ -825,5 +830,66 @@ describe('@webdesk/shared P3: lock ordering, dedup counting, getByPrefix fallbac
     };
     assert.equal(payload[EXTENSION_STORAGE_KEYS.SERVER_URL], DEFAULT_OFFICIAL_SERVER_URL);
     assert.equal(payload.__preloadSessionResolved, true);
+  });
+
+  it('validates v2.1 pending queue targets (note, todo, folder_batch) while rejecting malformed payloads', () => {
+    assert.equal(
+      isValidPendingExtensionBookmark({
+        id: 'note-1',
+        title: '会议摘录',
+        url: 'https://example.com/article',
+        targetType: 'note',
+        content: '选中文字剪藏内容',
+        createdAt: 1000,
+      }),
+      true,
+    );
+    assert.equal(
+      isValidPendingExtensionBookmark({
+        id: 'todo-1',
+        title: '跟进需求',
+        url: '',
+        targetType: 'todo',
+        content: '跟进需求',
+        createdAt: 1001,
+      }),
+      true,
+    );
+    assert.equal(
+      isValidPendingExtensionBookmark({
+        id: 'todo-empty',
+        title: '   ',
+        url: '',
+        targetType: 'todo',
+        content: '   ',
+        createdAt: 1002,
+      }),
+      false,
+    );
+    assert.equal(
+      isValidPendingExtensionBookmark({
+        id: 'batch-1',
+        title: '工作标签组',
+        url: '',
+        targetType: 'folder_batch',
+        batchItems: [
+          { title: 'GitHub', url: 'https://github.com' },
+          { title: 'Rust', url: 'https://www.rust-lang.org' },
+        ],
+        createdAt: 1003,
+      }),
+      true,
+    );
+    assert.equal(
+      isValidPendingExtensionBookmark({
+        id: 'batch-empty',
+        title: '空分组',
+        url: '',
+        targetType: 'folder_batch',
+        batchItems: [],
+        createdAt: 1004,
+      }),
+      false,
+    );
   });
 });

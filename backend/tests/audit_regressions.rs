@@ -329,7 +329,7 @@ fn p0_app_config_debug_redacts_secrets_and_supports_docker_secret_files_and_rota
     .expect("docker secret files and rotation keys should load cleanly");
 
     assert_eq!(
-        cfg.jwt_secret,
+        cfg.jwt_secret.as_str(),
         "super-secret-jwt-file-value-at-least-32-bytes!"
     );
     assert_eq!(
@@ -350,14 +350,17 @@ fn p0_app_config_debug_redacts_secrets_and_supports_docker_secret_files_and_rota
         "user-1",
         "alice",
         0,
-        cfg.jwt_secret_previous.as_deref().unwrap(),
+        cfg.jwt_secret_previous
+            .as_deref()
+            .map(String::as_str)
+            .unwrap(),
         7,
     )
     .unwrap();
     let verified = crypto::verify_jwt_with_fallback(
         &old_token,
-        &cfg.jwt_secret,
-        cfg.jwt_secret_previous.as_deref(),
+        cfg.jwt_secret.as_str(),
+        cfg.jwt_secret_previous.as_deref().map(String::as_str),
     )
     .expect("JWT signed with previous secret must verify during rotation");
     assert_eq!(verified.sub, "user-1");
@@ -663,7 +666,7 @@ async fn p2_metrics_endpoint_is_disabled_by_default_and_token_gated_when_configu
     //    and 429 after repeated failed auth attempts from the same IP.
     let strong_token = "prom-secret-token-2026-at-least-32-bytes!";
     let cfg_enabled = AppConfig {
-        metrics_token: Some(strong_token.to_string()),
+        metrics_token: Some(zeroize::Zeroizing::new(strong_token.to_string())),
         ..AppConfig::default()
     };
     let srv_enabled = AuditTestServer::spawn(cfg_enabled).await;
@@ -886,7 +889,7 @@ async fn p0_upload_dir_physical_orphan_reconciliation_cleans_stale_unreferenced_
         f.set_modified(two_hours_ago).unwrap();
     }
 
-    let reclaimed = db::cleanup_orphan_uploads(&pool, &upload_dir)
+    let reclaimed = db::cleanup_orphan_uploads(&pool, &pool, &upload_dir)
         .await
         .expect("cleanup_orphan_uploads");
     assert_eq!(
@@ -1073,7 +1076,7 @@ async fn p2_key_rotation_end_to_end_http_jwt_fallback() {
         database_url: db_url.clone(),
         upload_dir: upload_dir.to_string_lossy().to_string(),
         frontend_dist_dir: dir.join("__no_dist__").to_string_lossy().to_string(),
-        jwt_secret: old_jwt_secret.to_string(),
+        jwt_secret: zeroize::Zeroizing::new(old_jwt_secret.to_string()),
         ..AppConfig::default()
     };
     let state1 = init_app_state(cfg1).await.expect("init phase 1 state");
@@ -1105,8 +1108,8 @@ async fn p2_key_rotation_end_to_end_http_jwt_fallback() {
         database_url: db_url.clone(),
         upload_dir: upload_dir.to_string_lossy().to_string(),
         frontend_dist_dir: dir.join("__no_dist__").to_string_lossy().to_string(),
-        jwt_secret: new_jwt_secret.to_string(),
-        jwt_secret_previous: Some(old_jwt_secret.to_string()),
+        jwt_secret: zeroize::Zeroizing::new(new_jwt_secret.to_string()),
+        jwt_secret_previous: Some(zeroize::Zeroizing::new(old_jwt_secret.to_string())),
         ..AppConfig::default()
     };
     let state2 = init_app_state(cfg2).await.expect("init phase 2 state");

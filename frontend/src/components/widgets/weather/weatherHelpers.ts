@@ -87,6 +87,79 @@ export function formatSunClock(raw?: string): string | null {
   return part ? part.slice(0, 5) : null;
 }
 
+export function formatHourlyTimeLabel(raw: string): string {
+  const part = raw.includes('T') ? raw.split('T')[1] : raw;
+  return part ? part.slice(0, 5) : raw;
+}
+
+export interface WeatherIndexBadgeMeta {
+  label: string;
+  badgeClass: string;
+}
+
+export function getUvLevelMeta(uvIndex: number): WeatherIndexBadgeMeta {
+  if (uvIndex <= 2) {
+    return {
+      label: '低',
+      badgeClass: 'bg-emerald-500/25 text-emerald-100 border-emerald-300/35',
+    };
+  }
+  if (uvIndex <= 5) {
+    return {
+      label: '中等',
+      badgeClass: 'bg-amber-500/25 text-amber-100 border-amber-300/35',
+    };
+  }
+  if (uvIndex <= 7) {
+    return {
+      label: '强',
+      badgeClass: 'bg-orange-500/25 text-orange-100 border-orange-300/35',
+    };
+  }
+  if (uvIndex <= 10) {
+    return {
+      label: '很强',
+      badgeClass: 'bg-rose-500/25 text-rose-100 border-rose-300/35',
+    };
+  }
+  return {
+    label: '极强',
+    badgeClass: 'bg-purple-500/30 text-purple-100 border-purple-300/40',
+  };
+}
+
+export function getAqiLevelMeta(aqi: number, serverLabel?: string): WeatherIndexBadgeMeta {
+  const trimmedLabel = serverLabel?.trim();
+  if (aqi <= 50) {
+    return {
+      label: trimmedLabel || '优',
+      badgeClass: 'bg-emerald-500/25 text-emerald-100 border-emerald-300/35',
+    };
+  }
+  if (aqi <= 100) {
+    return {
+      label: trimmedLabel || '良',
+      badgeClass: 'bg-amber-500/25 text-amber-100 border-amber-300/35',
+    };
+  }
+  if (aqi <= 150) {
+    return {
+      label: trimmedLabel || '轻度污染',
+      badgeClass: 'bg-orange-500/25 text-orange-100 border-orange-300/35',
+    };
+  }
+  if (aqi <= 200) {
+    return {
+      label: trimmedLabel || '中度污染',
+      badgeClass: 'bg-rose-500/25 text-rose-100 border-rose-300/35',
+    };
+  }
+  return {
+    label: trimmedLabel || '重度污染',
+    badgeClass: 'bg-purple-500/30 text-purple-100 border-purple-300/40',
+  };
+}
+
 export function formatCandidateSubtext(cand: WeatherCityCandidate): string {
   const parts: string[] = [];
   if (cand.admin1 && cand.admin1 !== cand.name) {

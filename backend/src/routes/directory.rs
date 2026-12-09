@@ -25,14 +25,16 @@ use crate::{
 mod probe;
 
 pub use crate::net_guard::{is_disallowed_ip, validate_public_http_url};
+pub(crate) use probe::decode_html_entities;
 pub use probe::{
-    check_embed_cache_key, evaluate_embed_headers, fetch_icon_cache_key, CheckEmbedResponse,
-    FetchIconResponse,
+    check_embed_cache_key, evaluate_embed_headers, extract_html_meta, extract_html_title,
+    fetch_icon_cache_key, normalize_hex_theme_color, CheckEmbedResponse, FetchIconResponse,
+    HtmlMeta,
 };
 
 use probe::{
     classify_embed_fetch_error, color_for_domain, domain_display_title, extract_best_icon,
-    extract_html_title, host_with_optional_port, make_icon_text,
+    host_with_optional_port, make_icon_text,
 };
 
 const FETCH_ICON_MAX_BYTES: usize = 512 * 1024;
@@ -296,32 +298,99 @@ struct FetchIconQuery {
     url: String,
 }
 
-fn check_directory_proxy_rate_limit(
+async fn check_directory_proxy_rate_limit(
     state: &AppState,
     action: &str,
     client_ip: &ClientIp,
     maybe_user: Option<&crate::middleware::auth::AuthUser>,
 ) -> AppResult<()> {
-    let subject = match maybe_user {
-        Some(u) => format!("user:{}", u.user_id),
-        None => format!("ip:{}", client_ip.rate_key),
-    };
-    if !state.proxy_rate_limiter.check_and_record(
-        &format!("{action}:{subject}"),
-        Duration::from_secs(60),
-        state.config.directory_proxy_rate_limit_per_min,
-    ) {
-        tracing::warn!(
-            event = "directory.proxy.rate_limited",
-            action = %action,
-            subject = %subject,
-            "Directory outbound proxy rate limit exceeded (429)"
-        );
-        return Err(AppError::TooManyRequests(
-            "请求过于频繁，请稍后再试".to_string(),
+    let require_auth = state
+        .runtime_settings
+        .read()
+        .await
+        .directory_proxy_require_auth;
+    if require_auth && maybe_user.is_none() {
+        return Err(AppError::Unauthorized(
+            "当前服务器仅允许已登录用户使用站点探测接口".to_string(),
         ));
     }
+
+    let limit = state.config.directory_proxy_rate_limit_per_min;
+    match maybe_user {
+        Some(u) => {
+            let user_key = format!("{action}:user:{}", u.user_id);
+            let Some(user_slot) = state.proxy_rate_limiter.try_reserve_slot(
+                &user_key,
+                Duration::from_secs(60),
+                limit,
+            ) else {
+                tracing::warn!(
+                    event = "directory.proxy.rate_limited",
+                    action = %action,
+                    subject = %user_key,
+                    "Directory outbound proxy per-user rate limit exceeded (429)"
+                );
+                return Err(AppError::TooManyRequests(
+                    "请求过于频繁，请稍后再试".to_string(),
+                ));
+            };
+
+            // Retain a looser per-IP fallback ceiling even for authenticated requests to defend against
+            // multi-account rotation from a single client IP.
+            let ip_fallback_limit = limit.saturating_mul(3).max(limit);
+            let ip_key = format!("{action}:auth_ip:{}", client_ip.rate_key);
+            if !state.proxy_rate_limiter.check_and_record(
+                &ip_key,
+                Duration::from_secs(60),
+                ip_fallback_limit,
+            ) {
+                state.proxy_rate_limiter.rollback_slot(&user_key, user_slot);
+                tracing::warn!(
+                    event = "directory.proxy.ip_fallback_rate_limited",
+                    action = %action,
+                    client_ip = %client_ip.raw,
+                    "Directory outbound proxy authenticated per-IP fallback rate limit exceeded (429)"
+                );
+                return Err(AppError::TooManyRequests(
+                    "请求过于频繁，请稍后再试".to_string(),
+                ));
+            }
+        }
+        None => {
+            let ip_key = format!("{action}:ip:{}", client_ip.rate_key);
+            if !state
+                .proxy_rate_limiter
+                .check_and_record(&ip_key, Duration::from_secs(60), limit)
+            {
+                tracing::warn!(
+                    event = "directory.proxy.rate_limited",
+                    action = %action,
+                    subject = %ip_key,
+                    "Directory outbound proxy rate limit exceeded (429)"
+                );
+                return Err(AppError::TooManyRequests(
+                    "请求过于频繁，请稍后再试".to_string(),
+                ));
+            }
+        }
+    }
     Ok(())
+}
+
+fn is_html_content_type(headers: &reqwest::header::HeaderMap) -> bool {
+    headers
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|ct| {
+            let media = ct
+                .split(';')
+                .next()
+                .unwrap_or(ct)
+                .trim()
+                .to_ascii_lowercase();
+            media == "text/html" || media == "application/xhtml+xml"
+        })
+        .unwrap_or(false)
 }
 
 fn redact_url_for_log(url: &Url) -> String {
@@ -359,7 +428,7 @@ async fn fetch_icon(
     OptionalAuthUser(maybe_user): OptionalAuthUser,
     AppQuery(params): AppQuery<FetchIconQuery>,
 ) -> AppResult<Json<ApiResponse<FetchIconResponse>>> {
-    check_directory_proxy_rate_limit(&state, "fetch_icon", &client_ip, maybe_user.as_ref())?;
+    check_directory_proxy_rate_limit(&state, "fetch_icon", &client_ip, maybe_user.as_ref()).await?;
 
     let raw_url = params.url.trim();
     if raw_url.is_empty() {
@@ -386,7 +455,7 @@ async fn fetch_icon(
     let safe_log_url = redact_url_for_log(&parsed);
     let cache_key = fetch_icon_cache_key(&normalized_url);
 
-    let tiered = TieredCache::new(&state);
+    let tiered = TieredCache::memory_only(&state);
     let result = tiered
         .try_get_or_load_with(&cache_key, CacheLookupOptions::default(), || async {
             let _probe_permit = acquire_directory_probe_permit(&state, "fetch_icon").await?;
@@ -403,6 +472,8 @@ async fn fetch_icon(
                 fallback_color,
                 icon_text: make_icon_text(&domain_label, &host),
                 fetched: false,
+                theme_color: None,
+                description: None,
             };
 
             // Reuse shared SSRF-safe `state.icon_http_client` (with SafeDnsResolver + safe redirects).
@@ -418,7 +489,7 @@ async fn fetch_icon(
                 .await
             {
                 Ok(mut resp) => {
-                    if resp.status().is_success() {
+                    if resp.status().is_success() && is_html_content_type(resp.headers()) {
                         let final_url = resp.url().clone();
                         let mut body_bytes = Vec::new();
                         while let Ok(Some(chunk)) = resp.chunk().await {
@@ -435,9 +506,12 @@ async fn fetch_icon(
                         }
 
                         let html = String::from_utf8_lossy(&body_bytes);
-                        if let Some(title) = extract_html_title(&html) {
+                        let meta = extract_html_meta(&html);
+                        if let Some(title) = extract_html_title(&html).or(meta.og_title) {
                             result.title = title;
                         }
+                        result.theme_color = meta.theme_color;
+                        result.description = meta.description;
                         if let Some(icon_href) = extract_best_icon(&html, &final_url) {
                             result.icon = icon_href;
                         } else {
@@ -487,7 +561,8 @@ async fn check_embed(
     OptionalAuthUser(maybe_user): OptionalAuthUser,
     AppQuery(params): AppQuery<CheckEmbedQuery>,
 ) -> AppResult<Json<ApiResponse<CheckEmbedResponse>>> {
-    check_directory_proxy_rate_limit(&state, "check_embed", &client_ip, maybe_user.as_ref())?;
+    check_directory_proxy_rate_limit(&state, "check_embed", &client_ip, maybe_user.as_ref())
+        .await?;
 
     let raw_url = params.url.trim();
     if raw_url.is_empty() {
@@ -524,7 +599,7 @@ async fn check_embed(
     let normalized_url = parsed.to_string();
     let cache_key = check_embed_cache_key(&normalized_url);
 
-    let tiered = TieredCache::new(&state);
+    let tiered = TieredCache::memory_only(&state);
     let result = tiered
         .try_get_or_load_with(&cache_key, CacheLookupOptions::default(), || async {
             let _probe_permit = acquire_directory_probe_permit(&state, "check_embed").await?;
@@ -616,7 +691,7 @@ async fn check_embed(
 
 #[cfg(test)]
 mod tests {
-    use super::{probe::decode_html_entities, *};
+    use super::*;
     use axum::http::{header, HeaderMap, HeaderValue};
 
     #[test]

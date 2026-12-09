@@ -1,10 +1,16 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type React from 'react';
 import { useState } from 'react';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import App from '@/App';
 import { ModalShell } from '@/components/modals/ModalShell';
 import { getFocusableElements } from '@/components/modals/useFocusTrap';
+import { createDefaultDesktopConfig } from '@/data/defaultPresets';
+import { setLocale } from '@/i18n';
+import { useAuthStore } from '@/store/useAuthStore';
+import { useDesktopStore } from '@/store/useDesktopStore';
+import { useModalStore } from '@/store/useModalStore';
 
 const SingleModalHarness: React.FC<{
   initialOpen?: boolean;
@@ -239,5 +245,148 @@ describe('ModalShell + useFocusTrap real DOM interactions', () => {
     await user.keyboard('{Escape}');
     expect(onCloseSpy).not.toHaveBeenCalled();
     expect(screen.getByRole('dialog', { name: '测试弹窗' })).toBeTruthy();
+  });
+});
+
+describe('ConfirmDialogModal Escape isolation & danger cancel default focus', () => {
+  afterEach(() => {
+    localStorage.clear();
+    setLocale('zh-CN');
+    useModalStore.setState({
+      activeModal: null,
+      openFolderId: null,
+      contextMenu: null,
+      iframePreview: null,
+      confirmDialog: null,
+      rescueModalOpen: false,
+    });
+    useDesktopStore.setState({ isEditMode: false });
+    vi.restoreAllMocks();
+  });
+
+  it('focuses cancel button by default on danger confirm and never leaks Escape to underlying FolderModal or edit mode', async () => {
+    const user = userEvent.setup();
+    const defaults = createDefaultDesktopConfig();
+    const folderId = 'folder-escape-guard';
+
+    useDesktopStore.setState({
+      pages: [
+        {
+          id: 'page-escape-guard',
+          name: '主页',
+          items: [
+            {
+              id: folderId,
+              type: 'folder',
+              name: '工作集合',
+              size: '1x1',
+              children: [
+                {
+                  id: 'child-1',
+                  type: 'link',
+                  name: 'GitHub',
+                  url: 'https://github.com',
+                  size: '1x1',
+                },
+              ],
+            },
+          ],
+        },
+      ],
+      currentPage: 0,
+      dock: defaults.dock,
+      searchEngines: defaults.searchEngines,
+      settings: {
+        ...defaults.settings,
+        layout: {
+          ...defaults.settings.layout,
+          mode: 'widget',
+        },
+        wallpaper: {
+          ...defaults.settings.wallpaper,
+          type: 'gradient',
+          value: 'linear-gradient(135deg, #1d4ed8 0%, #7c3aed 100%)',
+          autoRotateBing: false,
+        },
+      },
+      isEditMode: true,
+      isPreviewMode: false,
+      cloudSyncEnabled: false,
+    });
+    useAuthStore.setState({
+      isAuthenticated: false,
+      user: null,
+      isLoading: false,
+      pendingMerge: null,
+    });
+    vi.spyOn(useAuthStore.getState(), 'initAuth').mockResolvedValue(undefined);
+
+    const onConfirm = vi.fn();
+    const onCancel = vi.fn();
+
+    useModalStore.setState({
+      activeModal: null,
+      openFolderId: folderId,
+      contextMenu: null,
+      iframePreview: null,
+      confirmDialog: null,
+      rescueModalOpen: false,
+    });
+
+    render(<App />);
+
+    // Wait for lazy FolderModal to mount over edit-mode desktop
+    await waitFor(() => {
+      expect(screen.getByRole('dialog', { name: '文件夹：工作集合' })).toBeTruthy();
+    });
+
+    // Trigger a dangerous ConfirmDialogModal while FolderModal & edit mode are both active
+    act(() => {
+      useModalStore.getState().openConfirmDialog({
+        title: '危险确认测试',
+        description: '此操作不可恢复，默认应聚焦取消按钮',
+        confirmLabel: '确认删除',
+        cancelLabel: '取消',
+        danger: true,
+        onConfirm,
+        onCancel,
+      });
+    });
+
+    const alertDialog = await screen.findByRole('alertdialog', { name: '危险确认测试' });
+    expect(alertDialog).toBeTruthy();
+
+    const cancelBtn = screen.getByRole('button', { name: '取消' });
+    await waitFor(() => {
+      expect(document.activeElement).toBe(cancelBtn);
+    });
+
+    // First Escape closes ONLY ConfirmDialogModal; FolderModal and edit mode must remain active
+    await user.keyboard('{Escape}');
+    await waitFor(() => {
+      expect(screen.queryByRole('alertdialog', { name: '危险确认测试' })).toBeNull();
+    });
+    expect(onCancel).toHaveBeenCalledTimes(1);
+    expect(onConfirm).not.toHaveBeenCalled();
+    expect(useModalStore.getState().openFolderId).toBe(folderId);
+    expect(screen.getByRole('dialog', { name: '文件夹：工作集合' })).toBeTruthy();
+    expect(useDesktopStore.getState().isEditMode).toBe(true);
+
+    // Focus returns to FolderModal (on the folder rename input), so blurring or pressing Escape
+    // on the input keeps FolderModal open until a non-input Escape closes FolderModal
+    const folderCloseBtn = screen.getByRole('button', { name: '关闭文件夹' });
+    folderCloseBtn.focus();
+    await user.keyboard('{Escape}');
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: '文件夹：工作集合' })).toBeNull();
+    });
+    expect(useModalStore.getState().openFolderId).toBeNull();
+    expect(useDesktopStore.getState().isEditMode).toBe(true);
+
+    // Final Escape exits edit mode
+    await user.keyboard('{Escape}');
+    await waitFor(() => {
+      expect(useDesktopStore.getState().isEditMode).toBe(false);
+    });
   });
 });

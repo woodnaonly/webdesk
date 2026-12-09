@@ -15,9 +15,11 @@ import {
 } from 'lucide-react';
 import { triggerSystemAction } from '@/components/desktop/TileVisual';
 import { toast } from '@/components/desktop/ToastContainer';
+import { useI18n } from '@/i18n';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
 import type { DockItem } from '@/types';
+import { isImeComposing } from '@/utils/keyboard';
 import { normalizeUrl, openUrl } from '@/utils/layout';
 import { MenuButton, MenuDivider, MenuSectionTitle } from './MenuPrimitives';
 
@@ -27,13 +29,13 @@ export interface DockContextMenuProps {
 }
 
 export const DockContextMenu: React.FC<DockContextMenuProps> = ({ item, onEditingChange }) => {
+  const { t } = useI18n();
   const closeContextMenu = useModalStore((s) => s.closeContextMenu);
+  const openEditItem = useModalStore((s) => s.openEditItem);
   const openIframePreview = useModalStore((s) => s.openIframePreview);
 
-  const dock = useDesktopStore((s) => s.dock);
-  const addDockItem = useDesktopStore((s) => s.addDockItem);
+  const updateDockItem = useDesktopStore((s) => s.updateDockItem);
   const removeDockItem = useDesktopStore((s) => s.removeDockItem);
-  const reorderDockItems = useDesktopStore((s) => s.reorderDockItems);
 
   const [isEditing, setIsEditing] = useState(false);
   const [dockName, setDockName] = useState(item.name);
@@ -45,13 +47,6 @@ export const DockContextMenu: React.FC<DockContextMenuProps> = ({ item, onEditin
       dockNameInputRef.current?.focus();
     }
   }, [isEditing]);
-
-  const startEditing = () => {
-    setDockName(item.name);
-    setDockUrl(item.url ?? '');
-    setIsEditing(true);
-    onEditingChange?.(true);
-  };
 
   const cancelEditing = () => {
     setIsEditing(false);
@@ -65,25 +60,41 @@ export const DockContextMenu: React.FC<DockContextMenuProps> = ({ item, onEditin
       toast.error('名称不能为空');
       return;
     }
-    const idx = dock.findIndex((d) => d.id === item.id);
-    const updated: DockItem = {
-      ...item,
+    updateDockItem(item.id, {
       name: trimmedName,
       url: item.type === 'link' ? normalizeUrl(dockUrl) || item.url : item.url,
-    };
-    removeDockItem(item.id);
-    addDockItem(updated);
-    if (idx >= 0) {
-      const len = useDesktopStore.getState().dock.length;
-      reorderDockItems(len - 1, Math.min(idx, len - 1));
-    }
+    });
     toast.success('已更新 Dock 图标');
     closeContextMenu();
   };
 
+  const handleOpenFullEditor = () => {
+    openEditItem({
+      item: {
+        id: item.id,
+        type: item.type,
+        name: item.name,
+        size: '1x1',
+        url: item.url,
+        icon: item.icon,
+        iconText: item.iconText,
+        bgColor: item.bgColor,
+        action: item.action,
+      },
+      pageIndex: -1,
+      folderId: '__dock__',
+    });
+  };
+
   if (isEditing) {
     return (
-      <form onSubmit={handleSaveDockEdit} className="space-y-2 p-1">
+      <form
+        onSubmit={handleSaveDockEdit}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' && isImeComposing(e)) e.preventDefault();
+        }}
+        className="space-y-2 p-1"
+      >
         <div className="text-xs font-semibold text-slate-700 dark:text-zinc-200">
           编辑 Dock 图标
         </div>
@@ -93,7 +104,7 @@ export const DockContextMenu: React.FC<DockContextMenuProps> = ({ item, onEditin
           value={dockName}
           onChange={(e) => setDockName(e.target.value)}
           placeholder="名称"
-          className="w-full rounded-lg border border-black/15 bg-white/75 px-2.5 py-1.5 text-xs text-slate-800 outline-none focus:border-[#1890ff] dark:border-white/15 dark:bg-white/10 dark:text-zinc-100"
+          className="w-full rounded-lg border border-black/15 bg-white/75 px-2.5 py-1.5 text-xs text-slate-800 outline-none focus:border-[var(--p-c)] dark:border-white/15 dark:bg-white/10 dark:text-zinc-100"
         />
         {item.type === 'link' && (
           <input
@@ -101,7 +112,7 @@ export const DockContextMenu: React.FC<DockContextMenuProps> = ({ item, onEditin
             value={dockUrl}
             onChange={(e) => setDockUrl(e.target.value)}
             placeholder="网址"
-            className="w-full rounded-lg border border-black/15 bg-white/75 px-2.5 py-1.5 text-xs text-slate-800 outline-none focus:border-[#1890ff] dark:border-white/15 dark:bg-white/10 dark:text-zinc-100"
+            className="w-full rounded-lg border border-black/15 bg-white/75 px-2.5 py-1.5 text-xs text-slate-800 outline-none focus:border-[var(--p-c)] dark:border-white/15 dark:bg-white/10 dark:text-zinc-100"
           />
         )}
         <div className="flex items-center justify-end gap-1.5 pt-1">
@@ -110,14 +121,14 @@ export const DockContextMenu: React.FC<DockContextMenuProps> = ({ item, onEditin
             onClick={cancelEditing}
             className="rounded-md px-2 py-1 text-xs text-slate-500 hover:bg-black/8 dark:text-zinc-400 dark:hover:bg-white/10"
           >
-            取消
+            {t('common.cancel')}
           </button>
           <button
             type="submit"
-            className="flex items-center gap-1 rounded-md bg-[#1890ff] px-2.5 py-1 text-xs font-medium text-white hover:bg-[#1677ff]"
+            className="flex items-center gap-1 rounded-md bg-[var(--p-c)] px-2.5 py-1 text-xs font-medium text-white hover:brightness-95"
           >
             <Check className="h-3 w-3" />
-            <span>保存</span>
+            <span>{t('common.save')}</span>
           </button>
         </div>
       </form>
@@ -128,7 +139,7 @@ export const DockContextMenu: React.FC<DockContextMenuProps> = ({ item, onEditin
     <>
       <MenuButton
         icon={<ExternalLink className="h-4 w-4" />}
-        label={item.type === 'link' ? '在新标签页打开' : '打开'}
+        label={item.type === 'link' ? t('common.openInNewTab') : '打开'}
         onClick={() => {
           if (item.type === 'link' && item.url) {
             openUrl(item.url, true);
@@ -139,15 +150,34 @@ export const DockContextMenu: React.FC<DockContextMenuProps> = ({ item, onEditin
         }}
       />
       {item.type === 'link' && item.url && (
-        <MenuButton
-          icon={<AppWindow className="h-4 w-4 text-sky-500" />}
-          label="🪟 页内小窗速览"
-          onClick={() => {
-            if (item.url) openIframePreview(item.url, item.name);
-          }}
-        />
+        <>
+          <MenuButton
+            icon={<AppWindow className="h-4 w-4 text-sky-500" />}
+            label="🪟 页内小窗速览"
+            onClick={() => {
+              if (item.url) openIframePreview(item.url, item.name);
+            }}
+          />
+          <MenuButton
+            icon={<Copy className="h-4 w-4" />}
+            label="复制链接"
+            onClick={() => {
+              if (item.url) {
+                void navigator.clipboard
+                  ?.writeText(item.url)
+                  .then(() => toast.success('已复制链接'))
+                  .catch(() => toast.error('复制链接失败'));
+              }
+              closeContextMenu();
+            }}
+          />
+        </>
       )}
-      <MenuButton icon={<Pencil className="h-4 w-4" />} label="编辑" onClick={startEditing} />
+      <MenuButton
+        icon={<Pencil className="h-4 w-4" />}
+        label={t('contextMenu.edit')}
+        onClick={handleOpenFullEditor}
+      />
       <MenuDivider />
       <MenuButton
         icon={<Trash2 className="h-4 w-4" />}
@@ -155,7 +185,6 @@ export const DockContextMenu: React.FC<DockContextMenuProps> = ({ item, onEditin
         danger
         onClick={() => {
           removeDockItem(item.id);
-          toast.info(`已从 Dock 移除「${item.name}」`);
           closeContextMenu();
         }}
       />
@@ -219,7 +248,13 @@ export const PageDotContextMenu: React.FC<PageDotContextMenuProps> = ({
 
   if (isRenaming) {
     return (
-      <form onSubmit={handleSavePageRename} className="space-y-2 p-1">
+      <form
+        onSubmit={handleSavePageRename}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' && isImeComposing(e)) e.preventDefault();
+        }}
+        className="space-y-2 p-1"
+      >
         <div className="text-xs font-semibold text-slate-700 dark:text-zinc-200">
           重命名桌面分页
         </div>
@@ -230,7 +265,7 @@ export const PageDotContextMenu: React.FC<PageDotContextMenuProps> = ({
           onChange={(e) => setPageNameInput(e.target.value)}
           placeholder="输入分页名称"
           maxLength={24}
-          className="w-full rounded-lg border border-black/15 bg-white/75 px-2.5 py-1.5 text-xs text-slate-800 outline-none focus:border-[#1890ff] dark:border-white/15 dark:bg-white/10 dark:text-zinc-100"
+          className="w-full rounded-lg border border-black/15 bg-white/75 px-2.5 py-1.5 text-xs text-slate-800 outline-none focus:border-[var(--p-c)] dark:border-white/15 dark:bg-white/10 dark:text-zinc-100"
         />
         <div className="flex items-center justify-end gap-1.5 pt-1">
           <button
@@ -242,7 +277,7 @@ export const PageDotContextMenu: React.FC<PageDotContextMenuProps> = ({
           </button>
           <button
             type="submit"
-            className="flex items-center gap-1 rounded-md bg-[#1890ff] px-2.5 py-1 text-xs font-medium text-white hover:bg-[#1677ff]"
+            className="flex items-center gap-1 rounded-md bg-[var(--p-c)] px-2.5 py-1 text-xs font-medium text-white hover:brightness-95"
           >
             <Check className="h-3 w-3" />
             <span>保存</span>
@@ -328,7 +363,6 @@ export const PageDotContextMenu: React.FC<PageDotContextMenuProps> = ({
           disabled={!canDeleteOrMerge}
           onClick={() => {
             deletePage(pageIndex, 'merge');
-            toast.success('已将此页图标合并至上一页');
             closeContextMenu();
           }}
         />

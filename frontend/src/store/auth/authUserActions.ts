@@ -8,7 +8,11 @@ import type {
   UserProfile,
 } from '../../types/index.ts';
 import { setAuthToken, syncExtensionMetadata } from '../../utils/extensionBridge.ts';
-import { broadcastAuthAccountChange } from '../desktop/cloudSyncEngine.ts';
+import {
+  broadcastAuthAccountChange,
+  getLastSyncedSnapshot,
+  type ConfigMergeReason,
+} from '../desktop/cloudSyncEngine.ts';
 import { clearCloudDirtyFlag, useDesktopStore } from '../useDesktopStore.ts';
 
 export type ConfigMergeStrategy = 'useRemote' | 'useLocal' | 'mergeIcons';
@@ -17,6 +21,7 @@ export interface PendingConfigMerge {
   remoteConfig: DesktopConfig;
   remoteVersion: number;
   remoteUpdatedAt: string;
+  reason?: ConfigMergeReason;
 }
 
 export interface AuthActionContext {
@@ -219,7 +224,9 @@ export async function runResolveConfigMergeAction(
   } else if (strategy === 'mergeIcons') {
     const { buildMergedDesktopConfig } = await import('../../utils/configMerge.ts');
     const local = desktop.getDesktopConfig();
-    const mergedConfig = buildMergedDesktopConfig(local, pending.remoteConfig);
+    const baseline =
+      pending.reason === 'version_conflict' ? getLastSyncedSnapshot(desktop.boundUserId) : null;
+    const mergedConfig = buildMergedDesktopConfig(local, pending.remoteConfig, undefined, baseline);
 
     // Explicitly preserve dirty state + mutationSeq + cloudDirty until cloud sync succeeds
     desktop.applyRemoteConfig(mergedConfig, pending.remoteVersion, pending.remoteUpdatedAt, {

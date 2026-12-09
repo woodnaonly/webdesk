@@ -8,9 +8,8 @@ on:
 permissions:
   contents: read
 
-# Security note: Third-party GitHub Actions below use major/patch tags for readability.
-# In production forks, consider pinning all `uses:` references to full 40-char commit SHAs
-# and keeping them updated automatically via Renovate or Dependabot (`github-actions`).
+# Security: All third-party GitHub Actions are pinned to immutable 40-character commit SHAs
+# and kept updated via Dependabot (`github-actions`).
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -18,11 +17,11 @@ concurrency:
 
 jobs:
   verify-and-pack:
-    name: Quality Gates, Security Audit & Package Chrome MV3 Extension
+    name: Quality Gates, Security Audit & Package Chrome / Firefox MV3 Extensions
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Verify Git tag matches workspace package.json & MV3 manifest version
         run: |
@@ -51,11 +50,15 @@ jobs:
           fi
           echo "Verified release version: ${PKG_VERSION} (MV3 manifest version=${MANIFEST_VERSION}${MANIFEST_VERSION_NAME:+, version_name=${MANIFEST_VERSION_NAME}})"
 
-      - name: Install pinned Rust toolchain (via rust-toolchain.toml, aligned with Dockerfile)
-        env:
-          RUST_TOOLCHAIN: '1.99.0'
+      - name: Verify pinned Rust toolchain dynamically from rust-toolchain.toml
         run: |
           set -euo pipefail
+          RUST_TOOLCHAIN="$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' rust-toolchain.toml | head -n 1)"
+          if [ -z "${RUST_TOOLCHAIN}" ]; then
+            echo "ERROR: Failed to extract [toolchain].channel from rust-toolchain.toml" >&2
+            exit 1
+          fi
+          echo "Expected Rust toolchain from rust-toolchain.toml: ${RUST_TOOLCHAIN}"
           rustup show active-toolchain
           rustc --version | grep -F "${RUST_TOOLCHAIN}"
           cargo --version
@@ -63,7 +66,7 @@ jobs:
           cargo clippy --version
 
       - name: Cache Cargo registry and build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: "backend -> target"
 
@@ -75,18 +78,18 @@ jobs:
           cargo test --locked
 
       - name: Run Cargo dependency security audit (blocking release gate)
-        uses: rustsec/audit-check@v2.0.0
+        uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           cargo-lock-path: backend/Cargo.lock
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
 
-      - name: Setup Node.js 22
-        uses: actions/setup-node@v4
+      - name: Setup Node.js (via .node-version)
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: 22
+          node-version-file: '.node-version'
           cache: 'pnpm'
 
       - name: Install workspace dependencies
@@ -112,27 +115,25 @@ jobs:
       - name: Audit production npm dependencies (blocking release gate)
         run: pnpm audit --prod --audit-level=high --registry=https://registry.npmjs.org
 
-      - name: Build, audit & package Chrome MV3 extension ZIP
+      - name: Build, audit & package Chrome and Firefox MV3 extension ZIPs + SHA256SUMS
         run: |
           set -euo pipefail
           pnpm pack:extension
+          pnpm pack:firefox
           cd extension/release
-          sha256sum webdesk-extension-v*.zip > SHA256SUMS.txt
-
-      - name: Build & audit Firefox MV3 extension
-        run: |
-          set -euo pipefail
-          pnpm build:firefox
-          pnpm audit:firefox
+          sha256sum webdesk-extension-v*.zip webdesk-extension-firefox-v*.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
 
       - name: Upload extension release assets
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: webdesk-extension-release
           path: |
             extension/release/webdesk-extension-v*.zip
+            extension/release/webdesk-extension-firefox-v*.zip
             extension/release/SHA256SUMS.txt
           if-no-files-found: error
+          retention-days: 7
 
   docker-build-push-digest:
     name: Build, Scan & Push Native Docker Image (${{ matrix.platform }})
@@ -153,13 +154,20 @@ jobs:
       packages: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Normalize GHCR image repository name to lowercase
+        id: image_ref
+        run: |
+          set -euo pipefail
+          IMAGE_LOWER="$(printf 'ghcr.io/%s' "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          echo "name=${IMAGE_LOWER}" >> "${GITHUB_OUTPUT}"
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
       - name: Log in to GitHub Container Registry (ghcr.io)
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -167,12 +175,12 @@ jobs:
 
       - name: Extract OCI labels
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
         with:
-          images: ghcr.io/${{ github.repository }}
+          images: ${{ steps.image_ref.outputs.name }}
 
       - name: Build native ${{ matrix.platform }} image for Trivy security scan
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           target: runtime
@@ -184,7 +192,7 @@ jobs:
           cache-to: type=gha,mode=max,scope=release-docker-${{ matrix.arch_slug }}
 
       - name: Scan ${{ matrix.platform }} image for HIGH/CRITICAL vulnerabilities (Trivy)
-        uses: aquasecurity/trivy-action@0.30.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: webdesk:release-scan-${{ matrix.arch_slug }}
           format: 'table'
@@ -233,7 +241,7 @@ jobs:
 
       - name: Push verified ${{ matrix.platform }} runtime image by digest to GHCR (with provenance & SBOM)
         id: build_push
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           target: runtime
@@ -241,11 +249,11 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           provenance: true
           sbom: true
-          outputs: type=image,name=ghcr.io/${{ github.repository }},push-by-digest=true,name-canonical=true,push=true
+          outputs: type=image,name=${{ steps.image_ref.outputs.name }},push-by-digest=true,name-canonical=true,push=true
           cache-from: type=gha,scope=release-docker-${{ matrix.arch_slug }}
 
-      - name: Build native ${{ matrix.platform }} runtime-rootless image for smoke verification
-        uses: docker/build-push-action@v6
+      - name: Build native ${{ matrix.platform }} Distroless runtime-rootless image for scan & smoke
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           target: runtime-rootless
@@ -255,12 +263,23 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=release-docker-${{ matrix.arch_slug }}
 
-      - name: Run ${{ matrix.platform }} runtime-rootless container startup & health smoke test
+      - name: Scan ${{ matrix.platform }} Distroless runtime-rootless image for HIGH/CRITICAL vulnerabilities (Trivy)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: webdesk:release-scan-rootless-${{ matrix.arch_slug }}
+          format: 'table'
+          exit-code: '1'
+          ignore-unfixed: true
+          vuln-type: 'os,library'
+          severity: 'HIGH,CRITICAL'
+
+      - name: Run ${{ matrix.platform }} Distroless runtime-rootless container startup & health smoke test
         run: |
           set -euo pipefail
+          docker run --rm --read-only webdesk:release-scan-rootless-${{ matrix.arch_slug }} --version
           NONROOT_DATA_DIR="${RUNNER_TEMP}/webdesk-release-rootless-${{ matrix.arch_slug }}"
-          mkdir -p "${NONROOT_DATA_DIR}/uploads" "${NONROOT_DATA_DIR}/.uploads_tmp"
-          sudo chown -R 1000:1000 "${NONROOT_DATA_DIR}"
+          mkdir -p "${NONROOT_DATA_DIR}"
+          sudo chown 1000:1000 "${NONROOT_DATA_DIR}"
           docker run -d \
             --name webdesk-release-rootless-smoke \
             --read-only \
@@ -280,9 +299,12 @@ jobs:
           for attempt in $(seq 1 30); do
             STATUS="$(docker inspect --format='{{.State.Health.Status}}' webdesk-release-rootless-smoke)"
             if [ "${STATUS}" = "healthy" ]; then
+              test -d "${NONROOT_DATA_DIR}/uploads"
+              test -d "${NONROOT_DATA_DIR}/.uploads_tmp"
               curl -fsS http://127.0.0.1:3001/api/v1/health
               echo ""
-              echo "Release runtime-rootless smoke test passed on attempt ${attempt}."
+              curl -fsS "http://127.0.0.1:3001/" >/dev/null
+              echo "Release Distroless runtime-rootless smoke test & empty-PVC auto-subdir creation passed on attempt ${attempt}."
               exit 0
             fi
             sleep 1
@@ -292,7 +314,7 @@ jobs:
 
       - name: Push verified ${{ matrix.platform }} runtime-rootless image by digest to GHCR (with provenance & SBOM)
         id: build_push_rootless
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           target: runtime-rootless
@@ -300,7 +322,7 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           provenance: true
           sbom: true
-          outputs: type=image,name=ghcr.io/${{ github.repository }},push-by-digest=true,name-canonical=true,push=true
+          outputs: type=image,name=${{ steps.image_ref.outputs.name }},push-by-digest=true,name-canonical=true,push=true
           cache-from: type=gha,scope=release-docker-${{ matrix.arch_slug }}
 
       - name: Export image digest artifacts
@@ -312,7 +334,7 @@ jobs:
           touch "/tmp/digests-rootless/${ROOTLESS_DIGEST#sha256:}"
 
       - name: Upload runtime image digest artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: docker-digest-runtime-${{ matrix.arch_slug }}
           path: /tmp/digests-runtime/*
@@ -320,7 +342,7 @@ jobs:
           retention-days: 1
 
       - name: Upload runtime-rootless image digest artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: docker-digest-rootless-${{ matrix.arch_slug }}
           path: /tmp/digests-rootless/*
@@ -336,9 +358,16 @@ jobs:
       packages: write
     steps:
       - name: Checkout repository (full history & tags for release policy)
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
+
+      - name: Normalize GHCR image repository name to lowercase
+        id: image_ref
+        run: |
+          set -euo pipefail
+          IMAGE_LOWER="$(printf 'ghcr.io/%s' "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          echo "name=${IMAGE_LOWER}" >> "${GITHUB_OUTPUT}"
 
       - name: Evaluate Docker tag policy (protect latest from prerelease & maintenance tags)
         id: release_policy
@@ -373,24 +402,24 @@ jobs:
           } >> "${GITHUB_OUTPUT}"
 
       - name: Download per-arch runtime image digests
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: /tmp/digests-runtime
           pattern: docker-digest-runtime-*
           merge-multiple: true
 
       - name: Download per-arch runtime-rootless image digests
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: /tmp/digests-rootless
           pattern: docker-digest-rootless-*
           merge-multiple: true
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
       - name: Log in to GitHub Container Registry (ghcr.io)
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -398,9 +427,9 @@ jobs:
 
       - name: Extract Docker metadata (tags & OCI labels)
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
         with:
-          images: ghcr.io/${{ github.repository }}
+          images: ${{ steps.image_ref.outputs.name }}
           flavor: |
             latest=false
           tags: |
@@ -410,11 +439,10 @@ jobs:
 
       - name: Create and push merged multi-arch manifest lists (runtime & rootless)
         env:
-          IMAGE_NAME: ghcr.io/${{ github.repository }}
+          IMAGE_LOWER: ${{ steps.image_ref.outputs.name }}
           TAGS: ${{ steps.meta.outputs.tags }}
         run: |
           set -euo pipefail
-          IMAGE_LOWER="$(printf '%s' "${IMAGE_NAME}" | tr '[:upper:]' '[:lower:]')"
           TAG_ARGS=()
           ROOTLESS_TAG_ARGS=()
           while IFS= read -r tag; do
@@ -449,7 +477,7 @@ jobs:
           docker buildx imagetools inspect "${IMAGE_LOWER}:${GITHUB_REF_NAME#v}-rootless"
 
   github-release:
-    name: Publish GitHub Release & Attach Extension ZIP
+    name: Publish GitHub Release & Attach Chrome / Firefox Extension ZIPs
     needs:
       - verify-and-pack
       - docker-ghcr
@@ -458,16 +486,17 @@ jobs:
       contents: write
     steps:
       - name: Download extension release assets
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: webdesk-extension-release
           path: release-assets
 
-      - name: Create GitHub Release and attach Chrome MV3 ZIP
-        uses: softprops/action-gh-release@v2
+      - name: Create GitHub Release and attach Chrome & Firefox MV3 ZIPs
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true
           files: |
             release-assets/webdesk-extension-v*.zip
+            release-assets/webdesk-extension-firefox-v*.zip
             release-assets/SHA256SUMS.txt

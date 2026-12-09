@@ -8,7 +8,7 @@
 
 | 工具 | 要求版本 | 说明 |
 | --- | --- | --- |
-| **Node.js** | `>= 22.0.0` | 运行原生 `node:test`、`node:sqlite` 与 `--experimental-strip-types` |
+| **Node.js** | `>= 22.16.0` | 运行原生 `node:test`、`node:sqlite` 与 `--experimental-strip-types`（见 [.node-version](.node-version)） |
 | **pnpm** | `>= 10.0.0`（仓库锁定 `pnpm@10.32.1`） | 推荐通过 `corepack enable` 自动激活与 `package.json` 一致的版本 |
 | **Rust** | 与 [rust-toolchain.toml](rust-toolchain.toml) 一致 | 包含 `rustfmt` 与 `clippy` 组件 |
 
@@ -43,7 +43,7 @@ Copy-Item backend\.env.example backend\.env -ErrorAction SilentlyContinue
 pnpm dev
 
 # 4. 统一升级工作区全部 6 处版本号并刷新 backend/Cargo.lock（可选 --dry-run 预览）
-pnpm bump:version 1.1.0 --dry-run
+pnpm bump:version 2.1.0 --dry-run
 ```
 
 Windows PowerShell 下 `scripts/dev-all.mjs` 会复用 `scripts/run-cargo.mjs` 自动探测 `$env:CARGO_HOME\bin` 与 `%USERPROFILE%\.cargo\bin` 并注入子进程 `PATH`，后端工作目录自动固定在 `backend/` 以隔离本地开发数据库与 Docker `./data`。

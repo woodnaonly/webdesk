@@ -1,18 +1,27 @@
 import type React from 'react';
+import { useCallback, useId, useMemo, useState } from 'react';
 import { Sparkles, X } from 'lucide-react';
+import { directoryApi } from '@/api/endpoints';
 import {
   IconAppearanceEditor,
   IconifyPickerPanel,
 } from '@/components/modals/shared/IconAppearanceEditor';
 import { useIconAppearanceForm } from '@/components/modals/shared/useIconAppearanceForm';
-import type { DesktopItem, DockItem } from '@/types';
-import { getFallbackColor, getFallbackIconText, normalizeUrl } from '@/utils/layout';
+import type { DesktopItem, DesktopPage, DockItem } from '@/types';
+import { getFallbackColor, getFallbackIconText, getFaviconUrl, normalizeUrl } from '@/utils/layout';
+import { isSafeColorOrGradient } from '@/utils/tileStyleSafety';
 
 export interface CustomIconFormPanelProps {
   isAuthenticated: boolean;
   iconBorderRadius: number;
+  pages: DesktopPage[];
   currentPage: number;
   onAddDesktopItem: (item: Omit<DesktopItem, 'id'> & { id?: string }, pageIndex?: number) => void;
+  onAddItemToFolder?: (
+    folderId: string,
+    item: Omit<DesktopItem, 'id'> & { id?: string },
+    pageIndex?: number,
+  ) => void;
   onAddDockItem: (item: Omit<DockItem, 'id'> & { id?: string }) => void;
 }
 
@@ -34,8 +43,10 @@ const CUSTOM_FETCH_MESSAGES = {
 export const CustomIconFormPanel: React.FC<CustomIconFormPanelProps> = ({
   isAuthenticated,
   iconBorderRadius,
+  pages,
   currentPage,
   onAddDesktopItem,
+  onAddItemToFolder,
   onAddDockItem,
 }) => {
   const appearance = useIconAppearanceForm({
@@ -45,7 +56,80 @@ export const CustomIconFormPanel: React.FC<CustomIconFormPanelProps> = ({
     fetchMessages: CUSTOM_FETCH_MESSAGES,
   });
 
-  const handleSaveCustomIcon = (target: 'desktop' | 'dock') => {
+  const [description, setDescription] = useState('');
+  const [destination, setDestination] = useState<string>('current');
+  const [fetchingMeta, setFetchingMeta] = useState(false);
+  const descInputId = useId();
+  const destSelectId = useId();
+
+  const folderOptions = useMemo(() => {
+    const out: Array<{
+      folderId: string;
+      folderName: string;
+      pageIndex: number;
+      pageName: string;
+    }> = [];
+    pages.forEach((p, pageIndex) => {
+      for (const it of p.items) {
+        if (it.type === 'folder') {
+          out.push({
+            folderId: it.id,
+            folderName: it.name,
+            pageIndex,
+            pageName: p.name || `第 ${pageIndex + 1} 页`,
+          });
+        }
+      }
+    });
+    return out;
+  }, [pages]);
+
+  const handleFetchIconWithMetadata = useCallback(async () => {
+    const normalized = normalizeUrl(appearance.url);
+    if (!normalized) {
+      appearance.setNotice({ type: 'err', text: CUSTOM_FETCH_MESSAGES.invalidUrl });
+      return;
+    }
+
+    setFetchingMeta(true);
+    appearance.setNotice(null);
+    try {
+      const info = await directoryApi.fetchIcon(normalized);
+      if (info.icon) {
+        appearance.handleIconUrlChange(info.icon);
+      }
+      if (info.title && !appearance.name.trim()) {
+        appearance.setName(info.title.slice(0, 20));
+      }
+      const preferredColor =
+        typeof info.themeColor === 'string' && isSafeColorOrGradient(info.themeColor)
+          ? info.themeColor.trim()
+          : info.fallbackColor;
+      if (preferredColor) {
+        appearance.setBgColor(preferredColor);
+      }
+      if (info.iconText && !appearance.iconText.trim()) {
+        appearance.setIconText(info.iconText);
+      }
+      if (typeof info.description === 'string' && info.description.trim() && !description.trim()) {
+        setDescription(info.description.trim().slice(0, 160));
+      }
+      appearance.setNotice({
+        type: 'ok',
+        text: info.themeColor ? '已自动获取图标、主题色与网站简介' : CUSTOM_FETCH_MESSAGES.fetched,
+      });
+    } catch {
+      const fallback = getFaviconUrl(normalized);
+      if (fallback) {
+        appearance.handleIconUrlChange(fallback);
+      }
+      appearance.setNotice({ type: 'ok', text: CUSTOM_FETCH_MESSAGES.faviconFallback });
+    } finally {
+      setFetchingMeta(false);
+    }
+  }, [appearance, description]);
+
+  const handleSaveCustomIcon = (targetOverride?: 'dock') => {
     const normalized = normalizeUrl(appearance.url);
     const name = appearance.name.trim();
     if (!normalized) {
@@ -60,28 +144,9 @@ export const CustomIconFormPanel: React.FC<CustomIconFormPanelProps> = ({
     const iconText = appearance.iconText.trim() || getFallbackIconText(name, normalized);
     const bgColor = appearance.bgColor || getFallbackColor(name + normalized);
     const icon = appearance.icon.trim() || undefined;
+    const safeDesc = description.trim().slice(0, 160) || undefined;
 
-    if (target === 'desktop') {
-      onAddDesktopItem(
-        {
-          type: 'link',
-          name,
-          url: normalized,
-          size: appearance.size,
-          icon,
-          iconText,
-          bgColor,
-          config: appearance.iconifyMeta
-            ? {
-                iconifyId: appearance.iconifyMeta.iconifyId,
-                iconifyColor: appearance.iconifyMeta.iconifyColor,
-              }
-            : undefined,
-        },
-        currentPage,
-      );
-      appearance.setNotice({ type: 'ok', text: `已将「${name}」添加到当前桌面页` });
-    } else {
+    if (targetOverride === 'dock' || destination === 'dock') {
       onAddDockItem({
         type: 'link',
         name,
@@ -91,7 +156,50 @@ export const CustomIconFormPanel: React.FC<CustomIconFormPanelProps> = ({
         bgColor,
       });
       appearance.setNotice({ type: 'ok', text: `已将「${name}」固定到底部 Dock 栏` });
+      return;
     }
+
+    const baseItem = {
+      type: 'link' as const,
+      name,
+      url: normalized,
+      size: appearance.size,
+      icon,
+      iconText,
+      bgColor,
+      description: safeDesc,
+      config: appearance.iconifyMeta
+        ? {
+            iconifyId: appearance.iconifyMeta.iconifyId,
+            iconifyColor: appearance.iconifyMeta.iconifyColor,
+          }
+        : undefined,
+    };
+
+    if (destination.startsWith('folder:') && onAddItemToFolder) {
+      const folderId = destination.slice('folder:'.length);
+      const hit = folderOptions.find((f) => f.folderId === folderId);
+      if (hit) {
+        onAddItemToFolder(folderId, { ...baseItem, size: '1x1' }, hit.pageIndex);
+        appearance.setNotice({
+          type: 'ok',
+          text: `已将「${name}」添加到文件夹「${hit.folderName}」`,
+        });
+        return;
+      }
+    }
+
+    const targetPageIdx = destination.startsWith('page:')
+      ? Number.parseInt(destination.slice('page:'.length), 10)
+      : currentPage;
+    const resolvedPageIdx =
+      Number.isInteger(targetPageIdx) && targetPageIdx >= 0 && targetPageIdx < pages.length
+        ? targetPageIdx
+        : currentPage;
+    const targetPageName = pages[resolvedPageIdx]?.name || `第 ${resolvedPageIdx + 1} 页`;
+
+    onAddDesktopItem(baseItem, resolvedPageIdx);
+    appearance.setNotice({ type: 'ok', text: `已将「${name}」添加到「${targetPageName}」` });
   };
 
   return (
@@ -128,8 +236,8 @@ export const CustomIconFormPanel: React.FC<CustomIconFormPanelProps> = ({
           onUrlChange={appearance.setUrl}
           urlLabel="网站地址（URL）"
           fetchButtonLabel="获取图标"
-          fetchingIcon={appearance.fetchingIcon}
-          onFetchIcon={() => void appearance.handleFetchIcon()}
+          fetchingIcon={appearance.fetchingIcon || fetchingMeta}
+          onFetchIcon={() => void handleFetchIconWithMetadata()}
           icon={appearance.icon}
           iconSourceDisplay={appearance.iconSourceDisplay}
           isCompactIcon={appearance.isCompactIcon}
@@ -152,6 +260,25 @@ export const CustomIconFormPanel: React.FC<CustomIconFormPanelProps> = ({
           onSizeChange={appearance.setSize}
           sizeLabel="图标尺寸（5 档比例）"
         />
+
+        {/* Optional Website Description (auto-populated from /directory/fetch-icon) */}
+        <div className="bg-mac p-3.5 space-y-1.5">
+          <label
+            htmlFor={descInputId}
+            className="text-xs font-medium text-[var(--mac-text-primary)]"
+          >
+            网站简介（可选，悬停提示并参与搜索）
+          </label>
+          <input
+            id={descInputId}
+            type="text"
+            maxLength={160}
+            value={description}
+            onChange={(e) => setDescription(e.target.value)}
+            placeholder="点击上方「获取图标」可自动抓取站点描述与品牌主题色"
+            className="w-full px-3 py-2 rounded-lg text-xs bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--p-c)]/50"
+          />
+        </div>
 
         {/* Embedded Iconify 200k+ Vector Search & Recolor */}
         <IconifyPickerPanel
@@ -197,26 +324,70 @@ export const CustomIconFormPanel: React.FC<CustomIconFormPanelProps> = ({
             </span>
           </div>
           <div className="text-[11px] text-[var(--mac-text-secondary)] flex items-center gap-1">
-            <Sparkles className="w-3 h-3 text-[#1890ff]" />
+            <Sparkles className="w-3 h-3 text-[var(--p-c)]" />
             尺寸 {appearance.size} · 圆角 {iconBorderRadius}px
           </div>
+        </div>
+
+        <div className="bg-mac p-3.5 space-y-2">
+          <label
+            htmlFor={destSelectId}
+            className="text-xs font-medium text-[var(--mac-text-primary)] block"
+          >
+            目标添加位置
+          </label>
+          <select
+            id={destSelectId}
+            value={destination}
+            onChange={(e) => setDestination(e.target.value)}
+            className="w-full px-2.5 py-2 rounded-lg text-xs bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--p-c)]/50"
+          >
+            <option value="current">
+              当前桌面页（{pages[currentPage]?.name || `第 ${currentPage + 1} 页`}）
+            </option>
+            {pages.length > 1 && (
+              <optgroup label="指定桌面分页">
+                {pages.map((p, idx) => (
+                  <option key={p.id} value={`page:${idx}`}>
+                    {p.name || `第 ${idx + 1} 页`}
+                  </option>
+                ))}
+              </optgroup>
+            )}
+            {folderOptions.length > 0 && (
+              <optgroup label="指定文件夹">
+                {folderOptions.map((f) => (
+                  <option key={f.folderId} value={`folder:${f.folderId}`}>
+                    📁 {f.folderName}（{f.pageName}）
+                  </option>
+                ))}
+              </optgroup>
+            )}
+            <option value="dock">底部 Dock 栏</option>
+          </select>
         </div>
 
         <div className="space-y-2">
           <button
             type="button"
-            onClick={() => handleSaveCustomIcon('desktop')}
-            className="w-full py-2.5 rounded-xl text-xs font-semibold bg-[#1890ff] hover:bg-[#1677ff] text-white shadow-sm transition-colors cursor-pointer"
+            onClick={() => handleSaveCustomIcon()}
+            className="w-full py-2.5 rounded-xl text-xs font-semibold bg-[var(--p-c)] hover:brightness-95 text-white shadow-sm transition-colors cursor-pointer"
           >
-            保存到当前桌面页
+            {destination === 'dock'
+              ? '固定到底部 Dock 栏'
+              : destination.startsWith('folder:')
+                ? '添加到所选文件夹'
+                : '添加到所选桌面页'}
           </button>
-          <button
-            type="button"
-            onClick={() => handleSaveCustomIcon('dock')}
-            className="w-full py-2 rounded-xl text-xs font-medium bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] hover:border-[#1890ff] text-[var(--mac-text-primary)] transition-colors cursor-pointer"
-          >
-            固定到底部 Dock 栏
-          </button>
+          {destination !== 'dock' && (
+            <button
+              type="button"
+              onClick={() => handleSaveCustomIcon('dock')}
+              className="w-full py-2 rounded-xl text-xs font-medium bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] hover:border-[var(--p-c)] text-[var(--mac-text-primary)] transition-colors cursor-pointer"
+            >
+              直接固定到底部 Dock 栏
+            </button>
+          )}
         </div>
       </div>
     </div>

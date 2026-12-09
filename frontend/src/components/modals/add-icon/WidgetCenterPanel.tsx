@@ -60,7 +60,7 @@ export const WidgetCenterPanel: React.FC<WidgetCenterPanelProps> = ({
                     {entry.name}
                   </span>
                   {entry.allowMultiple && (
-                    <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-[#1890ff]/12 text-[#1890ff]">
+                    <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-[var(--p-c)]/12 text-[var(--p-c)]">
                       多实例
                     </span>
                   )}
@@ -86,7 +86,7 @@ export const WidgetCenterPanel: React.FC<WidgetCenterPanelProps> = ({
                     onClick={() => onSelectSize(entry.type, sz)}
                     className={`px-2 py-0.5 rounded text-[11px] font-medium transition-colors cursor-pointer ${
                       chosenSize === sz
-                        ? 'bg-[#1890ff] text-white'
+                        ? 'bg-[var(--p-c)] text-white'
                         : 'bg-white/70 dark:bg-white/10 text-[var(--mac-text-primary)] hover:bg-white dark:hover:bg-white/20'
                     }`}
                   >
@@ -104,7 +104,7 @@ export const WidgetCenterPanel: React.FC<WidgetCenterPanelProps> = ({
                     ? 'bg-emerald-500 text-white cursor-pointer'
                     : singleLockedOnCurrent
                       ? 'bg-emerald-500/12 text-emerald-600 dark:text-emerald-300 border border-emerald-500/25 cursor-default'
-                      : 'bg-[#1890ff] hover:bg-[#1677ff] text-white shadow-sm cursor-pointer'
+                      : 'bg-[var(--p-c)] hover:brightness-95 text-white shadow-sm cursor-pointer'
                 }`}
               >
                 {justAdded ? (

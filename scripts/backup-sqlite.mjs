@@ -21,6 +21,19 @@ const rootDir = path.resolve(scriptDir, '..');
 const BACKUP_FILE_PATTERN = /^webdesk-(?:db|full)-\d{8}-\d{6}(?:-[0-9A-Za-z_-]+)?\.(?:db|tar\.gz)$/;
 const DEFAULT_KEEP_DAYS = 14;
 export const TAR_FILE_MODE = 0o644;
+export const BACKUP_ARTIFACT_MODE = 0o600;
+
+function applyBackupArtifactMode(filePath, mode = BACKUP_ARTIFACT_MODE) {
+  if (process.platform === 'win32') return;
+  try {
+    fs.chmodSync(filePath, mode);
+  } catch (err) {
+    if (err && (err.code === 'ENOSYS' || err.code === 'ENOTSUP')) {
+      return;
+    }
+    throw err;
+  }
+}
 
 function printHelp() {
   console.log(`WebDesk SQLite WAL Online Hot Backup & Retention Utility (Node.js >= 22, zero dependencies)
@@ -38,10 +51,12 @@ Options:
   --keep-standalone-db Keep the standalone webdesk-db-*.db snapshot after creating the full .tar.gz archive.
   --out-dir=<dir>      Output directory for backup snapshots and archives.
                        Default: ./backups
-  --keep-days=<days>   Delete webdesk-* backup artifacts in --out-dir older than <days> days.
-                       Set to 0 to disable automatic retention cleanup. (Default: ${DEFAULT_KEEP_DAYS})
-  --dry-run            Validate paths and preview retention cleanup without writing/deleting files.
-  -h, --help           Show this help message and exit.
+  --keep-days=<days>     Delete webdesk-* backup artifacts in --out-dir older than <days> days.
+                         Set to 0 to disable automatic retention cleanup. (Default: ${DEFAULT_KEEP_DAYS})
+  --allow-uid-mismatch   Allow running as POSIX root (UID 0) against a non-root owned SQLite DB.
+                         Not recommended because SQLite WAL sidecars may become root-owned.
+  --dry-run              Validate paths and preview retention cleanup without writing/deleting files.
+  -h, --help             Show this help message and exit.
 
 Examples:
   # Standard production hot backup (Docker bind mount ./data -> ./backups, keep 14 days, UTC filename)
@@ -78,6 +93,7 @@ export function parseCliArgs(argv) {
     keepStandaloneDb: false,
     outDir: path.join(rootDir, 'backups'),
     keepDays: DEFAULT_KEEP_DAYS,
+    allowUidMismatch: false,
     dryRun: false,
   };
 
@@ -93,6 +109,10 @@ export function parseCliArgs(argv) {
     }
     if (arg === '--keep-standalone-db') {
       opts.keepStandaloneDb = true;
+      continue;
+    }
+    if (arg === '--allow-uid-mismatch') {
+      opts.allowUidMismatch = true;
       continue;
     }
     if (arg === '--dry-run') {
@@ -257,6 +277,75 @@ function buildUstarHeader({ name, size, mtimeSec, typeflag = '0', mode = TAR_FIL
   return header;
 }
 
+/**
+ * Guards against running online SQLite backup as POSIX root (UID 0) against a non-root-owned
+ * database (e.g. UID 1000 container volume), which risks creating root-owned `-wal`/`-shm` sidecars,
+ * and warns on non-root cross-UID WAL backups.
+ */
+export function checkPosixUidMismatch(
+  dbStat,
+  {
+    platform = process.platform,
+    getuid = typeof process.getuid === 'function' ? () => process.getuid() : null,
+    allowUidMismatch = false,
+  } = {},
+) {
+  if (platform === 'win32' || typeof getuid !== 'function') {
+    return {
+      mismatch: false,
+      warning: null,
+      currentUid: null,
+      dbUid: dbStat?.uid ?? null,
+      message: null,
+    };
+  }
+  const currentUid = getuid();
+  const dbUid = dbStat?.uid;
+  const dbGid = typeof dbStat?.gid === 'number' ? dbStat.gid : dbUid;
+  if (!allowUidMismatch && currentUid === 0 && typeof dbUid === 'number' && dbUid !== 0) {
+    return {
+      mismatch: true,
+      warning: null,
+      currentUid,
+      dbUid,
+      message:
+        `Refusing to run online SQLite backup as root (UID 0) on a database owned by UID ${dbUid} (GID ${dbGid}).\n` +
+        'Opening a WAL-mode database as root can create root-owned -wal/-shm sidecars and break non-root container writes.\n' +
+        'Recommended fixes:\n' +
+        `  1. Run as UID ${dbUid} matching the database owner:\n` +
+        `       sudo -u "#${dbUid}" node scripts/backup-sqlite.mjs ...\n` +
+        '  2. Or invoke the built-in container CLI as UID 1000:\n' +
+        '       docker compose exec -u 1000:1000 webdesk /app/webdesk-backend --backup /app/data/webdesk-backup.db\n' +
+        '  3. Only if you intend to fix ownership afterward, pass --allow-uid-mismatch to override.',
+    };
+  }
+  if (currentUid !== 0 && typeof dbUid === 'number' && currentUid !== dbUid) {
+    return {
+      mismatch: false,
+      warning:
+        `Running online SQLite WAL backup as UID ${currentUid} against a database owned by UID ${dbUid} (GID ${dbGid}). ` +
+        'Cross-UID access to a WAL-mode database may fail on -wal/-shm lock files or leave mismatched sidecar ownership; ' +
+        `prefer running as UID ${dbUid} or via \`docker compose exec -u 1000:1000 webdesk /app/webdesk-backend --backup ...\`.`,
+      currentUid,
+      dbUid,
+      message: null,
+    };
+  }
+  return { mismatch: false, warning: null, currentUid, dbUid: dbUid ?? null, message: null };
+}
+
+/**
+ * Generates strictly pure-ASCII PAX header & USTAR fallback placeholder names so UTF-16 slicing
+ * or high-bit-masked UTF-8 bytes never corrupt TAR USTAR header fields.
+ */
+export function buildPaxPlaceholderNames(entryIndex) {
+  const safeIndex = Math.max(0, Math.floor(Number(entryIndex) || 0));
+  return {
+    paxHeaderName: `PaxHeaders.0/pax-long-entry-${safeIndex}`,
+    ustarFallbackName: `pax-long-entry-${safeIndex}`,
+  };
+}
+
 function formatPaxRecord(key, value) {
   const body = ` ${key}=${value}\n`;
   let len = Buffer.byteLength(body, 'utf8') + 3;
@@ -333,6 +422,7 @@ async function appendTarEntry(
   mtimeMs,
   getPipeError,
   pipePromise,
+  entryIndex = 0,
 ) {
   const isBuffer = Buffer.isBuffer(sourceBufferOrFilePath);
   let fd = null;
@@ -369,8 +459,9 @@ async function appendTarEntry(
         paxRecords.push(formatPaxRecord('size', String(size)));
       }
       const paxPayload = Buffer.concat(paxRecords);
+      const { paxHeaderName, ustarFallbackName } = buildPaxPlaceholderNames(entryIndex);
       const paxHeader = buildUstarHeader({
-        name: `PaxHeaders.0/${path.posix.basename(archivePath).slice(0, 80) || 'entry'}`,
+        name: paxHeaderName,
         size: paxPayload.length,
         mtimeSec,
         typeflag: 'x',
@@ -382,7 +473,7 @@ async function appendTarEntry(
       if (paxRem > 0) {
         await writeChunk(gzipStream, Buffer.alloc(512 - paxRem, 0), getPipeError, pipePromise);
       }
-      shortName = Buffer.from(archivePath, 'utf8').subarray(0, 99).toString('ascii');
+      shortName = ustarFallbackName;
     }
 
     const entryHeader = buildUstarHeader({
@@ -444,7 +535,7 @@ export async function createFullTarGzArchive({
   uploadFilesOverride = null,
 }) {
   const tempTarGzPath = `${outTarGzPath}.tmp-${process.pid}`;
-  const outStream = fs.createWriteStream(tempTarGzPath);
+  const outStream = fs.createWriteStream(tempTarGzPath, { mode: BACKUP_ARTIFACT_MODE });
   const gzipStream = zlib.createGzip({ level: 6 });
 
   // Use `stream/promises` pipeline so disk-full (ENOSPC) / write errors propagate cleanly
@@ -456,7 +547,9 @@ export async function createFullTarGzArchive({
   const getPipeError = () => pipeError;
 
   try {
+    let entryIndex = 0;
     const dbStat = fs.statSync(snapshotDbPath);
+    entryIndex += 1;
     await appendTarEntry(
       gzipStream,
       'webdesk.db',
@@ -464,6 +557,7 @@ export async function createFullTarGzArchive({
       dbStat.mtimeMs,
       getPipeError,
       pipePromise,
+      entryIndex,
     );
 
     const uploadFiles = uploadFilesOverride ?? collectRegularFiles(uploadsDir);
@@ -471,6 +565,7 @@ export async function createFullTarGzArchive({
     for (const file of uploadFiles) {
       try {
         const st = fs.statSync(file.absPath);
+        entryIndex += 1;
         await appendTarEntry(
           gzipStream,
           `uploads/${file.relPosix}`,
@@ -478,6 +573,7 @@ export async function createFullTarGzArchive({
           st.mtimeMs,
           getPipeError,
           pipePromise,
+          entryIndex,
         );
         archivedUploadsCount += 1;
       } catch (err) {
@@ -504,6 +600,7 @@ export async function createFullTarGzArchive({
       )}\n`,
       'utf8',
     );
+    entryIndex += 1;
     await appendTarEntry(
       gzipStream,
       'backup-meta.json',
@@ -511,6 +608,7 @@ export async function createFullTarGzArchive({
       Date.now(),
       getPipeError,
       pipePromise,
+      entryIndex,
     );
 
     // End-of-archive marker: two 512-byte zero blocks
@@ -521,7 +619,9 @@ export async function createFullTarGzArchive({
       throw pipeError;
     }
 
+    applyBackupArtifactMode(tempTarGzPath, BACKUP_ARTIFACT_MODE);
     fs.renameSync(tempTarGzPath, outTarGzPath);
+    applyBackupArtifactMode(outTarGzPath, BACKUP_ARTIFACT_MODE);
     return archivedUploadsCount;
   } catch (err) {
     gzipStream.destroy();
@@ -534,25 +634,44 @@ export async function createFullTarGzArchive({
   }
 }
 
-export async function createOnlineSqliteSnapshot(sourceDbPath, destDbPath) {
+function cleanupTempSnapshotFiles(tempDestPath) {
+  for (const suffix of ['', '-wal', '-shm', '-journal']) {
+    if (fs.existsSync(`${tempDestPath}${suffix}`)) {
+      fs.rmSync(`${tempDestPath}${suffix}`, { force: true });
+    }
+  }
+}
+
+export async function createOnlineSqliteSnapshot(sourceDbPath, destDbPath, options = {}) {
   const sqlite = await import('node:sqlite');
   const { DatabaseSync } = sqlite;
+  const effectiveBackupFn =
+    options.backupFn !== undefined
+      ? options.backupFn
+      : typeof sqlite.backup === 'function'
+        ? sqlite.backup
+        : null;
   const tempDestPath = `${destDbPath}.tmp-${process.pid}`;
-  if (fs.existsSync(tempDestPath)) {
-    fs.rmSync(tempDestPath, { force: true });
-  }
+  cleanupTempSnapshotFiles(tempDestPath);
 
   let srcDb = null;
   try {
     srcDb = new DatabaseSync(sourceDbPath);
     srcDb.exec('PRAGMA busy_timeout = 5000; PRAGMA query_only = ON;');
 
-    if (typeof sqlite.backup === 'function') {
-      await sqlite.backup(srcDb, tempDestPath, { rate: 128 });
+    if (typeof effectiveBackupFn === 'function') {
+      await effectiveBackupFn(srcDb, tempDestPath, { rate: 128 });
     } else {
       const escapedDest = tempDestPath.replace(/'/g, "''");
       srcDb.exec(`VACUUM INTO '${escapedDest}'`);
     }
+  } catch (err) {
+    if (srcDb) {
+      srcDb.close();
+      srcDb = null;
+    }
+    cleanupTempSnapshotFiles(tempDestPath);
+    throw err;
   } finally {
     if (srcDb) {
       srcDb.close();
@@ -574,11 +693,7 @@ export async function createOnlineSqliteSnapshot(sourceDbPath, destDbPath) {
       verifyDb.close();
       verifyDb = null;
     }
-    for (const suffix of ['', '-wal', '-shm', '-journal']) {
-      if (fs.existsSync(`${tempDestPath}${suffix}`)) {
-        fs.rmSync(`${tempDestPath}${suffix}`, { force: true });
-      }
-    }
+    cleanupTempSnapshotFiles(tempDestPath);
     throw err;
   } finally {
     if (verifyDb) {
@@ -592,7 +707,9 @@ export async function createOnlineSqliteSnapshot(sourceDbPath, destDbPath) {
     }
   }
 
+  applyBackupArtifactMode(tempDestPath, BACKUP_ARTIFACT_MODE);
   fs.renameSync(tempDestPath, destDbPath);
+  applyBackupArtifactMode(destDbPath, BACKUP_ARTIFACT_MODE);
 }
 
 export function pruneExpiredBackups(outDir, keepDays, dryRun = false) {
@@ -645,6 +762,15 @@ async function main() {
   if (!dbStat.isFile()) {
     console.error(`[backup-sqlite] ERROR: "${opts.dbPath}" is not a regular file.`);
     process.exit(1);
+  }
+
+  const uidCheck = checkPosixUidMismatch(dbStat, { allowUidMismatch: opts.allowUidMismatch });
+  if (uidCheck.mismatch) {
+    console.error(`[backup-sqlite] ERROR: ${uidCheck.message}`);
+    process.exit(1);
+  }
+  if (uidCheck.warning) {
+    console.warn(`[backup-sqlite] WARN: ${uidCheck.warning}`);
   }
 
   if (opts.dryRun) {

@@ -144,6 +144,7 @@ export function createSettingsSlice(
       const { createDefaultDock, createDefaultPages } = await import(
         '../../../data/defaultPresets.ts'
       );
+      get().clearUndoStack();
       refs.lastDeletedSnapshot = null;
       set({
         pages: createDefaultPages(),

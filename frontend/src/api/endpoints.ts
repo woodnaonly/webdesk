@@ -1,9 +1,12 @@
 import type {
   AddWallpaperFavoriteRequest,
+  AuthPolicyResponse,
   AuthResponse,
+  BackupDetailResponse,
   BackupListResponse,
   BackupRecord,
   CheckEmbedResponse,
+  ConfigVersionResponse,
   CreateBackupRequest,
   CreateShareRequest,
   CreateShareResponse,
@@ -20,6 +23,8 @@ import type {
   QuoteResponse,
   RegisterRequest,
   ResetConfigResponse,
+  RevokeOtherSessionsResponse,
+  RssFeedResponse,
   SaveConfigRequest,
   SaveConfigResponse,
   SearchEnginesResponse,
@@ -33,6 +38,8 @@ import type {
   UploadResponse,
   UserConfigResponse,
   UserProfile,
+  UserSessionsResponse,
+  UserSharesListResponse,
   WallpaperCategoriesResponse,
   WallpaperFavorite,
   WallpaperFavoritesResponse,
@@ -66,6 +73,11 @@ export const healthApi = {
 // ============================================================================
 
 export const authApi = {
+  getPolicy: (options?: ApiCallOptions) =>
+    apiRequest<AuthPolicyResponse>('/auth/policy', {
+      signal: options?.signal,
+      timeoutMs: options?.timeoutMs,
+    }),
   register: (req: RegisterRequest) =>
     apiRequest<AuthResponse>('/auth/register', { method: 'POST', body: req }),
   login: (req: LoginRequest) =>
@@ -85,6 +97,20 @@ export const authApi = {
       method: 'DELETE',
       body: { currentPassword },
     }),
+  getSessions: (options?: ApiCallOptions) =>
+    apiRequest<UserSessionsResponse>('/auth/sessions', {
+      signal: options?.signal,
+      timeoutMs: options?.timeoutMs,
+    }),
+  revokeSession: (id: string) =>
+    apiRequest<{ revoked?: boolean; deleted?: boolean; id?: string }>(
+      `/auth/sessions/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    ),
+  revokeOtherSessions: () =>
+    apiRequest<RevokeOtherSessionsResponse>('/auth/sessions/revoke-others', {
+      method: 'POST',
+    }),
 };
 
 // ============================================================================
@@ -94,6 +120,16 @@ export const authApi = {
 export const configApi = {
   get: (options?: ApiCallOptions) =>
     apiRequest<UserConfigResponse>('/config', {
+      signal: options?.signal,
+      timeoutMs: options?.timeoutMs,
+    }),
+  getVersion: (options?: ApiCallOptions) =>
+    apiRequest<ConfigVersionResponse>('/config/version', {
+      signal: options?.signal,
+      timeoutMs: options?.timeoutMs,
+    }),
+  getBackupDetail: (id: string, options?: ApiCallOptions) =>
+    apiRequest<BackupDetailResponse>(`/backups/${encodeURIComponent(id)}`, {
       signal: options?.signal,
       timeoutMs: options?.timeoutMs,
     }),
@@ -111,6 +147,11 @@ export const configApi = {
 export const backupApi = {
   list: (options?: ApiCallOptions) =>
     apiRequest<BackupListResponse>('/backups', {
+      signal: options?.signal,
+      timeoutMs: options?.timeoutMs,
+    }),
+  getDetail: (id: string, options?: ApiCallOptions) =>
+    apiRequest<BackupDetailResponse>(`/backups/${encodeURIComponent(id)}`, {
       signal: options?.signal,
       timeoutMs: options?.timeoutMs,
     }),
@@ -311,6 +352,15 @@ export const widgetApi = {
       signal: options?.signal,
       timeoutMs: options?.timeoutMs,
     }),
+  rss: (url: string, limit?: number, options?: ApiCallOptions) =>
+    apiRequest<RssFeedResponse>('/widgets/rss', {
+      query: {
+        url,
+        limit,
+      },
+      signal: options?.signal,
+      timeoutMs: options?.timeoutMs,
+    }),
 };
 
 export const widgetsApi = widgetApi;
@@ -329,5 +379,14 @@ export const shareApi = {
     apiRequest<GetShareResponse>(`/share/${encodeURIComponent(code.trim())}`, {
       signal: options?.signal,
       timeoutMs: options?.timeoutMs,
+    }),
+  listMine: (options?: ApiCallOptions) =>
+    apiRequest<UserSharesListResponse>('/share/mine', {
+      signal: options?.signal,
+      timeoutMs: options?.timeoutMs,
+    }),
+  revoke: (code: string) =>
+    apiRequest<{ deleted: boolean; code: string }>(`/share/${encodeURIComponent(code.trim())}`, {
+      method: 'DELETE',
     }),
 };

@@ -7,6 +7,7 @@ import {
   DEFAULT_OFFICIAL_SERVER_URL,
   EXTENSION_STORAGE_KEYS,
   isChromeStorageSessionAvailable,
+  revokeRemoteSessionBestEffort as sharedRevokeRemoteSessionBestEffort,
   UPLOADS_BASE_PATH,
 } from '@webdesk/shared';
 import {
@@ -91,17 +92,10 @@ export function resolveAssetUrl(url?: string | null): string {
   return trimmed;
 }
 
-function createAbortTimeoutSignal(timeoutMs: number): AbortSignal {
-  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
-    return AbortSignal.timeout(timeoutMs);
-  }
-  const controller = new AbortController();
-  setTimeout(() => controller.abort(), timeoutMs);
-  return controller.signal;
-}
-
 /**
  * Best-effort remote session revocation (`POST /api/v1/auth/logout`) with a short timeout.
+ * Delegates Bearer token revocation directly to `@webdesk/shared`'s `revokeRemoteSessionBestEffort`,
+ * while supporting Web HttpOnly cookie revocation when `options.includeCookies` is true.
  * Never throws so callers can always complete local credential & host permission cleanup.
  */
 export async function revokeRemoteSessionBestEffort(
@@ -112,14 +106,17 @@ export async function revokeRemoteSessionBestEffort(
     timeoutMs?: number;
   },
 ): Promise<boolean> {
+  const timeoutMs = options?.timeoutMs ?? 2500;
+  const includeCookies = Boolean(options?.includeCookies);
+
+  if (!includeCookies) {
+    return sharedRevokeRemoteSessionBestEffort(serverUrl, token, timeoutMs);
+  }
+
   if (typeof fetch !== 'function') return false;
   const cleanServer = normalizeServerBaseUrl(serverUrl);
   const cleanToken = token?.trim() || null;
-  const includeCookies = Boolean(options?.includeCookies);
 
-  if (!cleanToken && !includeCookies) {
-    return false;
-  }
   // In extension mode, never send relative `/api/v1/auth/logout` against `chrome-extension://`
   if (!cleanServer && isChromeExtension()) {
     return false;
@@ -131,16 +128,23 @@ export async function revokeRemoteSessionBestEffort(
     headers.Authorization = `Bearer ${cleanToken}`;
   }
 
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+
   try {
-    await fetch(endpoint, {
+    const response = await fetch(endpoint, {
       method: 'POST',
-      credentials: includeCookies ? 'include' : 'omit',
+      credentials: 'include',
       headers,
-      signal: createAbortTimeoutSignal(options?.timeoutMs ?? 2500),
+      signal: controller?.signal,
     });
-    return true;
+    return response.ok || response.status === 401;
   } catch {
     return false;
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
   }
 }
 

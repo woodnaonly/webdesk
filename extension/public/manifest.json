@@ -1,10 +1,11 @@
 {
   "manifest_version": 3,
   "minimum_chrome_version": "116",
-  "name": "WebDesk 云桌面",
-  "short_name": "WebDesk",
-  "version": "1.0.0",
-  "description": "macOS 毛玻璃风格浏览器云桌面新标签页，支持一键收藏网页、Chrome 书签直读、扩展管理与 Rust 云同步",
+  "default_locale": "zh_CN",
+  "name": "__MSG_extName__",
+  "short_name": "__MSG_extShortName__",
+  "version": "2.1.0",
+  "description": "__MSG_extDesc__",
   "icons": {
     "16": "icons/icon-16.png",
     "32": "icons/icon-32.png",
@@ -15,7 +16,7 @@
     "newtab": "newtab.html"
   },
   "action": {
-    "default_title": "WebDesk 云桌面 - 快捷收藏",
+    "default_title": "__MSG_actionTitle__",
     "default_popup": "popup.html",
     "default_icon": {
       "16": "icons/icon-16.png",
@@ -38,7 +39,8 @@
   ],
   "optional_permissions": [
     "bookmarks",
-    "management"
+    "management",
+    "tabs"
   ],
   "host_permissions": [
     "https://webdesk.dyos.top/*"
@@ -52,10 +54,10 @@
       "suggested_key": {
         "default": "Alt+Shift+W"
       },
-      "description": "打开 WebDesk 云桌面"
+      "description": "__MSG_commandOpenWebDesk__"
     }
   },
   "content_security_policy": {
-    "extension_pages": "default-src 'self'; script-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'; img-src 'self' data: blob: https: http:; font-src 'self' data: https:; style-src 'self' 'unsafe-inline' https:; connect-src 'self' https: http:; frame-src https: http:"
+    "extension_pages": "default-src 'self'; script-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'; img-src 'self' chrome://extension-icon chrome-extension: data: blob: https: http:; font-src 'self' data: https:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://fonts.bunny.net https://fonts.loli.net https://fonts.font.im https://use.typekit.net https://fontsapi.zeoseven.com https://cdn.jsdelivr.net https://fastly.jsdelivr.net https://unpkg.com; connect-src 'self' https: http:; frame-src https:"
   }
 }

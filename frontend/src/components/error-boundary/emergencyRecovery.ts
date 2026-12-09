@@ -1,4 +1,10 @@
-import { EXTENSION_STORAGE_KEYS, WEB_STORAGE_KEYS } from '@webdesk/shared';
+import {
+  EXTENSION_STORAGE_KEYS,
+  IDB_ASSETS_DB_NAME,
+  SESSION_PRIVACY_EXACT_KEYS,
+  SESSION_PRIVACY_PREFIXES,
+  WEB_STORAGE_KEYS,
+} from '@webdesk/shared';
 import {
   BOUND_USER_ID_STORAGE_KEY,
   CLOUD_DIRTY_USER_PREFIX,
@@ -6,13 +12,15 @@ import {
   USER_CONFIG_STORAGE_PREFIX,
   getConfigStorageKeyForUser,
   readPersistedBoundUserId,
-} from '@/utils/accountStorage';
+} from '../../utils/accountStorage.ts';
 
 const EMERGENCY_CLEAR_KEYS = [
   GUEST_CONFIG_STORAGE_KEY,
   BOUND_USER_ID_STORAGE_KEY,
+  WEB_STORAGE_KEYS.CONFIG_META,
   WEB_STORAGE_KEYS.GUEST_DIRTY,
   WEB_STORAGE_KEYS.CLOUD_DIRTY,
+  ...SESSION_PRIVACY_EXACT_KEYS,
   'webdesk_note_colors_v1',
   'webdesk_last_bing_rotate_date',
   WEB_STORAGE_KEYS.POTATO_DETECT,
@@ -20,12 +28,28 @@ const EMERGENCY_CLEAR_KEYS = [
 ] as const;
 
 function shouldPurgeEmergencyKey(key: string): boolean {
+  if (SESSION_PRIVACY_PREFIXES.some((prefix) => key.startsWith(prefix))) {
+    return true;
+  }
+  if ((SESSION_PRIVACY_EXACT_KEYS as readonly string[]).includes(key)) {
+    return true;
+  }
   return (
     key.startsWith(USER_CONFIG_STORAGE_PREFIX) ||
     key.startsWith(CLOUD_DIRTY_USER_PREFIX) ||
     key.startsWith(EXTENSION_STORAGE_KEYS.PENDING_ADD_PREFIX) ||
     key.startsWith('webdesk_custom_css')
   );
+}
+
+function triggerAsyncIdbAssetsDelete(): void {
+  try {
+    if (typeof indexedDB !== 'undefined' && typeof indexedDB.deleteDatabase === 'function') {
+      indexedDB.deleteDatabase(IDB_ASSETS_DB_NAME);
+    }
+  } catch {
+    // ignore IndexedDB delete errors during emergency recovery
+  }
 }
 
 export function downloadEmergencyBackup(): boolean {
@@ -105,6 +129,9 @@ export function clearLocalCacheAndReload(): void {
   } catch {
     // ignore storage errors
   }
+
+  // Trigger asynchronous IndexedDB asset database cleanup (wallpapers & cached icons)
+  triggerAsyncIdbAssetsDelete();
 
   try {
     const chromeCandidate = (

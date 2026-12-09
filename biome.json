@@ -9,6 +9,7 @@
     "ignoreUnknown": true,
     "includes": [
       "frontend/src/**",
+      "frontend/public/sw.js",
       "frontend/tests/**",
       "frontend/vite.config.ts",
       "frontend/vitest.config.ts",
@@ -54,7 +55,7 @@
         "noStaticElementInteractions": "off",
         "noSvgWithoutTitle": "warn",
         "useAriaPropsSupportedByRole": "warn",
-        "useKeyWithClickEvents": "off",
+        "useKeyWithClickEvents": "warn",
         "useSemanticElements": "off"
       },
       "correctness": {

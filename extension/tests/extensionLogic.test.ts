@@ -10,10 +10,13 @@ import {
   EXTENSION_STORAGE_KEYS,
   enqueuePendingBookmark,
   ICON_FALLBACK_COLORS,
+  IDB_ASSETS_DB_NAME,
   isIpv6LiteralHost,
   type PendingExtensionBookmark,
   pickFallbackColor,
   QUOTA_LIMITS,
+  SESSION_PRIVACY_EXACT_KEYS,
+  SESSION_PRIVACY_PREFIXES,
   WEB_STORAGE_KEYS,
 } from '@webdesk/shared';
 import {
@@ -53,7 +56,17 @@ import {
   syncExtensionMetadata,
 } from '../../frontend/src/utils/extensionBridge/index.ts';
 import { openExtensionOptionsUrl } from '../../frontend/src/utils/extensionOptionalApis.ts';
-import { installWebDeskPreload } from '../src/preload/core.ts';
+import {
+  HYDRATION_BOOT_TIMEOUT_MS,
+  runNewTabBootstrap,
+  SESSION_PRIVACY_HYDRATION_TIMEOUT_MS,
+} from '../src/newtab/bootstrap.ts';
+import { applyEarlyBootAppearance, installWebDeskPreload } from '../src/preload/core.ts';
+import {
+  checkFirefoxDataCollectionPermission,
+  clearLocalAccountPrivacyCaches as clearExtRuntimePrivacyCaches,
+  revokeRemoteSessionBestEffort as extRevokeRemoteSessionBestEffort,
+} from '../src/shared/extensionRuntime.ts';
 import {
   buildContextMenuDefinitions,
   CONTEXT_MENU_SIGNATURE_SESSION_KEY,
@@ -77,6 +90,11 @@ import {
   MENU_ID_ADD_PAGE,
   MENU_ID_ADD_PAGE_DOCK,
   MENU_ID_ADD_PAGE_ROOT,
+  MENU_ID_CLIP_NOTE,
+  MENU_ID_CLIP_TODO,
+  MENU_PREFIX_ADD_LINK_FOLDER,
+  MENU_PREFIX_ADD_PAGE_FOLDER,
+  MENU_PREFIX_ADD_PAGE_SUBMENU,
   openOrFocusWebDeskTab,
   PENDING_BADGE_BG_COLOR,
   POPUP_HEALTH_CACHE_TTL_MS,
@@ -187,6 +205,8 @@ const originalChrome = globalRecord.chrome;
 const originalPreload = globalRecord.__WEBDESK_PRELOAD__;
 const originalFetch = globalRecord.fetch;
 const originalNavigator = globalRecord.navigator;
+const originalDocument = globalRecord.document;
+const originalIndexedDb = globalRecord.indexedDB;
 
 function installMockWindow(origin = `chrome-extension://${EXT_ID}`): {
   localStorage: MemoryWindowStorage;
@@ -566,6 +586,17 @@ async function restoreAllGlobals(): Promise<void> {
       writable: true,
     });
   }
+  if (originalDocument === undefined) {
+    delete globalRecord.document;
+  } else {
+    globalRecord.document = originalDocument;
+  }
+  if (originalIndexedDb === undefined) {
+    delete globalRecord.indexedDB;
+  } else {
+    globalRecord.indexedDB = originalIndexedDb;
+  }
+  delete globalRecord.__WEBDESK_DEFER_STORE_INIT__;
 }
 
 describe('Extension MV3 Core Reliability, Security Filtering & Protocol Parity', () => {
@@ -746,6 +777,7 @@ describe('Extension MV3 Core Reliability, Security Filtering & Protocol Parity',
       const preloadPayload: Record<string, unknown> = {
         [EXTENSION_STORAGE_KEYS.SERVER_URL]: 'https://custom-sync.example.com/',
         [EXTENSION_STORAGE_KEYS.AUTH_TOKEN]: 'secret-jwt-token-xyz',
+        [EXTENSION_STORAGE_KEYS.LOCALE]: 'zh-CN',
       };
 
       globalRecord.__WEBDESK_PRELOAD__ = new Promise((resolve) => {
@@ -1203,20 +1235,22 @@ describe('Extension MV3 Core Reliability, Security Filtering & Protocol Parity',
       assert.deepEqual(fallbackHit, offlineHealth);
     });
 
-    it('builds flat single-level context menus for 0-1 pages and dynamic two-level page + Dock submenus for multiple pages', () => {
-      // 0 or 1 page -> flat 1-level quick bookmark menus
+    it('builds flat single-level context menus for 0-1 pages (plus selection clippers) and dynamic page/folder/Dock submenus', () => {
+      // 0 or 1 page without folders -> flat 1-level quick bookmark menus + 2 selection clip items
       assert.deepEqual(buildContextMenuDefinitions(extractValidMetaPages(null)), [
         { id: MENU_ID_ADD_PAGE, title: '添加到 WebDesk 云桌面', contexts: ['page'] },
         { id: MENU_ID_ADD_LINK, title: '收藏此链接到 WebDesk', contexts: ['link'] },
+        { id: MENU_ID_CLIP_NOTE, title: '剪藏选中文字到 WebDesk 便签', contexts: ['selection'] },
+        { id: MENU_ID_CLIP_TODO, title: '剪藏选中文字为 WebDesk 待办', contexts: ['selection'] },
       ]);
       assert.equal(
         buildContextMenuDefinitions(
           extractValidMetaPages({ pages: [{ id: 'p-home', name: '常用主页' }] }),
         ).length,
-        2,
+        4,
       );
 
-      // Multiple pages -> parent + each page + separator + Dock for both `page` and `link` contexts
+      // Multiple pages without folders -> parent + each page + separator + Dock for both `page` and `link`, plus 2 selection clippers
       const multiPages = extractValidMetaPages({
         pages: [
           { id: 'p-work', name: '工作台' },
@@ -1236,9 +1270,36 @@ describe('Extension MV3 Core Reliability, Security Filtering & Protocol Parity',
         'webdesk-add-link:page:p-dev',
         'webdesk-add-link:sep',
         MENU_ID_ADD_LINK_DOCK,
+        MENU_ID_CLIP_NOTE,
+        MENU_ID_CLIP_TODO,
       ]);
 
-      // Parse click targets accurately
+      // Pages with folders -> nested folder submenu (capped at 8 folders per page)
+      const withFolders = extractValidMetaPages({
+        pages: [
+          {
+            id: 'p-dev',
+            name: '开发工具',
+            folders: Array.from({ length: 10 }, (_, idx) => ({
+              id: `f-${idx + 1}`,
+              name: `目录 ${idx + 1}`,
+            })),
+          },
+        ],
+      });
+      assert.equal(withFolders[0]?.folders?.length, 8);
+      const folderDefs = buildContextMenuDefinitions(withFolders);
+      const pageFolderItems = folderDefs.filter((d) =>
+        d.id.startsWith(MENU_PREFIX_ADD_PAGE_FOLDER),
+      );
+      const linkFolderItems = folderDefs.filter((d) =>
+        d.id.startsWith(MENU_PREFIX_ADD_LINK_FOLDER),
+      );
+      assert.equal(pageFolderItems.length, 8);
+      assert.equal(linkFolderItems.length, 8);
+      assert.equal(pageFolderItems[0]?.parentId, `${MENU_PREFIX_ADD_PAGE_SUBMENU}p-dev`);
+
+      // Parse click targets accurately (page, folder, dock, selection note & todo)
       assert.deepEqual(parseContextMenuClickTarget(MENU_ID_ADD_PAGE), {
         source: 'page',
         targetType: 'page',
@@ -1248,11 +1309,64 @@ describe('Extension MV3 Core Reliability, Security Filtering & Protocol Parity',
         targetType: 'page',
         targetPageId: 'p-dev',
       });
+      assert.deepEqual(parseContextMenuClickTarget('webdesk-add-page:folder:p-dev/f-1'), {
+        source: 'page',
+        targetType: 'folder',
+        targetPageId: 'p-dev',
+        targetFolderId: 'f-1',
+      });
+      assert.deepEqual(parseContextMenuClickTarget('webdesk-add-link:folder:p-dev/f-2'), {
+        source: 'link',
+        targetType: 'folder',
+        targetPageId: 'p-dev',
+        targetFolderId: 'f-2',
+      });
+      assert.deepEqual(parseContextMenuClickTarget(MENU_ID_CLIP_NOTE), {
+        source: 'selection',
+        targetType: 'note',
+      });
+      assert.deepEqual(parseContextMenuClickTarget(MENU_ID_CLIP_TODO), {
+        source: 'selection',
+        targetType: 'todo',
+      });
       assert.deepEqual(parseContextMenuClickTarget(MENU_ID_ADD_LINK_DOCK), {
         source: 'link',
         targetType: 'dock',
       });
       assert.equal(parseContextMenuClickTarget('unknown-menu-id'), null);
+
+      // Bilingual en-US context menu titles & locale/folder-aware signatures
+      const enSingle = buildContextMenuDefinitions(extractValidMetaPages(null, 'en-US'), 'en-US');
+      assert.deepEqual(enSingle, [
+        { id: MENU_ID_ADD_PAGE, title: 'Add to WebDesk Cloud Desktop', contexts: ['page'] },
+        { id: MENU_ID_ADD_LINK, title: 'Bookmark Link to WebDesk', contexts: ['link'] },
+        { id: MENU_ID_CLIP_NOTE, title: 'Clip Selection to WebDesk Note', contexts: ['selection'] },
+        {
+          id: MENU_ID_CLIP_TODO,
+          title: 'Clip Selection as WebDesk To-Do',
+          contexts: ['selection'],
+        },
+      ]);
+      const enMultiPages = extractValidMetaPages(
+        {
+          pages: [
+            { id: 'p1', name: '' },
+            { id: 'p2', name: 'Work' },
+          ],
+        },
+        'en-US',
+      );
+      assert.equal(enMultiPages[0]?.name, 'Untitled Page');
+      const enMultiDefs = buildContextMenuDefinitions(enMultiPages, 'en-US');
+      assert.equal(enMultiDefs.find((d) => d.id === MENU_ID_ADD_PAGE_DOCK)?.title, 'Bottom Dock');
+      assert.notEqual(
+        computeContextMenuPagesSignature(multiPages, 'zh-CN'),
+        computeContextMenuPagesSignature(multiPages, 'en-US'),
+      );
+      assert.notEqual(
+        computeContextMenuPagesSignature(withFolders, 'zh-CN'),
+        computeContextMenuPagesSignature([{ id: 'p-dev', name: '开发工具', folders: [] }], 'zh-CN'),
+      );
     });
   });
 
@@ -1664,13 +1778,26 @@ describe('Extension MV3 Core Reliability, Security Filtering & Protocol Parity',
       assert.equal(mock.badgeState.text, '');
     });
 
-    it('clears bound user id and user-scoped caches in TypeScript preload on session/local logout and removes dead potato logic', async () => {
+    it('clears bound user id, all real SESSION_PRIVACY_PREFIXES, SESSION_PRIVACY_EXACT_KEYS, and IndexedDB assets in TypeScript preload & extensionRuntime', async () => {
       const preloadCode = fs.readFileSync(preloadCorePath, 'utf8');
       assert.equal(
         preloadCode.includes('webdesk_potato_detect_v1'),
         false,
         'preload core must no longer contain dead webdesk_potato_detect_v1 logic',
       );
+      assert.ok(SESSION_PRIVACY_PREFIXES.includes(WEB_STORAGE_KEYS.GUEST_CONFIG_USER_PREFIX));
+      assert.ok(SESSION_PRIVACY_PREFIXES.includes(WEB_STORAGE_KEYS.CONFIG_META_USER_PREFIX));
+      assert.ok(SESSION_PRIVACY_PREFIXES.includes(WEB_STORAGE_KEYS.USER_CONFIG_PREFIX));
+      assert.ok(SESSION_PRIVACY_PREFIXES.includes(WEB_STORAGE_KEYS.CLOUD_DIRTY_USER_PREFIX));
+      assert.ok(SESSION_PRIVACY_EXACT_KEYS.includes(WEB_STORAGE_KEYS.WP_TINY_POSTER));
+
+      const deletedDbNames: string[] = [];
+      globalRecord.indexedDB = {
+        deleteDatabase: (name: string) => {
+          deletedDbNames.push(name);
+          return {};
+        },
+      };
 
       const runWithLocalStorage = async (
         localInitial: Record<string, unknown>,
@@ -1708,7 +1835,7 @@ describe('Extension MV3 Core Reliability, Security Filtering & Protocol Parity',
         return ls;
       };
 
-      // Session mode without session token -> clears bound user id AND all user-scoped privacy caches
+      // Session mode without session token -> clears bound user id, ALL real prefixes, tiny poster, AND IndexedDB
       const lsSessionExpired = await runWithLocalStorage(
         {
           [EXTENSION_STORAGE_KEYS.AUTH_STORAGE_MODE]: 'session',
@@ -1717,55 +1844,512 @@ describe('Extension MV3 Core Reliability, Security Filtering & Protocol Parity',
         {},
         {
           [WEB_STORAGE_KEYS.BOUND_USER_ID]: 'u42',
+          [`${WEB_STORAGE_KEYS.GUEST_CONFIG_USER_PREFIX}u42`]: '{"pages":["real-account"]}',
+          [`${WEB_STORAGE_KEYS.CONFIG_META_USER_PREFIX}u42`]: '{"configVersion":7}',
           [`${WEB_STORAGE_KEYS.USER_CONFIG_PREFIX}u42`]: '{"pages":[]}',
           [`${WEB_STORAGE_KEYS.CLOUD_DIRTY_USER_PREFIX}u42`]: '1',
+          [WEB_STORAGE_KEYS.WP_TINY_POSTER]: JSON.stringify({
+            url: 'idb://wp-private',
+            poster: 'data:image/jpeg;base64,AAAA',
+          }),
           [WEB_STORAGE_KEYS.GUEST_CONFIG]: '{"pages":["guest"]}',
         },
       );
       assert.equal(lsSessionExpired.getItem(WEB_STORAGE_KEYS.BOUND_USER_ID), null);
+      assert.equal(
+        lsSessionExpired.getItem(`${WEB_STORAGE_KEYS.GUEST_CONFIG_USER_PREFIX}u42`),
+        null,
+      );
+      assert.equal(
+        lsSessionExpired.getItem(`${WEB_STORAGE_KEYS.CONFIG_META_USER_PREFIX}u42`),
+        null,
+      );
       assert.equal(lsSessionExpired.getItem(`${WEB_STORAGE_KEYS.USER_CONFIG_PREFIX}u42`), null);
       assert.equal(
         lsSessionExpired.getItem(`${WEB_STORAGE_KEYS.CLOUD_DIRTY_USER_PREFIX}u42`),
         null,
       );
+      assert.equal(lsSessionExpired.getItem(WEB_STORAGE_KEYS.WP_TINY_POSTER), null);
       assert.equal(lsSessionExpired.getItem(WEB_STORAGE_KEYS.GUEST_CONFIG), '{"pages":["guest"]}');
+      assert.deepEqual(deletedDbNames, [IDB_ASSETS_DB_NAME]);
 
-      // Local mode without local token -> clears bound user id while preserving guest config
+      // Local mode without local token -> clears bound user id & stale logged-out user tiny poster while preserving guest config
+      deletedDbNames.length = 0;
       const lsLocalLoggedOut = await runWithLocalStorage(
         { [EXTENSION_STORAGE_KEYS.AUTH_STORAGE_MODE]: 'local' },
         {},
         {
           [WEB_STORAGE_KEYS.BOUND_USER_ID]: 'u42',
+          [WEB_STORAGE_KEYS.WP_TINY_POSTER]: JSON.stringify({
+            url: 'idb://wp-logged-out',
+            poster: 'data:image/jpeg;base64,BBBB',
+          }),
           [WEB_STORAGE_KEYS.GUEST_CONFIG]: '{"pages":["guest"]}',
         },
       );
       assert.equal(lsLocalLoggedOut.getItem(WEB_STORAGE_KEYS.BOUND_USER_ID), null);
+      assert.equal(lsLocalLoggedOut.getItem(WEB_STORAGE_KEYS.WP_TINY_POSTER), null);
       assert.equal(lsLocalLoggedOut.getItem(WEB_STORAGE_KEYS.GUEST_CONFIG), '{"pages":["guest"]}');
+      assert.equal(deletedDbNames.length, 0);
 
-      // Session mode WITH live session token -> preserves bound user id and caches
+      // Session mode WITH live session token -> preserves bound user id, real account caches & tiny poster
       const lsSessionActive = await runWithLocalStorage(
         { [EXTENSION_STORAGE_KEYS.AUTH_STORAGE_MODE]: 'session' },
         { [EXTENSION_STORAGE_KEYS.AUTH_TOKEN]: 'live-session-jwt' },
         {
           [WEB_STORAGE_KEYS.BOUND_USER_ID]: 'u42',
-          [`${WEB_STORAGE_KEYS.USER_CONFIG_PREFIX}u42`]: '{"pages":[]}',
+          [`${WEB_STORAGE_KEYS.GUEST_CONFIG_USER_PREFIX}u42`]: '{"pages":["live"]}',
+          [`${WEB_STORAGE_KEYS.CONFIG_META_USER_PREFIX}u42`]: '{"configVersion":9}',
+          [WEB_STORAGE_KEYS.WP_TINY_POSTER]: JSON.stringify({
+            url: 'idb://wp-live',
+            poster: 'data:image/jpeg;base64,CCCC',
+          }),
         },
       );
       assert.equal(lsSessionActive.getItem(WEB_STORAGE_KEYS.BOUND_USER_ID), 'u42');
       assert.equal(
-        lsSessionActive.getItem(`${WEB_STORAGE_KEYS.USER_CONFIG_PREFIX}u42`),
-        '{"pages":[]}',
+        lsSessionActive.getItem(`${WEB_STORAGE_KEYS.GUEST_CONFIG_USER_PREFIX}u42`),
+        '{"pages":["live"]}',
       );
+      assert.equal(
+        lsSessionActive.getItem(`${WEB_STORAGE_KEYS.CONFIG_META_USER_PREFIX}u42`),
+        '{"configVersion":9}',
+      );
+      assert.ok(lsSessionActive.getItem(WEB_STORAGE_KEYS.WP_TINY_POSTER));
 
-      // OptionsApp handleClearAuth helper: clearLocalAccountPrivacyCaches
+      // Extension runtime helper (OptionsApp handleClearAuth): clears all real prefixes + exact keys + IDB
+      deletedDbNames.length = 0;
       const { localStorage } = installMockWindow();
       localStorage.setItem(WEB_STORAGE_KEYS.BOUND_USER_ID, 'u99');
+      localStorage.setItem(`${WEB_STORAGE_KEYS.GUEST_CONFIG_USER_PREFIX}u99`, '{"pages":["p"]}');
+      localStorage.setItem(`${WEB_STORAGE_KEYS.CONFIG_META_USER_PREFIX}u99`, '{"configVersion":3}');
       localStorage.setItem(`${WEB_STORAGE_KEYS.USER_CONFIG_PREFIX}u99`, '{"pages":[]}');
       localStorage.setItem(`${WEB_STORAGE_KEYS.CLOUD_DIRTY_USER_PREFIX}u99`, '1');
-      clearLocalAccountPrivacyCaches({ clearUserScopedCaches: true });
+      localStorage.setItem(
+        WEB_STORAGE_KEYS.WP_TINY_POSTER,
+        JSON.stringify({ url: 'idb://wp-99', poster: 'data:image/png;base64,AA==' }),
+      );
+      clearExtRuntimePrivacyCaches({ clearUserScopedCaches: true });
       assert.equal(localStorage.getItem(WEB_STORAGE_KEYS.BOUND_USER_ID), null);
+      assert.equal(localStorage.getItem(`${WEB_STORAGE_KEYS.GUEST_CONFIG_USER_PREFIX}u99`), null);
+      assert.equal(localStorage.getItem(`${WEB_STORAGE_KEYS.CONFIG_META_USER_PREFIX}u99`), null);
       assert.equal(localStorage.getItem(`${WEB_STORAGE_KEYS.USER_CONFIG_PREFIX}u99`), null);
       assert.equal(localStorage.getItem(`${WEB_STORAGE_KEYS.CLOUD_DIRTY_USER_PREFIX}u99`), null);
+      assert.equal(localStorage.getItem(WEB_STORAGE_KEYS.WP_TINY_POSTER), null);
+      assert.deepEqual(deletedDbNames, [IDB_ASSETS_DB_NAME]);
+
+      // Frontend bridge compatibility check
+      localStorage.setItem(WEB_STORAGE_KEYS.BOUND_USER_ID, 'u100');
+      localStorage.setItem(`${WEB_STORAGE_KEYS.GUEST_CONFIG_USER_PREFIX}u100`, '{"pages":[]}');
+      localStorage.setItem(
+        `${WEB_STORAGE_KEYS.CONFIG_META_USER_PREFIX}u100`,
+        '{"configVersion":1}',
+      );
+      localStorage.setItem(`${WEB_STORAGE_KEYS.CLOUD_DIRTY_USER_PREFIX}u100`, '1');
+      clearLocalAccountPrivacyCaches({ clearUserScopedCaches: true });
+      assert.equal(localStorage.getItem(WEB_STORAGE_KEYS.BOUND_USER_ID), null);
+      assert.equal(localStorage.getItem(`${WEB_STORAGE_KEYS.GUEST_CONFIG_USER_PREFIX}u100`), null);
+      assert.equal(localStorage.getItem(`${WEB_STORAGE_KEYS.CONFIG_META_USER_PREFIX}u100`), null);
+      assert.equal(localStorage.getItem(`${WEB_STORAGE_KEYS.CLOUD_DIRTY_USER_PREFIX}u100`), null);
+    });
+
+    it('applies early boot theme & real WallpaperSettings (solid/gradient/image/bing + relative /uploads/) via CSS variables without inline lock or session-mode leaks', async () => {
+      const createMockDoc = () => {
+        const classes = new Set<string>();
+        const attrs = new Map<string, string>();
+        const styleProps = new Map<string, string>();
+        const style = {
+          colorScheme: '',
+          backgroundColor: '',
+          setProperty: (k: string, v: string) => styleProps.set(k, v),
+          removeProperty: (k: string) => styleProps.delete(k),
+        };
+        const root = {
+          classList: {
+            toggle: (name: string, force?: boolean) => {
+              if (force) classes.add(name);
+              else classes.delete(name);
+              return classes.has(name);
+            },
+          },
+          setAttribute: (k: string, v: string) => attrs.set(k, v),
+          style,
+        };
+        globalRecord.document = { documentElement: root };
+        return { classes, attrs, styleProps, style };
+      };
+
+      const { localStorage } = installMockWindow();
+      const doc = createMockDoc();
+      const safePoster =
+        'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0a';
+
+      // 1. Light guest theme + real `WallpaperSettings` (`type: 'image'`, `value`) + URL-matched safe poster
+      localStorage.setItem(
+        WEB_STORAGE_KEYS.GUEST_CONFIG,
+        JSON.stringify({
+          settings: {
+            layout: { theme: 'light' },
+            wallpaper: { type: 'image', value: 'https://cdn.example.com/wp.jpg' },
+          },
+        }),
+      );
+      localStorage.setItem(
+        WEB_STORAGE_KEYS.WP_TINY_POSTER,
+        JSON.stringify({ url: 'https://cdn.example.com/wp.jpg', poster: safePoster }),
+      );
+
+      const lightRes = applyEarlyBootAppearance();
+      assert.equal(lightRes?.dataTheme, 'light');
+      assert.equal(lightRes?.isDark, false);
+      assert.equal(lightRes?.appliedPoster, true);
+      assert.equal(doc.classes.has('dark'), false);
+      assert.equal(doc.attrs.get('data-theme'), 'light');
+      assert.equal(
+        doc.style.backgroundColor,
+        '',
+        'Must NOT lock inline root.style.backgroundColor',
+      );
+      assert.equal(doc.style.colorScheme, '', 'Must NOT lock inline root.style.colorScheme');
+      assert.equal(doc.styleProps.get('--webdesk-boot-bg'), '#f1f5f9');
+      assert.equal(doc.styleProps.get('--webdesk-boot-fg'), '#0f172a');
+      assert.equal(doc.styleProps.get('--webdesk-boot-poster'), `url("${safePoster}")`);
+
+      // 1b. `type: 'solid'` reads `wallpaper.value` into `--webdesk-boot-bg`
+      localStorage.setItem(
+        WEB_STORAGE_KEYS.GUEST_CONFIG,
+        JSON.stringify({
+          settings: {
+            layout: { theme: 'dark' },
+            wallpaper: { type: 'solid', value: '#1e293b' },
+          },
+        }),
+      );
+      const solidRes = applyEarlyBootAppearance();
+      assert.equal(solidRes?.bootBg, '#1e293b');
+      assert.equal(solidRes?.appliedPoster, false);
+      assert.equal(doc.styleProps.get('--webdesk-boot-bg'), '#1e293b');
+      assert.equal(doc.style.backgroundColor, '');
+
+      // 1c. `type: 'gradient'` reads `wallpaper.value` into `--webdesk-boot-bg-image`
+      const safeGradient = 'linear-gradient(135deg, #1d2671 0%, #c33764 100%)';
+      localStorage.setItem(
+        WEB_STORAGE_KEYS.GUEST_CONFIG,
+        JSON.stringify({
+          settings: {
+            layout: { theme: 'dark' },
+            wallpaper: { type: 'gradient', value: safeGradient },
+          },
+        }),
+      );
+      const gradRes = applyEarlyBootAppearance();
+      assert.equal(gradRes?.appliedGradient, true);
+      assert.equal(doc.styleProps.get('--webdesk-boot-bg-image'), safeGradient);
+
+      // 1d. Relative `/uploads/...` wallpaper resolves against `webdesk_server_url` (or default) to match poster
+      localStorage.setItem(EXTENSION_STORAGE_KEYS.SERVER_URL, 'https://selfhosted.example.com');
+      localStorage.setItem(
+        WEB_STORAGE_KEYS.GUEST_CONFIG,
+        JSON.stringify({
+          settings: {
+            layout: { theme: 'light' },
+            wallpaper: { type: 'image', value: '/uploads/custom-wp.webp' },
+          },
+        }),
+      );
+      localStorage.setItem(
+        WEB_STORAGE_KEYS.WP_TINY_POSTER,
+        JSON.stringify({
+          url: 'https://selfhosted.example.com/uploads/custom-wp.webp',
+          poster: safePoster,
+        }),
+      );
+      const relUploadRes = applyEarlyBootAppearance();
+      assert.equal(relUploadRes?.appliedPoster, true);
+      assert.equal(doc.styleProps.get('--webdesk-boot-poster'), `url("${safePoster}")`);
+
+      // Also matches raw relative path directly & supports `type: 'bing'`
+      localStorage.setItem(
+        WEB_STORAGE_KEYS.GUEST_CONFIG,
+        JSON.stringify({
+          settings: {
+            layout: { theme: 'dark' },
+            wallpaper: { type: 'bing', value: '/api/v1/wallpapers/bing-today.jpg' },
+          },
+        }),
+      );
+      localStorage.setItem(
+        WEB_STORAGE_KEYS.WP_TINY_POSTER,
+        JSON.stringify({ url: '/api/v1/wallpapers/bing-today.jpg', poster: safePoster }),
+      );
+      const bingRes = applyEarlyBootAppearance();
+      assert.equal(bingRes?.appliedPoster, true);
+
+      // 2. Malicious SVG poster or mismatched URL must be strictly rejected
+      localStorage.setItem(
+        WEB_STORAGE_KEYS.WP_TINY_POSTER,
+        JSON.stringify({
+          url: '/api/v1/wallpapers/bing-today.jpg',
+          poster: 'data:image/svg+xml;base64,PHN2Zz4=',
+        }),
+      );
+      const svgRejected = applyEarlyBootAppearance();
+      assert.equal(svgRejected?.appliedPoster, false);
+      assert.equal(doc.styleProps.has('--webdesk-boot-poster'), false);
+
+      // 3. Session mode with bound user -> MUST skip private user config & poster until verified
+      localStorage.setItem(EXTENSION_STORAGE_KEYS.AUTH_STORAGE_MODE, 'session');
+      localStorage.setItem(WEB_STORAGE_KEYS.BOUND_USER_ID, 'u-secret');
+      localStorage.setItem(
+        WEB_STORAGE_KEYS.SUN_TIMES,
+        JSON.stringify({ sunrise: '06:00', sunset: '19:00' }),
+      );
+      localStorage.setItem(
+        `${WEB_STORAGE_KEYS.GUEST_CONFIG_USER_PREFIX}u-secret`,
+        JSON.stringify({
+          settings: {
+            layout: { theme: 'sunset' },
+            wallpaper: { type: 'image', value: 'idb://wp-secret' },
+          },
+        }),
+      );
+      localStorage.setItem(
+        WEB_STORAGE_KEYS.WP_TINY_POSTER,
+        JSON.stringify({ url: 'idb://wp-secret', poster: safePoster }),
+      );
+
+      const guarded = applyEarlyBootAppearance();
+      assert.equal(guarded?.skippedPrivateUserCache, true);
+      assert.equal(guarded?.appliedPoster, false);
+      assert.equal(doc.styleProps.has('--webdesk-boot-poster'), false);
+
+      // Once session is verified active (`allowBoundUser: true`), sunset theme & verified poster apply
+      const verified = applyEarlyBootAppearance({
+        allowBoundUser: true,
+        now: new Date(2026, 5, 15, 12, 0, 0),
+      });
+      assert.equal(verified?.dataTheme, 'sunset');
+      assert.equal(verified?.isDark, false);
+      assert.equal(verified?.appliedPoster, true);
+      assert.equal(doc.attrs.get('data-theme'), 'sunset');
+      assert.equal(doc.styleProps.get('--webdesk-boot-bg'), '#faf3ea');
+      assert.equal(doc.style.backgroundColor, '');
+
+      // 4. `session` -> `local` back-switch repaint: stale localStorage says 'session',
+      //    while chrome.storage.local authoritatively reports 'local' + active token -> repaints user theme & poster
+      localStorage.setItem(EXTENSION_STORAGE_KEYS.AUTH_STORAGE_MODE, 'session');
+      globalRecord.chrome = {
+        runtime: { id: EXT_ID },
+        storage: {
+          local: {
+            get: (_keys: string[], cb: (items: Record<string, unknown>) => void) => {
+              cb({
+                [EXTENSION_STORAGE_KEYS.AUTH_STORAGE_MODE]: 'local',
+                [EXTENSION_STORAGE_KEYS.AUTH_TOKEN]: 'active-local-jwt',
+                [EXTENSION_STORAGE_KEYS.SERVER_URL]: DEFAULT_OFFICIAL_SERVER_URL,
+              });
+            },
+          },
+        },
+      };
+      await installWebDeskPreload();
+      assert.equal(doc.attrs.get('data-theme'), 'sunset');
+      assert.equal(doc.styleProps.get('--webdesk-boot-poster'), `url("${safePoster}")`);
+    });
+
+    it('guards New Tab boot against localStorage race, passes { lateHydration: true } on late settle, and blocks session-mode privacy leaks past 250ms', async () => {
+      assert.equal(HYDRATION_BOOT_TIMEOUT_MS, 250);
+      assert.equal(SESSION_PRIVACY_HYDRATION_TIMEOUT_MS, 1500);
+
+      // Case 1: Normal hydration completes before timeout
+      const events: string[] = [];
+      const scope: Record<string, unknown> = {};
+      let flagObservedAtAppImport: unknown;
+      let flagObservedAtStoreImport: unknown;
+      const rehydrateArgs1: Array<{ lateHydration?: boolean } | undefined> = [];
+
+      const outcome1 = await runNewTabBootstrap({
+        globalScope: scope,
+        localStorage: createMemoryLocalStorage(),
+        timeoutMs: 250,
+        hydrateStorage: async () => {
+          events.push('hydrate:start');
+          await new Promise((r) => setTimeout(r, 15));
+          events.push('hydrate:done');
+        },
+        importApp: async () => {
+          flagObservedAtAppImport = scope.__WEBDESK_DEFER_STORE_INIT__;
+          events.push('import:app');
+          return { default: 'MockAppComponent' };
+        },
+        importDesktopStore: async () => {
+          flagObservedAtStoreImport = scope.__WEBDESK_DEFER_STORE_INIT__;
+          events.push('import:store');
+          return {
+            rehydrateDesktopStoreFromStorage: (opts) => {
+              rehydrateArgs1.push(opts);
+              events.push('store:rehydrate');
+            },
+          };
+        },
+        onPostHydrate: () => {
+          events.push('postHydrate');
+        },
+        renderApp: () => {
+          events.push('render');
+        },
+      });
+
+      assert.equal(flagObservedAtAppImport, true);
+      assert.equal(flagObservedAtStoreImport, true);
+      assert.equal(scope.__WEBDESK_DEFER_STORE_INIT__, false);
+      assert.equal(outcome1.timedOut, false);
+      assert.equal(outcome1.rehydrated, true);
+      assert.equal(outcome1.sessionPrivacyGuarded, false);
+      assert.deepEqual(rehydrateArgs1, [undefined]);
+      assert.ok(events.indexOf('hydrate:done') < events.indexOf('store:rehydrate'));
+      assert.ok(events.indexOf('store:rehydrate') < events.indexOf('render'));
+
+      // Case 2: Normal slow storage I/O exceeds timeout -> falls back to render and passes { lateHydration: true } on late settle
+      const rehydrateArgs2: Array<{ lateHydration?: boolean } | undefined> = [];
+      let rendered = false;
+      let resolveSlowHydration!: () => void;
+      const slowHydrationPromise = new Promise<void>((resolve) => {
+        resolveSlowHydration = resolve;
+      });
+      const timeoutScope: Record<string, unknown> = {};
+
+      const startedAt = Date.now();
+      const outcome2 = await runNewTabBootstrap({
+        globalScope: timeoutScope,
+        localStorage: createMemoryLocalStorage(),
+        timeoutMs: 35,
+        hydrateStorage: () => slowHydrationPromise,
+        importApp: async () => ({ default: 'SlowApp' }),
+        importDesktopStore: async () => ({
+          rehydrateDesktopStoreFromStorage: (opts) => {
+            rehydrateArgs2.push(opts);
+          },
+        }),
+        renderApp: () => {
+          rendered = true;
+        },
+      });
+      const elapsed = Date.now() - startedAt;
+
+      assert.equal(outcome2.timedOut, true);
+      assert.equal(outcome2.rehydrated, true);
+      assert.equal(rendered, true);
+      assert.deepEqual(rehydrateArgs2, [undefined]);
+      assert.ok(elapsed < 200, `Expected timeout fallback to complete promptly, took ${elapsed}ms`);
+
+      // Late hydration settles -> triggers safe late rehydrate with `{ lateHydration: true }`
+      resolveSlowHydration();
+      await new Promise((r) => setTimeout(r, 15));
+      assert.deepEqual(rehydrateArgs2, [undefined, { lateHydration: true }]);
+
+      // Case 3: Session privacy guard (BOUND_USER_ID + AUTH_STORAGE_MODE='session') MUST NOT fire at 250ms;
+      //         waits until hydration verifies/cleans caches before rendering!
+      const sessionLs = createMemoryLocalStorage();
+      sessionLs.setItem(EXTENSION_STORAGE_KEYS.AUTH_STORAGE_MODE, 'session');
+      sessionLs.setItem(WEB_STORAGE_KEYS.BOUND_USER_ID, 'u-private');
+      const sessionEvents: string[] = [];
+
+      const outcome3 = await runNewTabBootstrap({
+        globalScope: {},
+        localStorage: sessionLs,
+        timeoutMs: 25,
+        sessionPrivacyTimeoutMs: 300,
+        hydrateStorage: async () => {
+          await new Promise((r) => setTimeout(r, 70));
+          sessionLs.removeItem(WEB_STORAGE_KEYS.BOUND_USER_ID);
+          sessionEvents.push('session-cleaned');
+        },
+        importApp: async () => ({ default: 'GuardedApp' }),
+        importDesktopStore: async () => ({
+          rehydrateDesktopStoreFromStorage: () => {
+            sessionEvents.push(
+              `rehydrate:bound=${sessionLs.getItem(WEB_STORAGE_KEYS.BOUND_USER_ID)}`,
+            );
+          },
+        }),
+        renderApp: () => {
+          sessionEvents.push('render');
+        },
+      });
+      assert.equal(outcome3.sessionPrivacyGuarded, true);
+      assert.equal(outcome3.timedOut, false);
+      assert.equal(outcome3.rehydrated, true);
+      assert.deepEqual(sessionEvents, ['session-cleaned', 'rehydrate:bound=null', 'render']);
+
+      // Case 4: Session privacy guard still unsettled after cap -> fail-closed: skips pre-render rehydrate
+      //         so unverified BOUND_USER_ID desktop never flashes, then invokes lateHydration on settle.
+      const stuckSessionLs = createMemoryLocalStorage();
+      stuckSessionLs.setItem(EXTENSION_STORAGE_KEYS.AUTH_STORAGE_MODE, 'session');
+      stuckSessionLs.setItem(WEB_STORAGE_KEYS.BOUND_USER_ID, 'u-stuck');
+      const stuckArgs: Array<{ lateHydration?: boolean } | undefined> = [];
+      let resolveStuckHydration!: () => void;
+      const stuckHydration = new Promise<void>((resolve) => {
+        resolveStuckHydration = resolve;
+      });
+
+      const outcome4 = await runNewTabBootstrap({
+        globalScope: {},
+        localStorage: stuckSessionLs,
+        timeoutMs: 15,
+        sessionPrivacyTimeoutMs: 45,
+        hydrateStorage: () => stuckHydration,
+        importApp: async () => ({ default: 'StuckApp' }),
+        importDesktopStore: async () => ({
+          rehydrateDesktopStoreFromStorage: (opts) => {
+            stuckArgs.push(opts);
+          },
+        }),
+        renderApp: () => undefined,
+      });
+      assert.equal(outcome4.sessionPrivacyGuarded, true);
+      assert.equal(outcome4.timedOut, true);
+      assert.equal(outcome4.rehydrated, false);
+      assert.deepEqual(
+        stuckArgs,
+        [],
+        'Must NOT rehydrate unverified private desktop before settle',
+      );
+
+      resolveStuckHydration();
+      await new Promise((r) => setTimeout(r, 15));
+      assert.deepEqual(stuckArgs, [{ lateHydration: true }]);
+
+      // Verify extension/src/newtab/main.tsx imports fine-grained hydration module (not barrel)
+      const newtabMainCode = fs.readFileSync(
+        path.resolve(currentDir, '../src/newtab/main.tsx'),
+        'utf8',
+      );
+      assert.ok(
+        newtabMainCode.includes('@/utils/extensionBridge/hydrationAndSync'),
+        'newtab/main.tsx must import directly from @/utils/extensionBridge/hydrationAndSync',
+      );
+      assert.ok(
+        newtabMainCode.includes('__WEBDESK_DEFER_STORE_INIT__'),
+        'newtab/main.tsx must explicitly set __WEBDESK_DEFER_STORE_INIT__',
+      );
+
+      // Regression guard: body `.ext-newtab-boot` must stay transparent while `html` owns
+      // `--webdesk-boot-bg`, otherwise an opaque body sheet at z-index:0 occludes `-z-10` WallpaperLayer!
+      const newtabCssCode = fs.readFileSync(
+        path.resolve(currentDir, '../src/styles/newtab.css'),
+        'utf8',
+      );
+      assert.doesNotMatch(
+        newtabCssCode,
+        /html,\s*\.ext-newtab-boot\s*\{[^}]*background-color:/s,
+        'html and .ext-newtab-boot must never share an opaque background-color',
+      );
+      assert.match(
+        newtabCssCode,
+        /\.ext-newtab-boot\s*\{[^}]*background:\s*transparent\s*;/s,
+        '.ext-newtab-boot must explicitly stay transparent so WallpaperLayer remains visible',
+      );
     });
 
     it('awaits async onAdd and onBeforeCommit before deleting pending keys, preserves remaining badge count, and prevents cross-tab META user clobbering', async () => {
@@ -1864,6 +2448,52 @@ describe('Extension MV3 Core Reliability, Security Filtering & Protocol Parity',
         user: unknown;
       };
       assert.equal(clearedMeta.user, null);
+
+      // 4. Mirror normalized `existingUrls` from pages, folders, and Dock (deduplicated & capped at 500)
+      syncExtensionMetadata(
+        [
+          {
+            id: 'p-1',
+            name: '工作台',
+            items: [
+              { id: 'l1', type: 'link', name: 'GitHub', size: '1x1', url: 'https://GitHub.com/' },
+              {
+                id: 'f1',
+                type: 'folder',
+                name: '文档',
+                size: '1x1',
+                children: [
+                  {
+                    id: 'l2',
+                    type: 'link',
+                    name: 'MDN',
+                    size: '1x1',
+                    url: 'https://developer.mozilla.org/zh-CN/#top',
+                  },
+                  {
+                    id: 'l3',
+                    type: 'link',
+                    name: 'GitHub Dup',
+                    size: '1x1',
+                    url: 'https://github.com',
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+        null,
+        [{ id: 'd1', type: 'link', name: 'Rust', url: 'https://www.rust-lang.org/' }],
+      );
+      await flushExtensionMetadataWrites();
+      const withUrlsMeta = mock.localStore.get(EXTENSION_STORAGE_KEYS.META) as {
+        existingUrls?: Array<{ url: string; location: string }>;
+      };
+      assert.deepEqual(withUrlsMeta.existingUrls, [
+        { url: 'https://github.com', location: '工作台' },
+        { url: 'https://developer.mozilla.org/zh-CN', location: '工作台 / 文档' },
+        { url: 'https://www.rust-lang.org', location: 'Dock' },
+      ]);
     });
   });
 
@@ -2245,6 +2875,167 @@ describe('Extension MV3 Core Reliability, Security Filtering & Protocol Parity',
           excludeSandbox: true,
         }),
         false,
+      );
+    });
+
+    it('finds and focuses Firefox multi-window WebDesk tabs via own-extension tabs.query({ url }) without getContexts or tabs permission', async () => {
+      installMockWindow();
+      const ffUuid = 'abcdef12-3456-7890-abcd-ef1234567890';
+      const ffNewtabUrl = `moz-extension://${ffUuid}/newtab.html`;
+      const queryCalls: Array<{
+        currentWindow?: boolean;
+        active?: boolean;
+        url?: string | string[];
+      }> = [];
+      const updatedTabs: Array<{ tabId: number; active?: boolean }> = [];
+      const focusedWindows: number[] = [];
+
+      globalRecord.chrome = {
+        runtime: {
+          id: 'webdesk@dyos.top',
+          getURL: (p: string) => `moz-extension://${ffUuid}/${p.replace(/^\/+/, '')}`,
+          // Intentionally omit getContexts to simulate Firefox MV3
+        },
+        tabs: {
+          query: (
+            queryInfo: { currentWindow?: boolean; active?: boolean; url?: string | string[] },
+            cb?: (tabs: MockTabEntry[]) => void,
+          ) => {
+            queryCalls.push(queryInfo);
+            let result: MockTabEntry[] = [];
+            if (Array.isArray(queryInfo.url)) {
+              // Own-extension URL match returns tab in window 2 (not current window 1!)
+              result = [
+                {
+                  id: 101,
+                  windowId: 2,
+                  url: `${ffNewtabUrl}?preview=sandbox`,
+                  active: false,
+                },
+                {
+                  id: 202,
+                  windowId: 2,
+                  url: `${ffNewtabUrl}#page-2`,
+                  active: false,
+                },
+              ];
+            } else if (queryInfo.active && queryInfo.currentWindow) {
+              result = [{ id: 1, windowId: 1, url: 'https://example.com', active: true }];
+            } else if (queryInfo.currentWindow) {
+              result = [{ id: 1, windowId: 1, url: 'https://example.com', active: true }];
+            }
+            cb?.(result);
+            return Promise.resolve(result);
+          },
+          update: (tabId: number, props: { active?: boolean }, cb?: (tab: unknown) => void) => {
+            updatedTabs.push({ tabId, active: props.active });
+            cb?.({ id: tabId, ...props });
+            return Promise.resolve({ id: tabId, ...props });
+          },
+        },
+        windows: {
+          update: (windowId: number, _info: { focused?: boolean }, cb?: (win: unknown) => void) => {
+            focusedWindows.push(windowId);
+            cb?.({ id: windowId, focused: true });
+            return Promise.resolve({ id: windowId, focused: true });
+          },
+        },
+      };
+
+      assert.equal(await hasActiveWebDeskNewTab(), true);
+      assert.deepEqual(queryCalls[0]?.url, [ffNewtabUrl, `${ffNewtabUrl}?*`, `${ffNewtabUrl}#*`]);
+
+      const focused = await openOrFocusWebDeskTab();
+      assert.deepEqual(focused, { action: 'focused', tabId: 202 });
+      assert.deepEqual(updatedTabs, [{ tabId: 202, active: true }]);
+      assert.deepEqual(focusedWindows, [2]);
+    });
+
+    it('checks Firefox 140+ data_collection_permissions cleanly with safe fallback and accurately reports 5xx/404 failure in revokeRemoteSessionBestEffort', async () => {
+      installMockWindow();
+
+      // 1. Firefox 140+ supporting permissions.contains({ data_collection })
+      let containsBehavior: 'true' | 'false' | 'throw' = 'true';
+      const receivedReqs: Array<Record<string, unknown>> = [];
+      globalRecord.chrome = {
+        runtime: {
+          id: 'webdesk@dyos.top',
+          getURL: (p: string) =>
+            `moz-extension://12345678-1234-1234-1234-1234567890ab/${p.replace(/^\/+/, '')}`,
+        },
+        permissions: {
+          contains: (req: Record<string, unknown>, cb?: (ok: boolean) => void) => {
+            receivedReqs.push(req);
+            if (containsBehavior === 'throw') {
+              throw new TypeError('Unexpected property: data_collection');
+            }
+            const ok = containsBehavior === 'true';
+            cb?.(ok);
+            return Promise.resolve(ok);
+          },
+        },
+      };
+
+      assert.deepEqual(await checkFirefoxDataCollectionPermission(['authenticationInfo']), {
+        supported: true,
+        granted: true,
+      });
+      assert.deepEqual(receivedReqs[0], { data_collection: ['authenticationInfo'] });
+
+      containsBehavior = 'false';
+      assert.deepEqual(await checkFirefoxDataCollectionPermission(['bookmarksInfo']), {
+        supported: true,
+        granted: false,
+      });
+
+      // Older Firefox throwing on unsupported `data_collection` key -> safe fallback
+      containsBehavior = 'throw';
+      assert.deepEqual(await checkFirefoxDataCollectionPermission(['authenticationInfo']), {
+        supported: false,
+        granted: true,
+      });
+
+      // Chromium runtime -> skips data_collection check safely
+      receivedReqs.length = 0;
+      globalRecord.chrome = {
+        runtime: {
+          id: EXT_ID,
+          getURL: (p: string) => `chrome-extension://${EXT_ID}/${p.replace(/^\/+/, '')}`,
+        },
+        permissions: {
+          contains: () => {
+            receivedReqs.push({ unexpected: true });
+            return Promise.resolve(false);
+          },
+        },
+      };
+      assert.deepEqual(await checkFirefoxDataCollectionPermission(['authenticationInfo']), {
+        supported: false,
+        granted: true,
+      });
+      assert.equal(receivedReqs.length, 0);
+
+      // 2. extensionRuntime.revokeRemoteSessionBestEffort delegates to @webdesk/shared/server-probe:
+      //    returns true on 200/401 and false on 500/404/network error!
+      let mockStatus = 200;
+      globalRecord.fetch = async () => new Response(null, { status: mockStatus });
+      assert.equal(await extRevokeRemoteSessionBestEffort('https://webdesk.dyos.top', 'tok'), true);
+
+      mockStatus = 401;
+      assert.equal(await extRevokeRemoteSessionBestEffort('https://webdesk.dyos.top', 'tok'), true);
+
+      mockStatus = 500;
+      assert.equal(
+        await extRevokeRemoteSessionBestEffort('https://webdesk.dyos.top', 'tok'),
+        false,
+        'HTTP 500 must NOT falsely report remote session revocation succeeded',
+      );
+
+      mockStatus = 404;
+      assert.equal(
+        await extRevokeRemoteSessionBestEffort('https://webdesk.dyos.top', 'tok'),
+        false,
+        'HTTP 404 must NOT falsely report remote session revocation succeeded',
       );
     });
   });

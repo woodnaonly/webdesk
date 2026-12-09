@@ -66,14 +66,14 @@ export const ServerConfigSection: React.FC<ServerConfigSectionProps> = ({ inExte
           后端服务器地址
         </span>
         {inExtension && (
-          <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-[#1890ff]/15 text-[#1890ff]">
+          <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-[var(--p-c)]/15 text-[var(--p-c)]">
             浏览器扩展模式
           </span>
         )}
       </div>
-      <div className={`bg-mac p-4 space-y-3 ${inExtension ? 'ring-1 ring-[#1890ff]/40' : ''}`}>
+      <div className={`bg-mac p-4 space-y-3 ${inExtension ? 'ring-1 ring-[var(--p-c)]/40' : ''}`}>
         <div className="flex items-start gap-2.5">
-          <Server className="w-4 h-4 text-[#1890ff] shrink-0 mt-0.5" />
+          <Server className="w-4 h-4 text-[var(--p-c)] shrink-0 mt-0.5" />
           <div className="min-w-0 flex-1">
             <div className="text-[13px] font-medium text-[var(--mac-text-primary)]">
               WebDesk Rust 云后端地址
@@ -96,14 +96,14 @@ export const ServerConfigSection: React.FC<ServerConfigSectionProps> = ({ inExte
                 ? DEFAULT_OFFICIAL_SERVER_URL
                 : '留空使用当前站点（如 http://127.0.0.1:3000）'
             }
-            className="flex-1 px-3 py-2 text-xs font-mono rounded-lg bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[#1890ff]/50"
+            className="flex-1 px-3 py-2 text-xs font-mono rounded-lg bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--p-c)]/50"
           />
           <div className="flex flex-wrap items-center gap-1.5 shrink-0">
             <button
               type="button"
               disabled={testingServer || savingServer}
               onClick={() => void handleTestServerUrl()}
-              className="inline-flex items-center gap-1 px-3 py-2 rounded-lg text-xs font-medium bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] hover:border-[#1890ff] text-[var(--mac-text-primary)] cursor-pointer disabled:opacity-50"
+              className="inline-flex items-center gap-1 px-3 py-2 rounded-lg text-xs font-medium bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] hover:border-[var(--p-c)] text-[var(--mac-text-primary)] cursor-pointer disabled:opacity-50"
             >
               {testingServer ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -116,7 +116,7 @@ export const ServerConfigSection: React.FC<ServerConfigSectionProps> = ({ inExte
               type="button"
               disabled={!canSave}
               onClick={() => void handleSaveServerUrl()}
-              className="inline-flex items-center gap-1 px-3 py-2 rounded-lg text-xs font-medium bg-[#1890ff] hover:bg-[#1677ff] text-white cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+              className="inline-flex items-center gap-1 px-3 py-2 rounded-lg text-xs font-medium bg-[var(--p-c)] hover:brightness-95 text-white cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
             >
               {savingServer && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
               保存

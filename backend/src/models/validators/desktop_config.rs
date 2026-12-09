@@ -1,11 +1,13 @@
+use chrono::NaiveDate;
+
 use crate::models::dto::{DesktopConfig, DesktopItem};
 
 use super::{
     css::validate_safe_custom_css_with_origins,
     url::{
-        validate_json_value_depth, validate_optional_css_color, validate_safe_font_url,
-        validate_safe_icon_value, validate_safe_link_or_font_url, validate_safe_wallpaper_value,
-        validate_unit_ratio,
+        is_safe_http_or_https_url, validate_json_value_depth, validate_optional_css_color,
+        validate_safe_font_url, validate_safe_icon_value, validate_safe_link_or_font_url,
+        validate_safe_wallpaper_value, validate_unit_ratio,
     },
 };
 
@@ -19,8 +21,34 @@ pub const MAX_FAVORITE_WALLPAPERS: usize = 1_000;
 pub const MAX_TODOS: usize = 2_000;
 pub const MAX_NOTES: usize = 1_000;
 pub const MAX_POMODORO_HISTORY_DAYS: usize = 5_000;
+pub const MAX_EXTENSION_PROFILES: usize = 20;
+pub const MAX_EXTENSION_PROFILE_IDS: usize = 200;
+pub const MAX_DESKTOP_ITEM_DESCRIPTION_CHARS: usize = 160;
+pub const MAX_SEARCH_ENGINE_BANG_CHARS: usize = 12;
 pub const MAX_JSON_VALUE_DEPTH: usize = 16;
 const MAX_FOLDER_NESTING_DEPTH: usize = 8;
+
+/// Validate strict `YYYY-MM-DD` calendar date string.
+pub fn validate_iso_date_ymd(raw: &str, field_label: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() != 10
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !bytes[0..4].iter().all(|b| b.is_ascii_digit())
+        || !bytes[5..7].iter().all(|b| b.is_ascii_digit())
+        || !bytes[8..10].iter().all(|b| b.is_ascii_digit())
+        || NaiveDate::parse_from_str(trimmed, "%Y-%m-%d").is_err()
+    {
+        return Err(format!(
+            "{field_label} 格式无效，请使用 YYYY-MM-DD 日期格式"
+        ));
+    }
+    Ok(())
+}
 
 fn validate_desktop_item_tree(
     item: &DesktopItem,
@@ -86,8 +114,11 @@ fn validate_desktop_item_tree(
         }
     }
     if let Some(ref desc) = item.description {
-        if desc.chars().count() > 1024 {
-            return Err("桌面项目描述长度不能超过 1024 个字符".to_string());
+        if desc.chars().count() > MAX_DESKTOP_ITEM_DESCRIPTION_CHARS {
+            return Err(format!(
+                "桌面项目描述长度不能超过 {} 个字符",
+                MAX_DESKTOP_ITEM_DESCRIPTION_CHARS
+            ));
         }
     }
     if let Some(ref url) = item.url {
@@ -101,6 +132,19 @@ fn validate_desktop_item_tree(
     }
     if let Some(ref cfg_val) = item.config {
         validate_json_value_depth(cfg_val, MAX_JSON_VALUE_DEPTH, "桌面组件 config")?;
+        if let Some(cfg_obj) = cfg_val.as_object() {
+            if let Some(rss_url) = cfg_obj.get("rssUrl").and_then(|v| v.as_str()) {
+                let trimmed = rss_url.trim();
+                if !trimmed.is_empty() && !is_safe_http_or_https_url(trimmed) {
+                    return Err("RSS 订阅地址仅支持合法的 http:// 或 https:// 链接".to_string());
+                }
+            }
+            if let Some(rss_title) = cfg_obj.get("rssTitle").and_then(|v| v.as_str()) {
+                if rss_title.chars().count() > 120 {
+                    return Err("RSS 订阅标题长度不能超过 120 个字符".to_string());
+                }
+            }
+        }
     }
     if let Some(ref shell_val) = item.shell {
         validate_json_value_depth(shell_val, MAX_JSON_VALUE_DEPTH, "桌面组件 shell")?;
@@ -172,6 +216,44 @@ pub fn validate_desktop_config_with_origins(
                 "番茄钟历史统计记录不能超过 {} 条",
                 MAX_POMODORO_HISTORY_DAYS
             ));
+        }
+    }
+    if let Some(ref bound_todo_id) = config.widget_data.pomodoro.bound_todo_id {
+        if bound_todo_id.chars().count() > 128 {
+            return Err("番茄钟绑定待办 ID 长度不能超过 128 个字符".to_string());
+        }
+    }
+    if let Some(ref profiles) = config.widget_data.extension_profiles {
+        if profiles.len() > MAX_EXTENSION_PROFILES {
+            return Err(format!(
+                "扩展场景预设数量不能超过 {} 个",
+                MAX_EXTENSION_PROFILES
+            ));
+        }
+        for profile in profiles {
+            if profile.id.trim().is_empty() || profile.id.chars().count() > 128 {
+                return Err("扩展场景预设 ID 长度必须在 1~128 个字符之间".to_string());
+            }
+            if profile.name.trim().is_empty() || profile.name.chars().count() > 64 {
+                return Err("扩展场景预设名称长度必须在 1~64 个字符之间".to_string());
+            }
+            if profile.enabled_ids.len() > MAX_EXTENSION_PROFILE_IDS
+                || profile.disabled_ids.len() > MAX_EXTENSION_PROFILE_IDS
+            {
+                return Err(format!(
+                    "单个扩展场景预设中的扩展 ID 数量不能超过 {} 个",
+                    MAX_EXTENSION_PROFILE_IDS
+                ));
+            }
+            for ext_id in profile
+                .enabled_ids
+                .iter()
+                .chain(profile.disabled_ids.iter())
+            {
+                if ext_id.trim().is_empty() || ext_id.chars().count() > 128 {
+                    return Err("扩展场景预设中的扩展 ID 长度必须在 1~128 个字符之间".to_string());
+                }
+            }
         }
     }
     if let Some(ref extra) = config.extra {
@@ -290,6 +372,9 @@ pub fn validate_desktop_config_with_origins(
         if todo.text.chars().count() > 2000 {
             return Err("单条待办内容长度不能超过 2000 个字符".to_string());
         }
+        if let Some(ref due_date) = todo.due_date {
+            validate_iso_date_ymd(due_date, "待办截止日期")?;
+        }
     }
 
     for note in &config.widget_data.notes {
@@ -322,6 +407,24 @@ pub fn validate_desktop_config_with_origins(
         }
         if let Some(ref icon) = engine.icon {
             validate_safe_icon_value(icon, "搜索引擎图标")?;
+        }
+        if let Some(ref bang) = engine.bang {
+            let trimmed = bang.trim();
+            if !trimmed.is_empty()
+                && (trimmed.len() > MAX_SEARCH_ENGINE_BANG_CHARS
+                    || !trimmed.bytes().all(|b| b.is_ascii_alphanumeric()))
+            {
+                return Err(format!(
+                    "搜索引擎快捷前缀仅支持 1~{} 位英文字母或数字",
+                    MAX_SEARCH_ENGINE_BANG_CHARS
+                ));
+            }
+        }
+    }
+
+    if let Some(ref locale) = config.settings.layout.locale {
+        if locale.chars().count() > 16 {
+            return Err("界面语言代码长度不能超过 16 个字符".to_string());
         }
     }
 

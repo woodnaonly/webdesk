@@ -16,7 +16,7 @@ mod upstream;
 
 pub(crate) use cities::{match_builtin_cities, normalize_city_query};
 pub(crate) use upstream::build_fallback_weather;
-pub use upstream::map_wmo_code;
+pub use upstream::{map_us_aqi_label, map_wmo_code, parse_open_meteo_forecast_payload};
 
 use cities::{clean_display_city_name, popular_builtin_cities};
 use upstream::{fetch_open_meteo_forecast, fetch_open_meteo_geocoding, reverse_geocode_coords};
@@ -63,6 +63,16 @@ pub struct WeatherCitiesResponse {
     pub items: Vec<WeatherCityCandidate>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct WeatherHourlyItem {
+    pub time: String,
+    pub temperature: f64,
+    pub weather_code: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub precip_prob: Option<i64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WeatherDailyItem {
@@ -75,6 +85,10 @@ pub struct WeatherDailyItem {
     pub sunrise: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sunset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub precip_prob: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uv_index_max: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -91,6 +105,14 @@ pub struct WeatherResponse {
     pub weather_code: i64,
     pub condition_text: String,
     pub icon: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uv_index: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aqi: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aqi_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hourly: Option<Vec<WeatherHourlyItem>>,
     pub daily: Vec<WeatherDailyItem>,
     pub updated_at: String,
     pub is_fallback: bool,

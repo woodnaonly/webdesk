@@ -53,8 +53,8 @@ export const DirectoryCatalogPanel: React.FC<DirectoryCatalogPanelProps> = ({
                 onClick={() => onSelectRole(role.id)}
                 className={`px-3 py-1 rounded-full text-xs font-medium transition-all cursor-pointer border ${
                   active
-                    ? 'bg-[#1890ff] text-white border-[#1890ff] shadow-sm'
-                    : 'bg-white/70 dark:bg-white/8 text-[var(--mac-text-primary)] border-[var(--mac-card-border)] hover:border-[#1890ff]/50'
+                    ? 'bg-[var(--p-c)] text-white border-[var(--p-c)] shadow-sm'
+                    : 'bg-white/70 dark:bg-white/8 text-[var(--mac-text-primary)] border-[var(--mac-card-border)] hover:border-[var(--p-c)]/50'
                 }`}
               >
                 {role.name}
@@ -106,7 +106,7 @@ export const DirectoryCatalogPanel: React.FC<DirectoryCatalogPanelProps> = ({
                     className={`shrink-0 px-2.5 py-1.5 rounded-lg text-[11px] font-medium inline-flex items-center gap-1 transition-all cursor-pointer ${
                       isAdded
                         ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-300 border border-emerald-500/30'
-                        : 'bg-[#1890ff] hover:bg-[#1677ff] text-white shadow-sm'
+                        : 'bg-[var(--p-c)] hover:brightness-95 text-white shadow-sm'
                     }`}
                   >
                     {isAdded ? (
@@ -131,7 +131,7 @@ export const DirectoryCatalogPanel: React.FC<DirectoryCatalogPanelProps> = ({
               <button
                 type="button"
                 onClick={loadMore}
-                className="px-4 py-1.5 rounded-full text-xs font-medium bg-mac hover:border-[#1890ff] text-[var(--mac-text-secondary)] hover:text-[var(--mac-text-primary)] transition cursor-pointer"
+                className="px-4 py-1.5 rounded-full text-xs font-medium bg-mac hover:border-[var(--p-c)] text-[var(--mac-text-secondary)] hover:text-[var(--mac-text-primary)] transition cursor-pointer"
               >
                 已展示 {visibleCount} / {totalCount} 个站点 · 向下滚动或点击继续加载
               </button>

@@ -3,7 +3,12 @@ import {
   sanitizeBookmarkFaviconUrl,
   validateAndNormalizeWebUrl,
 } from '@webdesk/shared';
-import type { DesktopConfig } from '../../../types/index.ts';
+import type {
+  DesktopConfig,
+  DesktopItem,
+  DesktopPage,
+  UserSettings,
+} from '../../../types/index.ts';
 import {
   clearAccountScopedDesktopData,
   normalizeBoundUserId,
@@ -12,21 +17,20 @@ import {
   saveAccountScopedConfigMeta,
   writePersistedBoundUserId,
 } from '../../../utils/accountStorage.ts';
-import { applyCustomCssToDom } from '../../../utils/cssSafety.ts';
-import { applyCustomFont } from '../../../utils/fontLoader.ts';
 import {
   getAuthStorageMode,
   getAuthToken,
   isChromeExtension,
   syncExtensionMetadata,
 } from '../../../utils/extensionBridge.ts';
-import { getFallbackColor, getFallbackIconText } from '../../../utils/layout.ts';
-import { isSafeColorOrGradient } from '../../../utils/tileStyleSafety.ts';
+import { createId, getFallbackColor, getFallbackIconText } from '../../../utils/layout.ts';
 import {
   clearPreviewSessionConfig,
   removePreviewQueryFromLocation,
   writePreviewSessionConfig,
 } from '../../../utils/previewQuery.ts';
+import { isSafeColorOrGradient } from '../../../utils/tileStyleSafety.ts';
+import { setTinyWallpaperPoster } from '../../../utils/wallpaperCache.ts';
 import { useModalStore } from '../../useModalStore.ts';
 import {
   bumpMutationSequence,
@@ -35,6 +39,7 @@ import {
   cancelPendingLocalPersistence,
   clearCloudDirtyFlag,
   clearGuestDirtyFlag,
+  clearLastSyncedSnapshot,
   executeCloudSyncNow,
   flushLocalPersistence,
   hasPendingLocalPersistence,
@@ -45,16 +50,28 @@ import {
   persistAndScheduleSync,
   saveLocalConfig,
   setCloudDirtyFlag,
+  setLastSyncedSnapshot,
 } from '../cloudSyncEngine.ts';
 import {
+  type BootContext,
   hydrateDefaultBootPresetsIfEmpty,
   loadLocalConfigForUser,
   mergeWithDefaults,
   sanitizeDesktopConfigNumbers,
-  type BootContext,
 } from '../configSanitizer.ts';
-import { applyAllDomAppearanceEffects } from '../domAppearance.ts';
-import type { DesktopRuntimeRefs, DesktopSliceCreator, DesktopStoreState } from './types.ts';
+import {
+  applyAllDomAppearanceEffects,
+  syncCustomCssEffect,
+  syncCustomFontEffect,
+} from '../domAppearance.ts';
+import { cloneItemTreeWithFreshIds } from '../itemTreeHelpers.ts';
+import type {
+  ConfigImportMode,
+  DesktopRuntimeRefs,
+  DesktopSliceCreator,
+  DesktopStoreState,
+} from './types.ts';
+import { createUndoSlice } from './undoSlice.ts';
 
 export type SyncAndPreviewSlice = Pick<
   DesktopStoreState,
@@ -71,6 +88,13 @@ export type SyncAndPreviewSlice = Pick<
   | 'previewLoading'
   | 'previewError'
   | 'previewCustomCssApproved'
+  | 'undoStack'
+  | 'canUndo'
+  | 'pushUndoSnapshot'
+  | 'notifyUndoableAction'
+  | 'undoLastAction'
+  | 'undoLastDelete'
+  | 'clearUndoStack'
   | 'getDesktopConfig'
   | 'setBoundUserId'
   | 'resetAfterLogout'
@@ -82,6 +106,7 @@ export type SyncAndPreviewSlice = Pick<
   | 'applyCrossTabConfig'
   | 'hydrateFromCloud'
   | 'importConfig'
+  | 'applyImportedConfig'
   | 'applyPendingExtensionBookmark'
   | 'setEditMode'
   | 'toggleEditMode'
@@ -89,7 +114,6 @@ export type SyncAndPreviewSlice = Pick<
   | 'applyPreviewToMyDesktop'
   | 'exitPreviewMode'
   | 'enterPreviewWithConfig'
-  | 'undoLastDelete'
 >;
 
 function extractConfig(state: DesktopStoreState): DesktopConfig {
@@ -110,24 +134,27 @@ export function createSyncAndPreviewSlice(
   boot: BootContext,
   refs: DesktopRuntimeRefs,
 ): DesktopSliceCreator<SyncAndPreviewSlice> {
-  const initialMeta = boot.isPreviewMode ? null : readAccountScopedConfigMeta(boot.boundUserId);
-  return (set, get) => ({
+  const initialMeta =
+    boot.deferred || boot.isPreviewMode ? null : readAccountScopedConfigMeta(boot.boundUserId);
+  return (set, get, store) => ({
+    ...createUndoSlice(refs)(set, get, store),
     boundUserId: boot.boundUserId,
     cloudSyncEnabled: false,
     configVersion: initialMeta?.configVersion ?? 0,
     lastSyncedAt: initialMeta?.lastSyncedAt ?? null,
     syncStatus: 'idle',
     syncError: null,
-    isDirty: boot.isPreviewMode
-      ? false
-      : boot.boundUserId !== null
-        ? isCloudConfigDirty(boot.boundUserId)
-        : isGuestConfigDirty(),
+    isDirty:
+      boot.deferred || boot.isPreviewMode
+        ? false
+        : boot.boundUserId !== null
+          ? isCloudConfigDirty(boot.boundUserId)
+          : isGuestConfigDirty(),
 
     isEditMode: false,
     isPreviewMode: boot.isPreviewMode,
     previewSource: boot.previewSource,
-    previewLoading: Boolean(boot.previewShareCodeToFetch),
+    previewLoading: Boolean(boot.previewShareCodeToFetch || boot.previewPresetIdToLoad),
     previewError: null,
     previewCustomCssApproved: false,
 
@@ -152,7 +179,7 @@ export function createSyncAndPreviewSlice(
       if (options?.hydrateUserCache && nextBound !== null && !get().isPreviewMode) {
         const userCached = loadLocalConfigForUser(nextBound);
         const userMeta = readAccountScopedConfigMeta(nextBound);
-        refs.lastDeletedSnapshot = null;
+        get().clearUndoStack();
         applyAllDomAppearanceEffects(userCached.settings, true);
         syncExtensionMetadata(userCached.pages);
         set({
@@ -200,13 +227,17 @@ export function createSyncAndPreviewSlice(
       cancelCloudSyncDebounce();
       cancelCloudSyncReconnect();
 
-      refs.lastDeletedSnapshot = null;
+      get().clearUndoStack();
       refs.stashedAuthenticatedRemote = null;
       refs.stashedCloudSyncIntent = false;
+      clearLastSyncedSnapshot(prevBound);
       if (shouldPurgeAccount) {
         clearAccountScopedDesktopData(prevBound);
       } else if (!options?.preserveCloudDirty) {
         clearCloudDirtyFlag(prevBound);
+      }
+      if (prevBound !== null) {
+        setTinyWallpaperPoster(null);
       }
       writePersistedBoundUserId(null);
       markSequenceSyncedToCurrent();
@@ -311,12 +342,13 @@ export function createSyncAndPreviewSlice(
       const resolvedVersion = version ?? get().configVersion;
       const resolvedUpdatedAt = updatedAt ?? new Date().toISOString();
       const preserveDirty = Boolean(options?.preserveDirty);
-      refs.lastDeletedSnapshot = null;
+      get().clearUndoStack();
 
       if (preserveDirty) {
         bumpMutationSequence();
       } else {
         markSequenceSyncedToCurrent();
+        setLastSyncedSnapshot(currentBoundUser, merged);
       }
 
       applyAllDomAppearanceEffects(merged.settings, true);
@@ -359,7 +391,7 @@ export function createSyncAndPreviewSlice(
 
     applyCrossTabConfig: (sanitized, meta) => {
       if (get().isPreviewMode) return;
-      refs.lastDeletedSnapshot = null;
+      get().clearUndoStack();
       applyAllDomAppearanceEffects(sanitized.settings, true);
       const activeBound = get().boundUserId;
       const nextDirty = meta?.preserveDirty
@@ -393,8 +425,83 @@ export function createSyncAndPreviewSlice(
     },
 
     importConfig: (config) => {
+      get().applyImportedConfig(config, 'replace');
+    },
+
+    applyImportedConfig: (config, mode, label) => {
       const merged = mergeWithDefaults(config);
-      refs.lastDeletedSnapshot = null;
+
+      if (mode === 'newPage') {
+        const clonedPages: DesktopPage[] = merged.pages.map((page, idx) => ({
+          id: createId('page'),
+          name:
+            merged.pages.length === 1 && label?.trim()
+              ? label.trim().slice(0, 24)
+              : page.name?.trim() || `导入分页 ${idx + 1}`,
+          pinned: undefined,
+          items: page.items.map(cloneItemTreeWithFreshIds),
+        }));
+        if (clonedPages.length === 0) return;
+
+        const firstInsertedIdx = get().pages.length;
+        set((state) => ({
+          pages: [...state.pages, ...clonedPages],
+          currentPage: firstInsertedIdx,
+        }));
+        persistAndScheduleSync();
+        return;
+      }
+
+      if (mode === 'themeOnly') {
+        const current = get().settings;
+        const incoming = merged.settings;
+        const nextSettings: UserSettings = {
+          ...current,
+          wallpaper: { ...incoming.wallpaper },
+          layout: {
+            ...current.layout,
+            theme: incoming.layout.theme,
+            mode: incoming.layout.mode,
+            customFontFamily: incoming.layout.customFontFamily,
+            customFontUrl: incoming.layout.customFontUrl,
+          },
+          icon: {
+            ...current.icon,
+            size: incoming.icon.size,
+            borderRadius: incoming.icon.borderRadius,
+            opacity: incoming.icon.opacity,
+            gapX: incoming.icon.gapX,
+            gapY: incoming.icon.gapY,
+            nameColor: incoming.icon.nameColor,
+            nameFontSize: incoming.icon.nameFontSize,
+          },
+          dock: {
+            ...current.dock,
+            iconSize: incoming.dock.iconSize,
+            opacity: incoming.dock.opacity,
+          },
+          searchBar: {
+            ...current.searchBar,
+            height: incoming.searchBar.height,
+            borderRadius: incoming.searchBar.borderRadius,
+            opacity: incoming.searchBar.opacity,
+          },
+          clock: {
+            ...current.clock,
+            color: incoming.clock.color,
+            fontWeight: incoming.clock.fontWeight,
+            fontSize: incoming.clock.fontSize,
+          },
+        };
+        applyAllDomAppearanceEffects(nextSettings, !get().isPreviewMode);
+        set({ settings: nextSettings });
+        persistAndScheduleSync();
+        return;
+      }
+
+      // mode === 'replace'
+      get().clearUndoStack();
+      applyAllDomAppearanceEffects(merged.settings, !get().isPreviewMode);
       set({
         pages: merged.pages,
         currentPage: 0,
@@ -412,6 +519,66 @@ export function createSyncAndPreviewSlice(
 
     applyPendingExtensionBookmark: (entry) => {
       if (get().isPreviewMode) return false;
+
+      if (entry.targetType === 'note') {
+        const safeUrl = (entry.url ? validateAndNormalizeWebUrl(entry.url) : '') ?? '';
+        const rawContent = entry.content?.trim() || '';
+        const title = entry.title?.trim() || '网页剪藏';
+        const content =
+          rawContent && safeUrl && !rawContent.includes(safeUrl)
+            ? `${rawContent}\n\n来源：${safeUrl}`
+            : rawContent || safeUrl;
+        if (!content && !entry.title?.trim()) return false;
+        get().addNote(title, content);
+        return flushLocalPersistence();
+      }
+
+      if (entry.targetType === 'todo') {
+        const rawText = entry.content?.trim() || entry.title?.trim() || '';
+        if (!rawText) return false;
+        get().addTodo(rawText.slice(0, 200));
+        return flushLocalPersistence();
+      }
+
+      if (entry.targetType === 'folder_batch') {
+        if (!Array.isArray(entry.batchItems) || entry.batchItems.length === 0) return false;
+        const children: DesktopItem[] = [];
+        for (const tab of entry.batchItems.slice(0, 50)) {
+          const tabUrl = validateAndNormalizeWebUrl(tab.url);
+          if (!tabUrl) continue;
+          const tabName = tab.title?.trim() || tabUrl;
+          const tabIcon = sanitizeBookmarkFaviconUrl(tab.icon, tabUrl);
+          children.push({
+            id: createId('link'),
+            type: 'link',
+            name: tabName,
+            size: '1x1',
+            url: tabUrl,
+            icon: tabIcon,
+            iconText: getFallbackIconText(tabName, tabUrl),
+            bgColor: getFallbackColor(tabName + tabUrl),
+          });
+        }
+        if (children.length === 0) return false;
+
+        const pages = get().pages;
+        const pageIdx = entry.targetPageId
+          ? pages.findIndex((p) => p.id === entry.targetPageId)
+          : get().currentPage;
+        const resolvedPageIdx = pageIdx >= 0 ? pageIdx : get().currentPage;
+
+        get().addItemToDesktop(
+          {
+            type: 'folder',
+            name: entry.title?.trim() || `标签页收纳 (${children.length})`,
+            size: '1x1',
+            children,
+          },
+          resolvedPageIdx,
+        );
+        return flushLocalPersistence();
+      }
+
       const url = validateAndNormalizeWebUrl(entry.url);
       if (!url) return false;
       const name = entry.title?.trim() || url;
@@ -420,6 +587,7 @@ export function createSyncAndPreviewSlice(
       const rawBg = entry.bgColor?.trim() ?? '';
       const bgColor = rawBg && isSafeColorOrGradient(rawBg) ? rawBg : getFallbackColor(name + url);
       const safeSize = isItemSize(entry.size) ? entry.size : '1x1';
+      const safeDescription = entry.description?.trim().slice(0, 160) || undefined;
 
       if (entry.targetType === 'dock') {
         get().addDockItem({
@@ -449,6 +617,7 @@ export function createSyncAndPreviewSlice(
               icon,
               iconText,
               bgColor,
+              description: safeDescription,
             },
             folderPageIdx,
           );
@@ -470,6 +639,7 @@ export function createSyncAndPreviewSlice(
           icon,
           iconText,
           bgColor,
+          description: safeDescription,
         },
         resolvedPageIdx,
       );
@@ -495,13 +665,17 @@ export function createSyncAndPreviewSlice(
     approvePreviewCustomCss: () => {
       set({ previewCustomCssApproved: true });
       const layout = get().settings.layout;
-      applyCustomFont(layout.customFontFamily, layout.customFontUrl);
-      applyCustomCssToDom(layout.customCss, true);
+      syncCustomFontEffect(layout.customFontFamily, layout.customFontUrl, true);
+      syncCustomCssEffect(layout.customCss, true);
     },
 
-    applyPreviewToMyDesktop: () => {
+    applyPreviewToMyDesktop: (mode: ConfigImportMode = 'replace') => {
       const state = get();
       if (!state.isPreviewMode) return;
+      const previewSnapshot = state.getDesktopConfig();
+      const previewLabel = state.previewSource?.label;
+      const stashedRemote = refs.stashedAuthenticatedRemote;
+
       cancelPendingLocalPersistence();
       clearPreviewSessionConfig();
       removePreviewQueryFromLocation();
@@ -512,6 +686,36 @@ export function createSyncAndPreviewSlice(
         Boolean(getAuthToken()) ||
         (!isChromeExtension() && isWebCookieOrSessionAuthenticated());
       refs.stashedCloudSyncIntent = false;
+
+      if (mode !== 'replace') {
+        const baseConfig = stashedRemote
+          ? mergeWithDefaults(stashedRemote.config)
+          : loadLocalConfigForUser(state.boundUserId);
+        set({
+          pages: baseConfig.pages,
+          currentPage: 0,
+          dock: baseConfig.dock,
+          searchEngines: baseConfig.searchEngines,
+          activeEngineId: baseConfig.activeEngineId,
+          searchHistory: baseConfig.searchHistory,
+          settings: baseConfig.settings,
+          favoriteWallpapers: baseConfig.favoriteWallpapers,
+          widgetData: baseConfig.widgetData,
+          extra: baseConfig.extra,
+          isPreviewMode: false,
+          previewSource: null,
+          previewLoading: false,
+          previewError: null,
+          previewCustomCssApproved: true,
+          cloudSyncEnabled: shouldEnableCloud,
+        });
+        get().applyImportedConfig(previewSnapshot, mode, previewLabel);
+        flushLocalPersistence();
+        refs.notifySuccess(
+          mode === 'newPage' ? '已将预览内容导入为新分页' : '已将预览主题与外观应用到您的桌面',
+        );
+        return;
+      }
 
       set({
         isPreviewMode: false,
@@ -622,21 +826,6 @@ export function createSyncAndPreviewSlice(
         previewError: null,
         previewCustomCssApproved: false,
       });
-    },
-
-    undoLastDelete: () => {
-      const snapshot = refs.lastDeletedSnapshot;
-      if (!snapshot) return false;
-      refs.lastDeletedSnapshot = null;
-
-      set({
-        pages: snapshot.pages,
-        dock: snapshot.dock,
-        currentPage: Math.min(snapshot.currentPage, Math.max(0, snapshot.pages.length - 1)),
-      });
-      persistAndScheduleSync();
-      refs.notifySuccess(`已恢复${snapshot.isFolder ? '文件夹' : ''}「${snapshot.itemName}」`);
-      return true;
     },
   });
 }

@@ -8,13 +8,19 @@ export const CLOUD_SYNC_DEBOUNCE_MS = 800;
 export const RECONNECT_BASE_DELAY_MS = 1000;
 export const RECONNECT_MAX_DELAY_MS = 30_000;
 export const MAX_RECONNECT_ATTEMPTS = 6;
+export const PASSIVE_VERSION_PROBE_THROTTLE_MS = 30_000;
+export const DAILY_AUTO_BACKUP_INTERVAL_MS = 24 * 60 * 60 * 1000;
+export const AUTO_BACKUP_TIMESTAMP_PREFIX = 'webdesk_last_auto_backup_at:';
 
 export type SyncStatus = 'idle' | 'syncing' | 'synced' | 'error' | 'offline';
+
+export type ConfigMergeReason = 'guest_login' | 'version_conflict';
 
 export interface ConfigConflictPayload {
   remoteConfig: DesktopConfig;
   remoteVersion: number;
   remoteUpdatedAt: string;
+  reason?: ConfigMergeReason;
 }
 
 export type ConfigConflictHandler = (conflict: ConfigConflictPayload) => void;
@@ -98,8 +104,47 @@ export const cloudSyncRuntime = {
   lastKeepaliveFlushSeq: -1,
   lastKeepaliveFlushAt: 0,
   lastQuotaToastAt: 0,
+  lastVersionProbeAt: 0,
+  inFlightVersionProbe: null as Promise<void> | null,
+  inFlightAutoBackup: false,
   lastWrittenSerializedByKey: new Map<string, string>(),
+  lastSyncedSnapshotByUser: new Map<string, DesktopConfig>(),
 };
+
+function snapshotScopeKey(boundUserId: BoundUserId | null | undefined): string {
+  return boundUserId === null || boundUserId === undefined ? '__guest__' : String(boundUserId);
+}
+
+function cloneSnapshotConfig(config: DesktopConfig): DesktopConfig {
+  if (typeof structuredClone === 'function') {
+    return structuredClone(config);
+  }
+  return JSON.parse(JSON.stringify(config)) as DesktopConfig;
+}
+
+export function setLastSyncedSnapshot(
+  boundUserId: BoundUserId | null | undefined,
+  config: DesktopConfig,
+): void {
+  cloudSyncRuntime.lastSyncedSnapshotByUser.set(
+    snapshotScopeKey(boundUserId),
+    cloneSnapshotConfig(config),
+  );
+}
+
+export function getLastSyncedSnapshot(
+  boundUserId: BoundUserId | null | undefined,
+): DesktopConfig | null {
+  return cloudSyncRuntime.lastSyncedSnapshotByUser.get(snapshotScopeKey(boundUserId)) ?? null;
+}
+
+export function clearLastSyncedSnapshot(boundUserId?: BoundUserId | null): void {
+  if (boundUserId === undefined) {
+    cloudSyncRuntime.lastSyncedSnapshotByUser.clear();
+    return;
+  }
+  cloudSyncRuntime.lastSyncedSnapshotByUser.delete(snapshotScopeKey(boundUserId));
+}
 
 export function registerConfigConflictHandler(handler: ConfigConflictHandler | null): void {
   cloudSyncRuntime.configConflictHandler = handler;

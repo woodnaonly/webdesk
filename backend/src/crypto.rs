@@ -20,6 +20,8 @@ pub struct Claims {
     pub iat: u64,
     #[serde(default)]
     pub ver: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sid: Option<String>,
 }
 
 /// Hash a plaintext password using Argon2id with a cryptographically random salt.
@@ -112,11 +114,23 @@ pub fn sign_jwt(
     sign_jwt_with_version(user_id, username, 0, secret, expires_days)
 }
 
-/// Sign an HS256 JWT pinned to a specific `token_version`.
+/// Sign an HS256 JWT pinned to a specific `token_version` (legacy token without `sid`).
 pub fn sign_jwt_with_version(
     user_id: &str,
     username: &str,
     token_version: i64,
+    secret: &str,
+    expires_days: i64,
+) -> AppResult<String> {
+    sign_jwt_with_session(user_id, username, token_version, None, secret, expires_days)
+}
+
+/// Sign an HS256 JWT pinned to a specific `token_version` and optional independent session ID (`sid`).
+pub fn sign_jwt_with_session(
+    user_id: &str,
+    username: &str,
+    token_version: i64,
+    session_id: Option<&str>,
     secret: &str,
     expires_days: i64,
 ) -> AppResult<String> {
@@ -129,6 +143,7 @@ pub fn sign_jwt_with_version(
         iat: now.timestamp().max(0) as u64,
         exp: exp.timestamp().max(0) as u64,
         ver: token_version,
+        sid: session_id.map(ToString::to_string),
     };
 
     encode(
@@ -143,6 +158,7 @@ pub fn sign_jwt_with_version(
 pub fn verify_jwt(token: &str, secret: &str) -> AppResult<Claims> {
     let mut validation = Validation::new(Algorithm::HS256);
     validation.validate_exp = true;
+    validation.leeway = 0;
     decode::<Claims>(
         token,
         &DecodingKey::from_secret(secret.as_bytes()),

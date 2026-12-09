@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use axum::{
     extract::{FromRef, FromRequestParts},
@@ -8,22 +8,49 @@ use axum_extra::extract::CookieJar;
 
 use crate::{
     config::AppConfig,
-    crypto,
+    crypto, db,
     error::AppError,
-    models::{AppState, AuthCacheLookup},
+    middleware::request_id::REQUEST_ID_HEADER,
+    models::{AppState, AuthCacheLookup, SessionCacheLookup, SESSION_LAST_SEEN_THROTTLE},
 };
 
 pub const AUTH_COOKIE_NAME: &str = "webdesk_token";
+const ADMIN_READ_RATE_LIMIT_PER_MIN: usize = 180;
+const ADMIN_WRITE_RATE_LIMIT_PER_MIN: usize = 60;
 
 #[derive(Debug, Clone)]
 pub struct AuthUser {
     pub user_id: String,
     pub username: String,
+    pub role: String,
     pub token_version: i64,
+    pub session_id: Option<String>,
+}
+
+/// Strict administrator extractor for `/api/v1/admin/*`:
+/// 1. Explicitly rejects browser extension origins (`chrome-extension://`, `moz-extension://`).
+/// 2. Authenticates via `AuthUser` (Bearer/Cookie + fail-closed Cookie CSRF + active session check).
+/// 3. Re-verifies live `role == 'admin'` and `disabled_at IS NULL` directly against `read_db`
+///    (eliminating stale privilege windows after demotion or disable).
+/// 4. Applies dedicated per-admin sliding-window rate limiting (`admin_rate_limiter`).
+#[derive(Debug, Clone)]
+pub struct AdminUser {
+    pub user_id: String,
+    pub username: String,
+    pub token_version: i64,
+    pub session_id: Option<String>,
+    pub request_id: String,
 }
 
 #[derive(Debug, Clone)]
 pub struct OptionalAuthUser(pub Option<AuthUser>);
+
+/// Auth extractor for `POST /api/v1/auth/logout`:
+/// tries `Authorization: Bearer <token>` first; if Bearer is absent or invalid/expired/revoked,
+/// falls back to the `webdesk_token` Cookie (enforcing CSRF origin check) so a stale Bearer header
+/// never leaves an active Cookie session unrevoked on logout.
+#[derive(Debug, Clone)]
+pub struct LogoutAuthUser(pub Option<AuthUser>);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TokenSource {
@@ -31,31 +58,41 @@ enum TokenSource {
     Cookie,
 }
 
+fn extract_bearer_token(headers: &axum::http::HeaderMap) -> Option<String> {
+    let auth_header = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())?;
+    let trimmed = auth_header.trim();
+    if trimmed.len() > 7
+        && trimmed
+            .as_bytes()
+            .get(..7)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"bearer "))
+    {
+        let token = trimmed[7..].trim();
+        if !token.is_empty() {
+            return Some(token.to_string());
+        }
+    }
+    None
+}
+
+fn extract_cookie_token(headers: &axum::http::HeaderMap) -> Option<String> {
+    let jar = CookieJar::from_headers(headers);
+    let cookie = jar.get(AUTH_COOKIE_NAME)?;
+    let token = cookie.value().trim();
+    (!token.is_empty()).then(|| token.to_string())
+}
+
 /// Extract JWT token from `Authorization: Bearer <token>` first,
 /// falling back to the `webdesk_token` HttpOnly cookie.
 fn extract_token_from_parts(parts: &Parts) -> Option<(String, TokenSource)> {
-    if let Some(auth_header) = parts
-        .headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-    {
-        let trimmed = auth_header.trim();
-        if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
-            let token = trimmed[7..].trim();
-            if !token.is_empty() {
-                return Some((token.to_string(), TokenSource::Bearer));
-            }
-        }
+    if let Some(token) = extract_bearer_token(&parts.headers) {
+        return Some((token, TokenSource::Bearer));
     }
-
-    let jar = CookieJar::from_headers(&parts.headers);
-    if let Some(cookie) = jar.get(AUTH_COOKIE_NAME) {
-        let token = cookie.value().trim();
-        if !token.is_empty() {
-            return Some((token.to_string(), TokenSource::Cookie));
-        }
+    if let Some(token) = extract_cookie_token(&parts.headers) {
+        return Some((token, TokenSource::Cookie));
     }
-
     None
 }
 
@@ -216,63 +253,177 @@ fn validate_cookie_csrf_origin(parts: &Parts, config: &AppConfig) -> Result<(), 
     ))
 }
 
+async fn verify_session_if_present(
+    user_id: &str,
+    session_id: Option<&str>,
+    app_state: &AppState,
+) -> Result<(), AppError> {
+    let Some(sid) = session_id else {
+        // Legacy JWT without `sid` claim remains valid as long as `token_version` matches.
+        return Ok(());
+    };
+
+    let now = chrono::Utc::now();
+    match app_state.lookup_cached_session(sid).await {
+        SessionCacheLookup::Active {
+            user_id: cached_uid,
+            expires_at,
+            needs_last_seen_touch,
+        } => {
+            if cached_uid != user_id {
+                return Err(AppError::session_revoked("登录状态已失效，请重新登录"));
+            }
+            if expires_at <= now {
+                return Err(AppError::Unauthorized("登录已过期，请重新登录".to_string()));
+            }
+            if needs_last_seen_touch {
+                app_state.queue_session_last_seen_touch(sid, db::format_utc_rfc3339(now));
+            }
+            return Ok(());
+        }
+        SessionCacheLookup::Revoked => {
+            return Err(AppError::session_revoked("登录状态已失效，请重新登录"));
+        }
+        SessionCacheLookup::Miss => {
+            if app_state.is_cached_missing_session(sid).await {
+                return Err(AppError::session_revoked("登录状态已失效，请重新登录"));
+            }
+        }
+    }
+
+    let row: Option<(String, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT user_id, last_seen_at, expires_at, revoked_at FROM user_sessions WHERE id = ?1 LIMIT 1",
+    )
+    .bind(sid)
+    .fetch_optional(&app_state.read_db)
+    .await
+    .map_err(AppError::Database)?;
+
+    let Some((db_user_id, last_seen_str, expires_str, revoked_at)) = row else {
+        app_state.set_cached_missing_session(sid.to_string()).await;
+        return Err(AppError::session_revoked("登录状态已失效，请重新登录"));
+    };
+
+    if db_user_id != user_id || revoked_at.is_some() {
+        app_state.invalidate_session_cache(sid).await;
+        return Err(AppError::session_revoked("登录状态已失效，请重新登录"));
+    }
+
+    let expires_at = chrono::DateTime::parse_from_rfc3339(&expires_str)
+        .map(|dt| dt.with_timezone(&chrono::Utc))
+        .map_err(|_| AppError::session_revoked("登录状态已失效，请重新登录"))?;
+
+    if expires_at <= now {
+        let cached_ok = app_state
+            .set_cached_session(sid.to_string(), db_user_id, expires_at, true)
+            .await;
+        if !cached_ok {
+            return Err(AppError::session_revoked("登录状态已失效，请重新登录"));
+        }
+        return Err(AppError::Unauthorized("登录已过期，请重新登录".to_string()));
+    }
+
+    let throttle_secs = SESSION_LAST_SEEN_THROTTLE.as_secs() as i64;
+    let should_touch = chrono::DateTime::parse_from_rfc3339(&last_seen_str)
+        .map(|dt| (now - dt.with_timezone(&chrono::Utc)).num_seconds() >= throttle_secs)
+        .unwrap_or(true);
+
+    let cached_ok = app_state
+        .set_cached_session(sid.to_string(), db_user_id, expires_at, true)
+        .await;
+    if !cached_ok {
+        return Err(AppError::session_revoked("登录状态已失效，请重新登录"));
+    }
+
+    if should_touch {
+        app_state.queue_session_last_seen_touch(sid, db::format_utc_rfc3339(now));
+    }
+
+    Ok(())
+}
+
 async fn verify_token_and_version(token: &str, app_state: &AppState) -> Result<AuthUser, AppError> {
     let claims = crypto::verify_jwt_with_fallback(
         token,
-        &app_state.config.jwt_secret,
-        app_state.config.jwt_secret_previous.as_deref(),
+        app_state.config.jwt_secret.as_str(),
+        app_state
+            .config
+            .jwt_secret_previous
+            .as_deref()
+            .map(String::as_str),
     )?;
 
     match app_state.lookup_cached_auth_user(&claims.sub).await {
         AuthCacheLookup::Hit {
             username,
+            role,
+            disabled,
             token_version: cached_token_version,
         } => {
-            if claims.ver != cached_token_version {
-                return Err(AppError::Unauthorized(
-                    "登录状态已失效，请重新登录".to_string(),
-                ));
+            if disabled {
+                return Err(AppError::account_disabled("账号已被禁用，请联系管理员"));
             }
+            if claims.ver != cached_token_version {
+                return Err(AppError::session_revoked("登录状态已失效，请重新登录"));
+            }
+            verify_session_if_present(&claims.sub, claims.sid.as_deref(), app_state).await?;
             return Ok(AuthUser {
                 user_id: claims.sub,
                 username,
+                role,
                 token_version: claims.ver,
+                session_id: claims.sid,
             });
+        }
+        AuthCacheLookup::Disabled(_) => {
+            return Err(AppError::account_disabled("账号已被禁用，请联系管理员"));
         }
         AuthCacheLookup::VersionFloor(min_token_version) => {
             if claims.ver < min_token_version {
-                return Err(AppError::Unauthorized(
-                    "登录状态已失效，请重新登录".to_string(),
-                ));
+                return Err(AppError::session_revoked("登录状态已失效，请重新登录"));
             }
         }
         AuthCacheLookup::Miss => {}
     }
 
-    let row: Option<(String, i64)> =
-        sqlx::query_as("SELECT username, token_version FROM users WHERE id = ?1 LIMIT 1")
-            .bind(&claims.sub)
-            .fetch_optional(&app_state.read_db)
-            .await
-            .map_err(AppError::Database)?;
+    let row: Option<(String, String, Option<String>, i64)> = sqlx::query_as(
+        "SELECT username, role, disabled_at, token_version FROM users WHERE id = ?1 LIMIT 1",
+    )
+    .bind(&claims.sub)
+    .fetch_optional(&app_state.read_db)
+    .await
+    .map_err(AppError::Database)?;
 
-    let (username, db_token_version) =
+    let (username, role, disabled_at, db_token_version) =
         row.ok_or_else(|| AppError::Unauthorized("用户不存在或登录已过期".to_string()))?;
+    let is_disabled = disabled_at.is_some();
 
-    let effective_token_version = app_state
-        .set_cached_auth_user(claims.sub.clone(), username.clone(), db_token_version)
+    let (effective_token_version, effective_disabled) = app_state
+        .set_cached_auth_user_full(
+            claims.sub.clone(),
+            username.clone(),
+            role.clone(),
+            is_disabled,
+            db_token_version,
+        )
         .await;
 
-    if claims.ver != effective_token_version {
-        return Err(AppError::Unauthorized(
-            "登录状态已失效，请重新登录".to_string(),
-        ));
+    if effective_disabled {
+        return Err(AppError::account_disabled("账号已被禁用，请联系管理员"));
     }
+
+    if claims.ver != effective_token_version {
+        return Err(AppError::session_revoked("登录状态已失效，请重新登录"));
+    }
+
+    verify_session_if_present(&claims.sub, claims.sid.as_deref(), app_state).await?;
 
     Ok(AuthUser {
         user_id: claims.sub,
         username,
+        role,
         token_version: claims.ver,
+        session_id: claims.sid,
     })
 }
 
@@ -293,6 +444,114 @@ where
         }
 
         verify_token_and_version(&token, &app_state).await
+    }
+}
+
+fn is_browser_extension_origin(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.starts_with("chrome-extension://") || lower.starts_with("moz-extension://")
+}
+
+impl<S> FromRequestParts<S> for AdminUser
+where
+    S: Send + Sync,
+    Arc<AppState>: FromRef<S>,
+{
+    type Rejection = AppError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        if let Some(origin) = parts
+            .headers
+            .get(header::ORIGIN)
+            .and_then(|v| v.to_str().ok())
+        {
+            if is_browser_extension_origin(origin) {
+                return Err(AppError::Forbidden(
+                    "管理接口禁止来自浏览器扩展的请求".to_string(),
+                ));
+            }
+        }
+        if let Some(referer) = parts
+            .headers
+            .get(header::REFERER)
+            .and_then(|v| v.to_str().ok())
+        {
+            if is_browser_extension_origin(referer) {
+                return Err(AppError::Forbidden(
+                    "管理接口禁止来自浏览器扩展的请求".to_string(),
+                ));
+            }
+        }
+
+        let auth = AuthUser::from_request_parts(parts, state).await?;
+        let app_state = Arc::<AppState>::from_ref(state);
+
+        // Always verify live admin role & active status from SQLite read pool
+        let live: Option<(String, Option<String>)> =
+            sqlx::query_as("SELECT role, disabled_at FROM users WHERE id = ?1 LIMIT 1")
+                .bind(&auth.user_id)
+                .fetch_optional(&app_state.read_db)
+                .await
+                .map_err(AppError::Database)?;
+
+        let Some((live_role, live_disabled_at)) = live else {
+            return Err(AppError::Unauthorized("用户不存在或登录已过期".to_string()));
+        };
+
+        if live_disabled_at.is_some() {
+            return Err(AppError::account_disabled("账号已被禁用，请联系管理员"));
+        }
+
+        if live_role != "admin" {
+            return Err(AppError::admin_required("需要管理员权限才能执行此操作"));
+        }
+
+        let is_write = matches!(
+            parts.method,
+            Method::POST | Method::PUT | Method::DELETE | Method::PATCH
+        );
+        let (rl_key, rl_limit) = if is_write {
+            (
+                format!("admin_write:user:{}", auth.user_id),
+                ADMIN_WRITE_RATE_LIMIT_PER_MIN,
+            )
+        } else {
+            (
+                format!("admin_read:user:{}", auth.user_id),
+                ADMIN_READ_RATE_LIMIT_PER_MIN,
+            )
+        };
+        if !app_state.admin_rate_limiter.check_and_record(
+            &rl_key,
+            Duration::from_secs(60),
+            rl_limit,
+        ) {
+            tracing::warn!(
+                event = "admin.rate_limited",
+                user_id = %auth.user_id,
+                username = %auth.username,
+                is_write,
+                "Admin API rate limit exceeded (429)"
+            );
+            return Err(AppError::TooManyRequests(
+                "管理操作过于频繁，请稍后再试".to_string(),
+            ));
+        }
+
+        let request_id = parts
+            .headers
+            .get(&REQUEST_ID_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+
+        Ok(AdminUser {
+            user_id: auth.user_id,
+            username: auth.username,
+            token_version: auth.token_version,
+            session_id: auth.session_id,
+            request_id,
+        })
     }
 }
 
@@ -325,6 +584,50 @@ where
             Err(_) => None,
         };
         Ok(OptionalAuthUser(user))
+    }
+}
+
+impl<S> FromRequestParts<S> for LogoutAuthUser
+where
+    S: Send + Sync,
+    Arc<AppState>: FromRef<S>,
+{
+    type Rejection = AppError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let app_state = Arc::<AppState>::from_ref(state);
+
+        if let Some(bearer_token) = extract_bearer_token(&parts.headers) {
+            match verify_token_and_version(&bearer_token, &app_state).await {
+                Ok(user) => return Ok(LogoutAuthUser(Some(user))),
+                Err(AppError::Database(db_err)) => {
+                    tracing::error!(
+                        error = %db_err,
+                        "Database error while verifying Bearer token in LogoutAuthUser"
+                    );
+                }
+                Err(_) => {}
+            }
+        }
+
+        let Some(cookie_token) = extract_cookie_token(&parts.headers) else {
+            return Ok(LogoutAuthUser(None));
+        };
+
+        validate_cookie_csrf_origin(parts, &app_state.config)?;
+
+        let user = match verify_token_and_version(&cookie_token, &app_state).await {
+            Ok(u) => Some(u),
+            Err(AppError::Database(db_err)) => {
+                tracing::error!(
+                    error = %db_err,
+                    "Database error while verifying Cookie token in LogoutAuthUser"
+                );
+                None
+            }
+            Err(_) => None,
+        };
+        Ok(LogoutAuthUser(user))
     }
 }
 

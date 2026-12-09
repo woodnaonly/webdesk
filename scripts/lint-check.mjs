@@ -23,6 +23,7 @@ const UTF8_DIRS = [
 const EXTRA_UTF8_TARGETS = [
   'package.json',
   'pnpm-workspace.yaml',
+  '.node-version',
   'biome.json',
   'rust-toolchain.toml',
   'frontend/package.json',
@@ -33,6 +34,7 @@ const EXTRA_UTF8_TARGETS = [
   'frontend/vite.config.ts',
   'frontend/vitest.config.ts',
   'frontend/index.html',
+  'frontend/admin.html',
   'frontend/public/sw.js',
   'frontend/public/manifest.webmanifest',
   'extension/package.json',
@@ -41,6 +43,8 @@ const EXTRA_UTF8_TARGETS = [
   'extension/vitest.config.ts',
   'extension/public/manifest.json',
   'extension/README.md',
+  'extension/PRIVACY.md',
+  'packages/shared/constants.json',
   'packages/shared/package.json',
   'packages/shared/tsconfig.json',
   'packages/shared/tsconfig.src.json',
@@ -49,6 +53,7 @@ const EXTRA_UTF8_TARGETS = [
   'Dockerfile',
   'docker-compose.yml',
   'docker-compose.build.yml',
+  'docker-compose.rootless.yml',
   'docker-entrypoint.sh',
   '.gitattributes',
   '.gitignore',
@@ -63,7 +68,7 @@ const EXTRA_UTF8_TARGETS = [
   'README_EN.md',
 ];
 
-const EXTRA_AUDITED_CODE_FILES = new Set();
+const EXTRA_AUDITED_CODE_FILES = new Set(['frontend/public/sw.js']);
 const CODE_EXTENSIONS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs']);
 const BINARY_EXTENSIONS = new Set([
   '.png',
@@ -194,9 +199,129 @@ function findRegexEndOnLine(chars, startIdx, len) {
   return -1;
 }
 
+function skipJsWhitespace(chars, idx, len) {
+  let k = idx;
+  while (
+    k < len &&
+    (chars[k] === ' ' || chars[k] === '\t' || chars[k] === '\r' || chars[k] === '\n')
+  ) {
+    k += 1;
+  }
+  return k;
+}
+
 /**
- * Distinguish JSX opening tag `<Tag ...>` from TypeScript generic `<T,>` / `<T extends Foo>` / `<T = Bar>`
- * when scanning `.tsx` / `.jsx` files at an expression-start position.
+ * Checks whether `>` at `gtIdx` is followed by a TypeScript generic arrow function signature
+ * (`(...) =>` or `(...): ReturnType =>`) rather than JSX child text like `<span>(optional)</span>`.
+ */
+function looksLikeGenericArrowAfterCloseAngle(chars, gtIdx, len) {
+  const openParen = skipJsWhitespace(chars, gtIdx + 1, len);
+  if (openParen >= len || chars[openParen] !== '(') {
+    return false;
+  }
+
+  let k = openParen + 1;
+  let parenDepth = 1;
+  while (k < len && parenDepth > 0) {
+    const c = chars[k];
+    const nx = k + 1 < len ? chars[k + 1] : '';
+    if (c === '/' && nx === '/') {
+      k += 2;
+      while (k < len && chars[k] !== '\n') k += 1;
+      continue;
+    }
+    if (c === '/' && nx === '*') {
+      k += 2;
+      while (k < len && !(chars[k] === '*' && chars[k + 1] === '/')) k += 1;
+      k = Math.min(len, k + 2);
+      continue;
+    }
+    if (c === "'" || c === '"' || c === '`') {
+      const q = c;
+      k += 1;
+      while (k < len && chars[k] !== q) {
+        if (chars[k] === '\\') {
+          k += 2;
+          continue;
+        }
+        k += 1;
+      }
+      k += 1;
+      continue;
+    }
+    if (c === '(') parenDepth += 1;
+    else if (c === ')') parenDepth -= 1;
+    k += 1;
+  }
+  if (parenDepth !== 0) {
+    return false;
+  }
+
+  k = skipJsWhitespace(chars, k, len);
+  if (k + 1 < len && chars[k] === '=' && chars[k + 1] === '>') {
+    return true;
+  }
+
+  // Support explicit return type annotation: `<T>(x: T): ReturnType =>`
+  if (k < len && chars[k] === ':') {
+    k += 1;
+    let braceDepth = 0;
+    let bracketDepth = 0;
+    let angleDepth = 0;
+    let pDepth = 0;
+    while (k < len) {
+      const c = chars[k];
+      const nx = k + 1 < len ? chars[k + 1] : '';
+      if (c === '/' && nx === '/') {
+        k += 2;
+        while (k < len && chars[k] !== '\n') k += 1;
+        continue;
+      }
+      if (c === '/' && nx === '*') {
+        k += 2;
+        while (k < len && !(chars[k] === '*' && chars[k + 1] === '/')) k += 1;
+        k = Math.min(len, k + 2);
+        continue;
+      }
+      if (c === "'" || c === '"' || c === '`') {
+        const q = c;
+        k += 1;
+        while (k < len && chars[k] !== q) {
+          if (chars[k] === '\\') {
+            k += 2;
+            continue;
+          }
+          k += 1;
+        }
+        k += 1;
+        continue;
+      }
+      if (braceDepth === 0 && bracketDepth === 0 && angleDepth === 0 && pDepth === 0) {
+        if (c === '=' && nx === '>') {
+          return true;
+        }
+        if ((c === '<' && nx === '/') || c === ';' || (c === '=' && nx !== '>')) {
+          return false;
+        }
+      }
+      if (c === '{') braceDepth += 1;
+      else if (c === '}' && braceDepth > 0) braceDepth -= 1;
+      else if (c === '[') bracketDepth += 1;
+      else if (c === ']' && bracketDepth > 0) bracketDepth -= 1;
+      else if (c === '<') angleDepth += 1;
+      else if (c === '>' && angleDepth > 0) angleDepth -= 1;
+      else if (c === '(') pDepth += 1;
+      else if (c === ')' && pDepth > 0) pDepth -= 1;
+      k += 1;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Distinguish JSX opening tag `<Tag ...>` from TypeScript generic `<T,>` / `<T extends Foo>` /
+ * `<T = Bar>` / `<T>(x: T) =>` when scanning `.tsx` / `.jsx` files at an expression-start position.
  */
 function matchJsxOpeningTagNameEnd(chars, ltIdx, len) {
   const first = ltIdx + 1 < len ? chars[ltIdx + 1] : '';
@@ -212,19 +337,22 @@ function matchJsxOpeningTagNameEnd(chars, ltIdx, len) {
   if (after === ',' || after === '<' || after === '=') {
     return -1;
   }
-  if (after === '>' || (after === '/' && chars[j + 1] === '>')) {
+  if (after === '>') {
+    if (looksLikeGenericArrowAfterCloseAngle(chars, j, len)) {
+      return -1;
+    }
+    return j;
+  }
+  if (after === '/' && chars[j + 1] === '>') {
     return j;
   }
   if (after === ' ' || after === '\t' || after === '\r' || after === '\n') {
-    // Peek next non-whitespace token to reject `<T extends ...>` or `<T = ...>`
-    let k = j;
-    while (
-      k < len &&
-      (chars[k] === ' ' || chars[k] === '\t' || chars[k] === '\r' || chars[k] === '\n')
-    ) {
-      k += 1;
-    }
+    // Peek next non-whitespace token to reject `<T extends ...>`, `<T = ...>`, or `<T >(x: T) =>`
+    const k = skipJsWhitespace(chars, j, len);
     if (chars[k] === '=' || chars[k] === ',') {
+      return -1;
+    }
+    if (chars[k] === '>' && looksLikeGenericArrowAfterCloseAngle(chars, k, len)) {
       return -1;
     }
     if (isIdentStart(chars[k])) {
@@ -758,53 +886,153 @@ export function parseWorkspaceCatalog(workspaceYamlText) {
   return catalog;
 }
 
-function checkWorkspaceDependencyParity() {
-  const rootPkg = JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), 'utf8'));
-  const workspaceYamlPath = path.join(rootDir, 'pnpm-workspace.yaml');
-  const workspaceCatalog = parseWorkspaceCatalog(fs.readFileSync(workspaceYamlPath, 'utf8'));
-  const fePkgPath = path.join(rootDir, 'frontend/package.json');
-  const extPkgPath = path.join(rootDir, 'extension/package.json');
-  const sharedPkgPath = path.join(rootDir, 'packages/shared/package.json');
-  const cargoTomlPath = path.join(rootDir, 'backend/Cargo.toml');
+export function parseWorkspacePackagePatterns(workspaceYamlText) {
+  const patterns = [];
+  let inPackages = false;
+  for (const rawLine of workspaceYamlText.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    if (!rawLine.startsWith(' ') && !rawLine.startsWith('\t')) {
+      inPackages = /^packages\s*:\s*$/.test(trimmed);
+      continue;
+    }
+    if (!inPackages) continue;
+    const match = trimmed.match(/^-\s*['"]?([^'"#]+?)['"]?\s*(?:#.*)?$/);
+    if (match) {
+      const pattern = match[1].trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
+      if (pattern) {
+        patterns.push(pattern);
+      }
+    }
+  }
+  return patterns;
+}
 
-  const fePkg = JSON.parse(fs.readFileSync(fePkgPath, 'utf8'));
-  const extPkg = JSON.parse(fs.readFileSync(extPkgPath, 'utf8'));
-  const sharedPkg = JSON.parse(fs.readFileSync(sharedPkgPath, 'utf8'));
+function expandWorkspacePattern(baseDir, pattern) {
+  const found = [];
+  if (!pattern.includes('*')) {
+    const pkgJson = path.join(baseDir, pattern, 'package.json');
+    if (fs.existsSync(pkgJson)) {
+      found.push(pattern);
+    }
+    return found;
+  }
 
-  for (const [label, pkg] of [
-    ['frontend/package.json', fePkg],
-    ['extension/package.json', extPkg],
-    ['packages/shared/package.json', sharedPkg],
-  ]) {
+  if (pattern.endsWith('/*') && !pattern.slice(0, -2).includes('*')) {
+    const parentRel = pattern.slice(0, -2);
+    const parentAbs = path.join(baseDir, parentRel);
+    if (!fs.existsSync(parentAbs)) return found;
+    for (const entry of fs.readdirSync(parentAbs, { withFileTypes: true })) {
+      if (!entry.isDirectory() || IGNORED_DIRS.has(entry.name)) continue;
+      const pkgJson = path.join(parentAbs, entry.name, 'package.json');
+      if (fs.existsSync(pkgJson)) {
+        found.push(`${parentRel}/${entry.name}`);
+      }
+    }
+    return found;
+  }
+
+  // Generic glob fallback (e.g. `packages/**`)
+  const prefix = pattern.split('*')[0].replace(/\/+$/, '');
+  const startDir = prefix ? path.join(baseDir, prefix) : baseDir;
+  const regex = dockerignorePatternToRegex(pattern);
+  const walkDirs = (dir) => {
+    if (!fs.existsSync(dir)) return;
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (!entry.isDirectory() || IGNORED_DIRS.has(entry.name)) continue;
+      const full = path.join(dir, entry.name);
+      const rel = path.relative(baseDir, full).split(path.sep).join('/');
+      if (regex.test(rel) && fs.existsSync(path.join(full, 'package.json'))) {
+        found.push(rel);
+      }
+      walkDirs(full);
+    }
+  };
+  walkDirs(startDir);
+  return found;
+}
+
+/**
+ * Dynamically resolves workspace subpackage directories from `pnpm-workspace.yaml` `packages:`.
+ */
+export function resolveWorkspacePackageDirs(baseDir = rootDir, workspaceYamlText = null) {
+  const yamlText =
+    workspaceYamlText ?? fs.readFileSync(path.join(baseDir, 'pnpm-workspace.yaml'), 'utf8');
+  const patterns = parseWorkspacePackagePatterns(yamlText);
+  const included = new Set();
+
+  for (const rawPattern of patterns) {
+    if (rawPattern.startsWith('!')) {
+      const negPattern = rawPattern.slice(1).trim();
+      if (!negPattern) continue;
+      const negRegex = dockerignorePatternToRegex(negPattern);
+      for (const rel of [...included]) {
+        if (negRegex.test(rel)) {
+          included.delete(rel);
+        }
+      }
+      continue;
+    }
+    for (const rel of expandWorkspacePattern(baseDir, rawPattern)) {
+      included.add(rel);
+    }
+  }
+
+  return [...included].sort();
+}
+
+export function checkWorkspaceDependencyParity(baseDir = rootDir) {
+  const parityErrors = [];
+  const rootPkg = JSON.parse(fs.readFileSync(path.join(baseDir, 'package.json'), 'utf8'));
+  const workspaceYamlPath = path.join(baseDir, 'pnpm-workspace.yaml');
+  const workspaceYamlText = fs.readFileSync(workspaceYamlPath, 'utf8');
+  const workspaceCatalog = parseWorkspaceCatalog(workspaceYamlText);
+  const packageDirs = resolveWorkspacePackageDirs(baseDir, workspaceYamlText);
+
+  if (packageDirs.length === 0) {
+    parityErrors.push(
+      'Failed to resolve any workspace subpackages from pnpm-workspace.yaml packages:',
+    );
+  }
+
+  const workspacePackages = [];
+  for (const relDir of packageDirs) {
+    const label = `${relDir}/package.json`;
+    const pkgPath = path.join(baseDir, relDir, 'package.json');
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
     if (pkg.version !== rootPkg.version) {
-      errors.push(
+      parityErrors.push(
         `Workspace version drift: ${label} (${pkg.version}) !== root package.json (${rootPkg.version})`,
+      );
+    }
+    workspacePackages.push([label, { ...pkg.devDependencies, ...pkg.dependencies }]);
+  }
+
+  const cargoTomlPath = path.join(baseDir, 'backend/Cargo.toml');
+  if (fs.existsSync(cargoTomlPath)) {
+    const cargoTomlText = fs.readFileSync(cargoTomlPath, 'utf8');
+    const cargoVersion = parseCargoPackageVersion(cargoTomlText);
+    if (!cargoVersion) {
+      parityErrors.push('Failed to parse [package].version from backend/Cargo.toml');
+    } else if (cargoVersion !== rootPkg.version) {
+      parityErrors.push(
+        `Workspace version drift: backend/Cargo.toml (${cargoVersion}) !== root package.json (${rootPkg.version})`,
       );
     }
   }
 
-  const cargoTomlText = fs.readFileSync(cargoTomlPath, 'utf8');
-  const cargoVersion = parseCargoPackageVersion(cargoTomlText);
-  if (!cargoVersion) {
-    errors.push('Failed to parse [package].version from backend/Cargo.toml');
-  } else if (cargoVersion !== rootPkg.version) {
-    errors.push(
-      `Workspace version drift: backend/Cargo.toml (${cargoVersion}) !== root package.json (${rootPkg.version})`,
-    );
-  }
-
-  const manifestPath = path.join(rootDir, 'extension/public/manifest.json');
+  const manifestPath = path.join(baseDir, 'extension/public/manifest.json');
   if (fs.existsSync(manifestPath)) {
     const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
     const numericCore = String(rootPkg.version).split('-', 1)[0];
     const isPrerelease = String(rootPkg.version).includes('-');
     if (manifest.version !== numericCore) {
-      errors.push(
+      parityErrors.push(
         `MV3 manifest version drift: extension/public/manifest.json version (${manifest.version}) !== numeric core (${numericCore}) of root package.json (${rootPkg.version})`,
       );
     }
     if (isPrerelease && manifest.version_name !== rootPkg.version) {
-      errors.push(
+      parityErrors.push(
         `MV3 manifest prerelease drift: extension/public/manifest.json version_name (${manifest.version_name ?? ''}) !== root package.json (${rootPkg.version})`,
       );
     } else if (
@@ -812,28 +1040,18 @@ function checkWorkspaceDependencyParity() {
       manifest.version_name !== undefined &&
       manifest.version_name !== rootPkg.version
     ) {
-      errors.push(
+      parityErrors.push(
         `MV3 manifest version_name drift: extension/public/manifest.json version_name (${manifest.version_name}) must be omitted or equal to ${rootPkg.version}`,
       );
     }
   }
-
-  const feAll = { ...fePkg.devDependencies, ...fePkg.dependencies };
-  const extAll = { ...extPkg.devDependencies, ...extPkg.dependencies };
-  const sharedAll = { ...sharedPkg.devDependencies, ...sharedPkg.dependencies };
-
-  const workspacePackages = [
-    ['frontend/package.json', feAll],
-    ['extension/package.json', extAll],
-    ['packages/shared/package.json', sharedAll],
-  ];
 
   const allDepNames = new Set();
   for (const [label, deps] of workspacePackages) {
     for (const [depName, spec] of Object.entries(deps)) {
       allDepNames.add(depName);
       if (spec === 'catalog:' && !workspaceCatalog.has(depName)) {
-        errors.push(
+        parityErrors.push(
           `Undefined pnpm catalog dependency "${depName}" referenced in ${label} (missing from pnpm-workspace.yaml catalog:)`,
         );
       }
@@ -856,21 +1074,232 @@ function checkWorkspaceDependencyParity() {
       }
 
       if (!workspaceCatalog.has(depName)) {
-        errors.push(
+        parityErrors.push(
           `Shared dependency "${depName}" (used by ${occurrences.map(([l]) => l).join(', ')}) must be defined under pnpm-workspace.yaml catalog:`,
         );
       }
 
       for (const [label, versionSpec] of occurrences) {
         if (versionSpec !== 'catalog:') {
-          errors.push(
+          parityErrors.push(
             `Shared dependency "${depName}" in ${label} must use "catalog:" (found "${versionSpec}")`,
           );
         }
       }
     }
   }
-  return sharedCount;
+
+  return {
+    ok: parityErrors.length === 0,
+    sharedCount,
+    packageDirs,
+    errors: parityErrors,
+  };
+}
+
+const ROOT_COMPOSE_ONLY_ENV_KEYS = new Set(['WEBDESK_IMAGE', 'BIND_HOST', 'MEM_LIMIT']);
+const BACKEND_LOCAL_ONLY_ENV_KEYS = new Set([
+  'HOST',
+  'DEV_MODE',
+  'DATABASE_URL',
+  'UPLOAD_DIR',
+  'FRONTEND_DIST_DIR',
+]);
+
+export function parseEnvExampleKeys(envText) {
+  const keys = new Set();
+  for (const rawLine of String(envText ?? '').split(/\r?\n/)) {
+    const activeMatch = rawLine.match(/^\s*([A-Z][A-Z0-9_]{2,})\s*=/);
+    if (activeMatch) {
+      keys.add(activeMatch[1]);
+      continue;
+    }
+    const commentedMatch = rawLine.match(/^\s*#\s*([A-Z][A-Z0-9_]{2,})\s*=/);
+    if (commentedMatch) {
+      keys.add(commentedMatch[1]);
+    }
+  }
+  return keys;
+}
+
+/**
+ * Verifies that shared backend environment variable keys stay synchronized between root
+ * `.env.example` (Docker Compose production template) and `backend/.env.example` (local dev template).
+ */
+export function checkEnvExampleParity(baseDir = rootDir) {
+  const rootEnvPath = path.join(baseDir, '.env.example');
+  const backendEnvPath = path.join(baseDir, 'backend', '.env.example');
+  const envErrors = [];
+
+  if (!fs.existsSync(rootEnvPath)) {
+    return { ok: false, sharedKeys: [], errors: ['Missing root .env.example'] };
+  }
+  if (!fs.existsSync(backendEnvPath)) {
+    return { ok: false, sharedKeys: [], errors: ['Missing backend/.env.example'] };
+  }
+
+  const rootKeys = parseEnvExampleKeys(fs.readFileSync(rootEnvPath, 'utf8'));
+  const backendKeys = parseEnvExampleKeys(fs.readFileSync(backendEnvPath, 'utf8'));
+
+  for (const key of [...rootKeys].sort()) {
+    if (!ROOT_COMPOSE_ONLY_ENV_KEYS.has(key) && !backendKeys.has(key)) {
+      envErrors.push(
+        `Env template drift: "${key}" is defined in .env.example but missing from backend/.env.example`,
+      );
+    }
+  }
+
+  for (const key of [...backendKeys].sort()) {
+    if (!BACKEND_LOCAL_ONLY_ENV_KEYS.has(key) && !rootKeys.has(key)) {
+      envErrors.push(
+        `Env template drift: "${key}" is defined in backend/.env.example but missing from .env.example`,
+      );
+    }
+  }
+
+  const sharedKeys = [...rootKeys]
+    .filter((k) => !ROOT_COMPOSE_ONLY_ENV_KEYS.has(k) && backendKeys.has(k))
+    .sort();
+
+  return {
+    ok: envErrors.length === 0,
+    sharedKeys,
+    errors: envErrors,
+  };
+}
+
+function stripCommentsPreservingStrings(source) {
+  let out = '';
+  let i = 0;
+  const len = source.length;
+  while (i < len) {
+    const ch = source[i];
+    const next = i + 1 < len ? source[i + 1] : '';
+    if (ch === '/' && next === '/') {
+      out += '  ';
+      i += 2;
+      while (i < len && source[i] !== '\n') {
+        out += ' ';
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      out += '  ';
+      i += 2;
+      while (i < len && !(source[i] === '*' && source[i + 1] === '/')) {
+        out += source[i] === '\n' ? '\n' : ' ';
+        i += 1;
+      }
+      if (i < len) {
+        out += '  ';
+        i += 2;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const quote = ch;
+      out += ch;
+      i += 1;
+      while (i < len && source[i] !== quote) {
+        if (source[i] === '\\' && i + 1 < len) {
+          out += source[i] + source[i + 1];
+          i += 2;
+          continue;
+        }
+        out += source[i];
+        i += 1;
+      }
+      if (i < len) {
+        out += source[i];
+        i += 1;
+      }
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+const EXTENSION_BOUNDARY_SUBDIRS = [
+  'extension/src/popup',
+  'extension/src/options',
+  'extension/src/background',
+];
+const FORBIDDEN_FRONTEND_ALIAS_RE = /^@\/(?:api|utils|store|hooks|components|data|types)(?:\/|$)/;
+
+/**
+ * Enforces module boundary isolation: forbids `extension/src/{popup,options,background}/**`
+ * from directly importing private `frontend/src` modules (`@/api/`, `@/utils/`, `@/store/`,
+ * `@/hooks/`, `../frontend/`, etc.), guiding shared logic into `@webdesk/shared`.
+ */
+export function checkExtensionImportBoundaries(baseDir = rootDir) {
+  const boundaryErrors = [];
+  const frontendDir = path.resolve(baseDir, 'frontend');
+  let checkedFiles = 0;
+
+  const importPatterns = [
+    /(?:^|[\s;])(?:import|export)\b[^;'"]*?\bfrom\s*['"]([^'"]+)['"]/g,
+    /(?:^|[\s;])import\s*['"]([^'"]+)['"]/g,
+    /\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g,
+  ];
+
+  for (const relSubdir of EXTENSION_BOUNDARY_SUBDIRS) {
+    const absSubdir = path.join(baseDir, relSubdir);
+    if (!fs.existsSync(absSubdir)) continue;
+
+    const files = walkFiles(absSubdir).filter((absPath) =>
+      CODE_EXTENSIONS.has(path.extname(absPath).toLowerCase()),
+    );
+    for (const absPath of files) {
+      checkedFiles += 1;
+      const relPath = path.relative(baseDir, absPath).split(path.sep).join('/');
+      const rawText = fs.readFileSync(absPath, 'utf8');
+      const cleaned = stripCommentsPreservingStrings(rawText);
+
+      const seenMatches = new Set();
+      for (const regex of importPatterns) {
+        regex.lastIndex = 0;
+        let match = regex.exec(cleaned);
+        while (match) {
+          const specifier = match[1].trim();
+          const matchOffset = match.index;
+          const key = `${matchOffset}:${specifier}`;
+          if (!seenMatches.has(key)) {
+            seenMatches.add(key);
+            const isForbiddenAlias = FORBIDDEN_FRONTEND_ALIAS_RE.test(specifier);
+            let isRelativeFrontendImport = false;
+            if (specifier.startsWith('.')) {
+              const resolvedTarget = path.resolve(path.dirname(absPath), specifier);
+              if (
+                resolvedTarget === frontendDir ||
+                resolvedTarget.startsWith(frontendDir + path.sep)
+              ) {
+                isRelativeFrontendImport = true;
+              }
+            } else if (/(?:^|\/)\.\.\/(?:.*\/)?frontend(?:\/|$)/.test(specifier)) {
+              isRelativeFrontendImport = true;
+            }
+
+            if (isForbiddenAlias || isRelativeFrontendImport) {
+              const lineNum = cleaned.slice(0, matchOffset).split('\n').length;
+              boundaryErrors.push(
+                `${relPath}:${lineNum}: Forbidden import "${specifier}" from private frontend/src inside extension/${relSubdir.split('/').pop()}; move shared logic to @webdesk/shared (or extension/src/shared/)`,
+              );
+            }
+          }
+          match = regex.exec(cleaned);
+        }
+      }
+    }
+  }
+
+  return {
+    ok: boundaryErrors.length === 0,
+    checkedFiles,
+    errors: boundaryErrors,
+  };
 }
 
 /**
@@ -885,31 +1314,37 @@ export function checkRustToolchainParity(baseDir = rootDir) {
       relPath: 'rust-toolchain.toml',
       regex: /^\s*channel\s*=\s*"([^"]+)"/m,
       label: 'rust-toolchain.toml [toolchain].channel',
+      allowDynamicToolchainToml: false,
     },
     {
       relPath: 'Dockerfile',
       regex: /^\s*ARG\s+RUST_VERSION\s*=\s*([^\s#]+)/m,
       label: 'Dockerfile ARG RUST_VERSION',
+      allowDynamicToolchainToml: false,
     },
     {
       relPath: '.github/workflows/ci.yml',
-      regex: /^\s*(?:toolchain|RUST_TOOLCHAIN)\s*:\s*['"]?([^\s'"#]+)['"]?/m,
+      regex: /^\s*(?:toolchain|RUST_TOOLCHAIN)\s*:\s*['"]?([0-9]+\.[0-9]+\.[0-9]+)['"]?/m,
       label: '.github/workflows/ci.yml Rust toolchain',
+      allowDynamicToolchainToml: true,
     },
     {
       relPath: '.github/workflows/release.yml',
-      regex: /^\s*(?:toolchain|RUST_TOOLCHAIN)\s*:\s*['"]?([^\s'"#]+)['"]?/m,
+      regex: /^\s*(?:toolchain|RUST_TOOLCHAIN)\s*:\s*['"]?([0-9]+\.[0-9]+\.[0-9]+)['"]?/m,
       label: '.github/workflows/release.yml Rust toolchain',
+      allowDynamicToolchainToml: true,
     },
     {
       relPath: 'README.md',
       regex: /\[!\[Rust\s+([0-9]+\.[0-9]+\.[0-9]+)\]\(https:\/\/img\.shields\.io\/badge\/Rust-\1-/m,
       label: 'README.md Rust version badge',
+      allowDynamicToolchainToml: false,
     },
     {
       relPath: 'README_EN.md',
       regex: /\[!\[Rust\s+([0-9]+\.[0-9]+\.[0-9]+)\]\(https:\/\/img\.shields\.io\/badge\/Rust-\1-/m,
       label: 'README_EN.md Rust version badge',
+      allowDynamicToolchainToml: false,
     },
   ];
 
@@ -931,11 +1366,27 @@ export function checkRustToolchainParity(baseDir = rootDir) {
     }
     const text = fs.readFileSync(absPath, 'utf8');
     const match = text.match(spec.regex);
-    if (!match?.[1]) {
-      parityErrors.push(`Failed to parse Rust version from ${spec.label}`);
+    if (match?.[1]) {
+      found.push({
+        relPath: spec.relPath,
+        label: spec.label,
+        version: match[1].trim(),
+        dynamic: false,
+      });
       continue;
     }
-    found.push({ relPath: spec.relPath, label: spec.label, version: match[1].trim() });
+
+    if (spec.allowDynamicToolchainToml && /rust-toolchain\.toml/.test(text) && found[0]?.version) {
+      found.push({
+        relPath: spec.relPath,
+        label: spec.label,
+        version: found[0].version,
+        dynamic: true,
+      });
+      continue;
+    }
+
+    parityErrors.push(`Failed to parse Rust version from ${spec.label}`);
   }
 
   if (found.length > 0) {
@@ -1177,8 +1628,11 @@ function runMain() {
     }
   }
 
-  // 2. Verify dependency & package version parity across workspace packages
-  const sharedDepCount = checkWorkspaceDependencyParity();
+  // 2. Verify dependency & package version parity across dynamically resolved workspace packages
+  const workspaceParity = checkWorkspaceDependencyParity(rootDir);
+  if (!workspaceParity.ok) {
+    errors.push(...workspaceParity.errors);
+  }
 
   // 3. Verify 6-way Rust toolchain version parity (rust-toolchain.toml, Dockerfile, ci.yml, release.yml, README.md, README_EN.md) and forbid duplicate backend/rust-toolchain.toml
   const rustParity = checkRustToolchainParity(rootDir);
@@ -1192,6 +1646,18 @@ function runMain() {
     errors.push(...dockerAssets.errors);
   }
 
+  // 5. Verify shared backend env keys stay synchronized between root .env.example and backend/.env.example
+  const envParity = checkEnvExampleParity(rootDir);
+  if (!envParity.ok) {
+    errors.push(...envParity.errors);
+  }
+
+  // 6. Verify extension/{popup,options,background} never import private frontend/src internals
+  const extBoundary = checkExtensionImportBoundaries(rootDir);
+  if (!extBoundary.ok) {
+    errors.push(...extBoundary.errors);
+  }
+
   if (errors.length > 0) {
     console.error(`[lint-check] FAILED with ${errors.length} issue(s):`);
     for (const err of errors) {
@@ -1201,7 +1667,7 @@ function runMain() {
   }
 
   console.log(
-    `[lint-check] OK — Checked ${visited.size} UTF-8/no-BOM files (${shellFiles.length} .sh LF-only), audited ${auditedCodeCount} source modules, verified ${sharedDepCount} shared dependency versions, Rust ${rustParity.version} parity across ${rustParity.sources.length} files, and ${dockerAssets.checked.length} Docker embedded asset(s).`,
+    `[lint-check] OK — Checked ${visited.size} UTF-8/no-BOM files (${shellFiles.length} .sh LF-only), audited ${auditedCodeCount} source modules, verified ${workspaceParity.sharedCount} shared dependency versions across ${workspaceParity.packageDirs.length} workspace packages, Rust ${rustParity.version} parity across ${rustParity.sources.length} files, ${dockerAssets.checked.length} Docker embedded asset(s), ${envParity.sharedKeys.length} shared env key(s), and ${extBoundary.checkedFiles} extension boundary file(s).`,
   );
 }
 

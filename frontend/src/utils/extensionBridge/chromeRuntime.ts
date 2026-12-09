@@ -9,6 +9,7 @@ import {
   DEFAULT_PERMITTED_HOSTS,
   EXTENSION_STORAGE_KEYS,
   type ExtensionMetadata,
+  type ExtensionMetaExistingUrl,
   type ExtensionMetaFolder,
   type ExtensionMetaPage,
   type ExtensionMetaUser,
@@ -31,6 +32,7 @@ export {
   type ChromeStorageChange,
   DEFAULT_PERMITTED_HOSTS,
   type ExtensionMetadata,
+  type ExtensionMetaExistingUrl,
   type ExtensionMetaFolder,
   type ExtensionMetaPage,
   type ExtensionMetaUser,
@@ -71,7 +73,16 @@ export function chromeStorageRemove(keys: string | string[]): void {
 export const isLoopbackServerHost = isLoopbackHostname;
 export const isNonLoopbackHttpServerUrl = isNonLoopbackHttpUrl;
 
+declare const __WEBDESK_IS_EXTENSION__: boolean | undefined;
+
 export function isChromeExtension(): boolean {
+  if (
+    typeof __WEBDESK_IS_EXTENSION__ === 'boolean' &&
+    typeof import.meta !== 'undefined' &&
+    import.meta.env?.PROD === true
+  ) {
+    return __WEBDESK_IS_EXTENSION__;
+  }
   return isChromeExtensionRuntime();
 }
 

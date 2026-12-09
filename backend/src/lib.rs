@@ -31,7 +31,7 @@ use crate::{
     config::AppConfig,
     error::AppError,
     middleware::request_id::{request_id_middleware, REQUEST_ID_HEADER},
-    models::{spawn_cache_cleanup_task, AppState},
+    models::{spawn_cache_cleanup_task, spawn_session_touch_flush_task, AppState},
 };
 
 const JSON_API_BODY_LIMIT_BYTES: usize = 1024 * 1024; // 1 MB default for regular JSON APIs
@@ -58,7 +58,7 @@ pub fn healthcheck_probe_url(host: &str, port: u16) -> String {
     format!("http://{host_header}/api/v1/health")
 }
 
-/// Zero-runtime synchronous CLI `--healthcheck` HTTP/1.1 probe over `std::net::TcpStream` (3s timeout).
+/// Zero-runtime synchronous CLI `--healthcheck` HTTP/1.1 probe over `std::net::TcpStream` (4s timeout).
 /// Runs before Tokio initialization so high-core hosts never hit container `pids_limit` during healthchecks.
 pub fn run_healthcheck_probe_for_host_sync(host: &str, port: u16) -> bool {
     use std::{
@@ -68,7 +68,7 @@ pub fn run_healthcheck_probe_for_host_sync(host: &str, port: u16) -> bool {
     };
 
     let (connect_host, host_header) = healthcheck_probe_target(host, port);
-    let timeout = Duration::from_secs(3);
+    let timeout = Duration::from_secs(4);
     let Ok(addrs) = (connect_host.as_str(), port).to_socket_addrs() else {
         return false;
     };
@@ -112,7 +112,7 @@ pub fn run_healthcheck_probe_sync(port: u16) -> bool {
     run_healthcheck_probe_for_host_sync(&host, port)
 }
 
-/// Lightweight built-in CLI `--healthcheck` HTTP probe (3s timeout), IPv4/IPv6 loopback aware.
+/// Lightweight built-in CLI `--healthcheck` HTTP probe (4s timeout), IPv4/IPv6 loopback aware.
 pub async fn run_healthcheck_probe_for_host(host: &str, port: u16) -> bool {
     let host_owned = host.to_string();
     tokio::task::spawn_blocking(move || run_healthcheck_probe_for_host_sync(&host_owned, port))
@@ -162,16 +162,49 @@ pub async fn init_app_state(config: AppConfig) -> Result<Arc<AppState>, AppError
     let (write_pool, read_pool) = db::init_db_pools(&config.database_url).await?;
     let _ = db::purge_expired_cache(&write_pool).await;
     let _ = db::purge_expired_shares(&write_pool).await;
+    let _ = db::purge_expired_user_sessions(&write_pool).await;
 
     let presets = Arc::new(seed::load_presets_with_fallback(&config.presets_path)?);
     seed::seed_if_needed_with_presets(&write_pool, &presets).await?;
 
-    let state = Arc::new(AppState::new_with_pools(
+    if !config.admin_users.is_empty() {
+        match db::bootstrap_admin_users(&write_pool, &config.admin_users).await {
+            Ok(promoted) => {
+                for (uid, uname) in promoted {
+                    tracing::info!(
+                        event = "admin.bootstrap.promoted",
+                        user_id = %uid,
+                        username = %uname,
+                        "Promoted existing account to admin role via ADMIN_USERS"
+                    );
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "Failed to run ADMIN_USERS bootstrap promotion");
+            }
+        }
+    }
+
+    let loaded_runtime_settings = db::load_runtime_settings(&read_pool, &config)
+        .await
+        .unwrap_or_else(|err| {
+            tracing::warn!(error = %err, "Failed to load dynamic system_settings; falling back to env defaults");
+            db::RuntimeSettings::from_config(&config)
+        });
+
+    let state = Arc::new(AppState::try_new_with_pools(
         write_pool, read_pool, config, presets,
-    ));
+    )?);
+    *state.runtime_settings.write().await = loaded_runtime_settings;
     let cleanup_handle =
         spawn_cache_cleanup_task(Arc::downgrade(&state), state.subscribe_shutdown());
     state.register_cleanup_task(cleanup_handle).await;
+
+    let session_flush_handle =
+        spawn_session_touch_flush_task(Arc::downgrade(&state), state.subscribe_shutdown());
+    state
+        .register_session_flush_task(session_flush_handle)
+        .await;
 
     Ok(state)
 }
@@ -266,16 +299,27 @@ fn build_cors_layer(config: &AppConfig) -> CorsLayer {
 }
 
 const BASELINE_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https:; img-src 'self' data: blob: https: http:; font-src 'self' data: https:; connect-src 'self' https: http:; frame-src https: http:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
+const ADMIN_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
 const BASELINE_PERMISSIONS_POLICY: &str =
     "camera=(), microphone=(), geolocation=(self), payment=(), usb=()";
+
+fn should_exclude_from_http_metrics(path: &str) -> bool {
+    matches!(
+        path,
+        "/metrics" | "/api/v1/metrics" | "/api/v1/health" | "/api/v1/livez"
+    )
+}
 
 async fn global_security_headers(
     State(state): State<Arc<AppState>>,
     req: Request,
     next: Next,
 ) -> Response {
+    let exclude_metrics = should_exclude_from_http_metrics(req.uri().path());
     let mut res = next.run(req).await;
-    state.metrics.record_http_status(res.status().as_u16());
+    if !exclude_metrics {
+        state.metrics.record_http_status(res.status().as_u16());
+    }
     let headers = res.headers_mut();
     headers
         .entry(header::X_CONTENT_TYPE_OPTIONS)
@@ -323,19 +367,41 @@ async fn spa_cache_headers(req: Request, next: Next) -> Response {
     res
 }
 
+async fn admin_spa_headers(req: Request, next: Next) -> Response {
+    let mut res = next.run(req).await;
+    let headers = res.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        HeaderName::from_static("x-robots-tag"),
+        HeaderValue::from_static("noindex, nofollow"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(ADMIN_CSP),
+    );
+    res
+}
+
 async fn upload_static_security_headers(req: Request, next: Next) -> Response {
     let mut res = next.run(req).await;
+    let is_success = res.status().is_success();
     let headers = res.headers_mut();
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(
-            "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox",
+            "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox; frame-ancestors 'none'",
         ),
     );
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
+    if is_success {
+        headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, max-age=31536000, immutable"),
+        );
+    }
     res
 }
 
@@ -354,6 +420,17 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .nest("/uploads", upload_router);
 
     let dist_dir = Path::new(&state.config.frontend_dist_dir);
+    let admin_html = dist_dir.join("admin.html");
+    if admin_html.is_file() {
+        let admin_spa_router = Router::new()
+            .route_service("/admin", ServeFile::new(&admin_html))
+            .route_service("/admin/", ServeFile::new(&admin_html))
+            .route_service("/admin.html", ServeFile::new(&admin_html))
+            .route_service("/admin/{*path}", ServeFile::new(&admin_html))
+            .layer(axum_middleware::from_fn(admin_spa_headers));
+        router = router.merge(admin_spa_router);
+    }
+
     let index_html = dist_dir.join("index.html");
     if index_html.is_file() {
         let spa_router = Router::new()
@@ -649,7 +726,14 @@ mod tests {
                 .headers()
                 .get(header::CONTENT_SECURITY_POLICY)
                 .and_then(|v| v.to_str().ok()),
-            Some("default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox")
+            Some("default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox; frame-ancestors 'none'")
+        );
+        assert_eq!(
+            static_res
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, max-age=31536000, immutable")
         );
         assert_eq!(
             static_res

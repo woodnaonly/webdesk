@@ -1,8 +1,11 @@
+export const ALLOWED_STYLE_SRC_ORIGINS: readonly string[];
+export const VALID_FIREFOX_DATA_COLLECTION_PERMISSIONS: ReadonlySet<string>;
 export function readDefaultOfficialServerUrl(repoRootDir?: string): string | null;
 export function verifyManifestVersionSync(
   manifest: { version?: unknown; version_name?: unknown } | null | undefined,
   rawPkgVersion: unknown,
 ): string[];
+export function scanDistAssetJsForRemoteCode(source: string, relPath: string): string[];
 export function scanHtmlForForbiddenScripts(
   html: string,
   label: string,

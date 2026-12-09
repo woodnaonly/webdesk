@@ -43,6 +43,15 @@ export function useDesktopDragFeedback({
   const [isDockDropActive, setIsDockDropActive] = useState(false);
   const [isDraggingOutOfFolder, setIsDraggingOutOfFolder] = useState(false);
 
+  const activeDragRef = useRef<ActiveDragMeta | null>(null);
+  const mergeTargetIdRef = useRef<string | null>(null);
+  mergeTargetIdRef.current = mergeTargetId;
+
+  const cachedFolderPanelRectRef = useRef<DOMRect | null>(null);
+  const lastFeedbackSigRef = useRef<string>('');
+  const pendingFeedbackEventRef = useRef<DragMoveEvent | DragOverEvent | null>(null);
+  const feedbackRafRef = useRef<number | null>(null);
+
   const dragOriginPointerRef = useRef<{ x: number; y: number } | null>(null);
   const hoverMergeCandidateRef = useRef<string | null>(null);
   const mergeTimerRef = useRef<number | null>(null);
@@ -57,6 +66,37 @@ export function useDesktopDragFeedback({
     }
     return map;
   }, [currentItems]);
+  const currentItemsByIdRef = useRef(currentItemsById);
+  currentItemsByIdRef.current = currentItemsById;
+
+  const refreshCachedFolderPanelRect = useCallback(() => {
+    cachedFolderPanelRectRef.current = folderPanelElRef.current?.getBoundingClientRect() ?? null;
+  }, [folderPanelElRef]);
+
+  const getCachedFolderPanelRect = useCallback(() => {
+    if (cachedFolderPanelRectRef.current) {
+      return cachedFolderPanelRectRef.current;
+    }
+    return folderPanelElRef.current?.getBoundingClientRect() ?? null;
+  }, [folderPanelElRef]);
+
+  // Keep cached folder panel bounds fresh on viewport resize during an active drag
+  useEffect(() => {
+    if (!activeDrag || typeof window === 'undefined') return;
+    window.addEventListener('resize', refreshCachedFolderPanelRect, { passive: true });
+    return () => {
+      window.removeEventListener('resize', refreshCachedFolderPanelRect);
+    };
+  }, [activeDrag, refreshCachedFolderPanelRect]);
+
+  const cancelPendingFeedbackFrame = useCallback(() => {
+    if (feedbackRafRef.current !== null && typeof window !== 'undefined') {
+      window.cancelAnimationFrame(feedbackRafRef.current);
+      feedbackRafRef.current = null;
+    }
+    pendingFeedbackEventRef.current = null;
+    lastFeedbackSigRef.current = '';
+  }, []);
 
   const clearMergeTimer = useCallback(() => {
     if (mergeTimerRef.current !== null) {
@@ -76,8 +116,11 @@ export function useDesktopDragFeedback({
   }, []);
 
   const resetAllDragTransient = useCallback(() => {
+    cancelPendingFeedbackFrame();
     clearMergeTimer();
     clearPageDotTimer();
+    activeDragRef.current = null;
+    cachedFolderPanelRectRef.current = null;
     dragOriginPointerRef.current = null;
     deliveredToPageRef.current = null;
     setActiveDrag(null);
@@ -85,18 +128,21 @@ export function useDesktopDragFeedback({
     setCenterHoverTargetId(null);
     setIsDockDropActive(false);
     setIsDraggingOutOfFolder(false);
-  }, [clearMergeTimer, clearPageDotTimer]);
+  }, [cancelPendingFeedbackFrame, clearMergeTimer, clearPageDotTimer]);
 
   useEffect(() => {
     return () => {
+      cancelPendingFeedbackFrame();
       clearMergeTimer();
       clearPageDotTimer();
     };
-  }, [clearMergeTimer, clearPageDotTimer]);
+  }, [cancelPendingFeedbackFrame, clearMergeTimer, clearPageDotTimer]);
 
   const handleDragStart = useCallback(
     (event: DragStartEvent) => {
       onDragStartCleanups();
+      cancelPendingFeedbackFrame();
+      refreshCachedFolderPanelRect();
       dragOriginPointerRef.current = getActivatorCoords(event.activatorEvent);
       deliveredToPageRef.current = null;
 
@@ -105,7 +151,7 @@ export function useDesktopDragFeedback({
       const itemId =
         data.itemId ?? String(event.active.id).replace(/^(grid|dock|folder-item):/, '');
 
-      setActiveDrag({
+      const nextDrag: ActiveDragMeta = {
         dndId: String(event.active.id),
         zone,
         itemId,
@@ -114,7 +160,9 @@ export function useDesktopDragFeedback({
         folderId: data.folderId,
         pageIndex: data.pageIndex,
         canMoveToDock: zone === 'dock' || isDockCompatibleDesktopItem(data.item),
-      });
+      };
+      activeDragRef.current = nextDrag;
+      setActiveDrag(nextDrag);
       setMergeTargetId(null);
       setCenterHoverTargetId(null);
       setIsDockDropActive(false);
@@ -122,18 +170,34 @@ export function useDesktopDragFeedback({
       clearMergeTimer();
       clearPageDotTimer();
     },
-    [clearMergeTimer, clearPageDotTimer, onDragStartCleanups],
+    [
+      cancelPendingFeedbackFrame,
+      clearMergeTimer,
+      clearPageDotTimer,
+      onDragStartCleanups,
+      refreshCachedFolderPanelRect,
+    ],
   );
 
-  const evaluateDragFeedback = useCallback(
+  const runDragFeedbackEvaluation = useCallback(
     (event: DragMoveEvent | DragOverEvent) => {
-      if (!activeDrag) return;
+      const drag = activeDragRef.current;
+      if (!drag) return;
 
       const currentPointer = computePointerWithDelta(dragOriginPointerRef.current, event.delta);
+      const over = event.over;
+      const overRawId = over ? String(over.id) : null;
 
-      // 1. Folder panel boundary check when dragging a folder child
-      if (activeDrag.zone === 'folder-item') {
-        const panelRect = folderPanelElRef.current?.getBoundingClientRect() ?? null;
+      // Frame-level dedup: skip identical (over, pointer) evaluation when onDragMove + onDragOver fire back-to-back
+      const feedbackSig = `${overRawId ?? ''}|${Math.round(currentPointer?.x ?? -9999)}|${Math.round(currentPointer?.y ?? -9999)}`;
+      if (feedbackSig === lastFeedbackSigRef.current) {
+        return;
+      }
+      lastFeedbackSigRef.current = feedbackSig;
+
+      // 1. Folder panel boundary check using cached DOMRect (zero per-move forced reflow)
+      if (drag.zone === 'folder-item') {
+        const panelRect = cachedFolderPanelRectRef.current ?? getCachedFolderPanelRect();
         const outside = isPointOutsideBounds(
           currentPointer,
           panelRect,
@@ -142,22 +206,15 @@ export function useDesktopDragFeedback({
         setIsDraggingOutOfFolder((prev) => (prev !== outside ? outside : prev));
       }
 
-      const over = event.over;
-      const overRawId = over ? String(over.id) : null;
-
       // 2. Dock drop highlight
-      const overIsDock = isDockDropHighlighted(
-        overRawId,
-        activeDrag.canMoveToDock,
-        activeDrag.zone,
-      );
+      const overIsDock = isDockDropHighlighted(overRawId, drag.canMoveToDock, drag.zone);
       setIsDockDropActive((prev) => (prev !== overIsDock ? overIsDock : prev));
 
       // 3. PageDots 380ms hover cross-page auto-delivery
       const latestDesktop = useDesktopStore.getState();
       const targetPageIdx = parseHoveredPageDotIndex(
         overRawId,
-        activeDrag.zone,
+        drag.zone,
         latestDesktop.pages.length,
         latestDesktop.currentPage,
       );
@@ -178,10 +235,10 @@ export function useDesktopDragFeedback({
             const destPage = stateNow.pages[targetPageIdx];
             if (!destPage) return;
 
-            if (activeDrag.zone === 'folder-item') {
+            if (drag.zone === 'folder-item') {
               useModalStore.getState().closeFolder();
             }
-            stateNow.moveItemToPage(activeDrag.itemId, targetPageIdx);
+            stateNow.moveItemToPage(drag.itemId, targetPageIdx);
             deliveredToPageRef.current = targetPageIdx;
             setHoveredPageDotIndex(null);
             hoverPageDotCandidateRef.current = null;
@@ -201,12 +258,12 @@ export function useDesktopDragFeedback({
 
       // 4. Main grid 20% / 60% / 20% edge reorder vs center dwell merge (including folder -> folder)
       const mergeFeedback = evaluateGridMergeFeedback({
-        activeDrag,
+        activeDrag: drag,
         overRawId,
         overRect: over?.rect ?? null,
         activeTranslatedRect: event.active.rect.current.translated,
         currentPointer,
-        currentItemsById,
+        currentItemsById: currentItemsByIdRef.current,
       });
 
       if (mergeFeedback.kind === 'clear') {
@@ -233,15 +290,36 @@ export function useDesktopDragFeedback({
         }
       }, dwellMs);
     },
-    [activeDrag, clearMergeTimer, clearPageDotTimer, currentItemsById, folderPanelElRef],
+    [clearMergeTimer, clearPageDotTimer, getCachedFolderPanelRect],
+  );
+
+  const evaluateDragFeedback = useCallback(
+    (event: DragMoveEvent | DragOverEvent) => {
+      if (!activeDragRef.current) return;
+      pendingFeedbackEventRef.current = event;
+      if (typeof window === 'undefined' || typeof window.requestAnimationFrame !== 'function') {
+        runDragFeedbackEvaluation(event);
+        return;
+      }
+      if (feedbackRafRef.current !== null) return;
+      feedbackRafRef.current = window.requestAnimationFrame(() => {
+        feedbackRafRef.current = null;
+        const latestEvent = pendingFeedbackEventRef.current;
+        pendingFeedbackEventRef.current = null;
+        if (latestEvent) {
+          runDragFeedbackEvaluation(latestEvent);
+        }
+      });
+    },
+    [runDragFeedbackEvaluation],
   );
 
   const handleDragEnd = useCallback(
     (event: DragEndEvent) => {
-      const drag = activeDrag;
-      const confirmedMergeTarget = mergeTargetId;
+      const drag = activeDragRef.current;
+      const confirmedMergeTarget = mergeTargetIdRef.current;
       const finalPointer = computePointerWithDelta(dragOriginPointerRef.current, event.delta);
-      const panelRect = folderPanelElRef.current?.getBoundingClientRect() ?? null;
+      const panelRect = cachedFolderPanelRectRef.current ?? getCachedFolderPanelRect();
       const alreadyDeliveredPage = deliveredToPageRef.current;
 
       resetAllDragTransient();
@@ -310,10 +388,8 @@ export function useDesktopDragFeedback({
       }
     },
     [
-      activeDrag,
-      folderPanelElRef,
+      getCachedFolderPanelRect,
       mergeItemsIntoFolder,
-      mergeTargetId,
       moveItemBetweenGridAndDock,
       moveItemOutOfFolder,
       moveItemToPage,
@@ -331,6 +407,7 @@ export function useDesktopDragFeedback({
     hoveredPageDotIndex,
     isDockDropActive,
     isDraggingOutOfFolder,
+    getCachedFolderPanelRect,
     handleDragStart,
     evaluateDragFeedback,
     handleDragEnd,

@@ -643,7 +643,14 @@ async fn test_upload_valid_invalid_and_oversized() {
             .headers()
             .get(header::CONTENT_SECURITY_POLICY)
             .and_then(|v| v.to_str().ok()),
-        Some("default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox")
+        Some("default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox; frame-ancestors 'none'")
+    );
+    assert_eq!(
+        fetched
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("private, max-age=31536000, immutable")
     );
     assert_eq!(
         fetched
@@ -1625,8 +1632,9 @@ async fn test_share_create_fetch_privacy_expiry_and_rate_limit() {
         .unwrap();
     assert_eq!(unknown_res.status(), 404);
 
-    // 5. Per-IP sliding window rate limit: 3 attempts already consumed above; consume remaining 7 -> 11th returns 429
-    for _ in 3..10 {
+    // 5. Per-IP sliding window rate limit: 2 succeeded above (oversized 413 rolled back its slot via ShareSlotGuard);
+    //    consume remaining 8 -> 11th returns 429
+    for _ in 2..10 {
         let ok = client
             .post(format!("{}/api/v1/share", srv.base_url))
             .json(&json!({ "config": base_cfg }))

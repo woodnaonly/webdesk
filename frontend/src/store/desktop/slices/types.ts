@@ -4,6 +4,7 @@ import type {
   DesktopItem,
   DesktopPage,
   DockItem,
+  ExtensionProfile,
   ItemSize,
   NoteItem,
   NoteThemeId,
@@ -21,6 +22,9 @@ import { useModalStore } from '../../useModalStore.ts';
 import type { ApplyRemoteConfigOptions, SyncStatus } from '../cloudSyncEngine.ts';
 import type { BootContext, PreviewSourceMeta } from '../configSanitizer.ts';
 import type { DeletedDesktopSnapshot } from '../itemTreeHelpers.ts';
+import type { UndoSnapshot } from './undoSlice.ts';
+
+export type ConfigImportMode = 'replace' | 'newPage' | 'themeOnly';
 
 export type PartialUserSettings = {
   [K in keyof UserSettings]?: Partial<UserSettings[K]>;
@@ -71,6 +75,14 @@ export interface DesktopStoreState {
   previewError: string | null;
   previewCustomCssApproved: boolean;
 
+  // Global Undo Stack (transient, max 10 entries)
+  undoStack: UndoSnapshot[];
+  canUndo: boolean;
+  pushUndoSnapshot: (label: string) => void;
+  notifyUndoableAction: (message: string) => void;
+  undoLastAction: () => string | null;
+  clearUndoStack: () => void;
+
   // Helpers & Sync
   getDesktopConfig: () => DesktopConfig;
   setBoundUserId: (userId: BoundUserId | null, options?: { hydrateUserCache?: boolean }) => void;
@@ -94,13 +106,14 @@ export interface DesktopStoreState {
   ) => void;
   hydrateFromCloud: (config: DesktopConfig, version?: number, updatedAt?: string) => void;
   importConfig: (config: DesktopConfig) => void;
+  applyImportedConfig: (config: DesktopConfig, mode: ConfigImportMode, label?: string) => void;
   applyPendingExtensionBookmark: (entry: PendingExtensionBookmark) => boolean;
 
   // Transient Edit Mode & Preview Sandbox Controls
   setEditMode: (enabled: boolean) => void;
   toggleEditMode: () => void;
   approvePreviewCustomCss: () => void;
-  applyPreviewToMyDesktop: () => void;
+  applyPreviewToMyDesktop: (mode?: ConfigImportMode) => void;
   exitPreviewMode: () => void;
   enterPreviewWithConfig: (config: DesktopConfig, source: PreviewSourceMeta) => void;
 
@@ -160,16 +173,29 @@ export interface DesktopStoreState {
   dissolveFolder: (folderId: string, pageIndex?: number) => void;
   createEmptyFolder: (name?: string, pageIndex?: number) => DesktopItem;
   renameFolder: (folderId: string, name: string, pageIndex?: number) => void;
+  duplicateItem: (itemId: string, pageIndex?: number) => DesktopItem | null;
+  batchMoveItems: (itemIds: string[], targetPageIndex: number) => number;
+  batchGroupIntoFolder: (itemIds: string[], folderName?: string) => DesktopItem | null;
+  batchRemoveItems: (itemIds: string[]) => number;
+  sortCurrentPageItems: (by: 'name' | 'type') => void;
 
   // Dock CRUD
   addDockItem: (item: Omit<DockItem, 'id'> & { id?: string }) => void;
+  updateDockItem: (id: string, patch: Partial<DockItem>) => void;
   removeDockItem: (id: string) => void;
   reorderDockItems: (fromIndex: number, toIndex: number) => void;
 
   // Search
   setActiveEngine: (engineId: string) => void;
   toggleSearchEngine: (engineId: string, enabled?: boolean) => void;
-  addCustomSearchEngine: (engine: { name: string; url: string; icon?: string }) => SearchEngine;
+  addCustomSearchEngine: (engine: {
+    name: string;
+    url: string;
+    icon?: string;
+    bang?: string;
+  }) => SearchEngine;
+  updateSearchEngine: (id: string, patch: Partial<SearchEngine>) => void;
+  reorderSearchEngines: (fromIndex: number, toIndex: number) => void;
   removeCustomSearchEngine: (engineId: string) => void;
   addSearchHistory: (query: string) => void;
   clearSearchHistory: () => void;
@@ -184,10 +210,12 @@ export interface DesktopStoreState {
   resetIcons: () => Promise<void>;
 
   // Widgets
-  addTodo: (text: string, priority?: TodoItem['priority']) => void;
+  addTodo: (text: string, priority?: TodoItem['priority'], dueDate?: string) => void;
   toggleTodo: (id: string) => void;
   deleteTodo: (id: string) => void;
   updateTodo: (id: string, patch: Partial<TodoItem>) => void;
+  clearCompletedTodos: () => void;
+  setExtensionProfiles: (profiles: ExtensionProfile[]) => void;
   addNote: (
     title?: string,
     content?: string,

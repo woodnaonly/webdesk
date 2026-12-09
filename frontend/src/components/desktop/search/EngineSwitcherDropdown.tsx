@@ -1,6 +1,7 @@
 import type React from 'react';
 import { useState } from 'react';
 import { Plus } from 'lucide-react';
+import { useI18n } from '@/i18n';
 import type { SearchEngine } from '@/types';
 import { resolveAssetUrl } from '@/utils/extensionBridge';
 import { getFallbackColor, getFallbackIconText } from '@/utils/layout';
@@ -23,6 +24,7 @@ export const EngineIcon: React.FC<{ engine: SearchEngine; size?: number }> = ({
 
   return (
     <span
+      aria-hidden="true"
       className="relative flex shrink-0 items-center justify-center overflow-hidden rounded-[4px] text-[10px] font-bold text-white"
       style={{
         width: size,
@@ -34,7 +36,7 @@ export const EngineIcon: React.FC<{ engine: SearchEngine; size?: number }> = ({
       {iconSrc && !failed && (
         <img
           src={iconSrc}
-          alt={engine.name}
+          alt=""
           width={size}
           height={size}
           onLoad={(e) => {
@@ -58,6 +60,7 @@ export const EngineIcon: React.FC<{ engine: SearchEngine; size?: number }> = ({
 export interface EngineSwitcherDropdownProps {
   enabledEngines: SearchEngine[];
   activeEngineId?: string;
+  tabSwitchEngine?: boolean;
   onSelectEngine: (engineId: string) => void;
   onOpenManageModal: () => void;
 }
@@ -65,50 +68,56 @@ export interface EngineSwitcherDropdownProps {
 export const EngineSwitcherDropdown: React.FC<EngineSwitcherDropdownProps> = ({
   enabledEngines,
   activeEngineId,
+  tabSwitchEngine = false,
   onSelectEngine,
   onOpenManageModal,
-}) => (
-  <div className="glass-suggest animate-modal-in absolute top-[calc(100%+10px)] left-0 w-full rounded-[20px] p-3">
-    <div className="mb-2 flex items-center justify-between px-2">
-      <span className="text-xs font-medium text-slate-600 dark:text-zinc-300">
-        切换搜索引擎（Tab / Shift+Tab 双向轮换）
-      </span>
-      <button
-        type="button"
-        onClick={onOpenManageModal}
-        className="flex items-center gap-1 rounded-full bg-[#1890ff]/12 px-2.5 py-1 text-xs font-medium text-[#1890ff] transition-colors hover:bg-[#1890ff] hover:text-white"
-      >
-        <Plus className="h-3.5 w-3.5" />
-        <span>添加 / 管理</span>
-      </button>
+}) => {
+  const { t } = useI18n();
+  const hint = tabSwitchEngine ? t('search.tabHintTab') : t('search.tabHintAlt');
+
+  return (
+    <div className="glass-suggest animate-modal-in absolute top-[calc(100%+10px)] left-0 w-full rounded-[20px] p-3.5">
+      <div className="mb-2.5 flex items-center justify-between gap-2 px-1">
+        <span className="text-xs font-medium text-[var(--search-text-secondary)]">
+          {t('search.switchEngineHeader')} ({hint})
+        </span>
+        <button
+          type="button"
+          onClick={onOpenManageModal}
+          className="flex items-center gap-1 rounded-full border border-[var(--p-c)]/30 bg-[var(--p-c)]/14 px-2.5 py-1 text-xs font-medium text-[var(--p-c)] transition-colors hover:bg-[var(--p-c)] hover:text-white dark:border-[var(--p-c)]/45 dark:bg-[var(--p-c)]/22 dark:text-sky-200 dark:hover:bg-[var(--p-c)] dark:hover:text-white"
+        >
+          <Plus className="h-3.5 w-3.5" />
+          <span>{t('search.manageEngines')}</span>
+        </button>
+      </div>
+      <div className="grid grid-cols-2 gap-2 min-[420px]:grid-cols-3 sm:grid-cols-4">
+        {enabledEngines.map((engine) => {
+          const isSelected = engine.id === activeEngineId;
+          return (
+            <button
+              key={engine.id}
+              type="button"
+              onClick={() => onSelectEngine(engine.id)}
+              className={`flex items-center gap-2 rounded-xl border px-2.5 py-2 text-left text-[13px] font-medium transition-all ${
+                isSelected
+                  ? 'border-transparent bg-[var(--p-c)] text-white shadow-sm'
+                  : 'border-[var(--search-item-border)] bg-[var(--search-item-bg)] text-[var(--search-text-primary)] hover:border-[var(--p-c)]/45 hover:bg-[var(--search-item-hover)]'
+              }`}
+            >
+              <EngineIcon engine={engine} size={18} />
+              <span className="truncate">{engine.name}</span>
+            </button>
+          );
+        })}
+        <button
+          type="button"
+          onClick={onOpenManageModal}
+          className="flex items-center justify-center gap-1.5 rounded-xl border border-dashed border-[var(--search-item-border)] bg-[var(--search-item-bg)]/60 px-2.5 py-2 text-[13px] font-medium text-[var(--search-text-secondary)] transition-colors hover:border-[var(--p-c)] hover:bg-[var(--search-item-hover)] hover:text-[var(--p-c)]"
+        >
+          <Plus className="h-4 w-4" />
+          <span>{t('common.add')}</span>
+        </button>
+      </div>
     </div>
-    <div className="grid grid-cols-2 gap-1.5 min-[420px]:grid-cols-3 sm:grid-cols-4">
-      {enabledEngines.map((engine) => {
-        const isSelected = engine.id === activeEngineId;
-        return (
-          <button
-            key={engine.id}
-            type="button"
-            onClick={() => onSelectEngine(engine.id)}
-            className={`flex items-center gap-2 rounded-xl px-2.5 py-2 text-left text-[13px] font-medium transition-all ${
-              isSelected
-                ? 'bg-[#1890ff] text-white shadow-sm'
-                : 'text-slate-800 hover:bg-white/55 dark:text-zinc-100 dark:hover:bg-white/12'
-            }`}
-          >
-            <EngineIcon engine={engine} size={18} />
-            <span className="truncate">{engine.name}</span>
-          </button>
-        );
-      })}
-      <button
-        type="button"
-        onClick={onOpenManageModal}
-        className="flex items-center justify-center gap-1.5 rounded-xl border border-dashed border-slate-400/50 px-2.5 py-2 text-[13px] font-medium text-slate-600 transition-colors hover:border-[#1890ff] hover:text-[#1890ff] dark:border-white/20 dark:text-zinc-300"
-      >
-        <Plus className="h-4 w-4" />
-        <span>添加</span>
-      </button>
-    </div>
-  </div>
-);
+  );
+};

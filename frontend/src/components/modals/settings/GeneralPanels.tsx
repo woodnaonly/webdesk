@@ -1,5 +1,6 @@
 import type React from 'react';
 import { TEXT_COLOR_SWATCHES } from '@/data/constants';
+import { useI18n } from '@/i18n';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
 import type { TranslateEngine } from '@/types';
@@ -40,6 +41,7 @@ export const OpenModePanel: React.FC = () => {
 };
 
 export const SearchBarPanel: React.FC = () => {
+  const { t } = useI18n();
   const searchBar = useDesktopStore((s) => s.settings.searchBar);
   const updateSettings = useDesktopStore((s) => s.updateSettings);
   const openModal = useModalStore((s) => s.openModal);
@@ -100,7 +102,7 @@ export const SearchBarPanel: React.FC = () => {
             value={searchBar.placeholder}
             onChange={(e) => updateSettings({ searchBar: { placeholder: e.target.value } })}
             placeholder="请输入搜索内容"
-            className="w-44 sm:w-52 px-2.5 py-1.5 text-xs rounded-lg bg-white/70 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[#1890ff]/50"
+            className="w-44 sm:w-52 px-2.5 py-1.5 text-xs rounded-lg bg-white/70 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--p-c)]/50"
           />
         </Row>
       </CardGroup>
@@ -114,6 +116,16 @@ export const SearchBarPanel: React.FC = () => {
             checked={Boolean(searchBar.localSearchFirst)}
             onChange={(val) => updateSettings({ searchBar: { localSearchFirst: val } })}
             ariaLabel="回车优先打开本地命中项"
+          />
+        </Row>
+        <Row
+          label={t('settings.search.tabSwitchEngine')}
+          desc={t('settings.search.tabSwitchEngineDesc')}
+        >
+          <MacSwitch
+            checked={Boolean(searchBar.tabSwitchEngine)}
+            onChange={(val) => updateSettings({ searchBar: { tabSwitchEngine: val } })}
+            ariaLabel={t('settings.search.tabSwitchEngine')}
           />
         </Row>
         <Row label="显示搜索历史" desc="聚焦搜索框时自动列出最近搜索词条">
@@ -160,8 +172,8 @@ export const SearchBarPanel: React.FC = () => {
                     onClick={() => handleTranslateEngineChange(eng.id)}
                     className={`px-2.5 py-1.5 rounded-lg text-xs font-medium transition-all cursor-pointer border flex flex-col items-center gap-0.5 ${
                       active
-                        ? 'bg-[#1890ff] text-white border-[#1890ff] shadow-sm'
-                        : 'bg-white/60 dark:bg-white/8 text-[var(--mac-text-primary)] border-[var(--mac-card-border)] hover:border-[#1890ff]/50'
+                        ? 'bg-[var(--p-c)] text-white border-[var(--p-c)] shadow-sm'
+                        : 'bg-white/60 dark:bg-white/8 text-[var(--mac-text-primary)] border-[var(--mac-card-border)] hover:border-[var(--p-c)]/50'
                     }`}
                   >
                     <span>{eng.label}</span>
@@ -182,7 +194,7 @@ export const SearchBarPanel: React.FC = () => {
           <button
             type="button"
             onClick={() => openModal('searchEngines')}
-            className="px-3 py-1.5 rounded-lg text-xs font-medium bg-[#1890ff] hover:bg-[#1677ff] text-white transition-colors cursor-pointer"
+            className="px-3 py-1.5 rounded-lg text-xs font-medium bg-[var(--p-c)] hover:brightness-95 text-white transition-colors cursor-pointer"
           >
             管理引擎
           </button>
@@ -352,8 +364,8 @@ export const ClockPanel: React.FC = () => {
                 onClick={pill.onClick}
                 className={`px-3 py-1.5 rounded-full text-xs font-medium transition-all cursor-pointer border ${
                   pill.active
-                    ? 'bg-[#1890ff] text-white border-[#1890ff] shadow-sm'
-                    : 'bg-white/60 dark:bg-white/10 text-[var(--mac-text-primary)] border-[var(--mac-card-border)] hover:border-[#1890ff]/50'
+                    ? 'bg-[var(--p-c)] text-white border-[var(--p-c)] shadow-sm'
+                    : 'bg-white/60 dark:bg-white/10 text-[var(--mac-text-primary)] border-[var(--mac-card-border)] hover:border-[var(--p-c)]/50'
                 }`}
               >
                 {pill.label}
@@ -386,7 +398,7 @@ export const ClockPanel: React.FC = () => {
                 })
               }
               placeholder="如：Alex / 旅人（可选）"
-              className="w-40 sm:w-48 px-2.5 py-1.5 text-xs rounded-lg bg-white/75 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[#1890ff]/50"
+              className="w-40 sm:w-48 px-2.5 py-1.5 text-xs rounded-lg bg-white/75 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--p-c)]/50"
             />
           </Row>
         )}
@@ -421,7 +433,7 @@ export const ClockPanel: React.FC = () => {
                 onClick={() => updateSettings({ clock: { fontWeight: w } })}
                 className={`px-2.5 py-1 rounded-md text-xs transition-colors cursor-pointer ${
                   clock.fontWeight === w
-                    ? 'bg-[#1890ff] text-white font-semibold'
+                    ? 'bg-[var(--p-c)] text-white font-semibold'
                     : 'bg-white/60 dark:bg-white/10 text-[var(--mac-text-secondary)] hover:text-[var(--mac-text-primary)]'
                 }`}
               >

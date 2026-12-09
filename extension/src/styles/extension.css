@@ -1,7 +1,8 @@
 @import "tailwindcss";
 @custom-variant dark (&:where(.dark, .dark *, [data-theme="dark"], [data-theme="dark"] *));
 
-:root {
+:root,
+:root[data-theme="dark"] {
   color-scheme: dark;
   font-family:
     -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC",
@@ -65,7 +66,7 @@
 }
 
 @media (prefers-color-scheme: light) {
-  :root {
+  :root:not([data-theme="dark"]):not([data-theme="sunset"]) {
     color-scheme: light;
 
     --ext-text-primary: #0f172a;
@@ -123,6 +124,185 @@
       radial-gradient(circle at 50% 95%, rgba(37, 99, 235, 0.12), transparent 50%),
       linear-gradient(160deg, #f8fafc 0%, #eef2ff 55%, #f1f5f9 100%);
   }
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+
+  --ext-text-primary: #0f172a;
+  --ext-text-secondary: #334155;
+  --ext-text-muted: #475569;
+  --ext-border: rgba(15, 23, 42, 0.14);
+  --ext-border-subtle: rgba(15, 23, 42, 0.1);
+  --ext-panel-bg: rgba(255, 255, 255, 0.8);
+  --ext-panel-shadow: 0 12px 32px rgba(15, 23, 42, 0.1), inset 0 1px 0 rgba(255, 255, 255, 0.85);
+  --ext-card-bg: rgba(255, 255, 255, 0.72);
+  --ext-subtle-bg: rgba(15, 23, 42, 0.05);
+  --ext-subtle-bg-hover: rgba(15, 23, 42, 0.1);
+  --ext-input-bg: rgba(255, 255, 255, 0.92);
+  --ext-input-focus-bg: #ffffff;
+  --ext-input-focus-border: rgba(37, 99, 235, 0.8);
+  --ext-input-focus-ring: rgba(59, 130, 246, 0.2);
+  --ext-placeholder: rgba(100, 116, 139, 0.75);
+  --ext-select-bg: rgba(255, 255, 255, 0.92);
+  --ext-option-bg: #ffffff;
+  --ext-scrollbar-thumb: rgba(100, 116, 139, 0.4);
+  --ext-surface-inset: rgba(15, 23, 42, 0.06);
+  --ext-bar-bg: rgba(15, 23, 42, 0.03);
+  --ext-footer-bg: rgba(15, 23, 42, 0.04);
+  --ext-code-bg: rgba(15, 23, 42, 0.06);
+  --ext-code-inline-bg: rgba(15, 23, 42, 0.08);
+  --ext-toggle-bg: rgba(15, 23, 42, 0.18);
+  --ext-swatch-offset: #f8fafc;
+  --ext-accent-sky: #0369a1;
+  --ext-accent-sky-hover: #075985;
+  --ext-accent-blue: #1d4ed8;
+  --ext-accent-emerald: #047857;
+  --ext-accent-amber: #92400e;
+  --ext-accent-amber-strong: #b45309;
+  --ext-accent-rose: #be123c;
+  --ext-accent-violet: #6d28d9;
+  --ext-badge-sky-bg: rgba(14, 165, 233, 0.12);
+  --ext-badge-sky-border: rgba(2, 132, 199, 0.28);
+  --ext-badge-blue-bg: rgba(59, 130, 246, 0.12);
+  --ext-badge-blue-border: rgba(37, 99, 235, 0.28);
+  --ext-badge-emerald-bg: rgba(16, 185, 129, 0.12);
+  --ext-badge-emerald-border: rgba(5, 150, 105, 0.3);
+  --ext-badge-amber-bg: rgba(245, 158, 11, 0.14);
+  --ext-badge-amber-border: rgba(217, 119, 6, 0.35);
+  --ext-badge-rose-bg: rgba(244, 63, 94, 0.11);
+  --ext-badge-rose-border: rgba(225, 29, 72, 0.3);
+  --ext-badge-violet-bg: rgba(139, 92, 246, 0.12);
+  --ext-badge-violet-border: rgba(124, 58, 237, 0.28);
+  --ext-popup-bg:
+    radial-gradient(circle at 12% 8%, rgba(56, 189, 248, 0.22), transparent 46%),
+    radial-gradient(circle at 92% 92%, rgba(139, 92, 246, 0.18), transparent 52%),
+    linear-gradient(155deg, #f1f5f9 0%, #e2e8f0 52%, #eef2ff 100%);
+  --ext-options-bg:
+    radial-gradient(circle at 18% 12%, rgba(56, 189, 248, 0.18), transparent 40%),
+    radial-gradient(circle at 86% 20%, rgba(139, 92, 246, 0.16), transparent 45%),
+    radial-gradient(circle at 50% 95%, rgba(37, 99, 235, 0.12), transparent 50%),
+    linear-gradient(160deg, #f8fafc 0%, #eef2ff 55%, #f1f5f9 100%);
+}
+
+/* Warm-Amber Sunset Theme (Daytime Golden Hour) */
+:root[data-theme="sunset"] {
+  color-scheme: light;
+
+  --ext-text-primary: #3b2416;
+  --ext-text-secondary: #6b462c;
+  --ext-text-muted: #856046;
+  --ext-border: rgba(120, 62, 22, 0.16);
+  --ext-border-subtle: rgba(120, 62, 22, 0.11);
+  --ext-panel-bg: rgba(255, 248, 238, 0.82);
+  --ext-panel-shadow: 0 12px 32px rgba(120, 62, 22, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.85);
+  --ext-card-bg: rgba(255, 250, 243, 0.76);
+  --ext-subtle-bg: rgba(120, 62, 22, 0.06);
+  --ext-subtle-bg-hover: rgba(120, 62, 22, 0.12);
+  --ext-input-bg: rgba(255, 250, 243, 0.94);
+  --ext-input-focus-bg: #fffdf9;
+  --ext-input-focus-border: rgba(217, 119, 6, 0.82);
+  --ext-input-focus-ring: rgba(245, 158, 11, 0.22);
+  --ext-placeholder: rgba(133, 96, 70, 0.72);
+  --ext-select-bg: rgba(255, 250, 243, 0.94);
+  --ext-option-bg: #fffaf3;
+  --ext-scrollbar-thumb: rgba(146, 64, 14, 0.35);
+  --ext-surface-inset: rgba(120, 62, 22, 0.07);
+  --ext-bar-bg: rgba(120, 62, 22, 0.04);
+  --ext-footer-bg: rgba(120, 62, 22, 0.05);
+  --ext-code-bg: rgba(120, 62, 22, 0.07);
+  --ext-code-inline-bg: rgba(120, 62, 22, 0.09);
+  --ext-toggle-bg: rgba(120, 62, 22, 0.2);
+  --ext-swatch-offset: #faf3ea;
+  --ext-accent-sky: #b45309;
+  --ext-accent-sky-hover: #92400e;
+  --ext-accent-blue: #c2410c;
+  --ext-accent-emerald: #047857;
+  --ext-accent-amber: #92400e;
+  --ext-accent-amber-strong: #b45309;
+  --ext-accent-rose: #be123c;
+  --ext-accent-violet: #7c3aed;
+  --ext-badge-sky-bg: rgba(217, 119, 6, 0.13);
+  --ext-badge-sky-border: rgba(217, 119, 6, 0.3);
+  --ext-badge-blue-bg: rgba(234, 88, 12, 0.12);
+  --ext-badge-blue-border: rgba(234, 88, 12, 0.3);
+  --ext-badge-emerald-bg: rgba(16, 185, 129, 0.12);
+  --ext-badge-emerald-border: rgba(5, 150, 105, 0.3);
+  --ext-badge-amber-bg: rgba(245, 158, 11, 0.16);
+  --ext-badge-amber-border: rgba(217, 119, 6, 0.38);
+  --ext-badge-rose-bg: rgba(244, 63, 94, 0.12);
+  --ext-badge-rose-border: rgba(225, 29, 72, 0.3);
+  --ext-badge-violet-bg: rgba(139, 92, 246, 0.12);
+  --ext-badge-violet-border: rgba(124, 58, 237, 0.28);
+  --ext-popup-bg:
+    radial-gradient(circle at 12% 8%, rgba(251, 191, 36, 0.26), transparent 48%),
+    radial-gradient(circle at 92% 92%, rgba(249, 115, 22, 0.2), transparent 52%),
+    linear-gradient(155deg, #faf3ea 0%, #f3e4d0 52%, #f8ead8 100%);
+  --ext-options-bg:
+    radial-gradient(circle at 18% 12%, rgba(251, 191, 36, 0.22), transparent 42%),
+    radial-gradient(circle at 86% 20%, rgba(249, 115, 22, 0.18), transparent 46%),
+    radial-gradient(circle at 50% 95%, rgba(217, 119, 6, 0.14), transparent 50%),
+    linear-gradient(160deg, #fdf7f0 0%, #f7ead8 55%, #faf3ea 100%);
+}
+
+/* Warm-Amber Sunset Theme (After Sunset Dusk / Night) */
+:root.dark[data-theme="sunset"] {
+  color-scheme: dark;
+
+  --ext-text-primary: #fef3e7;
+  --ext-text-secondary: #dfd0bf;
+  --ext-text-muted: #cbb29a;
+  --ext-border: rgba(251, 191, 36, 0.2);
+  --ext-border-subtle: rgba(251, 191, 36, 0.14);
+  --ext-panel-bg: rgba(46, 33, 26, 0.82);
+  --ext-panel-shadow: 0 12px 32px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(251, 191, 36, 0.14);
+  --ext-card-bg: rgba(42, 29, 22, 0.72);
+  --ext-subtle-bg: rgba(251, 191, 36, 0.1);
+  --ext-subtle-bg-hover: rgba(251, 191, 36, 0.18);
+  --ext-input-bg: rgba(30, 22, 18, 0.72);
+  --ext-input-focus-bg: rgba(30, 22, 18, 0.9);
+  --ext-input-focus-border: rgba(245, 158, 11, 0.85);
+  --ext-input-focus-ring: rgba(245, 158, 11, 0.25);
+  --ext-placeholder: rgba(203, 178, 154, 0.62);
+  --ext-select-bg: rgba(30, 22, 18, 0.78);
+  --ext-option-bg: #1e1612;
+  --ext-scrollbar-thumb: rgba(251, 191, 36, 0.32);
+  --ext-surface-inset: rgba(24, 17, 13, 0.56);
+  --ext-bar-bg: rgba(251, 191, 36, 0.05);
+  --ext-footer-bg: rgba(0, 0, 0, 0.2);
+  --ext-code-bg: rgba(0, 0, 0, 0.34);
+  --ext-code-inline-bg: rgba(251, 191, 36, 0.14);
+  --ext-toggle-bg: rgba(251, 191, 36, 0.2);
+  --ext-swatch-offset: #1e1612;
+  --ext-accent-sky: #fcd34d;
+  --ext-accent-sky-hover: #fde68a;
+  --ext-accent-blue: #fdba74;
+  --ext-accent-emerald: #6ee7b7;
+  --ext-accent-amber: #fde68a;
+  --ext-accent-amber-strong: #fcd34d;
+  --ext-accent-rose: #fecdd3;
+  --ext-accent-violet: #ddd6fe;
+  --ext-badge-sky-bg: rgba(245, 158, 11, 0.18);
+  --ext-badge-sky-border: rgba(251, 191, 36, 0.36);
+  --ext-badge-blue-bg: rgba(234, 88, 12, 0.22);
+  --ext-badge-blue-border: rgba(251, 146, 60, 0.38);
+  --ext-badge-emerald-bg: rgba(16, 185, 129, 0.16);
+  --ext-badge-emerald-border: rgba(52, 211, 153, 0.34);
+  --ext-badge-amber-bg: rgba(245, 158, 11, 0.2);
+  --ext-badge-amber-border: rgba(251, 191, 36, 0.42);
+  --ext-badge-rose-bg: rgba(244, 63, 94, 0.16);
+  --ext-badge-rose-border: rgba(251, 113, 133, 0.36);
+  --ext-badge-violet-bg: rgba(139, 92, 246, 0.2);
+  --ext-badge-violet-border: rgba(167, 139, 250, 0.35);
+  --ext-popup-bg:
+    radial-gradient(circle at 12% 8%, rgba(245, 158, 11, 0.26), transparent 46%),
+    radial-gradient(circle at 92% 92%, rgba(234, 88, 12, 0.24), transparent 52%),
+    linear-gradient(155deg, #1b130f 0%, #241913 52%, #2c1e16 100%);
+  --ext-options-bg:
+    radial-gradient(circle at 18% 12%, rgba(245, 158, 11, 0.2), transparent 40%),
+    radial-gradient(circle at 86% 20%, rgba(234, 88, 12, 0.22), transparent 45%),
+    radial-gradient(circle at 50% 95%, rgba(217, 119, 6, 0.16), transparent 50%),
+    linear-gradient(160deg, #16100d 0%, #1e1612 55%, #271b14 100%);
 }
 
 .ext-popup-body {

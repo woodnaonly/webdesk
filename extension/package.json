@@ -1,9 +1,9 @@
 {
   "name": "webdesk-chrome-extension",
   "private": true,
-  "version": "1.0.0",
+  "version": "2.1.0",
   "type": "module",
-  "description": "WebDesk 云桌面 Chrome Manifest V3 配套扩展",
+  "description": "WebDesk 云桌面浏览器配套扩展（Chrome / Edge / Firefox Manifest V3）",
   "scripts": {
     "dev": "node scripts/generate-icons.mjs && vite build --watch",
     "generate:icons": "node scripts/generate-icons.mjs",
@@ -15,7 +15,9 @@
     "audit:firefox": "node scripts/verify-manifest.mjs --target=firefox --verify-dist",
     "build": "node scripts/generate-icons.mjs && tsc --noEmit && vite build",
     "build:firefox": "node scripts/build-firefox.mjs",
+    "zip:firefox": "node scripts/pack-extension.mjs --target=firefox",
     "pack": "pnpm run build && pnpm run audit && node scripts/pack-extension.mjs",
+    "pack:firefox": "pnpm run build && pnpm run build:firefox && pnpm run audit:firefox && pnpm run zip:firefox",
     "build:watch": "node scripts/generate-icons.mjs && vite build --watch"
   },
   "dependencies": {

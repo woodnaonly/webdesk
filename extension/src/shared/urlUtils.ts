@@ -4,21 +4,21 @@
  * and data:image sanitizers are re-exported directly from `@webdesk/shared`; this module
  * retains only extension-specific custom icon validation and link fallback title extraction.
  */
+import type { AppLocale } from '@webdesk/shared/contracts';
+import { ICON_FALLBACK_COLORS, pickFallbackColor } from '@webdesk/shared/palette';
 import {
   deriveFaviconFromUrl,
   extractWebHostname,
-  ICON_FALLBACK_COLORS,
   IDB_ASSET_URL_RE,
   isIpv6LiteralHost,
   isLoopbackHostname,
   isNonLoopbackHttpUrl,
   MAX_FAVICON_URL_LENGTH,
-  pickFallbackColor,
   SAFE_DATA_IMAGE_RE,
   sanitizeBookmarkFaviconUrl,
   sanitizeIconCandidateUrl,
   validateAndNormalizeWebUrl,
-} from '@webdesk/shared';
+} from '@webdesk/shared/url';
 
 export {
   deriveFaviconFromUrl,
@@ -49,7 +49,9 @@ export type CustomFaviconValidationResult =
 export function validateCustomFaviconUrl(
   rawIcon: string,
   maxLength: number = MAX_FAVICON_URL_LENGTH,
+  locale: AppLocale = 'zh-CN',
 ): CustomFaviconValidationResult {
+  const isEn = locale === 'en-US';
   const trimmed = rawIcon.trim();
   if (!trimmed) {
     return { ok: true, sanitized: '' };
@@ -57,20 +59,26 @@ export function validateCustomFaviconUrl(
   if (trimmed.length > maxLength) {
     return {
       ok: false,
-      error: `图标地址过长（最多支持 ${maxLength} 个字符）`,
+      error: isEn
+        ? `Icon URL is too long (maximum ${maxLength} characters)`
+        : `图标地址过长（最多支持 ${maxLength} 个字符）`,
     };
   }
   if (/^data:image\/svg\+xml/i.test(trimmed)) {
     return {
       ok: false,
-      error: '出于安全限制，不支持 SVG Data URI，请改用 HTTPS 图片链接或 PNG/WebP',
+      error: isEn
+        ? 'SVG Data URIs are blocked for security. Use an HTTPS image URL or PNG/WebP instead.'
+        : '出于安全限制，不支持 SVG Data URI，请改用 HTTPS 图片链接或 PNG/WebP',
     };
   }
   const sanitized = sanitizeIconCandidateUrl(trimmed, maxLength);
   if (!sanitized) {
     return {
       ok: false,
-      error: '图标地址无效，请输入合法的 https://、http:// 图片链接或 PNG/JPEG/WebP Data URI',
+      error: isEn
+        ? 'Invalid icon URL. Enter a valid https://, http:// image URL, or PNG/JPEG/WebP Data URI.'
+        : '图标地址无效，请输入合法的 https://、http:// 图片链接或 PNG/JPEG/WebP Data URI',
     };
   }
   return { ok: true, sanitized };

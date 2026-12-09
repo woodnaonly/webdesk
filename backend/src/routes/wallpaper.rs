@@ -2,7 +2,7 @@ use std::{sync::Arc, time::Duration};
 
 use axum::{
     extract::{Path, State},
-    http::{header, HeaderMap, HeaderValue},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     routing::{delete, get},
     Json, Router,
 };
@@ -27,7 +27,10 @@ const BING_CACHE_TTL_SECS: i64 = 6 * 3600;
 const BING_TIMEOUT_SECS: u64 = 5;
 const MAX_FAVORITE_TITLE_CHARS: usize = 200;
 const MAX_WALLPAPER_CATEGORY_CHARS: usize = 64;
-const MAX_WALLPAPER_FAVORITES_PER_USER: i64 = 1000;
+pub const MAX_WALLPAPER_FAVORITE_ID_CHARS: usize = 128;
+pub const MAX_WALLPAPER_FAVORITE_DATA_IMAGE_BYTES: usize = 64 * 1024;
+pub const MAX_WALLPAPER_FAVORITES_PER_USER: i64 = 1000;
+pub const MAX_WALLPAPER_FAVORITES_TOTAL_BYTES: i64 = 4 * 1024 * 1024;
 const WALLPAPER_FAV_WRITE_RATE_LIMIT_PER_MIN: usize = 60;
 
 pub fn router() -> Router<Arc<AppState>> {
@@ -306,30 +309,74 @@ async fn fetch_bing_upstream(client: &reqwest::Client) -> Option<Vec<WallpaperIt
     Some(items)
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct WallpaperFavoritesQuery {
+    #[serde(default)]
+    limit: Option<i64>,
+    #[serde(default)]
+    offset: Option<i64>,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct WallpaperFavoritesResponse {
     items: Vec<WallpaperFavorite>,
+    total: i64,
+    limit: i64,
+    offset: i64,
+    has_more: bool,
+}
+
+pub(crate) fn is_data_image_uri(value: &str) -> bool {
+    let trimmed = value.trim();
+    trimmed
+        .as_bytes()
+        .get(..11)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"data:image/"))
 }
 
 async fn list_favorites(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
+    AppQuery(params): AppQuery<WallpaperFavoritesQuery>,
 ) -> AppResult<Json<ApiResponse<WallpaperFavoritesResponse>>> {
+    let limit = params
+        .limit
+        .unwrap_or(MAX_WALLPAPER_FAVORITES_PER_USER)
+        .clamp(1, MAX_WALLPAPER_FAVORITES_PER_USER);
+    let offset = params.offset.unwrap_or(0).max(0);
+
+    let total: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM wallpaper_favorites WHERE user_id = ?1")
+            .bind(&auth.user_id)
+            .fetch_one(&state.read_db)
+            .await?;
+
     let rows: Vec<WallpaperFavoriteRow> = sqlx::query_as(
         r#"
         SELECT id, user_id, wallpaper_id, type, url, thumbnail, title, created_at
         FROM wallpaper_favorites
         WHERE user_id = ?1
         ORDER BY created_at DESC, rowid DESC
+        LIMIT ?2 OFFSET ?3
         "#,
     )
     .bind(&auth.user_id)
+    .bind(limit)
+    .bind(offset)
     .fetch_all(&state.read_db)
     .await?;
 
-    let items = rows.into_iter().map(WallpaperFavorite::from).collect();
-    Ok(ApiResponse::ok(WallpaperFavoritesResponse { items }))
+    let items: Vec<WallpaperFavorite> = rows.into_iter().map(WallpaperFavorite::from).collect();
+    let has_more = offset.saturating_add(items.len() as i64) < total;
+
+    Ok(ApiResponse::ok(WallpaperFavoritesResponse {
+        items,
+        total,
+        limit,
+        offset,
+        has_more,
+    }))
 }
 
 #[derive(Debug, Deserialize)]
@@ -366,6 +413,20 @@ async fn add_favorite(
         ));
     }
 
+    let sanitized_wallpaper_id = match req.wallpaper_id.as_deref().map(str::trim) {
+        Some(wid) if !wid.is_empty() => {
+            if wid.chars().count() > MAX_WALLPAPER_FAVORITE_ID_CHARS
+                || wid.chars().any(|c| c.is_control())
+            {
+                return Err(AppError::BadRequest(format!(
+                    "壁纸 ID 长度不能超过 {MAX_WALLPAPER_FAVORITE_ID_CHARS} 个字符且不能包含控制字符"
+                )));
+            }
+            Some(wid.to_string())
+        }
+        _ => None,
+    };
+
     let url = req.url.trim().to_string();
     if url.is_empty() {
         return Err(AppError::BadRequest("壁纸 url 不能为空".to_string()));
@@ -378,11 +439,24 @@ async fn add_favorite(
         ));
     }
 
+    if is_data_image_uri(&url) && url.len() > MAX_WALLPAPER_FAVORITE_DATA_IMAGE_BYTES {
+        return Err(AppError::PayloadTooLarge(format!(
+            "收藏壁纸内联图片大小不能超过 {}KB",
+            MAX_WALLPAPER_FAVORITE_DATA_IMAGE_BYTES / 1024
+        )));
+    }
+
     validate_safe_wallpaper_value(&url, Some(wp_type.as_str()), "壁纸 url")
         .map_err(AppError::BadRequest)?;
 
     let sanitized_thumbnail = match req.thumbnail.as_deref().map(str::trim) {
         Some(thumb) if !thumb.is_empty() => {
+            if is_data_image_uri(thumb) && thumb.len() > MAX_WALLPAPER_FAVORITE_DATA_IMAGE_BYTES {
+                return Err(AppError::PayloadTooLarge(format!(
+                    "收藏壁纸缩略图内联图片大小不能超过 {}KB",
+                    MAX_WALLPAPER_FAVORITE_DATA_IMAGE_BYTES / 1024
+                )));
+            }
             validate_safe_wallpaper_value(thumb, None, "壁纸缩略图")
                 .map_err(AppError::BadRequest)?;
             Some(thumb.to_string())
@@ -408,25 +482,73 @@ async fn add_favorite(
 
     let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
 
-    let existing_url: Option<i64> = sqlx::query_scalar(
-        "SELECT 1 FROM wallpaper_favorites WHERE user_id = ?1 AND url = ?2 LIMIT 1",
+    let existing_row: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT wallpaper_id, thumbnail FROM wallpaper_favorites WHERE user_id = ?1 AND url = ?2 LIMIT 1",
     )
     .bind(&auth.user_id)
     .bind(&url)
     .fetch_optional(&mut *tx)
     .await?;
 
-    if existing_url.is_none() {
+    if existing_row.is_none() {
         let fav_count: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM wallpaper_favorites WHERE user_id = ?1")
                 .bind(&auth.user_id)
                 .fetch_one(&mut *tx)
                 .await?;
         if fav_count >= MAX_WALLPAPER_FAVORITES_PER_USER {
-            return Err(AppError::BadRequest(format!(
-                "壁纸收藏数量已达上限（最多 {MAX_WALLPAPER_FAVORITES_PER_USER} 张），请清理后再试"
-            )));
+            let _ = tx.rollback().await;
+            return Err(AppError::quota_exceeded_with_status(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "壁纸收藏数量已达上限（最多 {MAX_WALLPAPER_FAVORITES_PER_USER} 张），请清理后再试"
+                ),
+            ));
         }
+    }
+
+    // Check total byte footprint across all user favorites (excluding the existing row being updated, if any)
+    let other_total_bytes: i64 = sqlx::query_scalar(
+        r#"
+        SELECT COALESCE(
+            SUM(
+                LENGTH(CAST(url AS BLOB))
+                + LENGTH(CAST(COALESCE(thumbnail, '') AS BLOB))
+                + LENGTH(CAST(title AS BLOB))
+                + LENGTH(CAST(COALESCE(wallpaper_id, '') AS BLOB))
+            ),
+            0
+        )
+        FROM wallpaper_favorites
+        WHERE user_id = ?1 AND url != ?2
+        "#,
+    )
+    .bind(&auth.user_id)
+    .bind(&url)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    let effective_wallpaper_id_len = sanitized_wallpaper_id
+        .as_deref()
+        .or_else(|| existing_row.as_ref().and_then(|(wid, _)| wid.as_deref()))
+        .map_or(0, str::len);
+    let effective_thumbnail_len = sanitized_thumbnail
+        .as_deref()
+        .or_else(|| {
+            existing_row
+                .as_ref()
+                .and_then(|(_, thumb)| thumb.as_deref())
+        })
+        .map_or(0, str::len);
+    let incoming_row_bytes =
+        (url.len() + effective_thumbnail_len + title.len() + effective_wallpaper_id_len) as i64;
+
+    if other_total_bytes.saturating_add(incoming_row_bytes) > MAX_WALLPAPER_FAVORITES_TOTAL_BYTES {
+        let _ = tx.rollback().await;
+        return Err(AppError::quota_exceeded(format!(
+            "壁纸收藏总存储容量已达上限（最多 {}MB），请清理后再试",
+            MAX_WALLPAPER_FAVORITES_TOTAL_BYTES / (1024 * 1024)
+        )));
     }
 
     let row: WallpaperFavoriteRow = sqlx::query_as(
@@ -443,7 +565,7 @@ async fn add_favorite(
     )
     .bind(&id)
     .bind(&auth.user_id)
-    .bind(&req.wallpaper_id)
+    .bind(&sanitized_wallpaper_id)
     .bind(&wp_type)
     .bind(&url)
     .bind(&sanitized_thumbnail)

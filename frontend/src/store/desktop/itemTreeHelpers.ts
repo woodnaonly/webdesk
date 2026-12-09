@@ -1,4 +1,10 @@
-import type { DesktopItem, DesktopPage, DockItem, ItemSize } from '../../types/index.ts';
+import type {
+  DesktopItem,
+  DesktopPage,
+  DockItem,
+  ItemSize,
+  WidgetData,
+} from '../../types/index.ts';
 import { createId } from '../../utils/layout.ts';
 
 export const UNDO_DELETE_DURATION_MS = 6000;
@@ -30,6 +36,28 @@ export function clonePagesSnapshot(pages: DesktopPage[]): DesktopPage[] {
 
 export function cloneDockSnapshot(dock: DockItem[]): DockItem[] {
   return dock.map((d) => ({ ...d }));
+}
+
+export function cloneWidgetDataSnapshot(widgetData: WidgetData): WidgetData {
+  return {
+    ...widgetData,
+    todos: widgetData.todos.map((t) => ({ ...t })),
+    notes: widgetData.notes.map((n) => ({ ...n })),
+    weatherCoords: widgetData.weatherCoords ? { ...widgetData.weatherCoords } : undefined,
+    pomodoro: {
+      ...widgetData.pomodoro,
+      dailyHistory: widgetData.pomodoro.dailyHistory
+        ? { ...widgetData.pomodoro.dailyHistory }
+        : undefined,
+    },
+    extensionProfiles: widgetData.extensionProfiles
+      ? widgetData.extensionProfiles.map((p) => ({
+          ...p,
+          enabledIds: [...p.enabledIds],
+          disabledIds: [...p.disabledIds],
+        }))
+      : undefined,
+  };
 }
 
 export function cloneItemTreeWithFreshIds(item: DesktopItem): DesktopItem {
