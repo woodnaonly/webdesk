@@ -1,7 +1,7 @@
 import type React from 'react';
 import { Suspense } from 'react';
 import { ModalErrorBoundary, lazyWithRetry } from '@/components/ErrorBoundary';
-import { ModalSuspenseFallback } from '@/components/modals/ModalShell';
+import { ModalSuspenseFallback } from '@/components/modals/ModalSuspenseFallback';
 import { useModalStore } from '@/store/useModalStore';
 
 const AiChatModal = lazyWithRetry(() =>

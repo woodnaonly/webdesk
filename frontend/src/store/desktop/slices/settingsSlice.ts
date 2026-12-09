@@ -1,9 +1,5 @@
 import { configApi } from '../../../api/endpoints.ts';
-import {
-  createDefaultDock,
-  createDefaultPages,
-  createDefaultSettings,
-} from '../../../data/defaultPresets.ts';
+import { createMinimalDefaultSettings } from '../../../data/minimalDefaults.ts';
 import { persistAndScheduleSync } from '../cloudSyncEngine.ts';
 import {
   sanitizeClockSettings,
@@ -131,7 +127,7 @@ export function createSettingsSlice(
           // Fall through to local reset
         }
       }
-      set({ settings: createDefaultSettings() });
+      set({ settings: createMinimalDefaultSettings() });
       persistAndScheduleSync();
     },
 
@@ -145,6 +141,9 @@ export function createSettingsSlice(
           // Fall through to local reset
         }
       }
+      const { createDefaultDock, createDefaultPages } = await import(
+        '../../../data/defaultPresets.ts'
+      );
       refs.lastDeletedSnapshot = null;
       set({
         pages: createDefaultPages(),

@@ -1,7 +1,8 @@
 import type React from 'react';
 import { useCallback, useMemo, useState } from 'react';
 import { Blocks, Folder, Pencil, RotateCcw, Trash2, Wrench, X } from 'lucide-react';
-import { SHELL_CONFIG_SCHEMA, getWidgetRegistryEntry } from '@/registry/widgetRegistry';
+import { SHELL_CONFIG_SCHEMA, getWidgetConfigSchema } from '@/registry/widgetConfigSchemas';
+import { getWidgetRegistryEntry } from '@/registry/widgetRegistry';
 import { useAuthStore } from '@/store/useAuthStore';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore, type EditingItemTarget } from '@/store/useModalStore';
@@ -488,7 +489,7 @@ const EditItemModalForm: React.FC<EditItemModalFormProps> = ({
             {isWidget ? (
               <SchemaConfigForm
                 title={`${widgetEntry?.name ?? '组件'}实例专属配置`}
-                schema={widgetEntry?.configSchema ?? []}
+                schema={widgetEntry ? getWidgetConfigSchema(widgetEntry.type) : []}
                 values={configState}
                 onChange={(patch) => setConfigState((prev) => ({ ...prev, ...patch }))}
                 onResetDefaults={() => setConfigState({ ...(widgetEntry?.defaultConfig ?? {}) })}

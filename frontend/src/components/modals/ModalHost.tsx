@@ -3,7 +3,7 @@ import { Suspense } from 'react';
 import { ModalErrorBoundary, lazyWithRetry } from '@/components/ErrorBoundary';
 import { useAuthStore } from '@/store/useAuthStore';
 import { useModalStore } from '@/store/useModalStore';
-import { ModalSuspenseFallback } from './ModalShell';
+import { ModalSuspenseFallback } from './ModalSuspenseFallback';
 
 const AddIconModal = lazyWithRetry(() =>
   import('./AddIconModal').then((m) => ({ default: m.AddIconModal })),

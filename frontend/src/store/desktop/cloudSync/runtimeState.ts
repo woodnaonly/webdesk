@@ -30,7 +30,17 @@ export interface CloudSyncNotifier {
 export interface CrossTabHydrationMeta {
   configVersion?: number;
   lastSyncedAt?: string | null;
+  preserveDirty?: boolean;
 }
+
+export interface ApplyRemoteConfigOptions {
+  preserveDirty?: boolean;
+}
+
+export type CrossTabBoundUserChangeHandler = (
+  nextBoundUserId: BoundUserId | null,
+  prevBoundUserId: BoundUserId | null,
+) => void;
 
 export interface CloudSyncStoreSlice {
   boundUserId: BoundUserId | null;
@@ -42,8 +52,17 @@ export interface CloudSyncStoreSlice {
   isDirty: boolean;
   isPreviewMode: boolean;
   getDesktopConfig: () => DesktopConfig;
-  applyRemoteConfig: (config: DesktopConfig, version?: number, updatedAt?: string) => void;
+  applyRemoteConfig: (
+    config: DesktopConfig,
+    version?: number,
+    updatedAt?: string,
+    options?: ApplyRemoteConfigOptions,
+  ) => void;
   applyCrossTabConfig?: (config: DesktopConfig, meta?: CrossTabHydrationMeta) => void;
+  resetAfterLogout?: (options?: {
+    preserveCloudDirty?: boolean;
+    purgeAccountData?: boolean;
+  }) => void;
   syncNow: () => Promise<void>;
 }
 
@@ -54,6 +73,7 @@ export interface CloudSyncStoreBridge {
 
 export const cloudSyncRuntime = {
   configConflictHandler: null as ConfigConflictHandler | null,
+  crossTabBoundUserChangeHandler: null as CrossTabBoundUserChangeHandler | null,
   authStatusGetter: (() => false) as () => boolean,
   initialHydrationHandler: null as InitialHydrationRecoveryHandler | null,
   syncNotifier: null as CloudSyncNotifier | null,
@@ -62,6 +82,7 @@ export const cloudSyncRuntime = {
   syncDebounceTimer: null as ReturnType<typeof setTimeout> | null,
   localPersistTimer: null as ReturnType<typeof setTimeout> | null,
   reconnectTimer: null as ReturnType<typeof setTimeout> | null,
+  authBroadcastChannel: null as BroadcastChannel | null,
 
   reconnectBaseDelayMs: RECONNECT_BASE_DELAY_MS,
   reconnectMaxDelayMs: RECONNECT_MAX_DELAY_MS,
@@ -82,6 +103,12 @@ export const cloudSyncRuntime = {
 
 export function registerConfigConflictHandler(handler: ConfigConflictHandler | null): void {
   cloudSyncRuntime.configConflictHandler = handler;
+}
+
+export function registerCrossTabBoundUserChangeHandler(
+  handler: CrossTabBoundUserChangeHandler | null,
+): void {
+  cloudSyncRuntime.crossTabBoundUserChangeHandler = handler;
 }
 
 export function registerAuthStatusGetter(getter: (() => boolean) | null): void {

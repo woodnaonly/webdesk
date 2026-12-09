@@ -8,6 +8,7 @@ import {
   clearAccountScopedDesktopData,
   normalizeBoundUserId,
   readAccountScopedConfigMeta,
+  readAccountScopedRawConfig,
   saveAccountScopedConfigMeta,
   writePersistedBoundUserId,
 } from '../../../utils/accountStorage.ts';
@@ -28,6 +29,7 @@ import {
 } from '../../../utils/previewQuery.ts';
 import { useModalStore } from '../../useModalStore.ts';
 import {
+  bumpMutationSequence,
   cancelCloudSyncDebounce,
   cancelCloudSyncReconnect,
   cancelPendingLocalPersistence,
@@ -42,8 +44,10 @@ import {
   markSequenceSyncedToCurrent,
   persistAndScheduleSync,
   saveLocalConfig,
+  setCloudDirtyFlag,
 } from '../cloudSyncEngine.ts';
 import {
+  hydrateDefaultBootPresetsIfEmpty,
   loadLocalConfigForUser,
   mergeWithDefaults,
   sanitizeDesktopConfigNumbers,
@@ -223,6 +227,10 @@ export function createSyncAndPreviewSlice(
         return;
       }
 
+      const rawGuest = typeof window !== 'undefined' ? readAccountScopedRawConfig(null) : null;
+      const hasCachedGuestPages = Boolean(
+        rawGuest && Array.isArray(rawGuest.pages) && rawGuest.pages.length > 0,
+      );
       const guestConfig = loadLocalConfigForUser(null);
       applyAllDomAppearanceEffects(guestConfig.settings, true);
       syncExtensionMetadata(guestConfig.pages, null);
@@ -247,6 +255,12 @@ export function createSyncAndPreviewSlice(
         isDirty: isGuestConfigDirty(),
         isEditMode: false,
       });
+
+      if (!hasCachedGuestPages) {
+        hydrateDefaultBootPresetsIfEmpty(null, get, set, (pages) =>
+          syncExtensionMetadata(pages, null),
+        );
+      }
     },
 
     setCloudSyncEnabled: (enabled) => {
@@ -280,7 +294,7 @@ export function createSyncAndPreviewSlice(
       await executeCloudSyncNow();
     },
 
-    applyRemoteConfig: (remote, version, updatedAt) => {
+    applyRemoteConfig: (remote, version, updatedAt, options) => {
       if (get().isPreviewMode) {
         refs.stashedAuthenticatedRemote = { config: remote, version, updatedAt };
         if (version !== undefined) {
@@ -296,8 +310,15 @@ export function createSyncAndPreviewSlice(
       const currentBoundUser = get().boundUserId;
       const resolvedVersion = version ?? get().configVersion;
       const resolvedUpdatedAt = updatedAt ?? new Date().toISOString();
+      const preserveDirty = Boolean(options?.preserveDirty);
       refs.lastDeletedSnapshot = null;
-      markSequenceSyncedToCurrent();
+
+      if (preserveDirty) {
+        bumpMutationSequence();
+      } else {
+        markSequenceSyncedToCurrent();
+      }
+
       applyAllDomAppearanceEffects(merged.settings, true);
       saveLocalConfig(merged, currentBoundUser, false);
       saveAccountScopedConfigMeta(
@@ -305,7 +326,11 @@ export function createSyncAndPreviewSlice(
         currentBoundUser,
       );
       clearGuestDirtyFlag();
-      clearCloudDirtyFlag(currentBoundUser);
+      if (preserveDirty) {
+        setCloudDirtyFlag(currentBoundUser);
+      } else {
+        clearCloudDirtyFlag(currentBoundUser);
+      }
       syncExtensionMetadata(merged.pages);
       set((state) => ({
         pages: merged.pages,
@@ -320,9 +345,15 @@ export function createSyncAndPreviewSlice(
         extra: merged.extra,
         configVersion: resolvedVersion,
         lastSyncedAt: resolvedUpdatedAt,
-        syncStatus: state.cloudSyncEnabled ? 'synced' : 'idle',
+        syncStatus: preserveDirty
+          ? state.cloudSyncEnabled
+            ? 'syncing'
+            : 'idle'
+          : state.cloudSyncEnabled
+            ? 'synced'
+            : 'idle',
         syncError: null,
-        isDirty: false,
+        isDirty: preserveDirty,
       }));
     },
 
@@ -331,8 +362,11 @@ export function createSyncAndPreviewSlice(
       refs.lastDeletedSnapshot = null;
       applyAllDomAppearanceEffects(sanitized.settings, true);
       const activeBound = get().boundUserId;
-      const nextDirty =
-        activeBound !== null ? isCloudConfigDirty(activeBound) : isGuestConfigDirty();
+      const nextDirty = meta?.preserveDirty
+        ? true
+        : activeBound !== null
+          ? isCloudConfigDirty(activeBound)
+          : isGuestConfigDirty();
 
       set((state) => ({
         pages: sanitized.pages,
@@ -522,6 +556,11 @@ export function createSyncAndPreviewSlice(
         );
       } else {
         const activeBoundUser = get().boundUserId;
+        const rawLocal =
+          typeof window !== 'undefined' ? readAccountScopedRawConfig(activeBoundUser) : null;
+        const hasCachedPages = Boolean(
+          rawLocal && Array.isArray(rawLocal.pages) && rawLocal.pages.length > 0,
+        );
         const realLocal = loadLocalConfigForUser(activeBoundUser);
         applyAllDomAppearanceEffects(realLocal.settings, true);
         syncExtensionMetadata(realLocal.pages);
@@ -539,6 +578,11 @@ export function createSyncAndPreviewSlice(
           isDirty:
             activeBoundUser !== null ? isCloudConfigDirty(activeBoundUser) : isGuestConfigDirty(),
         });
+        if (!hasCachedPages) {
+          hydrateDefaultBootPresetsIfEmpty(activeBoundUser, get, set, (pages) =>
+            syncExtensionMetadata(pages),
+          );
+        }
       }
     },
 

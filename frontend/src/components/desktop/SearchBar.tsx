@@ -1,27 +1,318 @@
 import type React from 'react';
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { Suspense, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { ChevronDown, Languages, Search, X } from 'lucide-react';
-import { useOmniSearch, type OmniSearchHit } from '@/hooks/useOmniSearch';
+import { lazyWithRetry } from '@/components/ErrorBoundary';
+import type { OmniSearchHit } from '@/hooks/useOmniSearch';
 import { useResolvedDarkTheme } from '@/hooks/useResolvedDarkTheme';
-import {
-  buildExternalTranslateUrl,
-  resolveTranslateTargetLang,
-  useQuickTranslate,
-} from '@/hooks/useQuickTranslate';
 import { useSearchKeyboardNav } from '@/hooks/useSearchKeyboardNav';
-import { useSearchSuggestions } from '@/hooks/useSearchSuggestions';
 import { executeRegisteredTool } from '@/registry/toolRegistry';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
-import type { TranslateEngine } from '@/types';
-import { openUrl } from '@/utils/layout';
+import type { SearchEngine, TranslateEngine } from '@/types';
+import { resolveAssetUrl } from '@/utils/extensionBridge';
+import { getFallbackColor, getFallbackIconText, openUrl } from '@/utils/layout';
 import { sanitizeHttpUrl } from '@/utils/urlSafety';
 import { triggerSystemAction } from './TileVisual';
 import { toast } from './ToastContainer';
-import { EngineIcon, EngineSwitcherDropdown } from './search/EngineSwitcherDropdown';
-import { OmniSuggestionsDropdown, SearchHistoryDropdown } from './search/OmniSuggestionsDropdown';
-import { QuickTranslatePanel } from './search/QuickTranslatePanel';
-import { buildSearchUrl } from './search/searchHelpers';
+
+function buildSearchUrl(engine: SearchEngine, query: string): string {
+  const encoded = encodeURIComponent(query.trim());
+  if (engine.url.includes('{query}')) {
+    return engine.url.replace(/\{query\}/g, encoded);
+  }
+  return `${engine.url}${encoded}`;
+}
+
+function detectDirectUrlFallback(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || /\s/.test(trimmed)) return null;
+  if (/^https?:\/\//i.test(trimmed)) {
+    return sanitizeHttpUrl(trimmed) || null;
+  }
+  if (
+    /^(?:localhost|(?:\d{1,3}\.){3}\d{1,3}|[a-z0-9-]+(?:\.[a-z0-9-]+)+)(?::\d{1,5})?(?:\/.*)?$/i.test(
+      trimmed,
+    )
+  ) {
+    const scheme = /^(?:localhost|\d)/i.test(trimmed) ? 'http://' : 'https://';
+    return sanitizeHttpUrl(`${scheme}${trimmed}`) || null;
+  }
+  return null;
+}
+
+const SearchEngineBadge: React.FC<{ engine: SearchEngine; size?: number }> = ({
+  engine,
+  size = 20,
+}) => {
+  const iconSrc = sanitizeHttpUrl(resolveAssetUrl(engine.icon), true);
+  const [imgState, setImgState] = useState<{ src: string; failed: boolean; loaded: boolean }>({
+    src: iconSrc,
+    failed: false,
+    loaded: false,
+  });
+
+  const failed = imgState.src === iconSrc && imgState.failed;
+  const loaded = imgState.src === iconSrc && imgState.loaded;
+  const showImg = Boolean(iconSrc) && !failed && loaded;
+
+  return (
+    <span
+      className="relative flex shrink-0 items-center justify-center overflow-hidden rounded-[4px] text-[10px] font-bold text-white"
+      style={{
+        width: size,
+        height: size,
+        backgroundColor: showImg ? 'transparent' : getFallbackColor(engine.id || engine.name),
+      }}
+    >
+      {!showImg && <span>{getFallbackIconText(engine.name).slice(0, 1)}</span>}
+      {iconSrc && !failed && (
+        <img
+          src={iconSrc}
+          alt={engine.name}
+          width={size}
+          height={size}
+          onLoad={(e) => {
+            if (e.currentTarget.naturalWidth > 0) {
+              setImgState({ src: iconSrc, failed: false, loaded: true });
+            } else {
+              setImgState({ src: iconSrc, failed: true, loaded: false });
+            }
+          }}
+          onError={() => setImgState({ src: iconSrc, failed: true, loaded: false })}
+          className={`shrink-0 rounded-[4px] object-contain ${
+            showImg ? 'opacity-100' : 'pointer-events-none absolute opacity-0'
+          }`}
+          style={{ width: size, height: size }}
+        />
+      )}
+    </span>
+  );
+};
+
+interface LazySearchAssistBridgeProps {
+  query: string;
+  engineId: string;
+  suggestionsEnabled: boolean;
+  onSyncResults: (
+    directUrl: string | null,
+    localHits: OmniSearchHit[],
+    suggestions: string[],
+  ) => void;
+  clearSuggestionsRef: React.MutableRefObject<() => void>;
+}
+
+const EMPTY_LOCAL_HITS: OmniSearchHit[] = [];
+const EMPTY_SUGGESTIONS: string[] = [];
+
+const LazySearchAssistBridge = lazyWithRetry(async () => {
+  const [{ useOmniSearch }, { useSearchSuggestions }] = await Promise.all([
+    import('@/hooks/useOmniSearch'),
+    import('@/hooks/useSearchSuggestions'),
+  ]);
+
+  const SearchAssistBridge: React.FC<LazySearchAssistBridgeProps> = ({
+    query,
+    engineId,
+    suggestionsEnabled,
+    onSyncResults,
+    clearSuggestionsRef,
+  }) => {
+    const { directUrl, localHits } = useOmniSearch(query, 6);
+    const { suggestions, clearSuggestions } = useSearchSuggestions({
+      query,
+      engineId,
+      enabled: suggestionsEnabled,
+    });
+
+    useEffect(() => {
+      clearSuggestionsRef.current = clearSuggestions;
+    }, [clearSuggestions, clearSuggestionsRef]);
+
+    useEffect(() => {
+      onSyncResults(directUrl, localHits, suggestions);
+    }, [directUrl, localHits, onSyncResults, suggestions]);
+
+    return null;
+  };
+
+  return { default: SearchAssistBridge };
+});
+
+interface LazyQuickTranslateControllerProps {
+  query: string;
+  trimmedQuery: string;
+  runTriggerSeq: number;
+  externalTriggerSeq: number;
+  clearTriggerSeq: number;
+}
+
+const LazyEngineSwitcherDropdown = lazyWithRetry(() =>
+  import('./search/EngineSwitcherDropdown').then((m) => ({ default: m.EngineSwitcherDropdown })),
+);
+
+const LazyOmniSuggestionsDropdown = lazyWithRetry(() =>
+  import('./search/OmniSuggestionsDropdown').then((m) => ({
+    default: m.OmniSuggestionsDropdown,
+  })),
+);
+
+const LazySearchHistoryDropdown = lazyWithRetry(() =>
+  import('./search/OmniSuggestionsDropdown').then((m) => ({
+    default: m.SearchHistoryDropdown,
+  })),
+);
+
+/**
+ * On-demand lazy wrapper for inline quick translation:
+ * keeps both `QuickTranslatePanel` and `useQuickTranslate` completely out of the cold-boot entry chunk
+ * until the user explicitly activates the translate toggle or shortcut.
+ */
+const LazyQuickTranslateController = lazyWithRetry(async () => {
+  const [{ QuickTranslatePanel }, translateMod] = await Promise.all([
+    import('./search/QuickTranslatePanel'),
+    import('@/hooks/useQuickTranslate'),
+  ]);
+
+  const QuickTranslateController: React.FC<LazyQuickTranslateControllerProps> = ({
+    query,
+    trimmedQuery,
+    runTriggerSeq,
+    externalTriggerSeq,
+    clearTriggerSeq,
+  }) => {
+    const [translateTarget, setTranslateTarget] = useState<'auto' | 'en' | 'zh' | 'ja'>('auto');
+    const [copiedTranslate, setCopiedTranslate] = useState(false);
+    const copiedTimerRef = useRef<number | null>(null);
+    const lastHandledRunSeqRef = useRef(0);
+    const lastHandledExternalSeqRef = useRef(0);
+    const lastHandledClearSeqRef = useRef(clearTriggerSeq);
+
+    const {
+      preferredEngine: preferredTranslateEngine,
+      loading: translateLoading,
+      result: translateResult,
+      errorMsg: translateError,
+      selectPreferredEngine,
+      runTranslate: executeQuickTranslate,
+      clearTranslate,
+    } = translateMod.useQuickTranslate({
+      fallbackErrorMessage: '内置翻译暂不可用，可点击下方引擎一键外跳查看',
+      populateFallbackResultOnError: true,
+    });
+
+    const resolvedTranslateTo = translateMod.resolveTranslateTargetLang(
+      trimmedQuery,
+      translateTarget,
+    ) as 'en' | 'zh' | 'ja';
+
+    const runTranslate = useCallback(
+      async (
+        textToTranslate: string,
+        targetLang: 'auto' | 'en' | 'zh' | 'ja' = translateTarget,
+        engineOverride?: TranslateEngine,
+      ) => {
+        await executeQuickTranslate({
+          text: textToTranslate,
+          fromLang: 'auto',
+          toLang: targetLang,
+          providerOverride: engineOverride ?? preferredTranslateEngine,
+        });
+      },
+      [executeQuickTranslate, preferredTranslateEngine, translateTarget],
+    );
+
+    useEffect(() => {
+      return () => {
+        if (copiedTimerRef.current !== null) {
+          window.clearTimeout(copiedTimerRef.current);
+          copiedTimerRef.current = null;
+        }
+      };
+    }, []);
+
+    useEffect(() => {
+      if (runTriggerSeq > lastHandledRunSeqRef.current) {
+        lastHandledRunSeqRef.current = runTriggerSeq;
+        if (query.trim()) {
+          void runTranslate(query);
+        }
+      }
+    }, [query, runTranslate, runTriggerSeq]);
+
+    useEffect(() => {
+      if (externalTriggerSeq > lastHandledExternalSeqRef.current) {
+        lastHandledExternalSeqRef.current = externalTriggerSeq;
+        const extUrl = translateMod.buildExternalTranslateUrl(
+          preferredTranslateEngine,
+          trimmedQuery,
+          resolvedTranslateTo,
+          translateResult?.externalLinks,
+        );
+        openUrl(extUrl, true);
+      }
+    }, [
+      externalTriggerSeq,
+      preferredTranslateEngine,
+      resolvedTranslateTo,
+      translateResult?.externalLinks,
+      trimmedQuery,
+    ]);
+
+    useEffect(() => {
+      if (clearTriggerSeq > lastHandledClearSeqRef.current) {
+        lastHandledClearSeqRef.current = clearTriggerSeq;
+        clearTranslate();
+      }
+    }, [clearTranslate, clearTriggerSeq]);
+
+    const handleSelectTranslateEngine = (engineId: TranslateEngine) => {
+      selectPreferredEngine(engineId);
+      if (query.trim()) {
+        void runTranslate(query, translateTarget, engineId);
+      }
+    };
+
+    const handleCopyTranslation = async () => {
+      if (!translateResult?.translatedText) return;
+      try {
+        await navigator.clipboard.writeText(translateResult.translatedText);
+        setCopiedTranslate(true);
+        toast.success('译文已复制');
+        if (copiedTimerRef.current !== null) {
+          window.clearTimeout(copiedTimerRef.current);
+        }
+        copiedTimerRef.current = window.setTimeout(() => {
+          copiedTimerRef.current = null;
+          setCopiedTranslate(false);
+        }, 1800);
+      } catch {
+        toast.error('复制失败');
+      }
+    };
+
+    return (
+      <QuickTranslatePanel
+        trimmedQuery={trimmedQuery}
+        preferredTranslateEngine={preferredTranslateEngine}
+        translateTarget={translateTarget}
+        resolvedTranslateTo={resolvedTranslateTo}
+        translateLoading={translateLoading}
+        translateResult={translateResult}
+        translateError={translateError}
+        copiedTranslate={copiedTranslate}
+        onSelectTranslateEngine={handleSelectTranslateEngine}
+        onChangeTargetLang={(target) => {
+          setTranslateTarget(target);
+          if (trimmedQuery) void runTranslate(query, target);
+        }}
+        onRunTranslate={() => void runTranslate(query)}
+        onCopyTranslation={() => void handleCopyTranslation()}
+      />
+    );
+  };
+
+  return { default: QuickTranslateController };
+});
 
 export const SearchBar: React.FC = () => {
   const searchBar = useDesktopStore((s) => s.settings.searchBar);
@@ -51,36 +342,27 @@ export const SearchBar: React.FC = () => {
 
   const containerRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
-  const copiedTranslateTimerRef = useRef<number | null>(null);
   const listboxBaseId = useId();
   const omniListboxId = `${listboxBaseId}-omni`;
   const historyListboxId = `${listboxBaseId}-history`;
 
   const [query, setQuery] = useState('');
   const [isFocused, setIsFocused] = useState(false);
+  const [assistActivated, setAssistActivated] = useState(false);
   const [isHovered, setIsHovered] = useState(false);
   const [engineMenuOpen, setEngineMenuOpen] = useState(false);
 
-  // Inline quick translate state (unified with QuickTranslateWidget via useQuickTranslate)
+  // Lazily populated by LazySearchAssistBridge once search is focused or typed into
+  const [directUrl, setDirectUrl] = useState<string | null>(null);
+  const [localHits, setLocalHits] = useState<OmniSearchHit[]>(EMPTY_LOCAL_HITS);
+  const [suggestions, setSuggestions] = useState<string[]>(EMPTY_SUGGESTIONS);
+  const clearSuggestionsRef = useRef<() => void>(() => {});
+
+  // Inline quick translate state (lazy-loaded controller mounted only when translateOpen === true)
   const [translateOpen, setTranslateOpen] = useState(false);
-  const [translateTarget, setTranslateTarget] = useState<'auto' | 'en' | 'zh' | 'ja'>('auto');
-  const [copiedTranslate, setCopiedTranslate] = useState(false);
-
-  const {
-    preferredEngine: preferredTranslateEngine,
-    loading: translateLoading,
-    result: translateResult,
-    errorMsg: translateError,
-    selectPreferredEngine,
-    runTranslate: executeQuickTranslate,
-    cancelTranslate,
-    clearTranslate,
-  } = useQuickTranslate({
-    fallbackErrorMessage: '内置翻译暂不可用，可点击下方引擎一键外跳查看',
-    populateFallbackResultOnError: true,
-  });
-
-  const { directUrl, localHits } = useOmniSearch(query, 6);
+  const [translateRunSeq, setTranslateRunSeq] = useState(0);
+  const [translateExternalSeq, setTranslateExternalSeq] = useState(0);
+  const [translateClearSeq, setTranslateClearSeq] = useState(0);
 
   const enabledEngines = useMemo(() => {
     const list = searchEngines.filter((e) => e.enabled);
@@ -92,11 +374,25 @@ export const SearchBar: React.FC = () => {
     [enabledEngines, activeEngineId],
   );
 
-  const { suggestions, clearSuggestions } = useSearchSuggestions({
-    query,
-    engineId: activeEngine?.id || 'baidu',
-    enabled: searchBar.showSuggestions && !translateOpen,
-  });
+  const handleSyncAssistResults = useCallback(
+    (nextDirectUrl: string | null, nextLocalHits: OmniSearchHit[], nextSuggestions: string[]) => {
+      setDirectUrl(nextDirectUrl);
+      setLocalHits(nextLocalHits);
+      setSuggestions(nextSuggestions);
+    },
+    [],
+  );
+
+  const clearSuggestions = useCallback(() => {
+    clearSuggestionsRef.current();
+    setSuggestions(EMPTY_SUGGESTIONS);
+  }, []);
+
+  useEffect(() => {
+    if ((isFocused || query.trim().length > 0) && !assistActivated) {
+      setAssistActivated(true);
+    }
+  }, [assistActivated, isFocused, query]);
 
   // Sync search-focus depth-of-field CSS dataset flag on <html>
   useEffect(() => {
@@ -106,29 +402,30 @@ export const SearchBar: React.FC = () => {
 
   useEffect(() => {
     return () => {
-      if (copiedTranslateTimerRef.current !== null) {
-        window.clearTimeout(copiedTranslateTimerRef.current);
-        copiedTranslateTimerRef.current = null;
-      }
       if (typeof document !== 'undefined') {
         document.documentElement.dataset.searchFocus = '0';
       }
     };
   }, []);
 
+  const closeTranslatePanel = useCallback(() => {
+    setTranslateOpen(false);
+    setTranslateRunSeq(0);
+    setTranslateExternalSeq(0);
+  }, []);
+
   const closeAllPopovers = useCallback(() => {
     setIsFocused(false);
     setEngineMenuOpen(false);
-    setTranslateOpen(false);
-  }, []);
+    closeTranslatePanel();
+  }, [closeTranslatePanel]);
 
   // Automatically release search focus backdrop if a modal or folder overlay opens
   useEffect(() => {
     if (activeModal !== null || openFolderId !== null) {
       closeAllPopovers();
-      cancelTranslate();
     }
-  }, [activeModal, cancelTranslate, closeAllPopovers, openFolderId]);
+  }, [activeModal, closeAllPopovers, openFolderId]);
 
   // Close popovers on outside pointer interaction (mouse & touch)
   useEffect(() => {
@@ -272,28 +569,9 @@ export const SearchBar: React.FC = () => {
     ],
   );
 
-  const runTranslate = useCallback(
-    async (
-      textToTranslate: string,
-      targetLang: 'auto' | 'en' | 'zh' | 'ja' = translateTarget,
-      engineOverride?: TranslateEngine,
-    ) => {
-      await executeQuickTranslate({
-        text: textToTranslate,
-        fromLang: 'auto',
-        toLang: targetLang,
-        providerOverride: engineOverride ?? preferredTranslateEngine,
-      });
-    },
-    [executeQuickTranslate, preferredTranslateEngine, translateTarget],
-  );
-
   const trimmedQuery = query.trim();
-
-  const resolvedTranslateTo = resolveTranslateTargetLang(trimmedQuery, translateTarget) as
-    | 'en'
-    | 'zh'
-    | 'ja';
+  const effectiveDirectUrl =
+    directUrl ?? (trimmedQuery ? detectDirectUrlFallback(trimmedQuery) : null);
 
   const handleFocusSearchShortcut = useCallback(() => {
     inputRef.current?.focus();
@@ -308,15 +586,14 @@ export const SearchBar: React.FC = () => {
     inputRef.current?.focus();
   }, []);
 
+  const handleRunTranslateAction = useCallback(() => {
+    if (!query.trim()) return;
+    setTranslateRunSeq((seq) => seq + 1);
+  }, [query]);
+
   const handleOpenExternalTranslate = useCallback(() => {
-    const extUrl = buildExternalTranslateUrl(
-      preferredTranslateEngine,
-      trimmedQuery,
-      resolvedTranslateTo,
-      translateResult?.externalLinks,
-    );
-    openUrl(extUrl, true);
-  }, [preferredTranslateEngine, resolvedTranslateTo, translateResult?.externalLinks, trimmedQuery]);
+    setTranslateExternalSeq((seq) => seq + 1);
+  }, []);
 
   const {
     activeIndex,
@@ -334,7 +611,7 @@ export const SearchBar: React.FC = () => {
     isFocused,
     engineMenuOpen,
     translateOpen,
-    directUrl,
+    directUrl: effectiveDirectUrl,
     localHits,
     suggestions,
     searchHistory,
@@ -352,7 +629,7 @@ export const SearchBar: React.FC = () => {
     onExecuteSearch: executeSearch,
     onExecuteLocalHit: executeLocalHit,
     onLocateLocalHit: locateLocalHit,
-    onRunTranslate: () => void runTranslate(query),
+    onRunTranslate: handleRunTranslateAction,
     onOpenExternalTranslate: handleOpenExternalTranslate,
   });
 
@@ -365,21 +642,16 @@ export const SearchBar: React.FC = () => {
 
   const handleToggleTranslate = () => {
     const nextOpen = !translateOpen;
-    setTranslateOpen(nextOpen);
+    if (nextOpen) {
+      setTranslateOpen(true);
+      if (query.trim()) {
+        setTranslateRunSeq((seq) => seq + 1);
+      }
+    } else {
+      closeTranslatePanel();
+    }
     setEngineMenuOpen(false);
-    if (nextOpen && query.trim()) {
-      void runTranslate(query);
-    } else if (!nextOpen) {
-      cancelTranslate();
-    }
     inputRef.current?.focus();
-  };
-
-  const handleSelectTranslateEngine = (engineId: TranslateEngine) => {
-    selectPreferredEngine(engineId);
-    if (query.trim()) {
-      void runTranslate(query, translateTarget, engineId);
-    }
   };
 
   const handleBarContextMenu = (e: React.MouseEvent<HTMLDivElement>) => {
@@ -389,24 +661,6 @@ export const SearchBar: React.FC = () => {
     e.preventDefault();
     e.stopPropagation();
     openContextMenu(e.clientX, e.clientY, { type: 'searchBar' });
-  };
-
-  const handleCopyTranslation = async () => {
-    if (!translateResult?.translatedText) return;
-    try {
-      await navigator.clipboard.writeText(translateResult.translatedText);
-      setCopiedTranslate(true);
-      toast.success('译文已复制');
-      if (copiedTranslateTimerRef.current !== null) {
-        window.clearTimeout(copiedTranslateTimerRef.current);
-      }
-      copiedTranslateTimerRef.current = window.setTimeout(() => {
-        copiedTranslateTimerRef.current = null;
-        setCopiedTranslate(false);
-      }, 1800);
-    } catch {
-      toast.error('复制失败');
-    }
   };
 
   if (!searchBar.visible) return null;
@@ -461,7 +715,7 @@ export const SearchBar: React.FC = () => {
           type="button"
           onClick={() => {
             setEngineMenuOpen((v) => !v);
-            setTranslateOpen(false);
+            closeTranslatePanel();
           }}
           aria-label={`切换搜索引擎（当前：${activeEngine?.name ?? '百度'}）`}
           aria-haspopup="menu"
@@ -469,7 +723,7 @@ export const SearchBar: React.FC = () => {
           title={`当前引擎：${activeEngine?.name ?? '百度'}（Tab 正向切换 / Shift+Tab 反向切换）`}
           className="flex h-full shrink-0 items-center gap-1.5 pr-2 pl-4 transition-opacity hover:opacity-80"
         >
-          {activeEngine && <EngineIcon engine={activeEngine} size={20} />}
+          {activeEngine && <SearchEngineBadge engine={activeEngine} size={20} />}
           <ChevronDown
             className={`h-3.5 w-3.5 transition-transform duration-150 ${
               isDark ? 'text-zinc-300' : 'text-slate-500'
@@ -531,7 +785,7 @@ export const SearchBar: React.FC = () => {
             onClick={() => {
               setQuery('');
               clearSuggestions();
-              clearTranslate();
+              setTranslateClearSeq((seq) => seq + 1);
               inputRef.current?.focus();
             }}
             className={`mr-1 flex h-7 w-7 shrink-0 items-center justify-center rounded-full transition-colors ${
@@ -569,14 +823,14 @@ export const SearchBar: React.FC = () => {
           type="button"
           onClick={() => {
             if (translateOpen) {
-              void runTranslate(query);
-            } else if (directUrl) {
-              executeDirectUrl(directUrl);
+              handleRunTranslateAction();
+            } else if (effectiveDirectUrl) {
+              executeDirectUrl(effectiveDirectUrl);
             } else {
               executeSearch(query);
             }
           }}
-          title={translateOpen ? '开始翻译' : directUrl ? '直接访问网址' : '搜索'}
+          title={translateOpen ? '开始翻译' : effectiveDirectUrl ? '直接访问网址' : '搜索'}
           className={`mr-2 flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition-colors ${
             isDark
               ? 'text-zinc-200 hover:bg-white/12'
@@ -588,87 +842,98 @@ export const SearchBar: React.FC = () => {
         </button>
       </div>
 
-      {/* Engine Switcher Dropdown */}
+      {/* On-demand Omni-Search & Suggestions Engine (loaded on first focus/input) */}
+      {assistActivated && (
+        <Suspense fallback={null}>
+          <LazySearchAssistBridge
+            query={query}
+            engineId={activeEngine?.id || 'baidu'}
+            suggestionsEnabled={searchBar.showSuggestions && !translateOpen}
+            onSyncResults={handleSyncAssistResults}
+            clearSuggestionsRef={clearSuggestionsRef}
+          />
+        </Suspense>
+      )}
+
+      {/* Engine Switcher Dropdown (lazy-loaded on click) */}
       {engineMenuOpen && (
-        <EngineSwitcherDropdown
-          enabledEngines={enabledEngines}
-          activeEngineId={activeEngine?.id}
-          onSelectEngine={(engineId) => {
-            setActiveEngine(engineId);
-            setEngineMenuOpen(false);
-            inputRef.current?.focus();
-          }}
-          onOpenManageModal={() => {
-            setEngineMenuOpen(false);
-            openModal('searchEngines');
-          }}
-        />
+        <Suspense fallback={null}>
+          <LazyEngineSwitcherDropdown
+            enabledEngines={enabledEngines}
+            activeEngineId={activeEngine?.id}
+            onSelectEngine={(engineId) => {
+              setActiveEngine(engineId);
+              setEngineMenuOpen(false);
+              inputRef.current?.focus();
+            }}
+            onOpenManageModal={() => {
+              setEngineMenuOpen(false);
+              openModal('searchEngines');
+            }}
+          />
+        </Suspense>
       )}
 
-      {/* Omni-Search Hybrid Dropdown */}
+      {/* Omni-Search Hybrid Dropdown (lazy-loaded on input) */}
       {showingOmniDropdown && (
-        <OmniSuggestionsDropdown
-          listboxId={omniListboxId}
-          trimmedQuery={trimmedQuery}
-          directUrl={directUrl}
-          localHits={localHits}
-          suggestions={suggestions}
-          showSuggestions={searchBar.showSuggestions}
-          localSearchFirst={searchBar.localSearchFirst === true}
-          activeEngineName={activeEngine?.name}
-          activeIndex={activeIndex}
-          rowIndexByKey={rowIndexByKey}
-          onSetActiveIndex={setActiveIndex}
-          onExecuteDirectUrl={executeDirectUrl}
-          onExecuteSearch={executeSearch}
-          onSelectSuggestion={(text) => {
-            setQuery(text);
-            executeSearch(text);
-          }}
-          onExecuteLocalHit={executeLocalHit}
-          onLocateLocalHit={(hit) => {
-            locateLocalHit(hit);
-          }}
-        />
+        <Suspense fallback={null}>
+          <LazyOmniSuggestionsDropdown
+            listboxId={omniListboxId}
+            trimmedQuery={trimmedQuery}
+            directUrl={effectiveDirectUrl}
+            localHits={localHits}
+            suggestions={suggestions}
+            showSuggestions={searchBar.showSuggestions}
+            localSearchFirst={searchBar.localSearchFirst === true}
+            activeEngineName={activeEngine?.name}
+            activeIndex={activeIndex}
+            rowIndexByKey={rowIndexByKey}
+            onSetActiveIndex={setActiveIndex}
+            onExecuteDirectUrl={executeDirectUrl}
+            onExecuteSearch={executeSearch}
+            onSelectSuggestion={(text) => {
+              setQuery(text);
+              executeSearch(text);
+            }}
+            onExecuteLocalHit={executeLocalHit}
+            onLocateLocalHit={(hit) => {
+              locateLocalHit(hit);
+            }}
+          />
+        </Suspense>
       )}
 
-      {/* Search History Dropdown */}
+      {/* Search History Dropdown (lazy-loaded on focus) */}
       {showingHistory && (
-        <SearchHistoryDropdown
-          listboxId={historyListboxId}
-          history={searchHistory}
-          activeIndex={activeIndex}
-          onSelectHistoryItem={(item) => {
-            setQuery(item);
-            executeSearch(item);
-          }}
-          onRemoveHistoryItem={removeSearchHistoryItem}
-          onClearHistory={() => {
-            clearSearchHistory();
-            toast.info('已清空搜索历史');
-          }}
-        />
+        <Suspense fallback={null}>
+          <LazySearchHistoryDropdown
+            listboxId={historyListboxId}
+            history={searchHistory}
+            activeIndex={activeIndex}
+            onSelectHistoryItem={(item) => {
+              setQuery(item);
+              executeSearch(item);
+            }}
+            onRemoveHistoryItem={removeSearchHistoryItem}
+            onClearHistory={() => {
+              clearSearchHistory();
+              toast.info('已清空搜索历史');
+            }}
+          />
+        </Suspense>
       )}
 
-      {/* Inline Quick Translate Panel */}
+      {/* Inline Quick Translate Panel (lazy-loaded with useQuickTranslate on demand) */}
       {translateOpen && (
-        <QuickTranslatePanel
-          trimmedQuery={trimmedQuery}
-          preferredTranslateEngine={preferredTranslateEngine}
-          translateTarget={translateTarget}
-          resolvedTranslateTo={resolvedTranslateTo}
-          translateLoading={translateLoading}
-          translateResult={translateResult}
-          translateError={translateError}
-          copiedTranslate={copiedTranslate}
-          onSelectTranslateEngine={handleSelectTranslateEngine}
-          onChangeTargetLang={(target) => {
-            setTranslateTarget(target);
-            if (trimmedQuery) void runTranslate(query, target);
-          }}
-          onRunTranslate={() => void runTranslate(query)}
-          onCopyTranslation={() => void handleCopyTranslation()}
-        />
+        <Suspense fallback={null}>
+          <LazyQuickTranslateController
+            query={query}
+            trimmedQuery={trimmedQuery}
+            runTriggerSeq={translateRunSeq}
+            externalTriggerSeq={translateExternalSeq}
+            clearTriggerSeq={translateClearSeq}
+          />
+        </Suspense>
       )}
     </div>
   );

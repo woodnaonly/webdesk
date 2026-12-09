@@ -1,5 +1,15 @@
 import { DEFAULT_DOCK } from '../data/defaultPresets.ts';
-import type { DesktopConfig, DesktopItem, DesktopPage, DockItem } from '../types/index.ts';
+import { getWidgetRegistryEntry } from '../registry/widgetRegistry.ts';
+import type {
+  DesktopConfig,
+  DesktopItem,
+  DesktopPage,
+  DockItem,
+  NoteItem,
+  SystemAction,
+  TodoItem,
+  WidgetType,
+} from '../types/index.ts';
 import { createId } from './layout.ts';
 
 export function canonicalUrlKey(rawUrl?: string): string {
@@ -11,13 +21,38 @@ export function normalizeFolderNameKey(name: string): string {
   return name.trim().toLowerCase();
 }
 
+export function normalizeTodoTextKey(text: string): string {
+  return text.trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+function stableConfigSignature(value: unknown): string {
+  if (value === null || value === undefined) return '';
+  if (typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) {
+    return `[${value.map((entry) => stableConfigSignature(entry)).join(',')}]`;
+  }
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record)
+    .filter((key) => record[key] !== undefined)
+    .sort();
+  return `{${keys.map((key) => `${JSON.stringify(key)}:${stableConfigSignature(record[key])}`).join(',')}}`;
+}
+
+function parseUpdatedAtMs(raw?: string): number {
+  if (!raw) return Number.NaN;
+  return Date.parse(raw);
+}
+
 /**
- * Merge guest/local desktop customizations into remote config:
+ * Losslessly merge guest/local desktop customizations into remote config:
  * - Top-level links (deduplicated by canonical URL)
- * - Recursive folder merging (same-name folders merge children deduplicated by URL;
+ * - Top-level widgets (deduplicated by widgetType + normalized config/id, respecting allowMultiple)
+ * - Top-level system/tool items (deduplicated by action or canonical URL)
+ * - Recursive folder merging (same-name folders merge children deduplicated by URL/action;
  *   unique local folders are preserved as whole folders)
  * - Custom dock items added locally (excluding unmodified default preset dock items)
- * - Non-empty local widgetData (todos / notes) preserved when remote todos / notes are empty
+ * - Lossless union of widgetData.todos (deduplicated by id + normalized text)
+ *   and widgetData.notes (merged by id keeping newer updatedAt, appending new notes)
  */
 export function buildMergedDesktopConfig(
   local: DesktopConfig,
@@ -26,23 +61,44 @@ export function buildMergedDesktopConfig(
 ): DesktopConfig {
   const seenUrls = new Set<string>();
   const usedIds = new Set<string>();
+  const seenTopLevelActions = new Set<SystemAction>();
+  const existingWidgetsByType = new Map<WidgetType, Array<{ id: string; configSig: string }>>();
 
-  const registerExistingTree = (items: DesktopItem[]) => {
+  const registerWidget = (item: DesktopItem) => {
+    if (item.type !== 'widget' || !item.widgetType) return;
+    let list = existingWidgetsByType.get(item.widgetType);
+    if (!list) {
+      list = [];
+      existingWidgetsByType.set(item.widgetType, list);
+    }
+    list.push({
+      id: item.id,
+      configSig: stableConfigSignature(item.config),
+    });
+  };
+
+  const registerExistingTree = (items: DesktopItem[], isTopLevel: boolean) => {
     for (const item of items) {
       usedIds.add(item.id);
       if (item.url) {
         const key = canonicalUrlKey(item.url);
         if (key) seenUrls.add(key);
       }
+      if (isTopLevel && (item.type === 'system' || item.type === 'tool') && item.action) {
+        seenTopLevelActions.add(item.action);
+      }
+      if (item.type === 'widget') {
+        registerWidget(item);
+      }
       if (item.children?.length) {
-        registerExistingTree(item.children);
+        registerExistingTree(item.children, false);
       }
     }
   };
 
   for (const page of remote.pages) {
     usedIds.add(page.id);
-    registerExistingTree(page.items);
+    registerExistingTree(page.items, true);
   }
   for (const dockItem of remote.dock) {
     usedIds.add(dockItem.id);
@@ -108,6 +164,7 @@ export function buildMergedDesktopConfig(
 
   const extractUniqueFolderChildren = (children: DesktopItem[]): DesktopItem[] => {
     const kept: DesktopItem[] = [];
+    const seenChildActions = new Set<SystemAction>();
     for (const child of children) {
       if (child.type === 'folder') {
         const subChildren = extractUniqueFolderChildren(child.children ?? []);
@@ -127,6 +184,12 @@ export function buildMergedDesktopConfig(
             id: ensureUniqueId(child.id, child.type),
           });
         }
+      } else if (child.action && !seenChildActions.has(child.action)) {
+        seenChildActions.add(child.action);
+        kept.push({
+          ...child,
+          id: ensureUniqueId(child.id, child.type),
+        });
       }
     }
     return kept;
@@ -206,6 +269,48 @@ export function buildMergedDesktopConfig(
             id: ensureUniqueId(item.id, 'link'),
           });
         }
+      } else if (item.type === 'widget' && item.widgetType) {
+        const existingList = existingWidgetsByType.get(item.widgetType) ?? [];
+        const registryEntry = getWidgetRegistryEntry(item.widgetType);
+        const allowMultiple = registryEntry?.allowMultiple ?? true;
+
+        if (!allowMultiple && existingList.length > 0) {
+          continue;
+        }
+
+        const configSig = stableConfigSignature(item.config);
+        const isDuplicate = existingList.some(
+          (entry) => entry.id === item.id || entry.configSig === configSig,
+        );
+        if (isDuplicate) {
+          continue;
+        }
+
+        const mergedWidget: DesktopItem = {
+          ...item,
+          id: ensureUniqueId(item.id, `widget-${item.widgetType}`),
+        };
+        registerWidget(mergedWidget);
+        extraTopLevelItems.push(mergedWidget);
+      } else if (item.type === 'system' || item.type === 'tool') {
+        if (item.action) {
+          if (!seenTopLevelActions.has(item.action)) {
+            seenTopLevelActions.add(item.action);
+            extraTopLevelItems.push({
+              ...item,
+              id: ensureUniqueId(item.id, item.type),
+            });
+          }
+        } else if (item.url) {
+          const key = canonicalUrlKey(item.url);
+          if (key && !seenUrls.has(key)) {
+            seenUrls.add(key);
+            extraTopLevelItems.push({
+              ...item,
+              id: ensureUniqueId(item.id, item.type),
+            });
+          }
+        }
       }
     }
   }
@@ -251,14 +356,59 @@ export function buildMergedDesktopConfig(
 
   const mergedDock = extraDockItems.length > 0 ? [...remote.dock, ...extraDockItems] : remote.dock;
 
-  // Preserve non-empty local todos / notes when remote widgetData lists are empty
+  // Losslessly merge todos: union deduplicated by id + normalized text
   const remoteTodos = Array.isArray(remote.widgetData?.todos) ? remote.widgetData.todos : [];
   const localTodos = Array.isArray(local.widgetData?.todos) ? local.widgetData.todos : [];
-  const mergedTodos = remoteTodos.length === 0 && localTodos.length > 0 ? localTodos : remoteTodos;
+  const mergedTodos: TodoItem[] = remoteTodos.map((todo) => ({ ...todo }));
+  const seenTodoIds = new Set(mergedTodos.map((todo) => todo.id));
+  const seenTodoTexts = new Set(
+    mergedTodos.map((todo) => normalizeTodoTextKey(todo.text)).filter(Boolean),
+  );
 
+  for (const localTodo of localTodos) {
+    const textKey = normalizeTodoTextKey(localTodo.text);
+    if (localTodo.id && seenTodoIds.has(localTodo.id)) continue;
+    if (textKey && seenTodoTexts.has(textKey)) continue;
+
+    const todoId = localTodo.id || createId('todo');
+    seenTodoIds.add(todoId);
+    if (textKey) seenTodoTexts.add(textKey);
+    mergedTodos.push({
+      ...localTodo,
+      id: todoId,
+    });
+  }
+
+  // Losslessly merge notes: merge by id keeping newer updatedAt, append unique local notes
   const remoteNotes = Array.isArray(remote.widgetData?.notes) ? remote.widgetData.notes : [];
   const localNotes = Array.isArray(local.widgetData?.notes) ? local.widgetData.notes : [];
-  const mergedNotes = remoteNotes.length === 0 && localNotes.length > 0 ? localNotes : remoteNotes;
+  const mergedNotes: NoteItem[] = remoteNotes.map((note) => ({ ...note }));
+  const noteIndexById = new Map<string, number>();
+  mergedNotes.forEach((note, idx) => {
+    if (note.id) {
+      noteIndexById.set(note.id, idx);
+    }
+  });
+
+  for (const localNote of localNotes) {
+    const existingIdx = localNote.id ? noteIndexById.get(localNote.id) : undefined;
+    if (existingIdx !== undefined) {
+      const existingNote = mergedNotes[existingIdx];
+      const localTs = parseUpdatedAtMs(localNote.updatedAt);
+      const remoteTs = parseUpdatedAtMs(existingNote.updatedAt);
+      if (Number.isFinite(localTs) && (!Number.isFinite(remoteTs) || localTs > remoteTs)) {
+        mergedNotes[existingIdx] = { ...localNote };
+      }
+      continue;
+    }
+
+    const noteId = localNote.id || createId('note');
+    noteIndexById.set(noteId, mergedNotes.length);
+    mergedNotes.push({
+      ...localNote,
+      id: noteId,
+    });
+  }
 
   return {
     ...remote,

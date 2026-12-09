@@ -18,7 +18,7 @@ import type {
 import type { BoundUserId } from '../../../utils/accountStorage.ts';
 import type { PendingExtensionBookmark } from '../../../utils/extensionBridge.ts';
 import { useModalStore } from '../../useModalStore.ts';
-import type { SyncStatus } from '../cloudSyncEngine.ts';
+import type { ApplyRemoteConfigOptions, SyncStatus } from '../cloudSyncEngine.ts';
 import type { BootContext, PreviewSourceMeta } from '../configSanitizer.ts';
 import type { DeletedDesktopSnapshot } from '../itemTreeHelpers.ts';
 
@@ -82,10 +82,15 @@ export interface DesktopStoreState {
   setCloudSyncEnabled: (enabled: boolean) => void;
   setConfigVersion: (version: number) => void;
   syncNow: () => Promise<void>;
-  applyRemoteConfig: (config: DesktopConfig, version?: number, updatedAt?: string) => void;
+  applyRemoteConfig: (
+    config: DesktopConfig,
+    version?: number,
+    updatedAt?: string,
+    options?: ApplyRemoteConfigOptions,
+  ) => void;
   applyCrossTabConfig: (
     config: DesktopConfig,
-    meta?: { configVersion?: number; lastSyncedAt?: string | null },
+    meta?: { configVersion?: number; lastSyncedAt?: string | null; preserveDirty?: boolean },
   ) => void;
   hydrateFromCloud: (config: DesktopConfig, version?: number, updatedAt?: string) => void;
   importConfig: (config: DesktopConfig) => void;

@@ -4,47 +4,62 @@ import {
   type ItemSize,
   type WidgetConfigMap,
   type WidgetType,
-} from '@/types';
-import { createId } from '@/utils/layout';
-import {
-  HOT_SOURCE_OPTIONS,
-  SHELL_CONFIG_SCHEMA,
-  WIDGET_CONFIG_SCHEMAS,
-  getDefaultNextMilestoneDate,
-  getWidgetConfigSchema,
-  type ConfigFieldOption,
-  type ConfigFieldSchema,
-  type ConfigFieldType,
+} from '../types/index.ts';
+import { createId } from '../utils/layout.ts';
+import type {
+  ConfigFieldOption,
+  ConfigFieldSchema,
+  ConfigFieldType,
+  HOT_SOURCE_OPTIONS as HotSourceOptionsType,
+  SHELL_CONFIG_SCHEMA as ShellConfigSchemaType,
+  WIDGET_CONFIG_SCHEMAS as WidgetConfigSchemasType,
+  getWidgetConfigSchema as GetWidgetConfigSchemaType,
 } from './widgetConfigSchemas.ts';
 
-export {
-  HOT_SOURCE_OPTIONS,
-  SHELL_CONFIG_SCHEMA,
-  WIDGET_CONFIG_SCHEMAS,
-  getWidgetConfigSchema,
-  type ConfigFieldOption,
-  type ConfigFieldSchema,
-  type ConfigFieldType,
-};
+export type { ConfigFieldOption, ConfigFieldSchema, ConfigFieldType };
 
 export interface WidgetConfigSchemaBundle {
-  HOT_SOURCE_OPTIONS: typeof HOT_SOURCE_OPTIONS;
-  SHELL_CONFIG_SCHEMA: typeof SHELL_CONFIG_SCHEMA;
-  WIDGET_CONFIG_SCHEMAS: typeof WIDGET_CONFIG_SCHEMAS;
-  getWidgetConfigSchema: typeof getWidgetConfigSchema;
+  HOT_SOURCE_OPTIONS: typeof HotSourceOptionsType;
+  SHELL_CONFIG_SCHEMA: typeof ShellConfigSchemaType;
+  WIDGET_CONFIG_SCHEMAS: typeof WidgetConfigSchemasType;
+  getWidgetConfigSchema: typeof GetWidgetConfigSchemaType;
+}
+
+const EMPTY_CONFIG_SCHEMA: readonly ConfigFieldSchema[] = [];
+let cachedSchemaBundle: WidgetConfigSchemaBundle | null = null;
+let pendingSchemaBundlePromise: Promise<WidgetConfigSchemaBundle> | null = null;
+
+function getDefaultNextMilestoneDate(): string {
+  const now = new Date();
+  return `${now.getFullYear() + 1}-01-01`;
 }
 
 /**
- * Async accessor for widget config schemas (pairs with direct `import('@/registry/widgetConfigSchemas')`
- * for callers opting into lazy schema loading while keeping synchronous registry exports intact).
+ * True dynamic on-demand loader for widget config schemas (`./widgetConfigSchemas.ts`).
+ * Keeps heavy form field metadata out of the cold-boot entry chunk until an editor/modal needs it.
  */
 export async function loadWidgetConfigSchemasAsync(): Promise<WidgetConfigSchemaBundle> {
-  return {
-    HOT_SOURCE_OPTIONS,
-    SHELL_CONFIG_SCHEMA,
-    WIDGET_CONFIG_SCHEMAS,
-    getWidgetConfigSchema,
-  };
+  if (cachedSchemaBundle) {
+    return cachedSchemaBundle;
+  }
+  if (!pendingSchemaBundlePromise) {
+    pendingSchemaBundlePromise = import('./widgetConfigSchemas.ts')
+      .then((mod) => {
+        const bundle: WidgetConfigSchemaBundle = {
+          HOT_SOURCE_OPTIONS: mod.HOT_SOURCE_OPTIONS,
+          SHELL_CONFIG_SCHEMA: mod.SHELL_CONFIG_SCHEMA,
+          WIDGET_CONFIG_SCHEMAS: mod.WIDGET_CONFIG_SCHEMAS,
+          getWidgetConfigSchema: mod.getWidgetConfigSchema,
+        };
+        cachedSchemaBundle = bundle;
+        return bundle;
+      })
+      .catch((err) => {
+        pendingSchemaBundlePromise = null;
+        throw err;
+      });
+  }
+  return pendingSchemaBundlePromise;
 }
 
 export type WidgetCategory = 'productivity' | 'information' | 'lifestyle' | 'ai-tools';
@@ -81,7 +96,11 @@ function makeEntry(
   return {
     ...spec,
     get configSchema() {
-      return WIDGET_CONFIG_SCHEMAS[spec.type];
+      if (cachedSchemaBundle) {
+        return cachedSchemaBundle.WIDGET_CONFIG_SCHEMAS[spec.type];
+      }
+      void loadWidgetConfigSchemasAsync();
+      return EMPTY_CONFIG_SCHEMA;
     },
     createDesktopItem: (overrides = {}) => {
       const mergedConfig = {

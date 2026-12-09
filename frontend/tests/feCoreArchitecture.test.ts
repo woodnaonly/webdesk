@@ -14,6 +14,7 @@ import {
 } from '../src/api/client.ts';
 import { aiApi } from '../src/api/endpoints.ts';
 import { BOOT_PRESETS } from '../src/data/bootPresets.ts';
+import { MINIMAL_DEFAULT_SETTINGS } from '../src/data/minimalDefaults.ts';
 import {
   DEFAULT_DESKTOP_PAGES,
   DEFAULT_DOCK,
@@ -27,6 +28,7 @@ import {
   loadPresetsAsync,
   normalizePresetPage,
 } from '../src/data/defaultPresets.ts';
+import { loadWidgetConfigSchemasAsync } from '../src/registry/widgetRegistry.ts';
 import {
   cancelCloudSyncDebounce,
   cancelCloudSyncReconnect,
@@ -35,17 +37,22 @@ import {
   configureReconnectBackoffForTests,
   connectCloudSyncEngine,
   executeCloudSyncNow,
+  handleCrossTabStorageEvent,
   handleNetworkOffline,
   handleNetworkOnline,
   hasPendingInitialHydration,
   persistAndScheduleSync,
   registerAuthStatusGetter,
+  registerCloudSyncNotifier,
   registerConfigConflictHandler,
   registerInitialHydrationHandler,
   setPendingInitialHydrationState,
   type CloudSyncStoreSlice,
   type ConfigConflictPayload,
 } from '../src/store/desktop/cloudSyncEngine.ts';
+import { resetAuthStoreInternalsForTests, useAuthStore } from '../src/store/useAuthStore.ts';
+import { isCloudConfigDirty, useDesktopStore } from '../src/store/useDesktopStore.ts';
+import { toast } from '../src/utils/toastBus.ts';
 import { createDockAndSearchSlice } from '../src/store/desktop/slices/dockAndSearchSlice.ts';
 import { createItemsAndFoldersSlice } from '../src/store/desktop/slices/itemsAndFoldersSlice.ts';
 import { createPagesSlice } from '../src/store/desktop/slices/pagesSlice.ts';
@@ -65,6 +72,7 @@ import {
   type LocalAiConfig,
 } from '../src/types/index.ts';
 import {
+  BOUND_USER_ID_STORAGE_KEY,
   clearAccountScopedSessionAiKey,
   getAiConfigStorageKeyForUser,
   readAccountScopedAiConfig,
@@ -143,7 +151,9 @@ afterEach(() => {
   setPendingInitialHydrationState(false);
   registerInitialHydrationHandler(null);
   registerConfigConflictHandler(null);
+  registerCloudSyncNotifier(null);
   registerAuthStatusGetter(null);
+  resetAuthStoreInternalsForTests();
   registerSessionAuthStatusGetter(null);
   registerSessionExpiredHandler(null);
   setAuthToken(null);
@@ -196,6 +206,61 @@ describe('1. bootPresets.ts <-> docs/presets.json strict parity & lazy chunk bou
       !/^\s*import\s+.*presets\.json/m.test(defaultPresetsSource),
       'defaultPresets.ts must not contain a static top-level import of docs/presets.json',
     );
+
+    // Verify cold-boot minimalDefaults matches BOOT_PRESETS.defaultSettings & keeps bootPresets out of entry sanitizer
+    assert.deepEqual(MINIMAL_DEFAULT_SETTINGS, BOOT_PRESETS.defaultSettings);
+    const sanitizerSource = fs.readFileSync(
+      path.join(REPO_ROOT, 'frontend/src/store/desktop/configSanitizer.ts'),
+      'utf8',
+    );
+    assert.ok(
+      !/^\s*import\s+.*(defaultPresets|bootPresets)/m.test(sanitizerSource),
+      'configSanitizer.ts must not statically import defaultPresets.ts or bootPresets.ts',
+    );
+  });
+
+  it('enforces cold-boot bundle decoupling for ModalSuspenseFallback, widgetRegistry, useAuthStore and lazy useAiStore', async () => {
+    const modalHostSource = fs.readFileSync(
+      path.join(REPO_ROOT, 'frontend/src/components/modals/ModalHost.tsx'),
+      'utf8',
+    );
+    const toolsHostSource = fs.readFileSync(
+      path.join(REPO_ROOT, 'frontend/src/components/tools/ToolsHost.tsx'),
+      'utf8',
+    );
+    assert.ok(modalHostSource.includes('ModalSuspenseFallback'));
+    assert.ok(!modalHostSource.includes('./ModalShell'));
+    assert.ok(toolsHostSource.includes('ModalSuspenseFallback'));
+    assert.ok(!toolsHostSource.includes('ModalShell'));
+
+    const widgetRegistrySource = fs.readFileSync(
+      path.join(REPO_ROOT, 'frontend/src/registry/widgetRegistry.ts'),
+      'utf8',
+    );
+    assert.ok(
+      !/^\s*import\s+(?!type\b).*widgetConfigSchemas/m.test(widgetRegistrySource),
+      'widgetRegistry.ts must not have a static value import of widgetConfigSchemas.ts',
+    );
+    const schemasBundle = await loadWidgetConfigSchemasAsync();
+    assert.ok(schemasBundle.SHELL_CONFIG_SCHEMA.length > 0);
+    assert.ok(schemasBundle.getWidgetConfigSchema('weather').length > 0);
+
+    const authStoreSource = fs.readFileSync(
+      path.join(REPO_ROOT, 'frontend/src/store/useAuthStore.ts'),
+      'utf8',
+    );
+    assert.ok(
+      !/^\s*import\s+(?!type\b).*useAiStore/m.test(authStoreSource),
+      'useAuthStore.ts must not statically import useAiStore.ts',
+    );
+    assert.ok(
+      !/^\s*import\s+(?!type\b).*configMerge/m.test(authStoreSource),
+      'useAuthStore.ts must not statically import configMerge.ts',
+    );
+
+    // Dynamic import of useAiStore should NOT eagerly hydrate localStorage sessions at module init
+    const { useAiStore } = await import('../src/store/useAiStore.ts');
+    assert.equal(useAiStore.getState().isHydrated, false);
   });
 
   it('keeps heavy catalog unhydrated on cold boot until loadPresetsAsync() resolves', async () => {
@@ -495,6 +560,11 @@ describe('4. Cloud sync initial hydration recovery, offline auto-reconnect & 409
     mutateSearchHistory('stale-local-edit');
 
     const conflicts: ConfigConflictPayload[] = [];
+    const notifierInfos: string[] = [];
+    registerCloudSyncNotifier({
+      info: (msg) => notifierInfos.push(msg),
+      error: () => {},
+    });
     registerConfigConflictHandler((conflict) => {
       conflicts.push(conflict);
     });
@@ -528,8 +598,287 @@ describe('4. Cloud sync initial hydration recovery, offline auto-reconnect & 409
     assert.equal(state.syncStatus, 'error');
     assert.equal(state.isDirty, true);
     assert.equal(conflicts.length, 1);
+    assert.equal(
+      notifierInfos.length,
+      0,
+      'cloudSyncEngine must not emit a duplicate info toast when configConflictHandler handles the conflict',
+    );
     assert.equal(conflicts[0].remoteVersion, 6);
     assert.deepEqual(conflicts[0].remoteConfig.searchHistory, ['newer-remote-device-edit']);
+  });
+
+  it('preserves dirty flags and keeps pendingMerge retryable when resolveConfigMerge(mergeIcons) sync fails', async () => {
+    installMockWebWindow('https://webdesk.dyos.top');
+    delete globalRecord.chrome;
+    setMockNavigatorOnline(true);
+
+    // Wire real desktop store to cloudSyncEngine
+    connectCloudSyncEngine({
+      getState: () => useDesktopStore.getState(),
+      setState: (patch) => useDesktopStore.setState(patch),
+    });
+    registerAuthStatusGetter(() => useAuthStore.getState().isAuthenticated);
+
+    const toastEvents: string[] = [];
+    const unsubscribeToast = toast.subscribe((ev) => {
+      toastEvents.push(ev.message);
+    });
+
+    try {
+      const userId = 'u-merge-dirty';
+      useDesktopStore.getState().setBoundUserId(userId);
+      useDesktopStore.getState().addItemToDesktop({
+        id: 'local-only-link',
+        type: 'link',
+        name: '本地收藏',
+        size: '1x1',
+        url: 'https://local-only.example.com',
+      });
+
+      const remoteConfig = createDefaultDesktopConfig();
+      remoteConfig.pages = [
+        {
+          id: 'remote-page-1',
+          name: '云端主页',
+          items: [
+            {
+              id: 'remote-only-link',
+              type: 'link',
+              name: '云端收藏',
+              size: '1x1',
+              url: 'https://remote-only.example.com',
+            },
+          ],
+        },
+      ];
+
+      useAuthStore.setState({
+        user: {
+          id: userId,
+          username: 'mergeuser',
+          email: null,
+          nickname: 'Merge User',
+          avatar: null,
+          createdAt: '2026-01-01T00:00:00Z',
+        },
+        isAuthenticated: true,
+        isInitialized: true,
+        pendingMerge: {
+          remoteConfig,
+          remoteVersion: 3,
+          remoteUpdatedAt: '2026-12-08T11:00:00Z',
+        },
+      });
+
+      // 1st attempt: cloud PUT fails with 503 -> must preserve isDirty, cloudDirty, and pendingMerge for retry
+      let putCount = 0;
+      let lastUploadedConfig: DesktopConfig | null = null;
+      globalThis.fetch = async (input, init) => {
+        if (String(input).endsWith('/api/v1/config') && init?.method === 'PUT') {
+          putCount += 1;
+          const parsedBody = JSON.parse(String(init.body ?? '{}')) as { config: DesktopConfig };
+          lastUploadedConfig = parsedBody.config;
+          if (putCount === 1) {
+            return jsonResponse(503, { code: 503, message: '服务暂不可用' });
+          }
+          return jsonResponse(200, {
+            code: 0,
+            data: { version: 4, updatedAt: '2026-12-08T11:05:00Z' },
+            message: 'ok',
+          });
+        }
+        throw new Error(`Unexpected fetch: ${String(input)}`);
+      };
+
+      await assert.rejects(
+        () => useAuthStore.getState().resolveConfigMerge('mergeIcons'),
+        /服务暂不可用/,
+      );
+
+      assert.equal(useDesktopStore.getState().isDirty, true);
+      assert.equal(isCloudConfigDirty(userId), true);
+      assert.ok(useAuthStore.getState().pendingMerge !== null);
+      assert.ok(
+        useDesktopStore
+          .getState()
+          .pages[0].items.some((it) => it.url === 'https://local-only.example.com'),
+      );
+      assert.ok(
+        useDesktopStore
+          .getState()
+          .pages[0].items.some((it) => it.url === 'https://remote-only.example.com'),
+      );
+
+      // 2nd attempt (retry): succeeds -> clears pendingMerge and dirty flags with both items intact
+      await useAuthStore.getState().resolveConfigMerge('mergeIcons');
+      assert.equal(useAuthStore.getState().pendingMerge, null);
+      assert.equal(useDesktopStore.getState().isDirty, false);
+      assert.equal(useDesktopStore.getState().configVersion, 4);
+      assert.equal(isCloudConfigDirty(userId), false);
+      assert.ok(lastUploadedConfig !== null);
+      const uploadedItems = (lastUploadedConfig as DesktopConfig).pages[0].items;
+      assert.ok(uploadedItems.some((it) => it.url === 'https://local-only.example.com'));
+      assert.ok(uploadedItems.some((it) => it.url === 'https://remote-only.example.com'));
+      assert.equal(toastEvents.length, 0);
+    } finally {
+      unsubscribeToast();
+      useAuthStore.setState({ user: null, isAuthenticated: false, pendingMerge: null });
+    }
+  });
+
+  it('prevents cross-account cloud overwrite when sibling tab switches account or logs out via BOUND_USER_ID_STORAGE_KEY', async () => {
+    const localStorage = installMockWebWindow('https://webdesk.dyos.top');
+    delete globalRecord.chrome;
+    setMockNavigatorOnline(true);
+
+    connectCloudSyncEngine({
+      getState: () => useDesktopStore.getState(),
+      setState: (patch) => useDesktopStore.setState(patch),
+    });
+    registerAuthStatusGetter(() => useAuthStore.getState().isAuthenticated);
+
+    try {
+      // Tab A starts authenticated as user-A with cloud sync enabled and Account A's private bookmark
+      useDesktopStore.getState().setBoundUserId('user-A');
+      useDesktopStore.getState().addItemToDesktop({
+        id: 'secret-a',
+        type: 'link',
+        name: 'Account A Secret',
+        size: '1x1',
+        url: 'https://account-a.example.com',
+      });
+      useDesktopStore.getState().setCloudSyncEnabled(true);
+      useAuthStore.setState({
+        user: {
+          id: 'user-A',
+          username: 'userA',
+          email: null,
+          nickname: 'User A',
+          avatar: null,
+          createdAt: '2026-01-01T00:00:00Z',
+        },
+        isAuthenticated: true,
+        isInitialized: true,
+      });
+
+      const userBRemoteConfig = createDefaultDesktopConfig();
+      userBRemoteConfig.pages = [
+        {
+          id: 'page-b',
+          name: 'B 主页',
+          items: [
+            {
+              id: 'item-b',
+              type: 'link',
+              name: 'Account B Link',
+              size: '1x1',
+              url: 'https://account-b.example.com',
+            },
+          ],
+        },
+      ];
+
+      let putCalls = 0;
+      let meCalls = 0;
+      globalThis.fetch = async (input, init) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (method === 'PUT' && url.endsWith('/api/v1/config')) {
+          putCalls += 1;
+          throw new Error('Must NEVER PUT Account A memory state using Account B cookie');
+        }
+        if (url.endsWith('/api/v1/user/me')) {
+          meCalls += 1;
+          // Small async delay so duplicate storage + BroadcastChannel events arrive while refreshAuth is in-flight
+          await new Promise((resolve) => setTimeout(resolve, 10));
+          return jsonResponse(200, {
+            code: 0,
+            data: {
+              id: 'user-B',
+              username: 'userB',
+              email: null,
+              nickname: 'User B',
+              avatar: null,
+              createdAt: '2026-01-01T00:00:00Z',
+            },
+            message: 'ok',
+          });
+        }
+        if (url.endsWith('/api/v1/config')) {
+          return jsonResponse(200, {
+            code: 0,
+            data: {
+              config: userBRemoteConfig,
+              version: 7,
+              isDefault: false,
+              updatedAt: '2026-12-08T12:00:00Z',
+            },
+            message: 'ok',
+          });
+        }
+        throw new Error(`Unexpected fetch: ${method} ${url}`);
+      };
+
+      // Sibling tab switches account to user-B and fires BOTH storage event + BroadcastChannel back-to-back
+      localStorage.setItem(BOUND_USER_ID_STORAGE_KEY, 'user-B');
+      const handledSwitch = handleCrossTabStorageEvent({
+        key: BOUND_USER_ID_STORAGE_KEY,
+        newValue: 'user-B',
+        storageArea: localStorage,
+      });
+      handleCrossTabStorageEvent({
+        key: BOUND_USER_ID_STORAGE_KEY,
+        newValue: 'user-B',
+        storageArea: localStorage,
+      });
+      assert.equal(handledSwitch, true);
+      // Immediately frozen synchronously BEFORE async refreshAuth resolves
+      assert.equal(useDesktopStore.getState().cloudSyncEnabled, false);
+
+      // Allow refreshAuth() + syncDesktopAfterAuth() to finish
+      await new Promise((resolve) => setTimeout(resolve, 60));
+
+      assert.equal(putCalls, 0);
+      assert.equal(
+        meCalls,
+        1,
+        'Back-to-back storage + BroadcastChannel events for the same target userId must not run refreshAuth twice',
+      );
+      assert.equal(useAuthStore.getState().user?.id, 'user-B');
+      assert.equal(useDesktopStore.getState().boundUserId, 'user-B');
+      assert.ok(
+        useDesktopStore
+          .getState()
+          .pages[0].items.some((it) => it.url === 'https://account-b.example.com'),
+      );
+      assert.ok(
+        !useDesktopStore
+          .getState()
+          .pages[0].items.some((it) => it.url === 'https://account-a.example.com'),
+      );
+
+      // Sibling tab logs out when guest has NO cached config -> must hydrate full boot presets instead of empty desktop
+      localStorage.removeItem(BOUND_USER_ID_STORAGE_KEY);
+      const handledLogout = handleCrossTabStorageEvent({
+        key: BOUND_USER_ID_STORAGE_KEY,
+        newValue: null,
+        storageArea: localStorage,
+      });
+      assert.equal(handledLogout, true);
+      assert.equal(useAuthStore.getState().isAuthenticated, false);
+      assert.equal(useAuthStore.getState().user, null);
+      assert.equal(useDesktopStore.getState().boundUserId, null);
+      assert.equal(useDesktopStore.getState().cloudSyncEnabled, false);
+
+      // Allow async boot presets hydration after logout to empty guest cache
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      assert.ok(
+        useDesktopStore.getState().pages[0].items.length > 0,
+        'Logging out with empty guest cache must lazily hydrate default boot presets instead of leaving a blank desktop',
+      );
+    } finally {
+      useAuthStore.setState({ user: null, isAuthenticated: false, pendingMerge: null });
+    }
   });
 });
 

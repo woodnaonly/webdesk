@@ -4,6 +4,7 @@ import { Cloud, Laptop, GitMerge, Loader2, Sparkles } from 'lucide-react';
 import { type ConfigMergeStrategy, useAuthStore } from '@/store/useAuthStore';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import type { DesktopPage } from '@/types';
+import { toast } from '@/utils/toastBus';
 import { ModalShell, formatDateTime } from './ModalShell';
 
 function countLinks(pages: DesktopPage[]): number {
@@ -43,6 +44,12 @@ export const ConfigMergeModal: React.FC = () => {
     setBusyStrategy(strategy);
     try {
       await resolveConfigMerge(strategy);
+    } catch (err) {
+      const message =
+        err instanceof Error && err.message
+          ? err.message
+          : '同步云端配置失败，请检查网络后点击重试';
+      toast.error(message);
     } finally {
       setBusyStrategy(null);
     }

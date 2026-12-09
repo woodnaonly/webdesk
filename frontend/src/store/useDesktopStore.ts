@@ -31,6 +31,7 @@ import {
   type SyncStatus,
 } from './desktop/cloudSyncEngine.ts';
 import {
+  hydrateDefaultBootPresetsIfEmpty,
   mergeWithDefaults,
   resolveInitialBootContext,
   sanitizeDesktopConfigNumbers,
@@ -116,6 +117,17 @@ connectCloudSyncEngine({
   getState: () => useDesktopStore.getState(),
   setState: (patch) => useDesktopStore.setState(patch),
 });
+
+// Lazily hydrate full first-time boot presets ONLY when the visitor has no cached local desktop config.
+// Returning users with localStorage desktop data never download or parse the 1522-line `bootPresets.ts` chunk.
+if (typeof window !== 'undefined' && !boot.isPreviewMode && boot.needsBootPresetHydration) {
+  hydrateDefaultBootPresetsIfEmpty(
+    boot.boundUserId,
+    () => useDesktopStore.getState(),
+    (patch) => useDesktopStore.setState(patch),
+    (pages) => syncExtensionMetadata(pages),
+  );
+}
 
 // Auto-hydrate `?preview=<presetId>` lazily without bundling 4 heavy sandbox presets into cold boot
 if (typeof window !== 'undefined' && boot.isPreviewMode && boot.previewPresetIdToLoad) {

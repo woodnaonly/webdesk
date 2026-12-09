@@ -1,12 +1,12 @@
 import {
-  createDefaultDesktopConfig,
-  createDefaultSettings,
+  createMinimalDefaultDesktopConfig,
+  createMinimalDefaultSettings,
   toItemSize,
   toItemType,
   toSystemAction,
   toThemeMode,
   toWidgetType,
-} from '../../data/defaultPresets.ts';
+} from '../../data/minimalDefaults.ts';
 import type {
   DesktopConfig,
   DesktopItem,
@@ -61,6 +61,7 @@ export interface BootContext {
   previewSource: PreviewSourceMeta | null;
   previewShareCodeToFetch: string | null;
   previewPresetIdToLoad?: PreviewPresetId | null;
+  needsBootPresetHydration?: boolean;
 }
 
 interface CachedNormalizedPagesEntry {
@@ -475,7 +476,7 @@ export function sanitizeWallpaperSettings(
 
 export function sanitizeLayoutSettings(
   layout: Partial<UserSettings['layout']> | undefined,
-  fallback: UserSettings['layout'] = createDefaultSettings().layout,
+  fallback: UserSettings['layout'] = createMinimalDefaultSettings().layout,
 ): UserSettings['layout'] {
   const src = layout && typeof layout === 'object' ? layout : {};
   const potatoMode = toSafePotatoPref(src.potatoMode);
@@ -513,7 +514,7 @@ export function sanitizeOpenModeSettings(
 
 export function sanitizeUserSettingsNumbers(
   settings: UserSettings,
-  defaults: UserSettings = createDefaultSettings(),
+  defaults: UserSettings = createMinimalDefaultSettings(),
 ): UserSettings {
   const src = settings && typeof settings === 'object' ? settings : defaults;
   return {
@@ -542,7 +543,7 @@ export function sanitizePomodoroNumbers(
 }
 
 export function sanitizeDesktopConfigNumbers(config: DesktopConfig): DesktopConfig {
-  const defaults = createDefaultDesktopConfig();
+  const defaults = createMinimalDefaultDesktopConfig();
   const extra = sanitizePlainRecord(config.extra);
   const pages = Array.isArray(config.pages)
     ? normalizeDesktopPagesCached(config.pages)
@@ -585,7 +586,7 @@ export function sanitizeDesktopConfigNumbers(config: DesktopConfig): DesktopConf
 export function mergeWithDefaults(
   candidate: Partial<DesktopConfig> | null | undefined,
 ): DesktopConfig {
-  const defaults = createDefaultDesktopConfig();
+  const defaults = createMinimalDefaultDesktopConfig();
   if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) {
     return defaults;
   }
@@ -718,25 +719,81 @@ export function mergeWithDefaults(
 
 export function loadLocalConfigForUser(boundUserId: BoundUserId | null): DesktopConfig {
   if (typeof window === 'undefined') {
-    return createDefaultDesktopConfig();
+    return createMinimalDefaultDesktopConfig();
   }
   const parsed = readAccountScopedRawConfig(boundUserId);
   if (!parsed) {
-    return createDefaultDesktopConfig();
+    return createMinimalDefaultDesktopConfig();
   }
   return mergeWithDefaults(parsed);
+}
+
+/**
+ * Lazily hydrates full default boot presets when a user has no cached desktop pages
+ * (initial first-time cold boot, logout to an empty guest scope, or exiting preview into an empty scope).
+ * Guards against overwriting user edits, preview mode, cloud-synced state, or account switches.
+ */
+export function hydrateDefaultBootPresetsIfEmpty(
+  expectedBoundUserId: BoundUserId | null,
+  getState: () => {
+    boundUserId: BoundUserId | null;
+    isPreviewMode: boolean;
+    isDirty: boolean;
+    cloudSyncEnabled: boolean;
+    pages: DesktopPage[];
+  },
+  setState: (
+    patch: Partial<
+      Pick<DesktopConfig, 'pages' | 'dock' | 'searchEngines' | 'activeEngineId' | 'widgetData'>
+    > & { currentPage?: number },
+  ) => void,
+  onHydratedPages?: (pages: DesktopPage[]) => void,
+): void {
+  if (typeof window === 'undefined') return;
+  void import('../../data/defaultPresets.ts').then(({ createDefaultDesktopConfig }) => {
+    const state = getState();
+    const isStillFreshPlaceholder =
+      state.pages.length === 1 &&
+      state.pages[0]?.id === 'page-1' &&
+      state.pages[0]?.items.length === 0;
+    if (
+      state.isPreviewMode ||
+      state.isDirty ||
+      state.cloudSyncEnabled ||
+      String(state.boundUserId ?? '') !== String(expectedBoundUserId ?? '') ||
+      !isStillFreshPlaceholder
+    ) {
+      return;
+    }
+    const defaults = createDefaultDesktopConfig();
+    onHydratedPages?.(defaults.pages);
+    setState({
+      pages: defaults.pages,
+      currentPage: 0,
+      dock: defaults.dock,
+      searchEngines: defaults.searchEngines,
+      activeEngineId: defaults.activeEngineId,
+      widgetData: defaults.widgetData,
+    });
+  });
 }
 
 export function resolveInitialBootContext(): BootContext {
   const initialBoundUserId = readPersistedBoundUserId();
   const previewQuery = parsePreviewQuery();
   if (!previewQuery) {
+    const rawCached =
+      typeof window !== 'undefined' ? readAccountScopedRawConfig(initialBoundUserId) : null;
+    const hasCachedPages = Boolean(
+      rawCached && Array.isArray(rawCached.pages) && rawCached.pages.length > 0,
+    );
     return {
       boundUserId: initialBoundUserId,
-      config: loadLocalConfigForUser(initialBoundUserId),
+      config: rawCached ? mergeWithDefaults(rawCached) : createMinimalDefaultDesktopConfig(),
       isPreviewMode: false,
       previewSource: null,
       previewShareCodeToFetch: null,
+      needsBootPresetHydration: !hasCachedPages,
     };
   }
 
@@ -744,7 +801,7 @@ export function resolveInitialBootContext(): BootContext {
     const existingSession = readPreviewSessionRawConfig();
     const initialConfig = existingSession
       ? mergeWithDefaults(existingSession)
-      : createDefaultDesktopConfig();
+      : createMinimalDefaultDesktopConfig();
     return {
       boundUserId: initialBoundUserId,
       config: initialConfig,
@@ -756,6 +813,7 @@ export function resolveInitialBootContext(): BootContext {
       },
       previewShareCodeToFetch: null,
       previewPresetIdToLoad: existingSession ? null : previewQuery.presetId,
+      needsBootPresetHydration: false,
     };
   }
 
@@ -763,7 +821,7 @@ export function resolveInitialBootContext(): BootContext {
   const existingSession = readPreviewSessionRawConfig();
   const initialPreviewConfig = existingSession
     ? mergeWithDefaults(existingSession)
-    : createDefaultDesktopConfig();
+    : createMinimalDefaultDesktopConfig();
 
   return {
     boundUserId: initialBoundUserId,
@@ -776,6 +834,7 @@ export function resolveInitialBootContext(): BootContext {
     },
     previewShareCodeToFetch: shareCode,
     previewPresetIdToLoad: null,
+    needsBootPresetHydration: false,
   };
 }
 

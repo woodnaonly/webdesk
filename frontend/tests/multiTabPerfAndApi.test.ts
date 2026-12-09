@@ -2,7 +2,7 @@ import { afterEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { create } from 'zustand';
 
-import { ApiError, apiRequest } from '../src/api/client.ts';
+import { ApiError, apiRequest, getApiSessionEpoch } from '../src/api/client.ts';
 import { searchApi, uploadApi } from '../src/api/endpoints.ts';
 import { createDefaultDesktopConfig } from '../src/data/defaultPresets.ts';
 import {
@@ -14,6 +14,7 @@ import {
   handleCrossTabStorageEvent,
   hasPendingLocalPersistence,
   registerAuthStatusGetter,
+  registerCrossTabBoundUserChangeHandler,
   saveLocalConfig,
   scheduleLocalPersistence,
 } from '../src/store/desktop/cloudSyncEngine.ts';
@@ -27,6 +28,7 @@ import type { DesktopRuntimeRefs, DesktopStoreState } from '../src/store/desktop
 import { createWidgetsSlice } from '../src/store/desktop/slices/widgetsSlice.ts';
 import type { DesktopConfig, DesktopItem } from '../src/types/index.ts';
 import {
+  BOUND_USER_ID_STORAGE_KEY,
   getConfigMetaStorageKeyForUser,
   getConfigStorageKeyForUser,
   saveAccountScopedConfigMeta,
@@ -146,6 +148,7 @@ afterEach(() => {
   cancelCloudSyncReconnect();
   clearLastWrittenConfigCacheForTests();
   registerAuthStatusGetter(null);
+  registerCrossTabBoundUserChangeHandler(null);
   setAuthToken(null);
   globalThis.fetch = originalFetch;
 
@@ -322,6 +325,111 @@ describe('1. Multi-tab storage synchronization & anti-overwrite loop prevention'
       true,
     );
     assert.equal(store.getState().configVersion, 9);
+  });
+
+  it('losslessly merges pending local debounced draft changes instead of dropping them on incoming cross-tab storage event', async () => {
+    const { localStorage } = installMockWebWindow();
+    delete globalRecord.chrome;
+
+    const store = createTestDesktopStore('u-draft');
+    const userConfigKey = getConfigStorageKeyForUser('u-draft');
+
+    // Establish shared baseline saved by both tabs
+    const initialNote = store.getState().addNote('共享便签', '初始内容');
+    const baseline = store.getState().getDesktopConfig();
+    saveLocalConfig(baseline, 'u-draft', false);
+    cancelPendingLocalPersistence();
+
+    // Tab A makes unsaved debounced edits within the 250ms window (adds bookmark, todo, and updates note)
+    store.getState().addItemToDesktop({
+      id: 'draft-link-tab-a',
+      type: 'link',
+      name: 'Tab A 草稿链接',
+      size: '1x1',
+      url: 'https://draft-a.example.com',
+    });
+    store.getState().addTodo('Tab A 未落盘待办');
+    store.getState().updateNote(initialNote.id, { content: 'Tab A 刚输入的最新草稿' });
+    assert.equal(hasPendingLocalPersistence(), true);
+
+    // Before Tab A's 250ms timer fires, Tab B writes its own update (changes weatherCity + adds Tab B bookmark)
+    const tabBConfig: DesktopConfig = JSON.parse(JSON.stringify(baseline)) as DesktopConfig;
+    tabBConfig.widgetData.weatherCity = '成都';
+    tabBConfig.pages[0].items.push({
+      id: 'saved-link-tab-b',
+      type: 'link',
+      name: 'Tab B 已保存链接',
+      size: '1x1',
+      url: 'https://saved-b.example.com',
+    });
+    const serializedFromTabB = JSON.stringify(tabBConfig);
+    localStorage.setItem(userConfigKey, serializedFromTabB);
+    localStorage.clearSetCalls();
+
+    const applied = handleCrossTabStorageEvent({
+      key: userConfigKey,
+      newValue: serializedFromTabB,
+      storageArea: localStorage,
+    });
+
+    assert.equal(applied, true);
+    const mergedState = store.getState();
+    // Both Tab B's changes AND Tab A's pending draft must be preserved!
+    assert.equal(mergedState.widgetData.weatherCity, '成都');
+    assert.ok(mergedState.pages[0].items.some((it) => it.url === 'https://saved-b.example.com'));
+    assert.ok(mergedState.pages[0].items.some((it) => it.url === 'https://draft-a.example.com'));
+    assert.ok(mergedState.widgetData.todos.some((t) => t.text === 'Tab A 未落盘待办'));
+    assert.equal(
+      mergedState.widgetData.notes.find((n) => n.id === initialNote.id)?.content,
+      'Tab A 刚输入的最新草稿',
+    );
+    assert.equal(mergedState.isDirty, true);
+    // Merged snapshot should have been persisted to localStorage so Tab B picks it up too
+    assert.ok(localStorage.setCalls.some((c) => c.key === userConfigKey));
+  });
+
+  it('freezes sync, bumps session epoch, and notifies auth handler on cross-tab webdesk_bound_user_id logout & account switch', () => {
+    const { localStorage } = installMockWebWindow();
+    delete globalRecord.chrome;
+    registerAuthStatusGetter(() => true);
+
+    const store = createTestDesktopStore('u-account-A');
+    store.getState().setCloudSyncEnabled(true);
+    scheduleLocalPersistence();
+
+    const events: Array<{ next: string | number | null; prev: string | number | null }> = [];
+    registerCrossTabBoundUserChangeHandler((next, prev) => {
+      events.push({ next, prev });
+    });
+
+    // 1. Another tab switches from Account A -> Account B
+    const epochBeforeSwitch = getApiSessionEpoch();
+    const handledSwitch = handleCrossTabStorageEvent({
+      key: BOUND_USER_ID_STORAGE_KEY,
+      newValue: 'u-account-B',
+      storageArea: localStorage,
+    });
+
+    assert.equal(handledSwitch, true);
+    assert.equal(store.getState().cloudSyncEnabled, false);
+    assert.ok(getApiSessionEpoch() > epochBeforeSwitch);
+    assert.deepEqual(events, [{ next: 'u-account-B', prev: 'u-account-A' }]);
+
+    // 2. Another tab logs out (webdesk_bound_user_id removed -> newValue: null)
+    store.getState().setCloudSyncEnabled(true);
+    scheduleLocalPersistence();
+    const epochBeforeLogout = getApiSessionEpoch();
+    const handledLogout = handleCrossTabStorageEvent({
+      key: BOUND_USER_ID_STORAGE_KEY,
+      newValue: null,
+      storageArea: localStorage,
+    });
+
+    assert.equal(handledLogout, true);
+    assert.equal(store.getState().cloudSyncEnabled, false);
+    assert.equal(hasPendingLocalPersistence(), false);
+    assert.ok(getApiSessionEpoch() > epochBeforeLogout);
+    assert.deepEqual(events[1], { next: null, prev: 'u-account-A' });
   });
 });
 

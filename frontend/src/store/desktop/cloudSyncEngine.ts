@@ -6,12 +6,17 @@ import {
   type BoundUserId,
 } from '../../utils/accountStorage.ts';
 import {
+  bindAuthBroadcastChannel,
+  broadcastAuthAccountChange,
+  handleCrossTabBoundUserChange,
   handleCrossTabStorageEvent,
+  unbindAuthBroadcastChannel,
   type CrossTabStorageEventLike,
 } from './cloudSync/crossTabSync.ts';
 import { runKeepaliveCloudConfigFlush } from './cloudSync/keepaliveFlush.ts';
 import { bindLifecycleListeners, unbindLifecycleListeners } from './cloudSync/lifecycle.ts';
 import {
+  bumpMutationSequence,
   cancelCloudSyncDebounce,
   cancelCloudSyncReconnect,
   cancelPendingLocalPersistence,
@@ -47,12 +52,15 @@ import {
   registerAuthStatusGetter,
   registerCloudSyncNotifier,
   registerConfigConflictHandler,
+  registerCrossTabBoundUserChangeHandler,
   registerInitialHydrationHandler,
+  type ApplyRemoteConfigOptions,
   type CloudSyncNotifier,
   type CloudSyncStoreBridge,
   type CloudSyncStoreSlice,
   type ConfigConflictHandler,
   type ConfigConflictPayload,
+  type CrossTabBoundUserChangeHandler,
   type CrossTabHydrationMeta,
   type InitialHydrationRecoveryHandler,
   type InitialHydrationResult,
@@ -65,6 +73,8 @@ export {
   MAX_RECONNECT_ATTEMPTS,
   RECONNECT_BASE_DELAY_MS,
   RECONNECT_MAX_DELAY_MS,
+  broadcastAuthAccountChange,
+  bumpMutationSequence,
   cancelCloudSyncDebounce,
   cancelCloudSyncReconnect,
   cancelPendingLocalPersistence,
@@ -75,6 +85,7 @@ export {
   configureReconnectBackoffForTests,
   flushLocalPersistence,
   getConfigConflictHandler,
+  handleCrossTabBoundUserChange,
   handleCrossTabStorageEvent,
   hasPendingInitialHydration,
   hasPendingLocalPersistence,
@@ -86,16 +97,19 @@ export {
   registerAuthStatusGetter,
   registerCloudSyncNotifier,
   registerConfigConflictHandler,
+  registerCrossTabBoundUserChangeHandler,
   registerInitialHydrationHandler,
   resetReconnectBackoff,
   saveLocalConfig,
   scheduleLocalPersistence,
   setCloudDirtyFlag,
+  type ApplyRemoteConfigOptions,
   type CloudSyncNotifier,
   type CloudSyncStoreBridge,
   type CloudSyncStoreSlice,
   type ConfigConflictHandler,
   type ConfigConflictPayload,
+  type CrossTabBoundUserChangeHandler,
   type CrossTabHydrationMeta,
   type CrossTabStorageEventLike,
   type InitialHydrationRecoveryHandler,
@@ -215,7 +229,6 @@ async function handleVersionConflict(expectedBoundUserId?: BoundUserId | null): 
         remoteVersion: latest.version,
         remoteUpdatedAt: latest.updatedAt,
       });
-      cloudSyncRuntime.syncNotifier?.info('检测到云端配置已在其他设备更新，请选择冲突合并策略');
     } else {
       currentBridge.getState().applyRemoteConfig(latest.config, latest.version, latest.updatedAt);
       currentBridge.setState({ cloudSyncEnabled: true, syncStatus: 'synced' });
@@ -570,6 +583,7 @@ export function flushDirtyCloudConfigOnHide(): void {
 }
 
 export function bindGlobalLifecycleListeners(): void {
+  bindAuthBroadcastChannel();
   bindLifecycleListeners({
     onOffline: handleNetworkOffline,
     onOnline: handleNetworkOnline,
@@ -582,6 +596,7 @@ export function bindGlobalLifecycleListeners(): void {
 }
 
 export function unbindGlobalLifecycleListeners(): void {
+  unbindAuthBroadcastChannel();
   unbindLifecycleListeners();
 }
 

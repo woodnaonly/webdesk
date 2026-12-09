@@ -135,6 +135,11 @@ export function markSequenceSyncedToCurrent(): void {
   resetReconnectBackoff();
 }
 
+export function bumpMutationSequence(): number {
+  cloudSyncRuntime.mutationSeq += 1;
+  return cloudSyncRuntime.mutationSeq;
+}
+
 export function flushLocalPersistence(): boolean {
   if (cloudSyncRuntime.localPersistTimer !== null) {
     clearTimeout(cloudSyncRuntime.localPersistTimer);

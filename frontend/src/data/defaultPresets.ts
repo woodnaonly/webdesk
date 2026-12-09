@@ -1,4 +1,3 @@
-import { isItemSize, isWidgetType } from '@webdesk/shared';
 import {
   BOOT_PRESETS,
   type BootPresetsSource,
@@ -8,36 +7,44 @@ import {
   type RawBootPresetPage,
 } from './bootPresets.ts';
 import { ICON_FALLBACK_COLORS, pickFallbackColor } from './constants.ts';
-import { sanitizePlainRecord } from '../utils/tileStyleSafety.ts';
 import {
-  isItemType,
-  isSystemAction,
-  type DesktopConfig,
-  type DesktopItem,
-  type DesktopPage,
-  type DirectoryCategory,
-  type DirectoryLink,
-  type DockItem,
-  type ItemSize,
-  type ItemType,
-  type LayoutMode,
-  type NoteItem,
-  type NoteThemeId,
-  type PresetsFile,
-  type RoleCategory,
-  type SearchEngine,
-  type SystemAction,
-  type ThemeMode,
-  type TileShellStyle,
-  type TodoItem,
-  type UserSettings,
-  type WallpaperItem,
-  type WallpaperType,
-  type WidgetData,
-  type WidgetType,
+  toItemSize,
+  toItemType,
+  toSystemAction,
+  toThemeMode,
+  toWidgetType,
+} from './minimalDefaults.ts';
+import { sanitizePlainRecord } from '../utils/tileStyleSafety.ts';
+import type {
+  DesktopConfig,
+  DesktopItem,
+  DesktopPage,
+  DirectoryCategory,
+  DirectoryLink,
+  DockItem,
+  LayoutMode,
+  NoteItem,
+  NoteThemeId,
+  PresetsFile,
+  RoleCategory,
+  SearchEngine,
+  TileShellStyle,
+  TodoItem,
+  UserSettings,
+  WallpaperItem,
+  WallpaperType,
+  WidgetData,
 } from '../types/index.ts';
 
-export { ICON_FALLBACK_COLORS, pickFallbackColor };
+export {
+  ICON_FALLBACK_COLORS,
+  pickFallbackColor,
+  toItemSize,
+  toItemType,
+  toSystemAction,
+  toThemeMode,
+  toWidgetType,
+};
 
 export type RawPresetItem = RawBootPresetItem;
 export type RawPresetPage = RawBootPresetPage;
@@ -86,13 +93,6 @@ const VALID_LAYOUT_MODES = {
   minimal: true,
 } as const satisfies Record<LayoutMode, true>;
 
-const VALID_THEME_MODES = {
-  light: true,
-  dark: true,
-  auto: true,
-  sunset: true,
-} as const satisfies Record<ThemeMode, true>;
-
 const VALID_TODO_PRIORITIES = {
   low: true,
   medium: true,
@@ -114,22 +114,6 @@ function hasOwnKey<T extends Record<string, true>>(
   return typeof key === 'string' && Object.hasOwn(map, key);
 }
 
-export function toItemType(value: string): ItemType {
-  return isItemType(value) ? value : 'link';
-}
-
-export function toItemSize(value: string): ItemSize {
-  return isItemSize(value) ? value : '1x1';
-}
-
-export function toWidgetType(value?: string): WidgetType | undefined {
-  return isWidgetType(value) ? value : undefined;
-}
-
-export function toSystemAction(value?: string): SystemAction | undefined {
-  return isSystemAction(value) ? value : undefined;
-}
-
 function toDockType(value: string): DockItem['type'] {
   return hasOwnKey(VALID_DOCK_TYPES, value) ? value : 'link';
 }
@@ -144,10 +128,6 @@ function toWallpaperItemType(value: string): WallpaperItem['type'] {
 
 function toLayoutMode(value: string): LayoutMode {
   return hasOwnKey(VALID_LAYOUT_MODES, value) ? value : 'widget';
-}
-
-export function toThemeMode(value: string): ThemeMode {
-  return hasOwnKey(VALID_THEME_MODES, value) ? value : 'light';
 }
 
 function toTodoPriority(value?: string): TodoItem['priority'] {

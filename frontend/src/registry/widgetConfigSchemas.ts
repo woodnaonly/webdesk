@@ -1,4 +1,4 @@
-import type { HotSourceId, WidgetType } from '@/types';
+import type { HotSourceId, WidgetType } from '../types/index.ts';
 
 export type ConfigFieldType =
   | 'text'

@@ -196,7 +196,112 @@ describe('guest-to-cloud desktop config merge & shared constants', () => {
     assert.equal(merged.dock[1].url, 'https://linear.app');
   });
 
-  it('preserves non-empty local todos and notes (with synced note color) when remote lists are empty', () => {
+  it('losslessly merges top-level widgets (respecting allowMultiple + config/id dedup) and system/tool actions', () => {
+    const remote = makeMinimalConfig();
+    remote.pages[0].items = [
+      {
+        id: 'remote-weather-bj',
+        type: 'widget',
+        widgetType: 'weather',
+        name: '北京天气',
+        size: '2x2',
+        config: { city: '北京', showForecast: true },
+      },
+      {
+        id: 'remote-todo',
+        type: 'widget',
+        widgetType: 'todo',
+        name: '待办清单',
+        size: '2x2',
+        config: { title: '待办清单' },
+      },
+      {
+        id: 'remote-sys-settings',
+        type: 'system',
+        name: '设置',
+        size: '1x1',
+        action: 'settings',
+      },
+    ];
+
+    const local = makeMinimalConfig();
+    local.pages[0].items = [
+      // Duplicate weather widget with same config (key order flipped) -> deduplicated
+      {
+        id: 'local-weather-bj-dup',
+        type: 'widget',
+        widgetType: 'weather',
+        name: '北京天气副本',
+        size: '2x2',
+        config: { showForecast: true, city: '北京' },
+      },
+      // Different city weather widget (allowMultiple: true) -> preserved!
+      {
+        id: 'local-weather-sh',
+        type: 'widget',
+        widgetType: 'weather',
+        name: '上海天气',
+        size: '2x2',
+        config: { city: '上海', showForecast: true },
+      },
+      // Duplicate todo widget (allowMultiple: false) -> skipped even with different config
+      {
+        id: 'local-todo-extra',
+        type: 'widget',
+        widgetType: 'todo',
+        name: '工作待办',
+        size: '2x2',
+        config: { title: '工作待办' },
+      },
+      // Unique local pomodoro widget (allowMultiple: false, not present on remote) -> preserved!
+      {
+        id: 'local-pomo',
+        type: 'widget',
+        widgetType: 'pomodoro',
+        name: '番茄专注',
+        size: '2x2',
+      },
+      // Duplicate system action 'settings' -> skipped
+      {
+        id: 'local-sys-settings',
+        type: 'system',
+        name: '系统设置',
+        size: '1x1',
+        action: 'settings',
+      },
+      // Unique tool action 'json-tool' -> preserved!
+      {
+        id: 'local-tool-json',
+        type: 'tool',
+        name: 'JSON 格式化',
+        size: '1x1',
+        action: 'json-tool',
+      },
+    ];
+
+    const merged = buildMergedDesktopConfig(local, remote);
+    const items = merged.pages[0].items;
+
+    const weatherWidgets = items.filter((i) => i.type === 'widget' && i.widgetType === 'weather');
+    assert.equal(weatherWidgets.length, 2);
+    assert.deepEqual(
+      weatherWidgets.map((w) => (w.config as { city?: string })?.city),
+      ['北京', '上海'],
+    );
+
+    const todoWidgets = items.filter((i) => i.type === 'widget' && i.widgetType === 'todo');
+    assert.equal(todoWidgets.length, 1);
+
+    const pomoWidgets = items.filter((i) => i.type === 'widget' && i.widgetType === 'pomodoro');
+    assert.equal(pomoWidgets.length, 1);
+
+    const actions = items
+      .filter((i) => i.type === 'system' || i.type === 'tool')
+      .map((i) => i.action);
+    assert.deepEqual(actions, ['settings', 'json-tool']);
+  });
+
+  it('losslessly unions todos by id + normalized text and merges notes by id keeping newer updatedAt', () => {
     const remote = makeMinimalConfig();
     const local = makeMinimalConfig();
     local.widgetData.todos = [
@@ -207,6 +312,20 @@ describe('guest-to-cloud desktop config merge & shared constants', () => {
         priority: 'high',
         createdAt: '2026-12-08T00:00:00.000Z',
       },
+      {
+        id: 'todo-local-dup-text',
+        text: '  发布   Release  ',
+        done: false,
+        priority: 'medium',
+        createdAt: '2026-12-08T00:10:00.000Z',
+      },
+      {
+        id: 'todo-local-unique',
+        text: '本地新增待办',
+        done: false,
+        priority: 'low',
+        createdAt: '2026-12-08T00:20:00.000Z',
+      },
     ];
     local.widgetData.notes = [
       {
@@ -216,17 +335,47 @@ describe('guest-to-cloud desktop config merge & shared constants', () => {
         color: 'sky',
         updatedAt: '2026-12-08T00:00:00.000Z',
       },
+      {
+        id: 'note-shared-newer-local',
+        title: '共享便签',
+        content: '本地较新版本',
+        color: 'amber',
+        updatedAt: '2026-12-08T03:00:00.000Z',
+      },
+      {
+        id: 'note-shared-older-local',
+        title: '旧版便签',
+        content: '本地旧内容不应覆盖云端',
+        color: 'rose',
+        updatedAt: '2026-12-08T00:30:00.000Z',
+      },
     ];
 
     const mergedWhenRemoteEmpty = buildMergedDesktopConfig(local, remote);
-    assert.equal(mergedWhenRemoteEmpty.widgetData.todos.length, 1);
+    assert.equal(mergedWhenRemoteEmpty.widgetData.todos.length, 3);
     assert.equal(mergedWhenRemoteEmpty.widgetData.todos[0].text, '完成 P2 单元测试');
-    assert.equal(mergedWhenRemoteEmpty.widgetData.notes.length, 1);
+    assert.equal(mergedWhenRemoteEmpty.widgetData.notes.length, 3);
     assert.equal(mergedWhenRemoteEmpty.widgetData.notes[0].color, 'sky');
 
-    // When remote already has non-empty notes, remote takes precedence
-    const remoteWithNotes = makeMinimalConfig();
-    remoteWithNotes.widgetData.notes = [
+    // When remote already has non-empty todos and notes, merge losslessly instead of dropping local data
+    const remoteWithData = makeMinimalConfig();
+    remoteWithData.widgetData.todos = [
+      {
+        id: 'todo-1',
+        text: '完成 P2 单元测试（云端状态）',
+        done: true,
+        priority: 'high',
+        createdAt: '2026-12-08T00:00:00.000Z',
+      },
+      {
+        id: 'todo-remote-release',
+        text: '发布 release',
+        done: false,
+        priority: 'high',
+        createdAt: '2026-12-08T00:05:00.000Z',
+      },
+    ];
+    remoteWithData.widgetData.notes = [
       {
         id: 'remote-note',
         title: '云端便签',
@@ -234,11 +383,39 @@ describe('guest-to-cloud desktop config merge & shared constants', () => {
         color: 'emerald',
         updatedAt: '2026-12-08T01:00:00.000Z',
       },
+      {
+        id: 'note-shared-newer-local',
+        title: '共享便签',
+        content: '云端较旧版本',
+        color: 'slate',
+        updatedAt: '2026-12-08T02:00:00.000Z',
+      },
+      {
+        id: 'note-shared-older-local',
+        title: '旧版便签',
+        content: '云端较新版本',
+        color: 'emerald',
+        updatedAt: '2026-12-08T04:00:00.000Z',
+      },
     ];
-    const mergedWhenRemoteNonEmpty = buildMergedDesktopConfig(local, remoteWithNotes);
-    assert.equal(mergedWhenRemoteNonEmpty.widgetData.notes.length, 1);
-    assert.equal(mergedWhenRemoteNonEmpty.widgetData.notes[0].id, 'remote-note');
-    assert.equal(mergedWhenRemoteNonEmpty.widgetData.notes[0].color, 'emerald');
+
+    const merged = buildMergedDesktopConfig(local, remoteWithData);
+
+    // Todos: todo-1 (dedup by id), todo-remote-release (dedup by normalized text), todo-local-unique (appended)
+    assert.deepEqual(
+      merged.widgetData.todos.map((t) => t.id),
+      ['todo-1', 'todo-remote-release', 'todo-local-unique'],
+    );
+    assert.equal(merged.widgetData.todos[0].done, true);
+
+    // Notes: remote-note kept, note-shared-newer-local took newer local, note-shared-older-local kept newer remote, note-1 appended
+    assert.deepEqual(
+      merged.widgetData.notes.map((n) => n.id),
+      ['remote-note', 'note-shared-newer-local', 'note-shared-older-local', 'note-1'],
+    );
+    assert.equal(merged.widgetData.notes[1].content, '本地较新版本');
+    assert.equal(merged.widgetData.notes[2].content, '云端较新版本');
+    assert.equal(merged.widgetData.notes[3].color, 'sky');
   });
 
   it('shares deterministic fallback icon colors across web and extension', () => {
