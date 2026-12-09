@@ -162,7 +162,7 @@ describe('SearchBar real DOM interactions', () => {
     await user.click(switcherBtn);
     expect(switcherBtn.getAttribute('aria-expanded')).toBe('true');
 
-    const targetEngineBtn = screen.getByRole('button', {
+    const targetEngineBtn = await screen.findByRole('button', {
       name: new RegExp(enabledEngines[2].name),
     });
     await user.click(targetEngineBtn);

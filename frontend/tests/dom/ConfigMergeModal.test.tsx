@@ -9,6 +9,7 @@ import {
   useAuthStore,
 } from '@/store/useAuthStore';
 import { useDesktopStore } from '@/store/useDesktopStore';
+import { toast } from '@/utils/toastBus';
 
 function buildPendingMerge(): PendingConfigMerge {
   const remoteConfig = createDefaultDesktopConfig();
@@ -171,15 +172,13 @@ describe('ConfigMergeModal real DOM interactions', () => {
     expect(resolveFast).toHaveBeenCalledWith('useLocal');
   });
 
-  it('recovers from async failure by resetting busy state so user can retry another strategy', async () => {
+  it('recovers from async failure by surfacing toast.error and resetting busy state so user can retry another strategy', async () => {
     const user = userEvent.setup();
+    const toastErrorSpy = vi.spyOn(toast, 'error').mockImplementation(() => '');
     const failOnce = vi.fn(async (_strategy: ConfigMergeStrategy) => {
       throw new Error('网络同步失败，请稍后重试');
     });
 
-    // Intercept unhandled rejections caused by fire-and-forget `void handleChoose(...)` in current main.
-    // Note: Once fe-sync-perf adds explicit try/catch error banner/toast handling in ConfigMergeModal,
-    // this test can additionally assert the visible error alert message.
     const unhandledErrors: unknown[] = [];
     const onUnhandledRejection = (reason: unknown) => {
       unhandledErrors.push(reason);
@@ -203,9 +202,11 @@ describe('ConfigMergeModal real DOM interactions', () => {
 
       await waitFor(() => {
         expect(failOnce).toHaveBeenCalledWith('useLocal');
+        expect(toastErrorSpy).toHaveBeenCalledWith('网络同步失败，请稍后重试');
         expect(localBtn.disabled).toBe(false);
         expect(remoteBtn.disabled).toBe(false);
       });
+      expect(unhandledErrors).toHaveLength(0);
 
       // Modal stays open and user can retry with another strategy
       expect(screen.getByRole('dialog', { name: '检测到本地与云端配置冲突' })).toBeTruthy();

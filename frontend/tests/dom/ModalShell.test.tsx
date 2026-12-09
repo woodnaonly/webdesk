@@ -45,6 +45,9 @@ const SingleModalHarness: React.FC<{
           <button type="button" style={{ visibility: 'hidden' }}>
             隐藏按钮VisibilityHidden
           </button>
+          <div style={{ display: 'none' }}>
+            <button type="button">祖先隐藏DisplayNone</button>
+          </div>
           <button type="button" disabled>
             禁用按钮
           </button>
@@ -55,6 +58,12 @@ const SingleModalHarness: React.FC<{
           <button type="button" aria-hidden="true">
             后置隐藏AriaHidden
           </button>
+          <div aria-hidden="true">
+            <button type="button">祖先隐藏AriaHidden</button>
+          </div>
+          <div hidden>
+            <button type="button">祖先隐藏HiddenAttr</button>
+          </div>
           <button type="button" style={{ display: 'none' }}>
             后置隐藏DisplayNone
           </button>
@@ -126,8 +135,8 @@ describe('ModalShell + useFocusTrap real DOM interactions', () => {
       expect(document.activeElement).toBe(firstBtn);
     });
 
-    // Verify getFocusableElements excludes display:none, visibility:hidden, aria-hidden="true", and disabled elements.
-    // Note: hidden-ancestor traversal (e.g. ancestor display:none / aria-hidden="true") will be reinforced once fe-ux-pwa merges.
+    // Verify getFocusableElements excludes display:none, visibility:hidden, aria-hidden="true",
+    // hidden/aria-hidden ancestors, and disabled elements.
     const focusables = getFocusableElements(dialog);
     expect(focusables).toEqual([firstBtn, inputEl, closeBtn]);
 
