@@ -184,7 +184,7 @@ pub(crate) async fn get_hot_list(
 
                 // Track 2: Native Rust direct upstream fetchers (fallback or primary when DAILY_HOT_API_URL is unset)
                 if fetched_items.as_ref().is_none_or(|list| list.is_empty()) {
-                    fetched_items = fetch_native_hot_items(&state.http_client, meta.id).await;
+                    fetched_items = fetch_native_hot_items(&state, meta.id).await;
                 }
 
                 let mut items = fetched_items.filter(|list| !list.is_empty())?;

@@ -12,6 +12,7 @@ import {
   type ExtensionAuthStorageMode,
   isChromeStorageSessionAvailable,
   normalizeExtensionAuthStorageMode,
+  SESSION_PRIVACY_PREFIXES,
   WEB_STORAGE_KEYS,
 } from '@webdesk/shared';
 import {
@@ -76,12 +77,6 @@ export function onAuthStorageModeChange(
   };
 }
 
-const SESSION_PRIVACY_LOCAL_PREFIXES: readonly string[] = [
-  WEB_STORAGE_KEYS.USER_CONFIG_PREFIX,
-  WEB_STORAGE_KEYS.AI_SESSIONS_USER_PREFIX,
-  WEB_STORAGE_KEYS.AI_CONFIG_USER_PREFIX,
-];
-
 function extractUserIdFromToken(token: string | null): string | null {
   if (!token) return null;
   const payload = decodeJwtPayload(token);
@@ -98,7 +93,7 @@ function extractUserIdFromToken(token: string | null): string | null {
 /**
  * Synchronously clear `window.localStorage['webdesk_bound_user_id_v1']` so logged-out sessions
  * never flash a previous user's cached desktop, and optionally sweep account-scoped local
- * caches (`webdesk_user_config_v1:*`, `webdesk_ai_sessions_v1:*`, `webdesk_ai_config_v1:*`)
+ * caches (`SESSION_PRIVACY_PREFIXES`: `webdesk_user_config_v1:*`, `webdesk_cloud_dirty:*`)
  * in `'session'` privacy mode (public/shared computers).
  *
  * When `preserveUserId` is supplied, preserves only that active user's caches and purges
@@ -133,9 +128,7 @@ export function clearLocalAccountPrivacyCaches(options?: {
       for (let i = 0; i < ls.length; i += 1) {
         const key = ls.key(i);
         if (typeof key !== 'string') continue;
-        const matchedPrefix = SESSION_PRIVACY_LOCAL_PREFIXES.find((prefix) =>
-          key.startsWith(prefix),
-        );
+        const matchedPrefix = SESSION_PRIVACY_PREFIXES.find((prefix) => key.startsWith(prefix));
         if (!matchedPrefix) continue;
         if (preserveId && key === `${matchedPrefix}${preserveId}`) {
           continue;
@@ -144,7 +137,7 @@ export function clearLocalAccountPrivacyCaches(options?: {
       }
     } else if (!preserveId && typeof boundUserId === 'string' && boundUserId.trim()) {
       const cleanId = boundUserId.trim();
-      for (const prefix of SESSION_PRIVACY_LOCAL_PREFIXES) {
+      for (const prefix of SESSION_PRIVACY_PREFIXES) {
         keysToDelete.push(`${prefix}${cleanId}`);
       }
     }

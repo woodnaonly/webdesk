@@ -7,23 +7,14 @@ import {
   registerSessionExpiredHandler,
 } from '../api/client.ts';
 import { authApi, configApi } from '../api/endpoints.ts';
-import { toast } from '../utils/toastBus.ts';
 import type {
-  LocalAiConfig,
   LoginRequest,
   RegisterRequest,
   UpdateProfileRequest,
   UserProfile,
 } from '../types/index.ts';
+import type { BoundUserId } from '../utils/accountStorage.ts';
 import {
-  clearAccountScopedAiData,
-  clearAccountScopedSessionAiKey,
-  readAccountScopedAiConfig,
-  saveAccountScopedAiConfig,
-  type BoundUserId,
-} from '../utils/accountStorage.ts';
-import {
-  getAuthStorageMode,
   getAuthToken,
   hydrateExtensionStorage,
   isChromeExtension,
@@ -31,7 +22,7 @@ import {
   subscribeExtensionStorageChanges,
   syncExtensionMetadata,
 } from '../utils/extensionBridge.ts';
-import { getRegisteredAiStore } from './aiStoreBridge.ts';
+import { toast } from '../utils/toastBus.ts';
 import type {
   AuthActionContext,
   ConfigMergeStrategy,
@@ -82,77 +73,64 @@ export interface AuthStoreState {
   clearError: () => void;
 }
 
-const FALLBACK_AI_SCRUB_DEFAULTS: LocalAiConfig = {
-  baseUrl: 'https://api.openai.com/v1',
-  apiKey: '',
-  model: 'gpt-4o-mini',
-  syncEnabled: false,
-  persistKeyLocally: false,
-};
-
-function getRegisteredAiBoundUserId(): BoundUserId | null {
-  return getRegisteredAiStore()?.getState().boundUserId ?? null;
+interface AuthRuntimeCoordinator {
+  pendingHydrationContext: PendingHydrationContext | null;
+  extensionStorageSubscribed: boolean;
+  isSilentAuthCheckInProgress: boolean;
+  lastSessionExpiredToastAt: number;
+  inFlightRefreshAuth: Promise<void> | null;
+  inFlightCrossTabTargetUserId: BoundUserId | null;
+  pendingCrossTabTargetUserId: BoundUserId | null;
+  pendingCrossTabRefresh: boolean;
+  inFlightInitAuth: Promise<void> | null;
+  authRecoveryCleanup: (() => void) | null;
+  clearAuthRecoveryListeners: () => void;
+  clearInitialHydrationTracking: () => void;
+  reset: () => void;
 }
 
-function bindAiStoreAccountIfLoaded(userId: BoundUserId | null): void {
-  getRegisteredAiStore()?.getState().bindAccount(userId);
+function createAuthRuntimeCoordinator(): AuthRuntimeCoordinator {
+  const coordinator: AuthRuntimeCoordinator = {
+    pendingHydrationContext: null,
+    extensionStorageSubscribed: false,
+    isSilentAuthCheckInProgress: false,
+    lastSessionExpiredToastAt: 0,
+    inFlightRefreshAuth: null,
+    inFlightCrossTabTargetUserId: null,
+    pendingCrossTabTargetUserId: null,
+    pendingCrossTabRefresh: false,
+    inFlightInitAuth: null,
+    authRecoveryCleanup: null,
+
+    clearAuthRecoveryListeners() {
+      if (coordinator.authRecoveryCleanup) {
+        coordinator.authRecoveryCleanup();
+        coordinator.authRecoveryCleanup = null;
+      }
+    },
+
+    clearInitialHydrationTracking() {
+      coordinator.pendingHydrationContext = null;
+      setPendingInitialHydrationState(false);
+    },
+
+    reset() {
+      coordinator.clearAuthRecoveryListeners();
+      coordinator.clearInitialHydrationTracking();
+      coordinator.inFlightRefreshAuth = null;
+      coordinator.inFlightCrossTabTargetUserId = null;
+      coordinator.pendingCrossTabTargetUserId = null;
+      coordinator.pendingCrossTabRefresh = false;
+      coordinator.inFlightInitAuth = null;
+      coordinator.isSilentAuthCheckInProgress = false;
+      coordinator.extensionStorageSubscribed = false;
+      coordinator.lastSessionExpiredToastAt = 0;
+    },
+  };
+  return coordinator;
 }
 
-function loadAiCloudSettingsIfLoaded(): void {
-  const aiStore = getRegisteredAiStore();
-  if (aiStore) {
-    void aiStore.getState().loadCloudSettings();
-  }
-}
-
-/**
- * Clean up AI credentials/cache on logout without pulling `useAiStore.ts` into the cold-boot bundle.
- */
-function resetAiStoreOnLogoutLightweight(
-  outgoingUserId: BoundUserId | null,
-  options?: { purgeAccountData?: boolean },
-): void {
-  const aiStore = getRegisteredAiStore();
-  if (aiStore) {
-    aiStore.getState().resetOnLogout(options);
-    return;
-  }
-
-  if (outgoingUserId !== null) {
-    const shouldPurge =
-      Boolean(options?.purgeAccountData) ||
-      (isChromeExtension() && getAuthStorageMode() === 'session');
-    if (shouldPurge) {
-      clearAccountScopedAiData(outgoingUserId);
-    } else {
-      clearAccountScopedSessionAiKey(outgoingUserId);
-      const existingCfg = readAccountScopedAiConfig(outgoingUserId, FALLBACK_AI_SCRUB_DEFAULTS);
-      saveAccountScopedAiConfig(
-        {
-          ...existingCfg,
-          syncEnabled: false,
-          apiKey: '',
-        },
-        outgoingUserId,
-      );
-    }
-  }
-  clearAccountScopedSessionAiKey(null);
-}
-
-async function resetAiStoreOnLogoutAsync(
-  outgoingUserId: BoundUserId | null,
-  options?: { purgeAccountData?: boolean },
-): Promise<void> {
-  resetAiStoreOnLogoutLightweight(outgoingUserId, options);
-}
-
-let pendingHydrationContext: PendingHydrationContext | null = null;
-
-function clearInitialHydrationTracking(): void {
-  pendingHydrationContext = null;
-  setPendingInitialHydrationState(false);
-}
+const authCoordinator = createAuthRuntimeCoordinator();
 
 async function performRemoteInitialHydration(
   userId: string,
@@ -166,7 +144,7 @@ async function performRemoteInitialHydration(
 
     const currentAuth = useAuthStore.getState();
     if (!currentAuth.isAuthenticated || String(currentAuth.user?.id ?? '') !== String(userId)) {
-      clearInitialHydrationTracking();
+      authCoordinator.clearInitialHydrationTracking();
       setPendingHydrationFlag(false);
       return 'aborted';
     }
@@ -175,7 +153,7 @@ async function performRemoteInitialHydration(
     const hasUnsyncedLocal =
       hadGuestDirtyOnLogin || isGuestConfigDirty() || isCloudConfigDirty(userId) || desktop.isDirty;
 
-    clearInitialHydrationTracking();
+    authCoordinator.clearInitialHydrationTracking();
     setPendingHydrationFlag(false);
 
     if (remote.isDefault && hasUnsyncedLocal) {
@@ -216,7 +194,7 @@ async function performRemoteInitialHydration(
       !currentAuth.isAuthenticated ||
       String(currentAuth.user?.id ?? '') !== String(userId)
     ) {
-      clearInitialHydrationTracking();
+      authCoordinator.clearInitialHydrationTracking();
       setPendingHydrationFlag(false);
       return 'aborted';
     }
@@ -225,7 +203,7 @@ async function performRemoteInitialHydration(
     const errMsg =
       err instanceof Error ? err.message : '首次获取云端桌面配置失败，网络恢复后将自动重连';
 
-    pendingHydrationContext = { userId, hadGuestDirtyOnLogin };
+    authCoordinator.pendingHydrationContext = { userId, hadGuestDirtyOnLogin };
     setPendingHydrationFlag(true);
     setPendingInitialHydrationState(true, {
       status: isOffline ? 'offline' : 'error',
@@ -243,7 +221,7 @@ async function syncDesktopAfterAuth(
 ): Promise<void> {
   const desktop = useDesktopStore.getState();
   desktop.flushLocalPersistence();
-  clearInitialHydrationTracking();
+  authCoordinator.clearInitialHydrationTracking();
   setPendingHydrationFlag(false);
 
   const prevBoundUserId = desktop.boundUserId;
@@ -262,9 +240,6 @@ async function syncDesktopAfterAuth(
     desktop.setBoundUserId(user.id);
   }
 
-  bindAiStoreAccountIfLoaded(user.id);
-  loadAiCloudSettingsIfLoaded();
-
   await performRemoteInitialHydration(
     user.id,
     guestHadEdits,
@@ -274,16 +249,6 @@ async function syncDesktopAfterAuth(
   );
 }
 
-let extensionStorageSubscribed = false;
-let isSilentAuthCheckInProgress = false;
-let lastSessionExpiredToastAt = 0;
-let inFlightRefreshAuth: Promise<void> | null = null;
-let inFlightCrossTabTargetUserId: BoundUserId | null = null;
-let pendingCrossTabTargetUserId: BoundUserId | null = null;
-let pendingCrossTabRefresh = false;
-let inFlightInitAuth: Promise<void> | null = null;
-let authRecoveryCleanup: (() => void) | null = null;
-
 function isTransientAuthFailure(err: unknown): boolean {
   if (isBrowserOffline()) return true;
   if (err instanceof ApiError) {
@@ -292,21 +257,14 @@ function isTransientAuthFailure(err: unknown): boolean {
   return err instanceof TypeError;
 }
 
-function clearAuthRecoveryListeners(): void {
-  if (authRecoveryCleanup) {
-    authRecoveryCleanup();
-    authRecoveryCleanup = null;
-  }
-}
-
 function registerAuthRecoveryListeners(): void {
-  if (authRecoveryCleanup || typeof window === 'undefined') return;
+  if (authCoordinator.authRecoveryCleanup || typeof window === 'undefined') return;
 
   const triggerRecovery = () => {
     if (isBrowserOffline()) return;
     const state = useAuthStore.getState();
     if (!state.pendingAuthRecovery || state.isAuthenticated) {
-      clearAuthRecoveryListeners();
+      authCoordinator.clearAuthRecoveryListeners();
       return;
     }
     void state.refreshAuth();
@@ -326,33 +284,22 @@ function registerAuthRecoveryListeners(): void {
   win.addEventListener('online', onOnline);
   doc?.addEventListener('visibilitychange', onVisibilityChange);
 
-  authRecoveryCleanup = () => {
+  authCoordinator.authRecoveryCleanup = () => {
     win.removeEventListener('online', onOnline);
     doc?.removeEventListener('visibilitychange', onVisibilityChange);
   };
 }
 
 export function resetAuthStoreInternalsForTests(): void {
-  clearAuthRecoveryListeners();
-  clearInitialHydrationTracking();
-  inFlightRefreshAuth = null;
-  inFlightCrossTabTargetUserId = null;
-  pendingCrossTabTargetUserId = null;
-  pendingCrossTabRefresh = false;
-  inFlightInitAuth = null;
-  isSilentAuthCheckInProgress = false;
-  extensionStorageSubscribed = false;
-  lastSessionExpiredToastAt = 0;
+  authCoordinator.reset();
 }
 
 export const useAuthStore = create<AuthStoreState>((set, get) => {
   const buildActionContext = (): AuthActionContext => ({
     getState: get,
     setState: set,
-    clearAuthRecoveryListeners,
-    clearInitialHydrationTracking,
-    bindAiStoreAccountIfLoaded,
-    resetAiStoreOnLogoutAsync,
+    clearAuthRecoveryListeners: authCoordinator.clearAuthRecoveryListeners,
+    clearInitialHydrationTracking: authCoordinator.clearInitialHydrationTracking,
     syncDesktopAfterAuth,
   });
 
@@ -369,8 +316,8 @@ export const useAuthStore = create<AuthStoreState>((set, get) => {
     clearError: () => set({ error: null }),
 
     refreshAuth: async () => {
-      if (inFlightRefreshAuth) {
-        return inFlightRefreshAuth;
+      if (authCoordinator.inFlightRefreshAuth) {
+        return authCoordinator.inFlightRefreshAuth;
       }
 
       const task = (async () => {
@@ -382,15 +329,12 @@ export const useAuthStore = create<AuthStoreState>((set, get) => {
 
         if (inExtension && !tokenBeforeCheck) {
           bumpApiSessionEpoch();
-          clearInitialHydrationTracking();
-          clearAuthRecoveryListeners();
-          const outgoingBound =
-            useDesktopStore.getState().boundUserId ?? getRegisteredAiBoundUserId();
+          authCoordinator.clearInitialHydrationTracking();
+          authCoordinator.clearAuthRecoveryListeners();
+          const outgoingBound = useDesktopStore.getState().boundUserId;
           if (outgoingBound !== null) {
             useDesktopStore.getState().resetAfterLogout();
-            resetAiStoreOnLogoutLightweight(outgoingBound);
           } else {
-            bindAiStoreAccountIfLoaded(null);
             syncExtensionMetadata(useDesktopStore.getState().pages, null);
             useDesktopStore.getState().setCloudSyncEnabled(false);
           }
@@ -410,18 +354,16 @@ export const useAuthStore = create<AuthStoreState>((set, get) => {
         const hadPriorSession =
           Boolean(tokenBeforeCheck) ||
           get().isAuthenticated ||
-          useDesktopStore.getState().boundUserId !== null ||
-          getRegisteredAiBoundUserId() !== null;
+          useDesktopStore.getState().boundUserId !== null;
 
-        isSilentAuthCheckInProgress = true;
+        authCoordinator.isSilentAuthCheckInProgress = true;
         try {
           const user = await authApi.me();
-          isSilentAuthCheckInProgress = false;
-          clearAuthRecoveryListeners();
+          authCoordinator.isSilentAuthCheckInProgress = false;
+          authCoordinator.clearAuthRecoveryListeners();
           if (String(get().user?.id ?? '') !== String(user.id)) {
             bumpApiSessionEpoch();
           }
-          bindAiStoreAccountIfLoaded(user.id);
           set({
             user,
             isAuthenticated: true,
@@ -437,26 +379,20 @@ export const useAuthStore = create<AuthStoreState>((set, get) => {
           );
           syncExtensionMetadata(useDesktopStore.getState().pages, user);
         } catch (err) {
-          isSilentAuthCheckInProgress = false;
-          clearInitialHydrationTracking();
+          authCoordinator.isSilentAuthCheckInProgress = false;
+          authCoordinator.clearInitialHydrationTracking();
           if (err instanceof ApiError && err.status === 401) {
-            clearAuthRecoveryListeners();
+            authCoordinator.clearAuthRecoveryListeners();
             setAuthToken(null);
             bumpApiSessionEpoch();
-            const outgoingBound =
-              get().user?.id ??
-              useDesktopStore.getState().boundUserId ??
-              getRegisteredAiBoundUserId();
             if (hadPriorSession) {
               useDesktopStore.getState().resetAfterLogout({ preserveCloudDirty: true });
-              resetAiStoreOnLogoutLightweight(outgoingBound);
               const now = Date.now();
-              if (now - lastSessionExpiredToastAt > 3000) {
-                lastSessionExpiredToastAt = now;
+              if (now - authCoordinator.lastSessionExpiredToastAt > 3000) {
+                authCoordinator.lastSessionExpiredToastAt = now;
                 toast.info('登录状态已过期，请重新登录');
               }
             } else {
-              bindAiStoreAccountIfLoaded(null);
               syncExtensionMetadata(useDesktopStore.getState().pages, null);
               useDesktopStore.getState().setCloudSyncEnabled(false);
             }
@@ -498,7 +434,7 @@ export const useAuthStore = create<AuthStoreState>((set, get) => {
             return;
           }
 
-          clearAuthRecoveryListeners();
+          authCoordinator.clearAuthRecoveryListeners();
           syncExtensionMetadata(useDesktopStore.getState().pages, null);
           useDesktopStore.getState().setCloudSyncEnabled(false);
           set({
@@ -512,45 +448,40 @@ export const useAuthStore = create<AuthStoreState>((set, get) => {
           });
         }
       })().finally(() => {
-        if (inFlightRefreshAuth === task) {
-          inFlightRefreshAuth = null;
+        if (authCoordinator.inFlightRefreshAuth === task) {
+          authCoordinator.inFlightRefreshAuth = null;
         }
-        inFlightCrossTabTargetUserId = null;
-        if (pendingCrossTabRefresh) {
-          const nextTarget = pendingCrossTabTargetUserId;
-          pendingCrossTabRefresh = false;
-          pendingCrossTabTargetUserId = null;
-          inFlightCrossTabTargetUserId = nextTarget;
+        authCoordinator.inFlightCrossTabTargetUserId = null;
+        if (authCoordinator.pendingCrossTabRefresh) {
+          const nextTarget = authCoordinator.pendingCrossTabTargetUserId;
+          authCoordinator.pendingCrossTabRefresh = false;
+          authCoordinator.pendingCrossTabTargetUserId = null;
+          authCoordinator.inFlightCrossTabTargetUserId = nextTarget;
           void get().refreshAuth();
         }
       });
 
-      inFlightRefreshAuth = task;
+      authCoordinator.inFlightRefreshAuth = task;
       return task;
     },
 
     initAuth: async () => {
       if (get().isInitialized) return;
-      if (inFlightInitAuth) {
-        return inFlightInitAuth;
+      if (authCoordinator.inFlightInitAuth) {
+        return authCoordinator.inFlightInitAuth;
       }
 
       const task = (async () => {
         if (get().isInitialized) return;
-        if (!extensionStorageSubscribed) {
-          extensionStorageSubscribed = true;
+        if (!authCoordinator.extensionStorageSubscribed) {
+          authCoordinator.extensionStorageSubscribed = true;
           subscribeExtensionStorageChanges({
             onAuthTokenChange: (token) => {
               bumpApiSessionEpoch();
               if (!token && (get().isAuthenticated || get().pendingAuthRecovery)) {
-                clearInitialHydrationTracking();
-                clearAuthRecoveryListeners();
-                const outgoingBound =
-                  get().user?.id ??
-                  useDesktopStore.getState().boundUserId ??
-                  getRegisteredAiBoundUserId();
+                authCoordinator.clearInitialHydrationTracking();
+                authCoordinator.clearAuthRecoveryListeners();
                 useDesktopStore.getState().resetAfterLogout();
-                resetAiStoreOnLogoutLightweight(outgoingBound);
                 syncExtensionMetadata(useDesktopStore.getState().pages, null);
                 set({
                   user: null,
@@ -566,17 +497,13 @@ export const useAuthStore = create<AuthStoreState>((set, get) => {
             onAuthStorageModeChange: (mode) => {
               bumpApiSessionEpoch();
               if (mode === 'session' && !getAuthToken()) {
-                const outgoingBound =
-                  get().user?.id ??
-                  useDesktopStore.getState().boundUserId ??
-                  getRegisteredAiBoundUserId();
+                const outgoingBound = get().user?.id ?? useDesktopStore.getState().boundUserId;
                 const hasBoundSession =
                   get().isAuthenticated || get().pendingAuthRecovery || outgoingBound !== null;
                 if (hasBoundSession) {
-                  clearInitialHydrationTracking();
-                  clearAuthRecoveryListeners();
+                  authCoordinator.clearInitialHydrationTracking();
+                  authCoordinator.clearAuthRecoveryListeners();
                   useDesktopStore.getState().resetAfterLogout({ purgeAccountData: true });
-                  resetAiStoreOnLogoutLightweight(outgoingBound, { purgeAccountData: true });
                   syncExtensionMetadata(useDesktopStore.getState().pages, null);
                   set({
                     user: null,
@@ -596,12 +523,12 @@ export const useAuthStore = create<AuthStoreState>((set, get) => {
         }
         await get().refreshAuth();
       })().finally(() => {
-        if (inFlightInitAuth === task) {
-          inFlightInitAuth = null;
+        if (authCoordinator.inFlightInitAuth === task) {
+          authCoordinator.inFlightInitAuth = null;
         }
       });
 
-      inFlightInitAuth = task;
+      authCoordinator.inFlightInitAuth = task;
       return task;
     },
 
@@ -642,20 +569,14 @@ export const useAuthStore = create<AuthStoreState>((set, get) => {
 registerSessionAuthStatusGetter(() => useAuthStore.getState().isAuthenticated);
 registerAuthStatusGetter(() => useAuthStore.getState().isAuthenticated);
 
-registerCrossTabBoundUserChangeHandler((nextBoundUserId, prevBoundUserId) => {
-  clearInitialHydrationTracking();
-  clearAuthRecoveryListeners();
+registerCrossTabBoundUserChangeHandler((nextBoundUserId) => {
+  authCoordinator.clearInitialHydrationTracking();
+  authCoordinator.clearAuthRecoveryListeners();
   bumpApiSessionEpoch();
 
   if (nextBoundUserId === null) {
-    const outgoingUserId =
-      useAuthStore.getState().user?.id ??
-      prevBoundUserId ??
-      useDesktopStore.getState().boundUserId ??
-      getRegisteredAiBoundUserId();
     setAuthToken(null);
     useDesktopStore.getState().resetAfterLogout();
-    resetAiStoreOnLogoutLightweight(outgoingUserId);
     syncExtensionMetadata(useDesktopStore.getState().pages, null);
     useAuthStore.setState({
       user: null,
@@ -677,18 +598,18 @@ registerCrossTabBoundUserChangeHandler((nextBoundUserId, prevBoundUserId) => {
     error: null,
   });
 
-  if (inFlightRefreshAuth) {
+  if (authCoordinator.inFlightRefreshAuth) {
     // Deduplicate back-to-back storage + BroadcastChannel events targeting the exact same account
     if (
-      inFlightCrossTabTargetUserId !== null &&
-      String(inFlightCrossTabTargetUserId) === String(nextBoundUserId)
+      authCoordinator.inFlightCrossTabTargetUserId !== null &&
+      String(authCoordinator.inFlightCrossTabTargetUserId) === String(nextBoundUserId)
     ) {
       return;
     }
-    pendingCrossTabTargetUserId = nextBoundUserId;
-    pendingCrossTabRefresh = true;
+    authCoordinator.pendingCrossTabTargetUserId = nextBoundUserId;
+    authCoordinator.pendingCrossTabRefresh = true;
   } else {
-    inFlightCrossTabTargetUserId = nextBoundUserId;
+    authCoordinator.inFlightCrossTabTargetUserId = nextBoundUserId;
     void useAuthStore.getState().refreshAuth();
   }
 });
@@ -696,17 +617,15 @@ registerCrossTabBoundUserChangeHandler((nextBoundUserId, prevBoundUserId) => {
 registerInitialHydrationHandler(async () => {
   const authState = useAuthStore.getState();
   if (!authState.isAuthenticated || !authState.user) {
-    clearInitialHydrationTracking();
+    authCoordinator.clearInitialHydrationTracking();
     useAuthStore.setState({ pendingInitialHydration: false });
     return 'aborted';
   }
 
-  const ctx = pendingHydrationContext ?? {
+  const ctx = authCoordinator.pendingHydrationContext ?? {
     userId: authState.user.id,
     hadGuestDirtyOnLogin: false,
   };
-
-  loadAiCloudSettingsIfLoaded();
 
   return performRemoteInitialHydration(
     ctx.userId,
@@ -718,20 +637,16 @@ registerInitialHydrationHandler(async () => {
 });
 
 registerSessionExpiredHandler((message) => {
-  if (isSilentAuthCheckInProgress) return;
+  if (authCoordinator.isSilentAuthCheckInProgress) return;
   const wasAuthenticated = useAuthStore.getState().isAuthenticated;
-  const outgoingBound =
-    useAuthStore.getState().user?.id ??
-    useDesktopStore.getState().boundUserId ??
-    getRegisteredAiBoundUserId();
+  const outgoingBound = useAuthStore.getState().user?.id ?? useDesktopStore.getState().boundUserId;
   const hasBoundSession = wasAuthenticated || outgoingBound !== null;
 
-  clearInitialHydrationTracking();
-  clearAuthRecoveryListeners();
+  authCoordinator.clearInitialHydrationTracking();
+  authCoordinator.clearAuthRecoveryListeners();
   setAuthToken(null);
   if (hasBoundSession) {
     useDesktopStore.getState().resetAfterLogout({ preserveCloudDirty: true });
-    resetAiStoreOnLogoutLightweight(outgoingBound);
   } else {
     useDesktopStore.getState().setCloudSyncEnabled(false);
   }
@@ -748,8 +663,8 @@ registerSessionExpiredHandler((message) => {
 
   if (wasAuthenticated) {
     const now = Date.now();
-    if (now - lastSessionExpiredToastAt > 3000) {
-      lastSessionExpiredToastAt = now;
+    if (now - authCoordinator.lastSessionExpiredToastAt > 3000) {
+      authCoordinator.lastSessionExpiredToastAt = now;
       toast.error('登录状态已失效，已降级为本地模式，请重新登录');
     }
   }

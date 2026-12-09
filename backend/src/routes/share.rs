@@ -13,8 +13,11 @@ use serde_json::{Map, Value};
 use crate::{
     db,
     error::{AppError, AppJson, AppResult},
-    middleware::ClientIp,
-    models::{ApiResponse, AppState, DesktopConfig, MAX_SHARES_PER_WINDOW, SHARE_WINDOW},
+    middleware::{auth::OptionalAuthUser, ClientIp},
+    models::{
+        is_safe_relative_asset_path, ApiResponse, AppState, DesktopConfig, MAX_SHARES_PER_WINDOW,
+        SHARE_WINDOW,
+    },
 };
 
 /// 32 unambiguous uppercase alphanumeric characters (excludes I, O, 0, 1).
@@ -23,6 +26,7 @@ pub const SHARE_CODE_LEN: usize = 6;
 pub const MAX_SHARE_CONFIG_BYTES: usize = 256 * 1024; // 256 KB limit for serialized shared DesktopConfig
 const MAX_CODE_COLLISION_RETRIES: usize = 10;
 const SHARE_GET_RATE_LIMIT_PER_MIN: usize = 30;
+const SHARE_ANON_GLOBAL_RATE_LIMIT_PER_MIN: usize = 30;
 
 const SAFE_SHARED_EXTRA_KEYS: &[&str] =
     &["schemaRev", "schemaVersion", "themePreset", "sharedTheme"];
@@ -103,28 +107,13 @@ fn sanitize_shared_extra(extra: Option<Value>) -> Option<Value> {
     }
 }
 
-fn is_safe_shared_upload_font_url(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    if !trimmed.starts_with("/uploads/") || trimmed.len() <= "/uploads/".len() {
-        return false;
-    }
-    if trimmed.contains("..")
-        || trimmed.contains('\\')
-        || trimmed.to_ascii_lowercase().contains("%2e")
-        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
-    {
-        return false;
-    }
-    true
-}
-
 /// Server-side mandatory privacy & safety stripping before persisting any shared `DesktopConfig`.
 pub fn sanitize_shared_config(config: &mut DesktopConfig, include_notes_todos: bool) {
     config.search_history.clear();
     config.widget_data.weather_coords = None;
     config.extra = sanitize_shared_extra(config.extra.take());
     if let Some(ref font_url) = config.settings.layout.custom_font_url {
-        if !is_safe_shared_upload_font_url(font_url) {
+        if !is_safe_relative_asset_path(font_url) {
             config.settings.layout.custom_font_url = None;
         }
     }
@@ -137,13 +126,40 @@ pub fn sanitize_shared_config(config: &mut DesktopConfig, include_notes_todos: b
 async fn create_share(
     State(state): State<Arc<AppState>>,
     client_ip: ClientIp,
+    OptionalAuthUser(maybe_user): OptionalAuthUser,
     AppJson(mut req): AppJson<CreateShareRequest>,
 ) -> AppResult<Json<ApiResponse<CreateShareResponse>>> {
-    if !state.share_rate_limiter.check_and_record(
-        &format!("share:{}", client_ip.rate_key),
-        SHARE_WINDOW,
-        MAX_SHARES_PER_WINDOW,
-    ) {
+    if state.config.share_require_auth && maybe_user.is_none() {
+        return Err(AppError::Unauthorized(
+            "当前服务器仅允许已登录用户创建分享".to_string(),
+        ));
+    }
+
+    if maybe_user.is_none()
+        && !state.share_rate_limiter.check_and_record(
+            "share:anon:global",
+            Duration::from_secs(60),
+            SHARE_ANON_GLOBAL_RATE_LIMIT_PER_MIN,
+        )
+    {
+        tracing::warn!(
+            event = "share.create.anon_global_rate_limited",
+            client_ip = %client_ip.raw,
+            "Global anonymous share creation rate limit exceeded (429)"
+        );
+        return Err(AppError::TooManyRequests(
+            "当前匿名分享创建较为繁忙，请登录后重试或稍后再试".to_string(),
+        ));
+    }
+
+    let subject_key = match maybe_user.as_ref() {
+        Some(u) => format!("share:user:{}", u.user_id),
+        None => format!("share:{}", client_ip.rate_key),
+    };
+    if !state
+        .share_rate_limiter
+        .check_and_record(&subject_key, SHARE_WINDOW, MAX_SHARES_PER_WINDOW)
+    {
         tracing::warn!(
             event = "share.create.rate_limited",
             client_ip = %client_ip.raw,
@@ -155,7 +171,9 @@ async fn create_share(
     }
 
     let (ttl_label, ttl_secs) = parse_share_ttl(req.ttl.as_deref())?;
-    req.config.validate().map_err(AppError::BadRequest)?;
+    req.config
+        .validate_with_origins(&state.config.cors_origins)
+        .map_err(AppError::BadRequest)?;
 
     let raw_size = serde_json::to_vec(&req.config)
         .map_err(|e| AppError::BadRequest(format!("配置序列化失败: {e}")))?
@@ -206,8 +224,14 @@ async fn create_share(
         .await?;
 
         if res.rows_affected() == 1 {
-            if let Err(err) = db::enforce_shares_watermark(&state.db, db::MAX_SHARES_ROWS).await {
-                tracing::warn!(error = %err, "Failed to enforce shares global watermark");
+            if let Err(err) = db::enforce_shares_watermarks(
+                &state.db,
+                db::MAX_SHARES_ROWS,
+                db::MAX_SHARES_TOTAL_BYTES,
+            )
+            .await
+            {
+                tracing::warn!(error = %err, "Failed to enforce shares global watermarks");
             }
             return Ok(ApiResponse::ok(CreateShareResponse {
                 code,

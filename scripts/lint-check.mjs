@@ -29,16 +29,22 @@ const EXTRA_UTF8_TARGETS = [
   'frontend/tsconfig.json',
   'frontend/tsconfig.app.json',
   'frontend/tsconfig.node.json',
+  'frontend/tsconfig.test.json',
   'frontend/vite.config.ts',
+  'frontend/vitest.config.ts',
   'frontend/index.html',
+  'frontend/public/sw.js',
+  'frontend/public/manifest.webmanifest',
   'extension/package.json',
   'extension/tsconfig.json',
   'extension/vite.config.ts',
+  'extension/vitest.config.ts',
   'extension/public/manifest.json',
-  'extension/public/preload.js',
   'extension/README.md',
   'packages/shared/package.json',
   'packages/shared/tsconfig.json',
+  'packages/shared/tsconfig.src.json',
+  'packages/shared/tsconfig.tests.json',
   'backend/Cargo.toml',
   'Dockerfile',
   'docker-compose.yml',
@@ -57,7 +63,7 @@ const EXTRA_UTF8_TARGETS = [
   'README_EN.md',
 ];
 
-const EXTRA_AUDITED_CODE_FILES = new Set(['extension/public/preload.js']);
+const EXTRA_AUDITED_CODE_FILES = new Set();
 const CODE_EXTENSIONS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs']);
 const BINARY_EXTENSIONS = new Set([
   '.png',
@@ -951,6 +957,184 @@ export function checkRustToolchainParity(baseDir = rootDir) {
   };
 }
 
+function dockerignorePatternToRegex(rawPattern) {
+  const cleaned = rawPattern.replace(/^\/+/, '').replace(/\/+$/, '');
+  let out = '^';
+  for (let i = 0; i < cleaned.length; i += 1) {
+    const ch = cleaned[i];
+    if (ch === '*' && cleaned[i + 1] === '*') {
+      if (cleaned[i + 2] === '/') {
+        out += '(?:.*/)?';
+        i += 2;
+      } else {
+        out += '.*';
+        i += 1;
+      }
+    } else if (ch === '*') {
+      out += '[^/]*';
+    } else if (ch === '?') {
+      out += '[^/]';
+    } else if (/[\\^$+?.()|[\]{}]/.test(ch)) {
+      out += `\\${ch}`;
+    } else {
+      out += ch;
+    }
+  }
+  out += '(?:/.*)?$';
+  return new RegExp(out);
+}
+
+export function isExcludedByDockerignore(dockerignoreText, repoRelPath) {
+  const normalizedTarget = repoRelPath.replace(/^\.\//, '').replace(/^\/+/, '');
+  let excluded = false;
+
+  for (const rawLine of dockerignoreText.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const isNegated = line.startsWith('!');
+    const pattern = (isNegated ? line.slice(1) : line).trim();
+    if (!pattern) continue;
+    const regex = dockerignorePatternToRegex(pattern);
+    if (regex.test(normalizedTarget)) {
+      excluded = !isNegated;
+    }
+  }
+
+  return excluded;
+}
+
+function extractDockerfileBackendCopySources(dockerfileText) {
+  // Join backslash-continued lines first
+  const logicalLines = [];
+  let acc = '';
+  for (const rawLine of dockerfileText.split(/\r?\n/)) {
+    const trimmedRight = rawLine.replace(/\s+$/, '');
+    if (trimmedRight.endsWith('\\')) {
+      acc += `${trimmedRight.slice(0, -1)} `;
+    } else {
+      logicalLines.push(acc + trimmedRight);
+      acc = '';
+    }
+  }
+  if (acc) logicalLines.push(acc);
+
+  const hasBackendBuilderStage = logicalLines.some((line) =>
+    /^\s*FROM\s+.+\s+AS\s+backend-builder\b/i.test(line),
+  );
+  let inTargetStage = !hasBackendBuilderStage;
+  const copiedSources = [];
+
+  for (const line of logicalLines) {
+    const fromMatch = line.match(/^\s*FROM\s+.+?(?:\s+AS\s+([A-Za-z0-9._-]+))?\s*$/i);
+    if (fromMatch && hasBackendBuilderStage) {
+      inTargetStage = (fromMatch[1] ?? '').toLowerCase() === 'backend-builder';
+      continue;
+    }
+    if (!inTargetStage) continue;
+
+    const copyMatch = line.match(/^\s*COPY\s+(.+)$/i);
+    if (!copyMatch) continue;
+    const tokens = copyMatch[1].trim().split(/\s+/).filter(Boolean);
+    const hasFromFlag = tokens.some((tok) => tok.startsWith('--from='));
+    if (hasFromFlag) continue;
+
+    const positional = tokens.filter((tok) => !tok.startsWith('--'));
+    if (positional.length < 2) continue;
+    const sources = positional.slice(0, -1);
+    for (const src of sources) {
+      const norm = src.replace(/^\.\//, '').replace(/^\/+/, '').replace(/\/+$/, '');
+      if (norm) copiedSources.push(norm);
+    }
+  }
+
+  return copiedSources;
+}
+
+/**
+ * Scans `backend/src/**\/*.rs` for `include_str!("../../...")` references pointing outside
+ * `backend/` and verifies each referenced repository file exists, is explicitly copied into
+ * `Dockerfile` (`backend-builder` stage), and is not excluded by `.dockerignore`.
+ */
+export function checkDockerEmbeddedAssets(baseDir = rootDir) {
+  const backendSrcDir = path.join(baseDir, 'backend', 'src');
+  const dockerfilePath = path.join(baseDir, 'Dockerfile');
+  const dockerignorePath = path.join(baseDir, '.dockerignore');
+  const assetErrors = [];
+  const checked = [];
+
+  if (!fs.existsSync(backendSrcDir)) {
+    return { ok: true, checked, errors: assetErrors };
+  }
+
+  const rsFiles = walkFiles(backendSrcDir).filter((p) => p.endsWith('.rs'));
+  const externalRefs = [];
+
+  for (const rsFile of rsFiles) {
+    const rsText = fs.readFileSync(rsFile, 'utf8');
+    // Strip // line comments before scanning include_str!
+    const uncommented = rsText.replace(/\/\/[^\n]*/g, '');
+    const includeRe = /\binclude_str!\s*\(\s*"([^"]+)"\s*\)/g;
+    let match = includeRe.exec(uncommented);
+    while (match) {
+      const targetRel = match[1];
+      const resolvedAbs = path.resolve(path.dirname(rsFile), targetRel);
+      const repoRel = path.relative(baseDir, resolvedAbs).split(path.sep).join('/');
+      if (!repoRel.startsWith('backend/') && repoRel !== 'backend') {
+        externalRefs.push({
+          rsRel: path.relative(baseDir, rsFile).split(path.sep).join('/'),
+          targetRel,
+          repoRel,
+          resolvedAbs,
+        });
+      }
+      match = includeRe.exec(uncommented);
+    }
+  }
+
+  if (externalRefs.length === 0) {
+    return { ok: true, checked, errors: assetErrors };
+  }
+
+  const dockerfileText = fs.existsSync(dockerfilePath)
+    ? fs.readFileSync(dockerfilePath, 'utf8')
+    : '';
+  const dockerignoreText = fs.existsSync(dockerignorePath)
+    ? fs.readFileSync(dockerignorePath, 'utf8')
+    : '';
+  const copiedSources = extractDockerfileBackendCopySources(dockerfileText);
+
+  for (const ref of externalRefs) {
+    checked.push(ref.repoRel);
+    if (ref.repoRel.startsWith('../') || !fs.existsSync(ref.resolvedAbs)) {
+      assetErrors.push(
+        `${ref.rsRel}: include_str!("${ref.targetRel}") resolves to missing file "${ref.repoRel}"`,
+      );
+      continue;
+    }
+
+    const isCopied = copiedSources.some(
+      (src) => src === '.' || src === ref.repoRel || ref.repoRel.startsWith(`${src}/`),
+    );
+    if (!isCopied) {
+      assetErrors.push(
+        `Dockerfile backend-builder must explicitly COPY "${ref.repoRel}" (embedded via include_str!("${ref.targetRel}") in ${ref.rsRel})`,
+      );
+    }
+
+    if (dockerignoreText && isExcludedByDockerignore(dockerignoreText, ref.repoRel)) {
+      assetErrors.push(
+        `.dockerignore excludes "${ref.repoRel}" (embedded via include_str!("${ref.targetRel}") in ${ref.rsRel}); add "!${ref.repoRel}" after matching ignore rules`,
+      );
+    }
+  }
+
+  return {
+    ok: assetErrors.length === 0,
+    checked: Array.from(new Set(checked)),
+    errors: assetErrors,
+  };
+}
+
 function runMain() {
   // 1. Collect all source files + test/script/backend dirs + shell scripts + critical configs
   const sourceFiles = [];
@@ -1002,6 +1186,12 @@ function runMain() {
     errors.push(...rustParity.errors);
   }
 
+  // 4. Verify external files embedded by Rust `include_str!("../../...")` are COPY'd in Dockerfile and not excluded by .dockerignore
+  const dockerAssets = checkDockerEmbeddedAssets(rootDir);
+  if (!dockerAssets.ok) {
+    errors.push(...dockerAssets.errors);
+  }
+
   if (errors.length > 0) {
     console.error(`[lint-check] FAILED with ${errors.length} issue(s):`);
     for (const err of errors) {
@@ -1011,7 +1201,7 @@ function runMain() {
   }
 
   console.log(
-    `[lint-check] OK — Checked ${visited.size} UTF-8/no-BOM files (${shellFiles.length} .sh LF-only), audited ${auditedCodeCount} source modules, verified ${sharedDepCount} shared dependency versions and Rust ${rustParity.version} parity across ${rustParity.sources.length} files.`,
+    `[lint-check] OK — Checked ${visited.size} UTF-8/no-BOM files (${shellFiles.length} .sh LF-only), audited ${auditedCodeCount} source modules, verified ${sharedDepCount} shared dependency versions, Rust ${rustParity.version} parity across ${rustParity.sources.length} files, and ${dockerAssets.checked.length} Docker embedded asset(s).`,
   );
 }
 

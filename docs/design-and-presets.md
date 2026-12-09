@@ -89,7 +89,7 @@ WebDesk 视觉层次的核心在于**按功能层级区分表面透明度与模�
 | **搜索联想 / 引擎切换浮层** | `rgba(255, 255, 255, 0.68)`（深色 `rgba(28,28,32,0.78)`） | `blur(15px)` | `20px` | `0 8px 32px rgba(0,0,0,0.14)` |
 | **桌面文件夹缩略瓷砖** | `rgba(255, 255, 255, 0.3)` | `blur(4px)` (`backdrop-blur-sm`) | `icon.borderRadius`（默认 `16px`） | 悬停 `0 0 15px rgba(0,0,0,0.3)` |
 | **文件夹展开大弹窗** | `rgba(255, 255, 255, 0.3)` | `blur(14px)` | `20px` | 宽 `820px`，顶部浮动可编辑透明标题输入框（`24px` 白色居中） |
-| **桌面小组件卡片（Weather/Todo/Notes/AI/Pomodoro/Translate）** | `rgba(255, 255, 255, 0.22)` ~ `rgba(20, 24, 38, 0.48)` | `blur(16px)` | `icon.borderRadius`（默认 `16px`） | `1px solid rgba(255,255,255,0.22)` + `0 8px 24px rgba(0,0,0,0.18)` |
+| **桌面小组件卡片（Weather/Todo/Notes/Pomodoro/Translate/HotList 等）** | `rgba(255, 255, 255, 0.22)` ~ `rgba(20, 24, 38, 0.48)` | `blur(16px)` | `icon.borderRadius`（默认 `16px`） | `1px solid rgba(255,255,255,0.22)` + `0 8px 24px rgba(0,0,0,0.18)` |
 | **底部 Dock 栏** | `rgba(255, 255, 255, 0.4)` | `blur(12px)` | `16px` | `1px solid rgba(255,255,255,0.18)` + `0 0 14px 0 rgba(0,0,0,0.25)` |
 | **Dock 悬停 Tooltip** | `rgba(238, 229, 230, 0.78)` | `blur(20px)` | `10px` | 文字 `#333` |
 | **右键上下文菜单** `.glass-context-menu` | `rgba(255, 255, 255, 0.78)`（深色 `rgba(30,30,34,0.86)`） | `blur(20px)` | `12px` | `width: 212px; padding: 8px; animation: wd-scale-in 0.1s both` |
@@ -123,7 +123,7 @@ WebDesk 视觉层次的核心在于**按功能层级区分表面透明度与模�
 │                         (分页指示器 bottom: --dots-bottom)                │
 │                                                                         │
 │                ┌───────────────────────────────────────┐                │
-│                │ [B站] [微博] [界面] [36氪] [笔记] [翻译] │ [AI] [⚙] │     │
+│                │ [B站] [微博] [界面] [36氪] [笔记] [翻译] │ [⚙] │         │
 │                └───────────────────────────────────────┘                │
 │                     (Fixed Bottom Dock: bottom 8px)                     │
 └─────────────────────────────────────────────────────────────────────────┘
@@ -172,7 +172,7 @@ WebDesk 视觉层次的核心在于**按功能层级区分表面透明度与模�
 ### 3.5 Dock 栏几何公式
 - 固定于屏幕底部水平居中：`position: fixed; left: 50%; transform: translateX(-50%); bottom: 8px; z-index: 30;`
 - 容器高度：`dock.iconSize + 16` px（上下各 `8px` 内边距），横向 `gap: 14px`，左右 `padding: 8px 12px`。
-- 当 `dock.showDivider === true` 时，在普通网站链接与系统/工具图标（如 AI 助手、设置）之间渲染一条 `1px × 60%` 的半透明竖线 `rgba(255,255,255,0.35)`。
+- 当 `dock.showDivider === true` 时，在普通网站链接与系统/工具图标（如设置）之间渲染一条 `1px × 60%` 的半透明竖线 `rgba(255,255,255,0.35)`。
 - 图标悬停交互：轻微上浮 + 放大（`hover:-translate-y-1 hover:scale-110 transition-transform duration-150`），上方弹出毛玻璃 Tooltip（若 `dock.showLabels === false` 则仅悬停显示；若 `true` 则常驻微型标签）。
 - 当 `dock.autoHide === true` 时：Dock 默认向下收起隐藏（保留底部 `6px` 透明触发热区），鼠标移至屏幕底部时 `translateY(0)` 顺滑滑出。
 - 分页圆点位置：`--dots-bottom = dock.visible && !dock.autoHide ? dock.iconSize + 36 : 24` px。
@@ -186,7 +186,7 @@ WebDesk 视觉层次的核心在于**按功能层级区分表面透明度与模�
 | **文件夹展开弹窗** | `820px`（移动端 `92vw`） | 自适应（`min-h-[280px]`） | 顶部透明可编辑名称 + 毛玻璃内网格（支持直接拖出到桌面或内部重排） |
 | **搜索引擎管理弹窗** | `800px` | `500px` | 上方 2 列 19 引擎复选卡片 + 下方自定义搜索引擎表单 |
 | **云端备份管理弹窗** | `640px` | `520px` | 顶部备注输入 +「立即备份」+ 导出/导入 JSON；下方历史快照列表（恢复/删除） |
-| **AI 助手 / 工具箱弹窗** | `900px` ~ `1040px` | `640px`（`max-h-[88vh]`） | 毛玻璃工作台（支持 AI 流式对话、JSON 格式化、二维码生成、书签管理、使用指南） |
+| **内置工具箱弹窗** | `900px` ~ `1040px` | `640px`（`max-h-[88vh]`） | 毛玻璃工作台（支持 JSON 格式化、二维码生成、书签管理、使用指南） |
 
 ---
 
@@ -349,7 +349,7 @@ font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text",
 | `roles` | 6 个职业子分类标签（推荐、产品经理、运营、设计师、编程、法律人） | 6 条 |
 | `directoryLinks` | 精选真实中英文常用网站，覆盖全 17 分类与 6 职业标签 | 161 条 |
 | `defaultDesktopPages` | 默认 2 个桌面分页（第 1 页标准工作台布局 + 第 2 页效率小组件工作台） | 2 页（含 7 文件夹、多尺寸小组件、系统工具及常用网站） |
-| `defaultDock` | 默认底部 Dock 固定快捷方式 | 8 项 |
+| `defaultDock` | 默认底部 Dock 固定快捷方式 | 7 项 |
 | `defaultSettings` | 与 `UserSettings` 1:1 对齐的默认配置对象 | 全 7 组结构化配置 |
 | `defaultWidgetData` | 待办/便签/天气/番茄钟初始示例数据 | 开箱即用 |
 | `solidWallpapers` | 精选极简纯色与柔和渐变壁纸 | 20 条 |

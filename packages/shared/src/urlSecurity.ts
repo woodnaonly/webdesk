@@ -210,7 +210,7 @@ export function isLoopbackHostname(rawHostname: string): boolean {
 /**
  * Check whether a server base URL uses plaintext `http://` targeting a non-loopback host
  * (e.g. LAN IPs `http://192.168.1.10:3000` or public domains `http://desk.example.com`),
- * which exposes JWT credentials and AI API keys in cleartext over the network.
+ * which exposes JWT credentials in cleartext over the network.
  */
 export function isNonLoopbackHttpUrl(rawUrl: string): boolean {
   const trimmed = rawUrl.trim();

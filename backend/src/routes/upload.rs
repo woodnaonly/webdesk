@@ -23,18 +23,21 @@ use crate::{
     },
 };
 
+mod raster;
 mod svg;
+pub use raster::{
+    parse_jpeg_dimensions_from_file, validate_raster_dimensions, validate_raster_file_dimensions,
+    MAX_RASTER_IMAGE_DIMENSION, MAX_RASTER_IMAGE_PIXELS,
+};
 pub use svg::validate_safe_svg;
+
+use raster::{check_raster_magic_prefix, validate_magic_bytes, RASTER_HEADER_INSPECT_BYTES};
 
 const MAX_UPLOAD_BYTES: usize = 10 * 1024 * 1024; // 10 MB file size cap for raster images
 pub const MAX_SVG_UPLOAD_BYTES: usize = 256 * 1024; // 256 KB file size cap for SVG icons
 pub const UPLOAD_BODY_LIMIT_BYTES: usize = 12 * 1024 * 1024; // 12 MB multipart body cap
 const MAX_PURPOSE_FIELD_BYTES: usize = 64;
 const UPLOAD_DELETE_RATE_LIMIT_PER_MIN: usize = 60;
-const RASTER_HEADER_INSPECT_BYTES: usize = 64 * 1024;
-pub const MAX_RASTER_IMAGE_DIMENSION: u32 = 16_384;
-pub const MAX_RASTER_IMAGE_PIXELS: u64 = 64_000_000;
-const MAX_ICO_FRAME_COUNT: u16 = 64;
 
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
@@ -113,253 +116,19 @@ impl Drop for TempUploadGuard {
     }
 }
 
-fn validate_magic_bytes(ext: &str, bytes: &[u8]) -> AppResult<()> {
-    let valid = match ext {
-        "png" => bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
-        "jpg" => bytes.len() >= 3 && bytes.starts_with(&[0xFF, 0xD8, 0xFF]),
-        "gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
-        "webp" => bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP",
-        "ico" => {
-            bytes.starts_with(&[0x00, 0x00, 0x01, 0x00])
-                || bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A])
-        }
-        "svg" => {
-            validate_safe_svg(bytes)?;
-            true
-        }
-        _ => false,
-    };
-
-    if !valid {
-        return Err(AppError::UnprocessableEntity(
-            "文件二进制头（Magic Bytes）与所声明的图片格式不匹配".to_string(),
-        ));
-    }
-
-    Ok(())
-}
-
-fn check_dimension_bounds(width: u32, height: u32) -> AppResult<()> {
-    if width == 0 || height == 0 {
-        return Err(AppError::UnprocessableEntity(
-            "图片尺寸元数据无效（宽或高为 0）".to_string(),
-        ));
-    }
-    let pixels = (width as u64).saturating_mul(height as u64);
-    if width > MAX_RASTER_IMAGE_DIMENSION
-        || height > MAX_RASTER_IMAGE_DIMENSION
-        || pixels > MAX_RASTER_IMAGE_PIXELS
-    {
-        return Err(AppError::UnprocessableEntity(format!(
-            "图片分辨率超出安全上限（最大单边 {MAX_RASTER_IMAGE_DIMENSION}px、最大总像素 {MAX_RASTER_IMAGE_PIXELS}）"
-        )));
-    }
-    Ok(())
-}
-
-fn parse_png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
-    if bytes.len() < 24 || &bytes[12..16] != b"IHDR" {
-        return None;
-    }
-    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
-    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
-    Some((width, height))
-}
-
-fn parse_gif_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
-    if bytes.len() < 10 {
-        return None;
-    }
-    let width = u16::from_le_bytes([bytes[6], bytes[7]]) as u32;
-    let height = u16::from_le_bytes([bytes[8], bytes[9]]) as u32;
-    if width == 0 && height == 0 && bytes[6..].iter().all(|&b| b == 0) {
-        return None;
-    }
-    Some((width, height))
-}
-
-fn parse_webp_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
-    if bytes.len() < 20 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
-        return None;
-    }
-    let chunk = &bytes[12..16];
-    if chunk == b"VP8X" && bytes.len() >= 30 {
-        let w = 1 + ((bytes[24] as u32) | ((bytes[25] as u32) << 8) | ((bytes[26] as u32) << 16));
-        let h = 1 + ((bytes[27] as u32) | ((bytes[28] as u32) << 8) | ((bytes[29] as u32) << 16));
-        return Some((w, h));
-    }
-    if chunk == b"VP8L" && bytes.len() >= 25 && bytes[20] == 0x2F {
-        let b0 = bytes[21] as u32;
-        let b1 = bytes[22] as u32;
-        let b2 = bytes[23] as u32;
-        let b3 = bytes[24] as u32;
-        let w = 1 + (b0 | ((b1 & 0x3F) << 8));
-        let h = 1 + ((b1 >> 6) | (b2 << 2) | ((b3 & 0x0F) << 10));
-        return Some((w, h));
-    }
-    if chunk == b"VP8 "
-        && bytes.len() >= 30
-        && bytes[23] == 0x9D
-        && bytes[24] == 0x01
-        && bytes[25] == 0x2A
-    {
-        let w = (u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3FFF) as u32;
-        let h = (u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3FFF) as u32;
-        return Some((w, h));
-    }
-    None
-}
-
-fn parse_jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
-    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
-        return None;
-    }
-    let mut i = 2usize;
-    while i + 1 < bytes.len() {
-        while i < bytes.len() && bytes[i] != 0xFF {
-            i += 1;
-        }
-        while i < bytes.len() && bytes[i] == 0xFF {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            break;
-        }
-        let marker = bytes[i];
-        i += 1;
-        // Standalone markers without length payload
-        if marker == 0xD8 || marker == 0xD9 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
-            continue;
-        }
-        // Start of Scan: image entropy data begins, no SOF header follows
-        if marker == 0xDA {
-            break;
-        }
-        if i + 1 >= bytes.len() {
-            break;
-        }
-        let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
-        if seg_len < 2 || i + seg_len > bytes.len() {
-            break;
-        }
-        let is_sof = matches!(
-            marker,
-            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
-        );
-        if is_sof && seg_len >= 7 && i + 7 <= bytes.len() {
-            let height = u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]) as u32;
-            let width = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
-            return Some((width, height));
-        }
-        i += seg_len;
-    }
-    None
-}
-
-/// Inspect raster image header dimensions to reject pixel-flood / decompression-bomb uploads.
-pub fn validate_raster_dimensions(ext: &str, header_bytes: &[u8]) -> AppResult<()> {
-    match ext {
-        "png" => {
-            if let Some((w, h)) = parse_png_dimensions(header_bytes) {
-                check_dimension_bounds(w, h)?;
-            }
-        }
-        "gif" => {
-            if let Some((w, h)) = parse_gif_dimensions(header_bytes) {
-                check_dimension_bounds(w, h)?;
-            }
-        }
-        "webp" => {
-            if let Some((w, h)) = parse_webp_dimensions(header_bytes) {
-                check_dimension_bounds(w, h)?;
-            }
-        }
-        "jpg" => {
-            if let Some((w, h)) = parse_jpeg_dimensions(header_bytes) {
-                check_dimension_bounds(w, h)?;
-            }
-        }
-        "ico" => {
-            if header_bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
-                if let Some((w, h)) = parse_png_dimensions(header_bytes) {
-                    check_dimension_bounds(w, h)?;
-                }
-            } else if header_bytes.len() >= 6 && header_bytes.starts_with(&[0x00, 0x00, 0x01, 0x00])
-            {
-                let frame_count = u16::from_le_bytes([header_bytes[4], header_bytes[5]]);
-                if frame_count > MAX_ICO_FRAME_COUNT {
-                    return Err(AppError::UnprocessableEntity(format!(
-                        "ICO 图标帧数量超出安全上限（最多 {MAX_ICO_FRAME_COUNT} 帧）"
-                    )));
-                }
-            }
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
-/// Incrementally validate raster magic bytes as soon as enough header bytes have arrived (<= 16 bytes),
-/// failing fast before creating or writing to a temp file on disk.
-/// Returns `Ok(true)` once validated, `Ok(false)` if more bytes are needed, or `Err(422)` on mismatch.
-fn check_raster_magic_prefix(ext: &str, header: &[u8]) -> AppResult<bool> {
-    match ext {
-        "png" => {
-            if header.len() < 8 {
-                return Ok(false);
-            }
-            validate_magic_bytes(ext, header)?;
-            Ok(true)
-        }
-        "jpg" => {
-            if header.len() < 3 {
-                return Ok(false);
-            }
-            validate_magic_bytes(ext, header)?;
-            Ok(true)
-        }
-        "gif" => {
-            if header.len() < 6 {
-                return Ok(false);
-            }
-            validate_magic_bytes(ext, header)?;
-            Ok(true)
-        }
-        "webp" => {
-            if header.len() < 12 {
-                return Ok(false);
-            }
-            validate_magic_bytes(ext, header)?;
-            Ok(true)
-        }
-        "ico" => {
-            if header.len() >= 4 && header.starts_with(&[0x00, 0x00, 0x01, 0x00]) {
-                return Ok(true);
-            }
-            if header.len() < 8 {
-                return Ok(false);
-            }
-            validate_magic_bytes(ext, header)?;
-            Ok(true)
-        }
-        _ => {
-            validate_magic_bytes(ext, header)?;
-            Ok(true)
-        }
-    }
-}
-
 fn sanitize_original_name(raw: Option<&str>) -> String {
     let name = raw.unwrap_or("upload");
-    Path::new(name)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let base = name
+        .rsplit(['/', '\\'])
+        .find(|seg| !seg.is_empty())
         .unwrap_or("upload")
-        .chars()
-        .take(200)
-        .collect()
+        .trim();
+    let cleaned: String = base.chars().filter(|c| !c.is_control()).take(200).collect();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        "upload".to_string()
+    } else {
+        cleaned
+    }
 }
 
 /// Validate file extension and declared Content-Type BEFORE streaming the entire file body into memory.
@@ -979,9 +748,12 @@ async fn upload_image(
 
     match &staged_upload {
         StagedUpload::InMemory(bytes) => validate_magic_bytes(ext, bytes)?,
-        StagedUpload::TempFile { header, .. } => {
+        StagedUpload::TempFile { guard, header, .. } => {
             validate_magic_bytes(ext, header)?;
-            validate_raster_dimensions(ext, header)?;
+            let staged_path = guard.path().ok_or_else(|| {
+                AppError::Internal("staged raster upload path missing".to_string())
+            })?;
+            validate_raster_file_dimensions(ext, staged_path, header).await?;
         }
     }
 
@@ -1155,5 +927,24 @@ mod tests {
         assert_eq!(std::fs::read(&dest_path).unwrap(), b"good-bytes");
 
         let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn test_sanitize_original_name_strips_unix_and_windows_separators() {
+        assert_eq!(
+            sanitize_original_name(Some(r"C:\Users\alice\Pictures\wall.png")),
+            "wall.png"
+        );
+        assert_eq!(
+            sanitize_original_name(Some("/var/tmp/sub/avatar.webp")),
+            "avatar.webp"
+        );
+        assert_eq!(
+            sanitize_original_name(Some(r"..\..\secret\icon.svg")),
+            "icon.svg"
+        );
+        assert_eq!(sanitize_original_name(Some("..")), "upload");
+        assert_eq!(sanitize_original_name(Some("   ")), "upload");
+        assert_eq!(sanitize_original_name(None), "upload");
     }
 }

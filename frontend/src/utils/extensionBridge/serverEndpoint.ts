@@ -9,7 +9,13 @@ import {
   isChromeStorageSessionAvailable,
   UPLOADS_BASE_PATH,
 } from '@webdesk/shared';
-import { getAuthToken, readExtensionAuthTokenAndMode, setAuthToken } from './authState.ts';
+import {
+  clearLocalAccountPrivacyCaches,
+  getAuthStorageMode,
+  getAuthToken,
+  readExtensionAuthTokenAndMode,
+  setAuthToken,
+} from './authState.ts';
 import {
   chromeStorageSet,
   type ExtensionMetadata,
@@ -234,6 +240,9 @@ export async function switchServerEndpointWithCleanup(
     } finally {
       setServerBaseUrl(persistedUrl);
       setAuthToken(null);
+      clearLocalAccountPrivacyCaches({
+        clearUserScopedCaches: getAuthStorageMode() === 'session',
+      });
       if (inExtension) {
         await chromeStorageLocalSetAsync({
           [EXTENSION_STORAGE_KEYS.SERVER_URL]: persistedUrl,

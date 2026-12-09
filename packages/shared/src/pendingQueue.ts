@@ -7,6 +7,8 @@
  */
 
 import {
+  type ActionBadgeSyncResult,
+  type ChromeStorageReadOutcome,
   chromeStorageLocalGet,
   chromeStorageLocalGetByPrefix,
   chromeStorageLocalGetByPrefixDetailed,
@@ -17,22 +19,21 @@ import {
   chromeStorageSessionGetDetailed,
   chromeStorageSessionRemoveAsync,
   chromeStorageSessionSetAsync,
+  type HealActionFeedbackBadgeOptions,
   healStaleActionFeedbackBadgeCore,
   isChromeStorageSessionAvailable,
   syncActionBadgeForCount,
-  type ActionBadgeSyncResult,
-  type ChromeStorageReadOutcome,
-  type HealActionFeedbackBadgeOptions,
 } from './chromeApi.ts';
 import {
-  EXTENSION_STORAGE_KEYS,
-  QUOTA_LIMITS,
   buildPendingBookmarkKey,
-  isItemSize,
+  EXTENSION_STORAGE_KEYS,
   type ItemSize,
+  isItemSize,
+  QUOTA_LIMITS,
 } from './constants.ts';
 
 export {
+  type ChromeStorageReadOutcome,
   chromeStorageLocalGet,
   chromeStorageLocalGetByPrefix,
   chromeStorageLocalGetByPrefixDetailed,
@@ -44,7 +45,6 @@ export {
   chromeStorageSessionRemoveAsync,
   chromeStorageSessionSetAsync,
   isChromeStorageSessionAvailable,
-  type ChromeStorageReadOutcome,
 };
 
 const PENDING_QUEUE_LOCK_NAME = 'webdesk_pending_consumer';

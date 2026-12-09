@@ -108,15 +108,3 @@ pub struct WallpaperFavoriteRow {
     pub title: String,
     pub created_at: String,
 }
-
-#[derive(Debug, Clone, FromRow)]
-pub struct AiUserSettingsRow {
-    pub user_id: String,
-    pub sync_enabled: i64,
-    pub base_url: String,
-    pub model: String,
-    pub api_key_encrypted: Option<String>,
-    pub api_key_nonce: Option<String>,
-    pub api_key_masked: Option<String>,
-    pub updated_at: String,
-}

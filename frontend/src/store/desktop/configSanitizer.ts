@@ -149,6 +149,29 @@ function sanitizeWeatherCoords(
   return { lat, lon };
 }
 
+function isDeprecatedOrUnsupportedItem(raw: unknown): boolean {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return true;
+  const item = raw as Record<string, unknown>;
+  if (item.type === 'widget') {
+    return typeof item.widgetType !== 'string' || !toWidgetType(item.widgetType);
+  }
+  if (item.type === 'tool' || item.type === 'system') {
+    const rawAction = typeof item.action === 'string' ? item.action.trim() : '';
+    const rawConfig =
+      item.config && typeof item.config === 'object' && !Array.isArray(item.config)
+        ? (item.config as Record<string, unknown>)
+        : null;
+    const rawToolId = typeof rawConfig?.toolId === 'string' ? rawConfig.toolId.trim() : '';
+    if (rawAction && !toSystemAction(rawAction)) {
+      return true;
+    }
+    if (rawToolId === 'ai') {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function normalizeDesktopItemMetadata(item: DesktopItem): DesktopItem {
   const safeBgColor =
     typeof item.bgColor === 'string' && isSafeColorOrGradient(item.bgColor)
@@ -182,7 +205,7 @@ export function normalizeDesktopItemMetadata(item: DesktopItem): DesktopItem {
       ? item.children
           .filter(
             (child): child is DesktopItem =>
-              Boolean(child && typeof child === 'object' && !Array.isArray(child)) &&
+              !isDeprecatedOrUnsupportedItem(child) &&
               (child.type !== 'link' ||
                 (typeof child.url === 'string' && Boolean(sanitizeHttpUrl(child.url, false)))),
           )
@@ -204,7 +227,7 @@ export function normalizeDesktopPages(pages: DesktopPage[]): DesktopPage[] {
       ? page.items
           .filter(
             (it): it is DesktopItem =>
-              Boolean(it && typeof it === 'object' && !Array.isArray(it)) &&
+              !isDeprecatedOrUnsupportedItem(it) &&
               (it.type !== 'link' ||
                 (typeof it.url === 'string' && Boolean(sanitizeHttpUrl(it.url, false)))),
           )
@@ -257,6 +280,14 @@ function sanitizeDockItemRuntime(raw: unknown): DockItem | null {
       ? d.bgColor.trim()
       : undefined;
   const action = typeof d.action === 'string' ? toSystemAction(d.action) : undefined;
+  if (
+    (type === 'system' || type === 'tool') &&
+    typeof d.action === 'string' &&
+    d.action.trim() &&
+    !action
+  ) {
+    return null;
+  }
 
   return {
     id,

@@ -3,8 +3,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
-import { DEFAULT_OFFICIAL_SERVER_URL } from '@webdesk/shared';
-import { buildFirefoxExtension, transformManifestForFirefox } from '../scripts/build-firefox.mjs';
+import { DEFAULT_OFFICIAL_SERVER_URL, validateServerUrlInput } from '@webdesk/shared';
+import {
+  buildFirefoxExtension,
+  DEFAULT_FIREFOX_MIN_VERSION,
+  transformManifestForFirefox,
+} from '../scripts/build-firefox.mjs';
 import { generateIcons, renderIcon, validatePngBuffer } from '../scripts/generate-icons.mjs';
 import {
   assertZip32Bounds,
@@ -20,11 +24,7 @@ import {
   verifyExtensionManifest,
   verifyManifestVersionSync,
 } from '../scripts/verify-manifest.mjs';
-import {
-  isOptionsServerInputDirty,
-  validateOptionsServerUrlInput,
-  validatePopupBookmarkForm,
-} from '../src/shared/formValidation.ts';
+import { validatePopupBookmarkForm } from '../src/shared/formValidation.ts';
 
 function parseZipEntrySummaries(zipBuf: Buffer): Array<{
   name: string;
@@ -91,7 +91,7 @@ function createTempExtensionFixture(): {
     optional_host_permissions: ['https://*/*', 'http://*/*'],
     content_security_policy: {
       extension_pages:
-        "default-src 'self'; script-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'; img-src 'self' data: blob: https: http:; font-src 'self' data: https: http:; style-src 'self' 'unsafe-inline' https: http:; connect-src 'self' https: http:; frame-src 'self' https: http:",
+        "default-src 'self'; script-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'; img-src 'self' data: blob: https: http:; font-src 'self' data: https:; style-src 'self' 'unsafe-inline' https:; connect-src 'self' https: http:; frame-src https: http:",
     },
   };
 
@@ -135,7 +135,11 @@ function createTempExtensionFixture(): {
 
 describe('Extension OptionsApp & PopupApp Pure Form Validation', () => {
   it('only falls back to DEFAULT_OFFICIAL_SERVER_URL when input trims empty and rejects non-empty invalid inputs', () => {
-    const emptyRes = validateOptionsServerUrlInput('   ');
+    const extOptions = {
+      emptyFallbackUrl: DEFAULT_OFFICIAL_SERVER_URL,
+      checkExtensionHostPermission: true,
+    };
+    const emptyRes = validateServerUrlInput('   ', extOptions);
     assert.equal(emptyRes.ok, true);
     if (emptyRes.ok) {
       assert.equal(emptyRes.url, DEFAULT_OFFICIAL_SERVER_URL);
@@ -152,12 +156,12 @@ describe('Extension OptionsApp & PopupApp Pure Form Validation', () => {
       'http://',
       'http://[::1]:3000',
     ]) {
-      const res = validateOptionsServerUrlInput(invalid);
+      const res = validateServerUrlInput(invalid, extOptions);
       assert.equal(res.ok, false, `Expected "${invalid}" to be rejected`);
     }
 
     // Valid custom HTTPS with trailing /api/v1/
-    const httpsRes = validateOptionsServerUrlInput('https://desk.mycloud.io/sub/api/v1/');
+    const httpsRes = validateServerUrlInput('https://desk.mycloud.io/sub/api/v1/', extOptions);
     assert.equal(httpsRes.ok, true);
     if (httpsRes.ok) {
       assert.equal(httpsRes.url, 'https://desk.mycloud.io/sub');
@@ -166,28 +170,17 @@ describe('Extension OptionsApp & PopupApp Pure Form Validation', () => {
     }
 
     // Loopback HTTP does not require insecure HTTP confirm; LAN HTTP does
-    const localRes = validateOptionsServerUrlInput('http://127.0.0.1:3000');
+    const localRes = validateServerUrlInput('http://127.0.0.1:3000', extOptions);
     assert.equal(localRes.ok, true);
     if (localRes.ok) {
       assert.equal(localRes.requiresInsecureHttpConfirm, false);
     }
 
-    const lanRes = validateOptionsServerUrlInput('http://192.168.1.50:3000');
+    const lanRes = validateServerUrlInput('http://192.168.1.50:3000', extOptions);
     assert.equal(lanRes.ok, true);
     if (lanRes.ok) {
       assert.equal(lanRes.requiresInsecureHttpConfirm, true);
     }
-
-    // Dirty state helper
-    assert.equal(
-      isOptionsServerInputDirty(`${DEFAULT_OFFICIAL_SERVER_URL}/`, DEFAULT_OFFICIAL_SERVER_URL),
-      false,
-    );
-    assert.equal(isOptionsServerInputDirty('ftp://bad', DEFAULT_OFFICIAL_SERVER_URL), true);
-    assert.equal(
-      isOptionsServerInputDirty('https://other.example.com', DEFAULT_OFFICIAL_SERVER_URL),
-      true,
-    );
   });
 
   it('validates PopupApp bookmark form inputs, rejects unsafe custom icons and missing folders, and normalizes dock size', () => {
@@ -636,7 +629,8 @@ describe('Extension Build Scripts: verify-manifest.mjs & deterministic pack-exte
       const secondRun = generateIcons({ outputDir: iconDir, sizes: [16, 32], silent: true });
       assert.equal(secondRun.skipped, true);
 
-      // 2. Firefox MV3 manifest transform & isolated dist-firefox build
+      // 2. Firefox MV3 manifest transform, isolated dist-firefox build, and full --target=firefox audit
+      assert.equal(DEFAULT_FIREFOX_MIN_VERSION, '128.0');
       const fixture = createTempExtensionFixture();
       try {
         const chromeManifest = JSON.parse(
@@ -654,7 +648,7 @@ describe('Extension Build Scripts: verify-manifest.mjs & deterministic pack-exte
           }
         ).gecko;
         assert.equal(gecko.id, 'webdesk@dyos.top');
-        assert.ok(gecko.strict_min_version);
+        assert.equal(gecko.strict_min_version, '128.0');
 
         // Input Chrome manifest was NOT mutated
         assert.equal(chromeManifest.minimum_chrome_version, '116');
@@ -667,6 +661,55 @@ describe('Extension Build Scripts: verify-manifest.mjs & deterministic pack-exte
           fs.readFileSync(path.join(fixture.distDir, 'manifest.json'), 'utf8'),
         );
         assert.equal(chromeDistAfter.background.service_worker, 'background.js');
+
+        // Full Firefox audit succeeds on valid dist-firefox
+        const ffAuditOk = verifyExtensionManifest({
+          extensionDir: fixture.extDir,
+          target: 'firefox',
+          verifyDist: true,
+          expectedOfficialServerUrl: DEFAULT_OFFICIAL_SERVER_URL,
+        });
+        assert.equal(
+          ffAuditOk.ok,
+          true,
+          `Expected Firefox dist audit to pass, errors=${JSON.stringify(ffAuditOk.errors)}`,
+        );
+
+        // Packing Firefox target uses dist-firefox and produces firefox-prefixed archive
+        const ffPacked = packExtension({
+          extensionDir: fixture.extDir,
+          target: 'firefox',
+          expectedOfficialServerUrl: DEFAULT_OFFICIAL_SERVER_URL,
+        });
+        assert.ok(ffPacked.outZipPath.endsWith('webdesk-extension-firefox-v1.0.0.zip'));
+        assert.ok(fs.existsSync(ffPacked.outZipPath));
+
+        // Firefox audit rejects strict_min_version < 128.0, invalid gecko.id, and forbidden globals in background.scripts chunks
+        const badFfManifest = structuredClone(ffManifest);
+        (
+          badFfManifest.browser_specific_settings as {
+            gecko: { id: string; strict_min_version: string };
+          }
+        ).gecko = {
+          id: 'not-a-valid-addon-id',
+          strict_min_version: '121.0',
+        };
+        fs.writeFileSync(ffBuild.manifestPath, JSON.stringify(badFfManifest, null, 2), 'utf8');
+        fs.writeFileSync(
+          path.join(ffBuild.outDir, 'assets', 'shared.js'),
+          'export const bad = window.location.href;\n',
+          'utf8',
+        );
+        const ffAuditBad = verifyExtensionManifest({
+          extensionDir: fixture.extDir,
+          target: 'firefox',
+          verifyDist: true,
+          expectedOfficialServerUrl: DEFAULT_OFFICIAL_SERVER_URL,
+        });
+        assert.equal(ffAuditBad.ok, false);
+        assert.ok(ffAuditBad.errors.some((e: string) => e.includes('gecko.id')));
+        assert.ok(ffAuditBad.errors.some((e: string) => e.includes('strict_min_version >= 128.0')));
+        assert.ok(ffAuditBad.errors.some((e: string) => e.includes('disallowed DOM global')));
       } finally {
         fixture.cleanup();
       }

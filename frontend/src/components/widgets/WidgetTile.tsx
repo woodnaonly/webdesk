@@ -30,7 +30,6 @@ const LAZY_WIDGET_MAP: Record<WidgetType, LazyWidgetComponent> = {
   translate: lazyWithRetry(() =>
     import('./QuickTranslateWidget').then((m) => ({ default: m.QuickTranslateWidget })),
   ),
-  ai: lazyWithRetry(() => import('./AiQuickWidget').then((m) => ({ default: m.AiQuickWidget }))),
   clock: lazyWithRetry(() =>
     import('./WorldClockWidget').then((m) => ({ default: m.WorldClockWidget })),
   ),

@@ -2,6 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { transformManifestForFirefox } from './build-firefox.mjs';
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const defaultExtensionDir = path.resolve(scriptDir, '..');
@@ -10,6 +11,9 @@ const defaultRepoRootDir = path.resolve(defaultExtensionDir, '..');
 const MANIFEST_NUMERIC_VERSION_RE = /^\d+(?:\.\d+){0,3}$/;
 const PKG_SEMVER_RE = /^(\d+(?:\.\d+){0,3})(?:-([0-9A-Za-z.-]+))?(?:\+([0-9A-Za-z.-]+))?$/;
 const MAX_CHROME_VERSION_SEGMENT = 65535;
+const FIREFOX_MIN_MAJOR_VERSION = 128;
+const FIREFOX_GECKO_ID_RE =
+  /^(?:\{[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\}|[a-zA-Z0-9-._]+@[a-zA-Z0-9-._]+)$/;
 
 /**
  * Extract canonical `DEFAULT_OFFICIAL_SERVER_URL` from `packages/shared/src/constants.ts`
@@ -244,15 +248,31 @@ function collectHtmlFiles(dir, acc = []) {
 }
 
 export function verifyExtensionManifest(options = {}) {
+  const target = options.target ?? 'chrome';
+  if (target !== 'chrome' && target !== 'firefox') {
+    return {
+      ok: false,
+      errors: [
+        `Unsupported audit target ${JSON.stringify(target)}: expected "chrome" or "firefox"`,
+      ],
+      targetManifestPath: '',
+      manifest: null,
+      verifiedDistFilesCount: 0,
+    };
+  }
+
   const extensionDir = options.extensionDir ?? defaultExtensionDir;
   const repoRootDir = options.repoRootDir ?? path.resolve(extensionDir, '..');
-  const distDir = options.distDir ?? path.join(extensionDir, 'dist');
+  const defaultDistSubdir = target === 'firefox' ? 'dist-firefox' : 'dist';
+  const distDir = options.distDir ?? path.join(extensionDir, defaultDistSubdir);
+  const distLabel = path.basename(distDir);
   const verifyDist = Boolean(options.verifyDist);
 
   const distManifestPath = path.join(distDir, 'manifest.json');
   const publicManifestPath = path.join(extensionDir, 'public', 'manifest.json');
   const pkgPath = path.join(extensionDir, 'package.json');
-  const targetManifestPath = verifyDist ? distManifestPath : publicManifestPath;
+  const targetManifestPath =
+    verifyDist || target === 'firefox' ? distManifestPath : publicManifestPath;
 
   const errors = [];
 
@@ -289,15 +309,28 @@ export function verifyExtensionManifest(options = {}) {
   const manifest = JSON.parse(fs.readFileSync(targetManifestPath, 'utf8'));
   const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
 
-  // 0. When verifying dist, assert public/manifest.json and dist/manifest.json parity
+  // 0. When verifying dist, assert public/manifest.json and built manifest.json parity
   if (verifyDist && fs.existsSync(publicManifestPath)) {
     const publicManifest = JSON.parse(fs.readFileSync(publicManifestPath, 'utf8'));
+    const expectedManifest =
+      target === 'firefox'
+        ? transformManifestForFirefox(publicManifest, {
+            geckoId:
+              typeof manifest.browser_specific_settings?.gecko?.id === 'string'
+                ? manifest.browser_specific_settings.gecko.id
+                : undefined,
+            strictMinVersion:
+              typeof manifest.browser_specific_settings?.gecko?.strict_min_version === 'string'
+                ? manifest.browser_specific_settings.gecko.strict_min_version
+                : undefined,
+          })
+        : publicManifest;
     if (
-      JSON.stringify(canonicalizeJson(publicManifest)) !==
+      JSON.stringify(canonicalizeJson(expectedManifest)) !==
       JSON.stringify(canonicalizeJson(manifest))
     ) {
       errors.push(
-        'Manifest parity mismatch: extension/public/manifest.json differs from extension/dist/manifest.json (rebuild extension/dist)',
+        `Manifest parity mismatch: extension/public/manifest.json differs from extension/${distLabel}/manifest.json (rebuild extension/${distLabel})`,
       );
     }
   }
@@ -309,20 +342,68 @@ export function verifyExtensionManifest(options = {}) {
     );
   }
 
-  // 1b. minimum_chrome_version check (chrome.runtime.getContexts requires Chromium 116+)
-  if (
-    typeof manifest.minimum_chrome_version !== 'string' ||
-    !/^\d+(?:\.\d+)*$/.test(manifest.minimum_chrome_version.trim())
-  ) {
-    errors.push(
-      `Expected numeric string minimum_chrome_version (e.g. "116"), got ${JSON.stringify(manifest.minimum_chrome_version)}`,
-    );
-  } else {
-    const majorChrome = Number.parseInt(manifest.minimum_chrome_version.trim().split('.')[0], 10);
-    if (!Number.isFinite(majorChrome) || majorChrome < 116) {
+  // 1b. Target-specific browser version & background schema checks
+  if (target === 'firefox') {
+    if ('minimum_chrome_version' in manifest) {
+      errors.push('Firefox MV3 manifest must NOT declare Chrome-only "minimum_chrome_version"');
+    }
+
+    const gecko = manifest.browser_specific_settings?.gecko;
+    if (!gecko || typeof gecko !== 'object') {
+      errors.push('Firefox MV3 manifest must declare browser_specific_settings.gecko');
+    } else {
+      const geckoId = typeof gecko.id === 'string' ? gecko.id.trim() : '';
+      if (!geckoId || !FIREFOX_GECKO_ID_RE.test(geckoId)) {
+        errors.push(
+          `Invalid browser_specific_settings.gecko.id ${JSON.stringify(gecko.id)}: expected valid Firefox add-on ID (e.g. "webdesk@dyos.top")`,
+        );
+      }
+
+      const minVer =
+        typeof gecko.strict_min_version === 'string' ? gecko.strict_min_version.trim() : '';
+      if (!minVer || !/^\d+(?:\.\d+)*$/.test(minVer)) {
+        errors.push(
+          `Expected numeric browser_specific_settings.gecko.strict_min_version (e.g. "${FIREFOX_MIN_MAJOR_VERSION}.0"), got ${JSON.stringify(gecko.strict_min_version)}`,
+        );
+      } else {
+        const majorFirefox = Number.parseInt(minVer.split('.')[0], 10);
+        if (!Number.isFinite(majorFirefox) || majorFirefox < FIREFOX_MIN_MAJOR_VERSION) {
+          errors.push(
+            `Expected browser_specific_settings.gecko.strict_min_version >= ${FIREFOX_MIN_MAJOR_VERSION}.0, got "${minVer}"`,
+          );
+        }
+      }
+    }
+
+    if (manifest.background?.service_worker !== undefined) {
       errors.push(
-        `Expected minimum_chrome_version >= 116 (required for chrome.runtime.getContexts), got "${manifest.minimum_chrome_version}"`,
+        'Firefox MV3 manifest must use background.scripts instead of background.service_worker',
       );
+    }
+    const bgScripts = manifest.background?.scripts;
+    if (
+      !Array.isArray(bgScripts) ||
+      bgScripts.length === 0 ||
+      bgScripts.some((item) => typeof item !== 'string' || item.trim().length === 0)
+    ) {
+      errors.push('Firefox MV3 manifest must declare a non-empty background.scripts string array');
+    }
+  } else {
+    // Chrome MV3: minimum_chrome_version check (chrome.runtime.getContexts requires Chromium 116+)
+    if (
+      typeof manifest.minimum_chrome_version !== 'string' ||
+      !/^\d+(?:\.\d+)*$/.test(manifest.minimum_chrome_version.trim())
+    ) {
+      errors.push(
+        `Expected numeric string minimum_chrome_version (e.g. "116"), got ${JSON.stringify(manifest.minimum_chrome_version)}`,
+      );
+    } else {
+      const majorChrome = Number.parseInt(manifest.minimum_chrome_version.trim().split('.')[0], 10);
+      if (!Number.isFinite(majorChrome) || majorChrome < 116) {
+        errors.push(
+          `Expected minimum_chrome_version >= 116 (required for chrome.runtime.getContexts), got "${manifest.minimum_chrome_version}"`,
+        );
+      }
     }
   }
 
@@ -482,6 +563,22 @@ export function verifyExtensionManifest(options = {}) {
         );
       }
     }
+
+    for (const httpsOnlyDirective of ['style-src', 'font-src']) {
+      const value = directives.get(httpsOnlyDirective) ?? '';
+      if (/(?:^|\s)http:(?:\s|$)/i.test(value)) {
+        errors.push(
+          `content_security_policy.extension_pages must NOT allow plaintext "http:" in "${httpsOnlyDirective}" (got: ${cspPages})`,
+        );
+      }
+    }
+
+    const frameSrcValue = directives.get('frame-src') ?? '';
+    if (frameSrcValue && /(?:^|\s)'self'(?:\s|$)/.test(frameSrcValue)) {
+      errors.push(
+        `content_security_policy.extension_pages must NOT allow 'self' in "frame-src" (got: ${cspPages})`,
+      );
+    }
   }
 
   // 6. Dist bundle physical integrity check when `--verify-dist` is specified
@@ -512,22 +609,28 @@ export function verifyExtensionManifest(options = {}) {
       const fullPath = path.resolve(distDir, cleanRel);
       const relToDist = path.relative(distDir, fullPath);
       if (relToDist.startsWith('..') || path.isAbsolute(relToDist)) {
-        errors.push(`Path traversal detected for ${label}: "${rawRelPath}" resolves outside dist/`);
+        errors.push(
+          `Path traversal detected for ${label}: "${rawRelPath}" resolves outside ${distLabel}/`,
+        );
         return null;
       }
 
       if (!fs.existsSync(fullPath)) {
-        errors.push(`Missing built artifact for ${label}: extension/dist/${cleanRel}`);
+        errors.push(`Missing built artifact for ${label}: extension/${distLabel}/${cleanRel}`);
         return null;
       }
 
       const stat = fs.statSync(fullPath);
       if (!stat.isFile()) {
-        errors.push(`Expected regular file for ${label}, got non-file: extension/dist/${cleanRel}`);
+        errors.push(
+          `Expected regular file for ${label}, got non-file: extension/${distLabel}/${cleanRel}`,
+        );
         return null;
       }
       if (stat.size <= 0) {
-        errors.push(`Empty (0-byte) built artifact for ${label}: extension/dist/${cleanRel}`);
+        errors.push(
+          `Empty (0-byte) built artifact for ${label}: extension/${distLabel}/${cleanRel}`,
+        );
         return null;
       }
 
@@ -539,10 +642,26 @@ export function verifyExtensionManifest(options = {}) {
     }
 
     assertNonEmptyDistFile('manifest.json', 'manifest.json');
-    const backgroundFullPath = assertNonEmptyDistFile(
-      manifest.background?.service_worker,
-      'background.service_worker',
-    );
+    const backgroundEntryPaths = [];
+    if (target === 'firefox') {
+      const bgScripts = Array.isArray(manifest.background?.scripts)
+        ? manifest.background.scripts
+        : [];
+      for (let i = 0; i < bgScripts.length; i += 1) {
+        const entryFullPath = assertNonEmptyDistFile(bgScripts[i], `background.scripts[${i}]`);
+        if (entryFullPath) {
+          backgroundEntryPaths.push(entryFullPath);
+        }
+      }
+    } else {
+      const swFullPath = assertNonEmptyDistFile(
+        manifest.background?.service_worker,
+        'background.service_worker',
+      );
+      if (swFullPath) {
+        backgroundEntryPaths.push(swFullPath);
+      }
+    }
     const newtabFullPath = assertNonEmptyDistFile(
       manifest.chrome_url_overrides?.newtab,
       'chrome_url_overrides.newtab',
@@ -550,12 +669,13 @@ export function verifyExtensionManifest(options = {}) {
     assertNonEmptyDistFile(manifest.action?.default_popup, 'action.default_popup');
     assertNonEmptyDistFile(manifest.options_ui?.page, 'options_ui.page');
 
-    // Traverse static ESM import graph of dist/background.js and assert:
-    // 1) every transitively imported chunk exists and is non-empty inside dist/
-    // 2) no file in the Service Worker chunk graph contains dynamic `import()`,
+    // Traverse static ESM import graph of background entrypoints (`background.service_worker`
+    // for Chrome or `background.scripts[]` for Firefox) and assert:
+    // 1) every transitively imported chunk exists and is non-empty inside distDir
+    // 2) no file in the background chunk graph contains dynamic `import()`,
     //    DOM global access (`window.`, `document.`), or forbidden SW globals/APIs
     //    (`localStorage`, `sessionStorage`, `XMLHttpRequest`, `HTMLElement`, `eval(`, `new Function(`)
-    if (backgroundFullPath) {
+    if (backgroundEntryPaths.length > 0) {
       const STATIC_IMPORT_RE =
         /\b(?:import|export)\s*(?:[\w*{},\s$]+?from\s*)?["'](\.{1,2}\/[^"']+)["']/g;
       const STRINGS_AND_COMMENTS_RE =
@@ -572,7 +692,7 @@ export function verifyExtensionManifest(options = {}) {
       ];
 
       const visitedSwFiles = new Set();
-      const swQueue = [backgroundFullPath];
+      const swQueue = [...backgroundEntryPaths];
 
       while (swQueue.length > 0) {
         const currentFile = swQueue.shift();
@@ -724,15 +844,31 @@ export function verifyExtensionManifest(options = {}) {
   };
 }
 
-function runMain() {
-  const cliArgs = new Set(process.argv.slice(2));
-  const verifyDist = cliArgs.has('--verify-dist');
+function parseCliTarget(argv) {
+  let target = 'chrome';
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg.startsWith('--target=')) {
+      target = arg.slice('--target='.length).trim().toLowerCase();
+    } else if (arg === '--target' && typeof argv[i + 1] === 'string') {
+      target = argv[i + 1].trim().toLowerCase();
+      i += 1;
+    }
+  }
+  return target;
+}
 
-  const result = verifyExtensionManifest({ verifyDist });
+function runMain() {
+  const argv = process.argv.slice(2);
+  const cliArgs = new Set(argv);
+  const verifyDist = cliArgs.has('--verify-dist');
+  const target = parseCliTarget(argv);
+
+  const result = verifyExtensionManifest({ verifyDist, target });
 
   if (!result.ok) {
     console.error(
-      `[verify-manifest] FAILED (${path.relative(process.cwd(), result.targetManifestPath)}):`,
+      `[verify-manifest:${target}] FAILED (${result.targetManifestPath ? path.relative(process.cwd(), result.targetManifestPath) : target}):`,
     );
     for (const err of result.errors) {
       console.error(`  - ${err}`);
@@ -745,7 +881,7 @@ function runMain() {
     ? `${result.manifest.version} (${result.manifest.version_name})`
     : result.manifest.version;
   console.log(
-    `[verify-manifest] OK (${path.relative(process.cwd(), result.targetManifestPath)}) — MV${result.manifest.manifest_version} v${versionDisplay} | permissions=${JSON.stringify(result.permissions)} | optional_permissions=${JSON.stringify(result.optionalPermissions)}${distSummary}`,
+    `[verify-manifest:${target}] OK (${path.relative(process.cwd(), result.targetManifestPath)}) — MV${result.manifest.manifest_version} v${versionDisplay} | permissions=${JSON.stringify(result.permissions)} | optional_permissions=${JSON.stringify(result.optionalPermissions)}${distSummary}`,
   );
 }
 

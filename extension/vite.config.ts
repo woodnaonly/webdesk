@@ -1,14 +1,29 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
-import { build as viteBuild, defineConfig, type Plugin } from 'vite';
+import { defineConfig, type Plugin, build as viteBuild } from 'vite';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PRELOAD_ENTRY = path.resolve(__dirname, 'src/preload/main.ts');
 const PRELOAD_CORE = path.resolve(__dirname, 'src/preload/core.ts');
+const SHARED_SRC_DIR = path.resolve(__dirname, '../packages/shared/src');
+
+function collectTsFiles(dir: string, acc: string[] = []): string[] {
+  if (!fs.existsSync(dir)) return acc;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      collectTsFiles(full, acc);
+    } else if (entry.isFile() && entry.name.endsWith('.ts')) {
+      acc.push(full);
+    }
+  }
+  return acc;
+}
 
 /**
  * Compiles `src/preload/main.ts` into a standalone zero-dependency synchronous IIFE at
@@ -22,8 +37,12 @@ function buildPreloadIifePlugin(): Plugin {
     buildStart() {
       this.addWatchFile(PRELOAD_ENTRY);
       this.addWatchFile(PRELOAD_CORE);
+      for (const sharedFile of collectTsFiles(SHARED_SRC_DIR)) {
+        this.addWatchFile(sharedFile);
+      }
     },
-    async closeBundle() {
+    async closeBundle(error?: Error) {
+      if (error) return;
       await viteBuild({
         configFile: false,
         logLevel: 'warn',

@@ -37,21 +37,15 @@ import { createSettingsSlice } from '../src/store/desktop/slices/settingsSlice.t
 import { createSyncAndPreviewSlice } from '../src/store/desktop/slices/syncAndPreviewSlice.ts';
 import type { DesktopRuntimeRefs, DesktopStoreState } from '../src/store/desktop/slices/types.ts';
 import { createWidgetsSlice } from '../src/store/desktop/slices/widgetsSlice.ts';
-import { useAiStore } from '../src/store/useAiStore.ts';
 import { resetAuthStoreInternalsForTests, useAuthStore } from '../src/store/useAuthStore.ts';
 import { useDesktopStore } from '../src/store/useDesktopStore.ts';
 import type { DesktopConfig, UserProfile } from '../src/types/index.ts';
 import {
   clearAllAccountScopedData,
-  getAiConfigStorageKeyForUser,
-  getAiSessionsStorageKeyForUser,
   getConfigMetaStorageKeyForUser,
   getConfigStorageKeyForUser,
   getUserCloudDirtyStorageKey,
-  readAccountScopedAiSessions,
-  saveAccountScopedAiSessions,
   type StorageLike,
-  type StoredAiChatSession,
 } from '../src/utils/accountStorage.ts';
 import {
   EXT_STORAGE_KEYS,
@@ -65,7 +59,6 @@ import {
   validateCustomFontUrl,
 } from '../src/utils/fontLoader.ts';
 import { extractDomain, getFaviconUrl, normalizeUrl } from '../src/utils/layout.ts';
-import { toast, type ToastItem } from '../src/utils/toastBus.ts';
 
 interface MemoryStorage extends StorageLike {
   dump: () => Record<string, string>;
@@ -77,26 +70,6 @@ function createMemoryStorage(): MemoryStorage {
     getItem: (key) => map.get(key) ?? null,
     setItem: (key, value) => {
       map.set(key, String(value));
-    },
-    removeItem: (key) => {
-      map.delete(key);
-    },
-    dump: () => Object.fromEntries(map.entries()),
-  };
-}
-
-function createQuotaLimitedStorage(maxChars: number): MemoryStorage {
-  const map = new Map<string, string>();
-  return {
-    getItem: (key) => map.get(key) ?? null,
-    setItem: (key, value) => {
-      const str = String(value);
-      if (str.length > maxChars) {
-        const err = new Error('QuotaExceededError');
-        err.name = 'QuotaExceededError';
-        throw err;
-      }
-      map.set(key, str);
     },
     removeItem: (key) => {
       map.delete(key);
@@ -357,14 +330,6 @@ afterEach(() => {
     pendingInitialHydration: false,
     pendingAuthRecovery: false,
   });
-  useAiStore.getState().stopStreaming();
-  useAiStore.setState({
-    boundUserId: null,
-    isStreaming: false,
-    isSavingSettings: false,
-    error: null,
-    cloudSettings: null,
-  });
   useDesktopStore.setState({
     boundUserId: null,
     cloudSyncEnabled: false,
@@ -591,9 +556,6 @@ describe('2. useAuthStore single-flight initAuth, offline cold boot recovery & d
           message: 'ok',
         });
       }
-      if (url.endsWith('/api/v1/ai/settings')) {
-        return jsonResponse(404, { code: 404, message: 'Not found' });
-      }
       throw new Error(`Unexpected fetch: ${url}`);
     };
 
@@ -654,9 +616,6 @@ describe('2. useAuthStore single-flight initAuth, offline cold boot recovery & d
           message: 'ok',
         });
       }
-      if (url.endsWith('/api/v1/ai/settings')) {
-        return jsonResponse(404, { code: 404, message: 'Not found' });
-      }
       throw new Error(`Unexpected fetch: ${url}`);
     };
 
@@ -689,9 +648,8 @@ describe('2. useAuthStore single-flight initAuth, offline cold boot recovery & d
 
     const userId = 'u-delete-me';
     useDesktopStore.getState().setBoundUserId(userId);
-    useAiStore.getState().bindAccount(userId);
     localStorage.setItem(getConfigStorageKeyForUser(userId), '{"pages":[]}');
-    localStorage.setItem(getAiSessionsStorageKeyForUser(userId), '[{"id":"s1"}]');
+    localStorage.setItem(getConfigMetaStorageKeyForUser(userId), '{"configVersion":3}');
     useAuthStore.setState({
       user: {
         id: userId,
@@ -724,101 +682,11 @@ describe('2. useAuthStore single-flight initAuth, offline cold boot recovery & d
     assert.equal(useAuthStore.getState().user, null);
     assert.equal(useDesktopStore.getState().boundUserId, null);
     assert.equal(localStorage.getItem(getConfigStorageKeyForUser(userId)), null);
-    assert.equal(localStorage.getItem(getAiSessionsStorageKeyForUser(userId)), null);
+    assert.equal(localStorage.getItem(getConfigMetaStorageKeyForUser(userId)), null);
   });
 });
 
-describe('3. useAiStore stream controller guard, deleteSession stop & syncCloudSettings rollback', () => {
-  it('aborts active stream when deleting the streaming session and isolates activeAbortController', async () => {
-    installMockBrowserEnv();
-    delete globalRecord.chrome;
-
-    useAiStore.getState().bindAccount('u-ai-stream');
-    useAiStore.getState().updateConfig({ apiKey: 'sk-test-stream' });
-    const sessionId = useAiStore.getState().createSession();
-    useAiStore.getState().selectSession(sessionId);
-
-    const capturedSignals: AbortSignal[] = [];
-    globalThis.fetch = async (_input, init) => {
-      if (init?.signal) {
-        capturedSignals.push(init.signal);
-      }
-      return new Promise<Response>((_resolve, reject) => {
-        init?.signal?.addEventListener('abort', () => {
-          const err = new Error('Aborted');
-          err.name = 'AbortError';
-          reject(err);
-        });
-      });
-    };
-
-    const firstSend = useAiStore.getState().sendMessage('hello stream');
-    await new Promise((r) => setTimeout(r, 15));
-    assert.equal(useAiStore.getState().isStreaming, true);
-    assert.equal(capturedSignals.length, 1);
-    assert.equal(capturedSignals[0].aborted, false);
-
-    // Deleting the actively streaming session MUST stop streaming and abort its controller
-    useAiStore.getState().deleteSession(sessionId);
-    assert.equal(capturedSignals[0].aborted, true);
-    assert.equal(useAiStore.getState().isStreaming, false);
-    await firstSend;
-
-    // Starting a new stream while an old stream finishes asynchronously must not let old callback clear new controller
-    const secondSend = useAiStore.getState().sendMessage('second stream');
-    await new Promise((r) => setTimeout(r, 15));
-    assert.equal(capturedSignals.length, 2);
-    assert.equal(capturedSignals[1].aborted, false);
-    useAiStore.getState().stopStreaming();
-    assert.equal(capturedSignals[1].aborted, true);
-    await secondSend;
-  });
-
-  it('rolls back config on syncCloudSettings failure and prevents cross-account error pollution', async () => {
-    installMockBrowserEnv();
-    delete globalRecord.chrome;
-
-    useAiStore.getState().bindAccount('u-ai-A');
-    useAiStore.getState().updateConfig({
-      baseUrl: 'https://old.example.com/v1',
-      model: 'gpt-4o-mini',
-      syncEnabled: false,
-    });
-
-    // Case 1: Failure on same account rolls back config to prevConfig and sets error
-    globalThis.fetch = async () => jsonResponse(500, { code: 500, message: '云端加密保存失败' });
-
-    await assert.rejects(() =>
-      useAiStore.getState().syncCloudSettings({
-        baseUrl: 'https://new.example.com/v1',
-        model: 'gpt-4.1',
-        syncEnabled: true,
-      }),
-    );
-
-    assert.equal(useAiStore.getState().config.baseUrl, 'https://old.example.com/v1');
-    assert.equal(useAiStore.getState().config.model, 'gpt-4o-mini');
-    assert.equal(useAiStore.getState().config.syncEnabled, false);
-    assert.equal(useAiStore.getState().error, '云端加密保存失败');
-
-    // Case 2: Account switches to u-ai-B while u-ai-A's syncCloudSettings is failing -> u-ai-B error stays null
-    let rejectSave!: (err: unknown) => void;
-    globalThis.fetch = () =>
-      new Promise<Response>((_resolve, reject) => {
-        rejectSave = reject;
-      });
-
-    const savePromise = useAiStore.getState().syncCloudSettings({ model: 'o3-mini' });
-    useAiStore.getState().bindAccount('u-ai-B');
-    rejectSave(new TypeError('network down'));
-
-    await assert.rejects(() => savePromise);
-    assert.equal(useAiStore.getState().boundUserId, 'u-ai-B');
-    assert.equal(useAiStore.getState().error, null);
-  });
-});
-
-describe('4. api/client.ts body timeout protection, GET retry/dedupe & endpoints AbortSignal passthrough', () => {
+describe('3. api/client.ts body timeout protection, GET retry/dedupe & endpoints AbortSignal passthrough', () => {
   it('enforces timeoutMs during slow response.json() body read and throws ApiError(408)', async () => {
     installMockBrowserEnv();
     delete globalRecord.chrome;
@@ -976,44 +844,9 @@ describe('5. fontLoader.ts untrusted stylesheet blocking & direct font allowlist
   });
 });
 
-describe('6. accountStorage.ts QuotaExceeded auto-trimming, session-mode purge & toastBus', () => {
-  it('trims oldest AI sessions on QuotaExceededError and reports trimmed count instead of swallowing', () => {
-    const sessions: StoredAiChatSession[] = Array.from({ length: 6 }, (_, idx) => ({
-      id: `chat-${idx}`,
-      title: `Session ${idx}`,
-      messages: [{ role: 'user', content: 'x'.repeat(200) }],
-      updatedAt: `2026-12-08T10:0${idx}:00Z`,
-    }));
-
-    // Allow roughly 2 sessions worth of JSON (~650 chars)
-    const storage = createQuotaLimitedStorage(700);
-    const notifications: Array<{ kept: number; dropped: number }> = [];
-    const result = saveAccountScopedAiSessions(sessions, 'u-quota', storage, {
-      onQuotaTrimmed: (kept, dropped) => notifications.push({ kept, dropped }),
-    });
-
-    assert.equal(result.trimmed, true);
-    assert.ok(result.savedCount >= 1 && result.savedCount < sessions.length);
-    assert.equal(notifications.length, 1);
-    assert.equal(notifications[0].kept, result.savedCount);
-    assert.equal(notifications[0].dropped, sessions.length - result.savedCount);
-
-    const persisted = readAccountScopedAiSessions('u-quota', storage);
-    assert.equal(persisted.length, result.savedCount);
-    assert.equal(persisted[0].id, 'chat-0');
-
-    // Default toast notification path when no custom callback is passed
-    const toasts: ToastItem[] = [];
-    const unsub = toast.subscribe((item) => toasts.push(item));
-    const result2 = saveAccountScopedAiSessions(sessions, 'u-quota-toast', storage);
-    unsub();
-    assert.equal(result2.trimmed, true);
-    assert.equal(toasts.length, 1);
-    assert.equal(toasts[0].type, 'warning');
-  });
-
-  it('purges account-scoped desktop & AI data on clearAllAccountScopedData and extension session-mode logout', async () => {
-    const { localStorage, sessionStorage } = installMockBrowserEnv();
+describe('5. accountStorage.ts session-mode purge', () => {
+  it('purges account-scoped desktop data on clearAllAccountScopedData and extension session-mode logout', async () => {
+    const { localStorage } = installMockBrowserEnv();
     installMockChromeExtension();
     await setAuthStorageMode('session');
 
@@ -1021,26 +854,20 @@ describe('6. accountStorage.ts QuotaExceeded auto-trimming, session-mode purge &
     localStorage.setItem(getConfigStorageKeyForUser(userId), '{"pages":[]}');
     localStorage.setItem(getConfigMetaStorageKeyForUser(userId), '{"configVersion":2}');
     localStorage.setItem(getUserCloudDirtyStorageKey(userId), '1');
-    localStorage.setItem(getAiConfigStorageKeyForUser(userId), '{"model":"gpt-4o"}');
-    localStorage.setItem(getAiSessionsStorageKeyForUser(userId), '[{"id":"s1"}]');
 
-    clearAllAccountScopedData(userId, localStorage, sessionStorage);
+    clearAllAccountScopedData(userId, localStorage);
     assert.equal(localStorage.getItem(getConfigStorageKeyForUser(userId)), null);
     assert.equal(localStorage.getItem(getConfigMetaStorageKeyForUser(userId)), null);
     assert.equal(localStorage.getItem(getUserCloudDirtyStorageKey(userId)), null);
-    assert.equal(localStorage.getItem(getAiConfigStorageKeyForUser(userId)), null);
-    assert.equal(localStorage.getItem(getAiSessionsStorageKeyForUser(userId)), null);
 
-    // Extension session mode logout through stores also purges outgoing account data
+    // Extension session mode logout through store also purges outgoing account data
     useDesktopStore.getState().setBoundUserId(userId);
-    useAiStore.getState().bindAccount(userId);
     localStorage.setItem(getConfigStorageKeyForUser(userId), '{"pages":[]}');
-    localStorage.setItem(getAiSessionsStorageKeyForUser(userId), '[{"id":"s2"}]');
+    localStorage.setItem(getConfigMetaStorageKeyForUser(userId), '{"configVersion":3}');
 
     useDesktopStore.getState().resetAfterLogout();
-    useAiStore.getState().resetOnLogout();
     assert.equal(localStorage.getItem(getConfigStorageKeyForUser(userId)), null);
-    assert.equal(localStorage.getItem(getAiSessionsStorageKeyForUser(userId)), null);
+    assert.equal(localStorage.getItem(getConfigMetaStorageKeyForUser(userId)), null);
 
     await setAuthStorageMode('local');
   });

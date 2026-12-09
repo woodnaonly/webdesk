@@ -8,8 +8,11 @@
     "dev": "node scripts/generate-icons.mjs && vite build --watch",
     "generate:icons": "node scripts/generate-icons.mjs",
     "typecheck": "tsc --noEmit",
-    "test": "node --experimental-strip-types --test \"tests/**/*.test.ts\"",
+    "test": "pnpm run test:unit && pnpm run test:dom",
+    "test:unit": "node --experimental-strip-types --test \"tests/*.test.ts\"",
+    "test:dom": "vitest run --config vitest.config.ts",
     "audit": "node scripts/verify-manifest.mjs --verify-dist",
+    "audit:firefox": "node scripts/verify-manifest.mjs --target=firefox --verify-dist",
     "build": "node scripts/generate-icons.mjs && tsc --noEmit && vite build",
     "build:firefox": "node scripts/build-firefox.mjs",
     "pack": "pnpm run build && pnpm run audit && node scripts/pack-extension.mjs",
@@ -30,14 +33,19 @@
   },
   "devDependencies": {
     "@tailwindcss/vite": "catalog:",
+    "@testing-library/dom": "catalog:",
+    "@testing-library/react": "catalog:",
+    "@testing-library/user-event": "catalog:",
     "@types/chrome": "^0.0.321",
     "@types/node": "catalog:",
     "@types/qrcode": "catalog:",
     "@types/react": "catalog:",
     "@types/react-dom": "catalog:",
     "@vitejs/plugin-react": "catalog:",
+    "happy-dom": "catalog:",
     "tailwindcss": "catalog:",
     "typescript": "catalog:",
-    "vite": "catalog:"
+    "vite": "catalog:",
+    "vitest": "catalog:"
   }
 }

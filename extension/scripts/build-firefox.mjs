@@ -13,7 +13,7 @@ const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const defaultExtensionDir = path.resolve(scriptDir, '..');
 
 export const DEFAULT_FIREFOX_GECKO_ID = 'webdesk@dyos.top';
-export const DEFAULT_FIREFOX_MIN_VERSION = '121.0';
+export const DEFAULT_FIREFOX_MIN_VERSION = '128.0';
 
 /**
  * Transform a Chrome MV3 manifest object into a Firefox MV3-compatible manifest:

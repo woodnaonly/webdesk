@@ -11,7 +11,6 @@ import {
   Puzzle,
   QrCode,
   Settings,
-  Sparkles,
 } from 'lucide-react';
 import { useIdbAssetUrl } from '@/hooks/useIdbAssetUrl';
 import { executeRegisteredTool, getToolRegistryEntry } from '@/registry/toolRegistry';
@@ -60,10 +59,6 @@ const SYSTEM_ICON_MAP: Record<SystemAction, SystemIconSpec> = {
     icon: QrCode,
     gradient: 'linear-gradient(145deg, #818cf8 0%, #4f46e5 100%)',
   },
-  'ai-chat': {
-    icon: Sparkles,
-    gradient: 'linear-gradient(145deg, #8b5cf6 0%, #4f46e5 55%, #2563eb 100%)',
-  },
   'translate-tool': {
     icon: Languages,
     gradient: 'linear-gradient(145deg, #22d3ee 0%, #0284c7 100%)',
@@ -103,9 +98,6 @@ export function triggerSystemAction(action?: SystemAction, toolId?: string): voi
       break;
     case 'qrcode-tool':
       openModal('qrTool');
-      break;
-    case 'ai-chat':
-      openModal('aiChat');
       break;
     case 'translate-tool':
       window.dispatchEvent(new CustomEvent('webdesk:open-translate'));

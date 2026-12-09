@@ -1,9 +1,9 @@
 import type React from 'react';
-import { Suspense, useRef } from 'react';
+import { Suspense, useId, useRef } from 'react';
 import { Loader2, Sparkles, Upload, Wand2 } from 'lucide-react';
 import { lazyWithRetry } from '@/components/ErrorBoundary';
 import { MacColorPicker } from '@/components/modals/ModalShell';
-import { CUSTOM_ICON_BG_SWATCHES } from '@/data/defaultPresets';
+import { CUSTOM_ICON_BG_SWATCHES } from '@/data/constants';
 import type { ItemSize } from '@/types';
 import { ITEM_SIZES } from '@/utils/layout';
 
@@ -25,27 +25,36 @@ export const TileSizeSelector: React.FC<TileSizeSelectorProps> = ({
   onChange,
   label = '磁贴布局尺寸（5 档自由比例）',
   compact = false,
-}) => (
-  <div className="space-y-1.5">
-    <label className="text-xs font-medium text-[var(--mac-text-primary)]">{label}</label>
-    <div className={`flex flex-wrap ${compact ? 'gap-1.5' : 'gap-2'}`}>
-      {sizes.map((sz) => (
-        <button
-          key={sz}
-          type="button"
-          onClick={() => onChange(sz)}
-          className={`${compact ? 'px-2.5 py-1' : 'px-3 py-1.5'} rounded-lg text-xs font-medium border transition-colors cursor-pointer ${
-            value === sz
-              ? 'bg-[#1890ff] text-white border-[#1890ff] shadow-sm'
-              : 'bg-white/70 dark:bg-white/10 text-[var(--mac-text-primary)] border-[var(--mac-card-border)] hover:border-[#1890ff]/50'
-          }`}
-        >
-          {sz}
-        </button>
-      ))}
+}) => {
+  const groupLabelId = useId();
+  return (
+    <div className="space-y-1.5">
+      <div id={groupLabelId} className="text-xs font-medium text-[var(--mac-text-primary)]">
+        {label}
+      </div>
+      <div
+        role="group"
+        aria-labelledby={groupLabelId}
+        className={`flex flex-wrap ${compact ? 'gap-1.5' : 'gap-2'}`}
+      >
+        {sizes.map((sz) => (
+          <button
+            key={sz}
+            type="button"
+            onClick={() => onChange(sz)}
+            className={`${compact ? 'px-2.5 py-1' : 'px-3 py-1.5'} rounded-lg text-xs font-medium border transition-colors cursor-pointer ${
+              value === sz
+                ? 'bg-[#1890ff] text-white border-[#1890ff] shadow-sm'
+                : 'bg-white/70 dark:bg-white/10 text-[var(--mac-text-primary)] border-[var(--mac-card-border)] hover:border-[#1890ff]/50'
+            }`}
+          >
+            {sz}
+          </button>
+        ))}
+      </div>
     </div>
-  </div>
-);
+  );
+};
 
 export interface IconifyPickerPanelProps {
   initialIconifyId?: string;
@@ -163,12 +172,19 @@ export const IconAppearanceEditor: React.FC<IconAppearanceEditorProps> = ({
   showIconifyHint = false,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const urlInputId = useId();
+  const iconSourceInputId = useId();
+  const nameInputId = useId();
+  const iconTextInputId = useId();
 
   const urlField = showUrlField ? (
     <div className="space-y-1.5">
-      <label className="text-xs font-medium text-[var(--mac-text-primary)]">{urlLabel}</label>
+      <label htmlFor={urlInputId} className="text-xs font-medium text-[var(--mac-text-primary)]">
+        {urlLabel}
+      </label>
       <div className="flex gap-2">
         <input
+          id={urlInputId}
           type="url"
           value={url}
           onChange={(e) => onUrlChange(e.target.value)}
@@ -198,11 +214,15 @@ export const IconAppearanceEditor: React.FC<IconAppearanceEditorProps> = ({
 
   const iconSourceField = (
     <div className="space-y-1.5">
-      <label className="text-xs font-medium text-[var(--mac-text-primary)]">
+      <label
+        htmlFor={iconSourceInputId}
+        className="text-xs font-medium text-[var(--mac-text-primary)]"
+      >
         {iconSourceLabel}
       </label>
       <div className="flex gap-2">
         <input
+          id={iconSourceInputId}
           type="text"
           value={iconSourceDisplay}
           readOnly={isCompactIcon}
@@ -251,10 +271,14 @@ export const IconAppearanceEditor: React.FC<IconAppearanceEditorProps> = ({
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div className="space-y-1.5">
-            <label className="text-xs font-medium text-[var(--mac-text-primary)]">
+            <label
+              htmlFor={nameInputId}
+              className="text-xs font-medium text-[var(--mac-text-primary)]"
+            >
               {nameLabel}
             </label>
             <input
+              id={nameInputId}
               type="text"
               value={name}
               onChange={(e) => onNameChange(e.target.value)}
@@ -263,10 +287,14 @@ export const IconAppearanceEditor: React.FC<IconAppearanceEditorProps> = ({
             />
           </div>
           <div className="space-y-1.5">
-            <label className="text-xs font-medium text-[var(--mac-text-primary)]">
+            <label
+              htmlFor={iconTextInputId}
+              className="text-xs font-medium text-[var(--mac-text-primary)]"
+            >
               {iconTextLabel}
             </label>
             <input
+              id={iconTextInputId}
               type="text"
               maxLength={4}
               value={iconText}
@@ -281,13 +309,12 @@ export const IconAppearanceEditor: React.FC<IconAppearanceEditorProps> = ({
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
           <div className="space-y-1.5">
-            <label className="text-xs font-medium text-[var(--mac-text-primary)]">
-              {bgColorLabel}
-            </label>
+            <div className="text-xs font-medium text-[var(--mac-text-primary)]">{bgColorLabel}</div>
             <MacColorPicker
               value={bgColor}
               swatches={CUSTOM_ICON_BG_SWATCHES}
               onChange={onBgColorChange}
+              ariaLabel={bgColorLabel}
             />
           </div>
 
@@ -308,8 +335,11 @@ export const IconAppearanceEditor: React.FC<IconAppearanceEditorProps> = ({
   return (
     <>
       <div className="space-y-1">
-        <label className="text-xs font-medium text-[var(--mac-text-primary)]">{nameLabel}</label>
+        <label htmlFor={nameInputId} className="text-xs font-medium text-[var(--mac-text-primary)]">
+          {nameLabel}
+        </label>
         <input
+          id={nameInputId}
           type="text"
           value={name}
           onChange={(e) => onNameChange(e.target.value)}
@@ -324,10 +354,14 @@ export const IconAppearanceEditor: React.FC<IconAppearanceEditorProps> = ({
 
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
         <div className="space-y-1">
-          <label className="text-xs font-medium text-[var(--mac-text-primary)]">
+          <label
+            htmlFor={iconTextInputId}
+            className="text-xs font-medium text-[var(--mac-text-primary)]"
+          >
             {iconTextLabel}
           </label>
           <input
+            id={iconTextInputId}
             type="text"
             maxLength={4}
             value={iconText}
@@ -347,11 +381,12 @@ export const IconAppearanceEditor: React.FC<IconAppearanceEditorProps> = ({
       </div>
 
       <div className="space-y-1.5">
-        <label className="text-xs font-medium text-[var(--mac-text-primary)]">{bgColorLabel}</label>
+        <div className="text-xs font-medium text-[var(--mac-text-primary)]">{bgColorLabel}</div>
         <MacColorPicker
           value={bgColor}
           swatches={CUSTOM_ICON_BG_SWATCHES}
           onChange={onBgColorChange}
+          ariaLabel={bgColorLabel}
         />
       </div>
 

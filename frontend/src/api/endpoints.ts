@@ -1,8 +1,5 @@
 import type {
   AddWallpaperFavoriteRequest,
-  AiChatRequest,
-  AiChatResponse,
-  AiCloudSettings,
   AuthResponse,
   BackupListResponse,
   BackupRecord,
@@ -29,7 +26,6 @@ import type {
   SearchSuggestResponse,
   TranslateRequest,
   TranslateResponse,
-  UpdateAiSettingsRequest,
   UpdatePasswordRequest,
   UpdateProfileRequest,
   UploadListResponse,
@@ -44,7 +40,7 @@ import type {
   WeatherCitiesResponse,
   WeatherResponse,
 } from '../types/index.ts';
-import { ApiError, apiRequest, apiUpload } from './client.ts';
+import { apiRequest, apiUpload } from './client.ts';
 
 export interface ApiCallOptions {
   signal?: AbortSignal;
@@ -334,85 +330,4 @@ export const shareApi = {
       signal: options?.signal,
       timeoutMs: options?.timeoutMs,
     }),
-};
-
-// ============================================================================
-// AI Quick Chat Proxy & Cloud Encrypted Key Sync
-// ============================================================================
-
-export const aiApi = {
-  chat: (req: AiChatRequest) =>
-    apiRequest<AiChatResponse>('/ai/chat', {
-      method: 'POST',
-      body: { ...req, stream: false },
-    }),
-
-  /**
-   * Stream OpenAI-compatible SSE responses through `/api/v1/ai/chat`.
-   * Parses `data: {...}` lines and invokes `onChunk` with incremental delta text.
-   */
-  streamChat: async (
-    req: AiChatRequest,
-    onChunk: (deltaText: string) => void,
-    onDone: () => void,
-    onError: (err: Error) => void,
-    signal?: AbortSignal,
-  ): Promise<void> => {
-    const { streamSseRequest } = await import('./sseClient.ts');
-
-    return streamSseRequest({
-      path: '/ai/chat',
-      method: 'POST',
-      body: { ...req, stream: true },
-      signal,
-      errorFallbackPrefix: 'AI 请求失败',
-      idleTimeoutMessage: 'AI 响应超时（60秒无新数据），请重试',
-      onData: (dataStr) => {
-        try {
-          const parsed = JSON.parse(dataStr) as {
-            choices?: Array<{
-              delta?: { content?: string | null; reasoning_content?: string | null };
-              text?: string;
-            }>;
-            error?: { message?: string };
-          };
-          if (parsed.error?.message) {
-            throw new ApiError(parsed.error.message, 502);
-          }
-          const choice = parsed.choices?.[0];
-          const delta = choice?.delta?.content ?? choice?.text ?? '';
-          if (delta) {
-            onChunk(delta);
-          }
-        } catch (e) {
-          if (e instanceof ApiError) throw e;
-          // Ignore non-JSON keepalive or malformed frame comments
-        }
-      },
-      onJsonResponse: (payload, status) => {
-        const json = payload as {
-          code?: number;
-          data?: { content?: string };
-          message?: string;
-          choices?: Array<{ message?: { content?: string } }>;
-        };
-        if (json.code && json.code !== 0) {
-          throw new ApiError(json.message || 'AI 响应错误', status, json.code);
-        }
-        const content = json.data?.content ?? json.choices?.[0]?.message?.content ?? '';
-        if (content) onChunk(content);
-      },
-      onDone,
-      onError,
-    });
-  },
-
-  getSettings: (options?: ApiCallOptions) =>
-    apiRequest<AiCloudSettings>('/ai/settings', {
-      signal: options?.signal,
-      timeoutMs: options?.timeoutMs,
-    }),
-  saveSettings: (req: UpdateAiSettingsRequest) =>
-    apiRequest<AiCloudSettings>('/ai/settings', { method: 'PUT', body: req }),
-  deleteSettings: () => apiRequest<{ deleted: boolean }>('/ai/settings', { method: 'DELETE' }),
 };

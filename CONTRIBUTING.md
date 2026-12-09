@@ -14,6 +14,8 @@
 
 ### 首次克隆与初始化
 
+**macOS / Linux（Bash / Zsh）：**
+
 ```bash
 # 1. 安装工作区依赖（严格锁定 lockfile）
 pnpm install --frozen-lockfile
@@ -28,7 +30,23 @@ pnpm dev
 pnpm dev -- --with-extension
 ```
 
-Windows PowerShell 下 `scripts/dev-all.mjs` 会自动探测 `%USERPROFILE%\.cargo\bin` 并注入子进程 `PATH`，后端工作目录自动固定在 `backend/` 以隔离本地开发数据库与 Docker `./data`。
+**Windows（PowerShell）：**
+
+```powershell
+# 1. 安装工作区依赖（严格锁定 lockfile）
+pnpm install --frozen-lockfile
+
+# 2. 初始化后端本地开发环境变量（UTF-8 无 BOM）
+Copy-Item backend\.env.example backend\.env -ErrorAction SilentlyContinue
+
+# 3. 启动全栈开发服务（自动探测 $env:CARGO_HOME\bin 与 %USERPROFILE%\.cargo\bin）
+pnpm dev
+
+# 4. 统一升级工作区全部 6 处版本号并刷新 backend/Cargo.lock（可选 --dry-run 预览）
+pnpm bump:version 1.1.0 --dry-run
+```
+
+Windows PowerShell 下 `scripts/dev-all.mjs` 会复用 `scripts/run-cargo.mjs` 自动探测 `$env:CARGO_HOME\bin` 与 `%USERPROFILE%\.cargo\bin` 并注入子进程 `PATH`，后端工作目录自动固定在 `backend/` 以隔离本地开发数据库与 Docker `./data`。
 
 ---
 
@@ -62,8 +80,11 @@ Windows PowerShell 下 `scripts/dev-all.mjs` 会自动探测 `%USERPROFILE%\.car
 在创建 Pull Request 前，请在仓库根目录执行全栈门禁确认全绿：
 
 ```bash
-# 全栈一键总门禁
+# 全栈一键总门禁（包含前端与扩展 Vitest DOM 测试）
 pnpm check
+
+# 构建并审计实验性 Firefox MV3 扩展（要求 Firefox >= 128.0）
+pnpm build:firefox && pnpm audit:firefox
 
 # 或按模块单独验证
 pnpm check:presets

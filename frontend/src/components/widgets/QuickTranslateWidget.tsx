@@ -10,6 +10,7 @@ import {
   Send,
   X,
 } from 'lucide-react';
+import { useCopyToClipboard } from '@/hooks/useCopyToClipboard';
 import {
   TRANSLATE_ENGINE_LABELS,
   type ExternalJumpTranslateEngine,
@@ -75,7 +76,7 @@ export const QuickTranslateWidget: React.FC<QuickTranslateWidgetProps> = ({ item
     fallbackErrorMessage: '内联翻译请求失败，可一键打开下方外部精翻',
   });
 
-  const [copied, setCopied] = useState(false);
+  const { copied, copy: copyText } = useCopyToClipboard(1600);
   const [popoverOpen, setPopoverOpen] = useState(false);
 
   const cardRef = useRef<HTMLDivElement | null>(null);
@@ -93,13 +94,7 @@ export const QuickTranslateWidget: React.FC<QuickTranslateWidgetProps> = ({ item
   const handleCopy = async () => {
     const text = result?.translatedText;
     if (!text) return;
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1600);
-    } catch {
-      // Ignore clipboard errors
-    }
+    await copyText(text);
   };
 
   const renderPopover = () => {

@@ -62,13 +62,13 @@ export async function loadWidgetConfigSchemasAsync(): Promise<WidgetConfigSchema
   return pendingSchemaBundlePromise;
 }
 
-export type WidgetCategory = 'productivity' | 'information' | 'lifestyle' | 'ai-tools';
+export type WidgetCategory = 'productivity' | 'information' | 'lifestyle' | 'tools';
 
 export const WIDGET_CATEGORY_LABELS: Record<WidgetCategory, string> = {
   productivity: '效率与专注',
   information: '资讯与热榜',
   lifestyle: '时间与生活',
-  'ai-tools': 'AI 与工具',
+  tools: '实用工具',
 };
 
 export interface WidgetRegistryEntry {
@@ -199,7 +199,7 @@ export const WIDGET_REGISTRY: Record<WidgetType, WidgetRegistryEntry> = {
     type: 'translate',
     name: '快捷翻译',
     description: '多引擎即时互译（Google / DeepL / 百度 / MyMemory）',
-    category: 'ai-tools',
+    category: 'tools',
     iconName: 'Languages',
     accentGradient: 'linear-gradient(135deg, #22d3ee 0%, #0284c7 100%)',
     defaultSize: '2x2',
@@ -209,23 +209,6 @@ export const WIDGET_REGISTRY: Record<WidgetType, WidgetRegistryEntry> = {
     defaultConfig: {
       provider: 'auto',
       targetLang: 'auto',
-    },
-  }),
-
-  ai: makeEntry({
-    type: 'ai',
-    name: 'AI 快捷助手',
-    description: '桌面直达流式 AI 对话，支持 OpenAI / DeepSeek / Ollama',
-    category: 'ai-tools',
-    iconName: 'Sparkles',
-    accentGradient: 'linear-gradient(135deg, #8b5cf6 0%, #4f46e5 100%)',
-    defaultSize: '2x1',
-    supportedSizes: ALL_FIVE_SIZES,
-    allowMultiple: false,
-    keywords: ['AI', 'ChatGPT', 'DeepSeek', '大模型', '问答', 'assistant'],
-    defaultConfig: {
-      title: 'AI 快捷助手',
-      placeholder: '输入问题，回车对话...',
     },
   }),
 

@@ -11,18 +11,25 @@ import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 
 import {
-  TAR_FILE_MODE,
   createFullTarGzArchive,
   createOnlineSqliteSnapshot,
   formatTimestamp,
   parseCliArgs as parseBackupArgs,
   pruneExpiredBackups,
   resolveUniqueBackupPaths,
+  TAR_FILE_MODE,
   writeChunk,
 } from '../backup-sqlite.mjs';
 import {
-  SHARED_CONSTANT_SPECS,
+  bumpWorkspaceVersion,
+  parseCliArgs as parseBumpArgs,
+  updateCargoTomlVersion,
+  updateManifestVersion,
+  validateSemver,
+} from '../bump-version.mjs';
+import {
   evalSafeIntExpr,
+  SHARED_CONSTANT_SPECS,
   verifyPreloadStorageKeys,
   verifyRuntimeDependencyParity,
   verifySharedConstants,
@@ -30,26 +37,35 @@ import {
 import {
   buildChildEnv,
   buildServiceSpecs,
+  checkBackendEnvHint,
   parseCliArgs as parseDevAllArgs,
   runServices,
   terminateChild,
 } from '../dev-all.mjs';
-import { initEnvFile, parseCliArgs as parseInitEnvArgs, renderEnvContent } from '../init-env.mjs';
 import {
+  buildPostInitNotices,
+  initEnvFile,
+  parseCliArgs as parseInitEnvArgs,
+  renderEnvContent,
+} from '../init-env.mjs';
+import {
+  checkDockerEmbeddedAssets,
   checkRustToolchainParity,
+  isExcludedByDockerignore,
   parseWorkspaceCatalog,
   stripCommentsAndStrings,
 } from '../lint-check.mjs';
 import {
-  DEFAULT_DB_NAME,
-  DEFAULT_UPLOADS_DIR,
-  SAFE_DIR_MODE,
-  SAFE_FILE_MODE,
   applyRestore,
   checkActiveWalWrite,
+  DEFAULT_DB_NAME,
+  DEFAULT_UPLOADS_DIR,
   extractTarGzStream,
+  formatRemoveWalCommand,
   parseCliArgs as parseRestoreArgs,
   probeDatabaseExclusiveLock,
+  SAFE_DIR_MODE,
+  SAFE_FILE_MODE,
   verifyBackupArchive,
 } from '../restore-sqlite.mjs';
 import { buildCargoEnv, resolveCargoCommand, runCargo } from '../run-cargo.mjs';
@@ -181,6 +197,54 @@ describe('lint-check.mjs: stripCommentsAndStrings & Rust toolchain parity', () =
       assert.equal(dupCheck.ok, false);
       assert.equal(dupCheck.errors.length, 1);
       assert.match(dupCheck.errors[0], /backend\/rust-toolchain\.toml must not exist/);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('verifies Docker embedded include_str! assets against Dockerfile COPY and .dockerignore', () => {
+    const repoAssets = checkDockerEmbeddedAssets(rootDir);
+    assert.equal(repoAssets.ok, true, repoAssets.errors.join('; '));
+    assert.ok(repoAssets.checked.includes('.env.example'));
+    assert.ok(repoAssets.checked.includes('docs/presets.json'));
+
+    assert.equal(isExcludedByDockerignore('.env\n.env.*\n', '.env.example'), true);
+    assert.equal(isExcludedByDockerignore('.env\n.env.*\n!.env.example\n', '.env.example'), false);
+
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'webdesk-docker-assets-'));
+    try {
+      fs.mkdirSync(path.join(tmpRoot, 'backend', 'src'), { recursive: true });
+      fs.writeFileSync(path.join(tmpRoot, '.env.example'), 'JWT_SECRET=\n', 'utf8');
+      fs.writeFileSync(
+        path.join(tmpRoot, 'backend', 'src', 'ops.rs'),
+        'const TPL: &str = include_str!("../../.env.example");\n',
+        'utf8',
+      );
+      fs.writeFileSync(
+        path.join(tmpRoot, 'Dockerfile'),
+        'FROM rust:1.99.0 AS backend-builder\nCOPY backend/src ./backend/src\n',
+        'utf8',
+      );
+      fs.writeFileSync(path.join(tmpRoot, '.dockerignore'), '.env\n.env.*\n', 'utf8');
+
+      const broken = checkDockerEmbeddedAssets(tmpRoot);
+      assert.equal(broken.ok, false);
+      assert.equal(broken.errors.length, 2);
+      assert.match(broken.errors[0], /COPY "\.env\.example"/);
+      assert.match(broken.errors[1], /\.dockerignore excludes "\.env\.example"/);
+
+      fs.writeFileSync(
+        path.join(tmpRoot, 'Dockerfile'),
+        'FROM rust:1.99.0 AS backend-builder\nCOPY .env.example ./.env.example\nCOPY backend/src ./backend/src\n',
+        'utf8',
+      );
+      fs.writeFileSync(
+        path.join(tmpRoot, '.dockerignore'),
+        '.env\n.env.*\n!.env.example\n',
+        'utf8',
+      );
+      const fixed = checkDockerEmbeddedAssets(tmpRoot);
+      assert.equal(fixed.ok, true, fixed.errors.join('; '));
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
@@ -755,10 +819,23 @@ describe('backup-sqlite.mjs & restore-sqlite.mjs: online WAL hot backup flow', (
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
+
+  it('formats platform-appropriate WAL cleanup commands (PowerShell on Windows, rm -f on POSIX)', () => {
+    const winCmd = formatRemoveWalCommand('C:\\srv\\webdesk\\data\\webdesk.db', 'win32');
+    assert.match(winCmd, /^Remove-Item -Force -ErrorAction SilentlyContinue /);
+    assert.match(winCmd, /webdesk\.db-wal/);
+    assert.match(winCmd, /webdesk\.db-shm/);
+
+    const posixCmd = formatRemoveWalCommand('/srv/webdesk/data/webdesk.db', 'linux');
+    assert.equal(
+      posixCmd,
+      'rm -f "/srv/webdesk/data/webdesk.db-wal" "/srv/webdesk/data/webdesk.db-shm"',
+    );
+  });
 });
 
 describe('init-env.mjs: cross-platform .env & secret initializer', () => {
-  it('generates distinct 64-hex secrets, respects --fill-missing/--http-local/--bind-loopback, and guards overwrite', () => {
+  it('generates 64-hex JWT_SECRET, respects --fill-missing/--http-local/--bind-loopback, emits notices, and guards overwrite', () => {
     const opts = parseInitEnvArgs(['--http-local', '--bind-loopback', '--fill-missing']);
     assert.equal(opts.httpLocal, true);
     assert.equal(opts.bindLoopback, true);
@@ -767,17 +844,30 @@ describe('init-env.mjs: cross-platform .env & secret initializer', () => {
     const template = [
       'BIND_HOST=0.0.0.0',
       'JWT_SECRET=',
-      'AI_ENCRYPTION_KEY=',
       'COOKIE_SECURE=true',
+      'CORS_ORIGINS=http://localhost:3000,http://127.0.0.1:3000',
+      'ALLOW_REGISTRATION=true',
     ].join('\n');
 
     const rendered = renderEnvContent(template, { httpLocal: true, bindLoopback: true });
     assert.match(rendered.content, /^BIND_HOST=127\.0\.0\.1$/m);
     assert.match(rendered.content, /^COOKIE_SECURE=false$/m);
     const jwtMatch = rendered.content.match(/^JWT_SECRET=([0-9a-f]{64})$/m);
-    const aiMatch = rendered.content.match(/^AI_ENCRYPTION_KEY=([0-9a-f]{64})$/m);
-    assert.ok(jwtMatch && aiMatch);
-    assert.notEqual(jwtMatch[1], aiMatch[1]);
+    assert.ok(jwtMatch);
+    assert.doesNotMatch(rendered.content, /AI_ENCRYPTION_KEY/);
+
+    // Post-init notices warn when COOKIE_SECURE=true with localhost CORS_ORIGINS and no --origin
+    const defaultRendered = renderEnvContent(template);
+    const defaultNotices = buildPostInitNotices(defaultRendered.content, { origin: null });
+    assert.equal(defaultNotices.length, 2);
+    assert.match(defaultNotices[0], /--http-local/);
+    assert.match(defaultNotices[0], /--bind-loopback --origin=https:\/\//);
+    assert.match(defaultNotices[1], /ALLOW_REGISTRATION=false/);
+
+    // No cookie/localhost mismatch warning when --http-local or --origin is used
+    const localNotices = buildPostInitNotices(rendered.content, { origin: null });
+    assert.equal(localNotices.length, 1);
+    assert.match(localNotices[0], /ALLOW_REGISTRATION=false/);
 
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'webdesk-init-env-'));
     try {
@@ -786,20 +876,28 @@ describe('init-env.mjs: cross-platform .env & secret initializer', () => {
       fs.writeFileSync(tplPath, template, 'utf8');
 
       const first = initEnvFile({ templatePath: tplPath, outPath });
-      assert.deepEqual(first.changedKeys, ['JWT_SECRET', 'AI_ENCRYPTION_KEY']);
+      assert.deepEqual(first.changedKeys, ['JWT_SECRET']);
+      assert.equal(first.notices.length, 2);
       assert.throws(() => initEnvFile({ templatePath: tplPath, outPath }), /already exists/);
 
-      // Preserve existing JWT_SECRET while populating blank AI_ENCRYPTION_KEY via --fill-missing
+      // Preserve existing JWT_SECRET via --fill-missing
       fs.writeFileSync(
         outPath,
-        'JWT_SECRET=custom-existing-secret-value-at-least-32-chars\nAI_ENCRYPTION_KEY=\n',
+        'JWT_SECRET=custom-existing-secret-value-at-least-32-chars\nCOOKIE_SECURE=true\n',
         'utf8',
       );
+      const preserved = initEnvFile({ templatePath: tplPath, outPath, fillMissing: true });
+      assert.deepEqual(preserved.changedKeys, []);
+      assert.match(
+        fs.readFileSync(outPath, 'utf8'),
+        /^JWT_SECRET=custom-existing-secret-value-at-least-32-chars$/m,
+      );
+
+      // Populate blank JWT_SECRET via --fill-missing
+      fs.writeFileSync(outPath, 'JWT_SECRET=\nCOOKIE_SECURE=true\n', 'utf8');
       const filled = initEnvFile({ templatePath: tplPath, outPath, fillMissing: true });
-      assert.deepEqual(filled.changedKeys, ['AI_ENCRYPTION_KEY']);
-      const finalText = fs.readFileSync(outPath, 'utf8');
-      assert.match(finalText, /^JWT_SECRET=custom-existing-secret-value-at-least-32-chars$/m);
-      assert.match(finalText, /^AI_ENCRYPTION_KEY=[0-9a-f]{64}$/m);
+      assert.deepEqual(filled.changedKeys, ['JWT_SECRET']);
+      assert.match(fs.readFileSync(outPath, 'utf8'), /^JWT_SECRET=[0-9a-f]{64}$/m);
 
       // End-to-end CLI execution
       const cliOut = path.join(tmpRoot, 'cli.env');
@@ -824,7 +922,6 @@ describe('init-env.mjs: cross-platform .env & secret initializer', () => {
     const template = [
       'PORT=3000',
       'JWT_SECRET=',
-      'AI_ENCRYPTION_KEY=',
       'CORS_ORIGINS=http://localhost:3000,http://127.0.0.1:3000',
     ].join('\n');
 
@@ -895,16 +992,19 @@ describe('dev-all.mjs: cross-platform dev runner helpers', () => {
     assert.equal(posixBackendOnly[0].cwd, path.join('/srv/webdesk', 'backend'));
   });
 
-  it('injects %USERPROFILE%\\.cargo\\bin on Windows without duplicating and terminates POSIX process groups', () => {
+  it('reuses CARGO_HOME discovery, checks missing backend/.env, and uses gentle-then-force shutdown on Windows', () => {
     const injected = buildChildEnv(
-      { Path: 'C:\\Windows\\System32' },
+      { Path: 'C:\\Windows\\System32', CARGO_HOME: 'D:\\rust\\cargo' },
       {
         platform: 'win32',
         homeDir: 'C:\\Users\\tester',
-        existsSync: (p) => p === 'C:\\Users\\tester\\.cargo\\bin',
+        existsSync: (p) => p === 'D:\\rust\\cargo\\bin' || p === 'C:\\Users\\tester\\.cargo\\bin',
       },
     );
-    assert.equal(injected.Path, 'C:\\Users\\tester\\.cargo\\bin;C:\\Windows\\System32');
+    assert.equal(
+      injected.Path,
+      'D:\\rust\\cargo\\bin;C:\\Users\\tester\\.cargo\\bin;C:\\Windows\\System32',
+    );
 
     const deduped = buildChildEnv(
       { Path: 'C:\\Users\\tester\\.cargo\\bin;C:\\Windows\\System32' },
@@ -916,6 +1016,16 @@ describe('dev-all.mjs: cross-platform dev runner helpers', () => {
     );
     assert.equal(deduped.Path, 'C:\\Users\\tester\\.cargo\\bin;C:\\Windows\\System32');
 
+    const missingWinHint = checkBackendEnvHint('C:\\repo', {
+      platform: 'win32',
+      existsSync: () => false,
+    });
+    assert.match(missingWinHint ?? '', /Copy-Item backend\\\.env\.example backend\\\.env/);
+    assert.equal(
+      checkBackendEnvHint('C:\\repo', { platform: 'win32', existsSync: () => true }),
+      null,
+    );
+
     const killed = [];
     terminateChild({ pid: 4321, exitCode: null, signalCode: null, kill: () => {} }, 'SIGTERM', {
       platform: 'linux',
@@ -925,20 +1035,31 @@ describe('dev-all.mjs: cross-platform dev runner helpers', () => {
 
     const spawned = [];
     let attachedErrorHandler = false;
+    const mockSpawn = (cmd, args) => {
+      spawned.push([cmd, args]);
+      const emitter = new EventEmitter();
+      const origOn = emitter.on.bind(emitter);
+      emitter.on = (ev, fn) => {
+        if (ev === 'error') attachedErrorHandler = true;
+        return origOn(ev, fn);
+      };
+      return emitter;
+    };
+
+    // Graceful signal uses taskkill /T (without /F)
     terminateChild({ pid: 9876, exitCode: null, signalCode: null, kill: () => {} }, 'SIGINT', {
       platform: 'win32',
-      spawnFn: (cmd, args) => {
-        spawned.push([cmd, args]);
-        const emitter = new EventEmitter();
-        const origOn = emitter.on.bind(emitter);
-        emitter.on = (ev, fn) => {
-          if (ev === 'error') attachedErrorHandler = true;
-          return origOn(ev, fn);
-        };
-        return emitter;
-      },
+      spawnFn: mockSpawn,
     });
-    assert.deepEqual(spawned, [['taskkill', ['/pid', '9876', '/T', '/F']]]);
+    // Timeout fallback SIGKILL escalates to taskkill /T /F
+    terminateChild({ pid: 9876, exitCode: null, signalCode: null, kill: () => {} }, 'SIGKILL', {
+      platform: 'win32',
+      spawnFn: mockSpawn,
+    });
+    assert.deepEqual(spawned, [
+      ['taskkill', ['/pid', '9876', '/T']],
+      ['taskkill', ['/pid', '9876', '/T', '/F']],
+    ]);
     assert.equal(attachedErrorHandler, true);
   });
 
@@ -1050,11 +1171,11 @@ describe('check-shared-constants.mjs & pnpm catalog parser', () => {
     assert.equal(runtimeDepsRepo.ok, true, runtimeDepsRepo.errors.join('; '));
   });
 
-  it('detects extension/public/preload.js storage key drift and frontend/extension runtime dependency drift', () => {
+  it('detects TypeScript preload storage key drift and frontend/extension runtime dependency drift', () => {
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'webdesk-preload-deps-drift-'));
     try {
       fs.mkdirSync(path.join(tmpRoot, 'packages', 'shared', 'src'), { recursive: true });
-      fs.mkdirSync(path.join(tmpRoot, 'extension', 'public'), { recursive: true });
+      fs.mkdirSync(path.join(tmpRoot, 'extension', 'src', 'preload'), { recursive: true });
       fs.mkdirSync(path.join(tmpRoot, 'frontend'), { recursive: true });
 
       fs.writeFileSync(
@@ -1063,9 +1184,8 @@ describe('check-shared-constants.mjs & pnpm catalog parser', () => {
           'export const WEB_STORAGE_KEYS = {',
           "  BOUND_USER_ID: 'webdesk_bound_user_id_v1',",
           "  USER_CONFIG_PREFIX: 'webdesk_user_config_v1:',",
-          "  AI_SESSIONS_USER_PREFIX: 'webdesk_ai_sessions_v1:',",
-          "  AI_CONFIG_USER_PREFIX: 'webdesk_ai_config_v1:',",
           '} as const;',
+          'export const SESSION_PRIVACY_PREFIXES = [WEB_STORAGE_KEYS.USER_CONFIG_PREFIX] as const;',
           'export const EXTENSION_STORAGE_KEYS = {',
           "  SERVER_URL: 'webdesk_server_url',",
           "  AUTH_TOKEN: 'webdesk_auth_token',",
@@ -1075,12 +1195,10 @@ describe('check-shared-constants.mjs & pnpm catalog parser', () => {
         'utf8',
       );
       fs.writeFileSync(
-        path.join(tmpRoot, 'extension', 'public', 'preload.js'),
+        path.join(tmpRoot, 'extension', 'src', 'preload', 'core.ts'),
         [
-          "var PRELOAD_LOCAL_KEYS = ['webdesk_server_url', 'wrong_token_key', 'webdesk_auth_storage_mode'];",
-          "var PRELOAD_SESSION_KEYS = ['webdesk_auth_token'];",
-          "var BOUND_USER_ID_KEY = 'webdesk_bound_user_id_v1';",
-          "var SESSION_PRIVACY_PREFIXES = ['webdesk_user_config_v1:', 'webdesk_ai_sessions_v1:', 'webdesk_ai_config_v1:'];",
+          "import { EXTENSION_STORAGE_KEYS, WEB_STORAGE_KEYS, normalizeServerBaseUrl } from '@webdesk/shared';",
+          'export const keys = [EXTENSION_STORAGE_KEYS.SERVER_URL, EXTENSION_STORAGE_KEYS.AUTH_TOKEN, EXTENSION_STORAGE_KEYS.AUTH_STORAGE_MODE, WEB_STORAGE_KEYS.BOUND_USER_ID];',
         ].join('\n'),
         'utf8',
       );
@@ -1097,7 +1215,7 @@ describe('check-shared-constants.mjs & pnpm catalog parser', () => {
 
       const preloadDrift = verifyPreloadStorageKeys(tmpRoot);
       assert.equal(preloadDrift.ok, false);
-      assert.match(preloadDrift.errors[0], /PRELOAD_LOCAL_KEYS/);
+      assert.match(preloadDrift.errors.join('; '), /SESSION_PRIVACY_PREFIXES/);
 
       const depsDrift = verifyRuntimeDependencyParity(tmpRoot);
       assert.equal(depsDrift.ok, false);
@@ -1169,5 +1287,125 @@ describe('check-shared-constants.mjs & pnpm catalog parser', () => {
     assert.equal(catalog.get('@dnd-kit/core'), '^6.3.1');
     assert.equal(catalog.get('react'), '^19.1.0');
     assert.equal(catalog.get('typescript'), '^5.8.3');
+  });
+});
+
+describe('bump-version.mjs: unified 6-file workspace version bumper', () => {
+  it('validates SemVer inputs, updates all 6 files for stable & prerelease versions, and invokes cargo offline update', async () => {
+    assert.deepEqual(validateSemver('1.2.3'), {
+      version: '1.2.3',
+      numericCore: '1.2.3',
+      isPrerelease: false,
+    });
+    assert.deepEqual(validateSemver('v2.0.0-rc.1'), {
+      version: '2.0.0-rc.1',
+      numericCore: '2.0.0',
+      isPrerelease: true,
+    });
+    assert.throws(() => validateSemver('not-a-version'), /Invalid SemVer/);
+    assert.deepEqual(parseBumpArgs(['1.2.0', '--dry-run']), {
+      help: false,
+      version: '1.2.0',
+      dryRun: true,
+      skipCargo: false,
+    });
+
+    const sampleCargo = [
+      '[package]',
+      'name = "webdesk-backend"',
+      'version = "1.0.0"',
+      'edition = "2024"',
+      '',
+      '[dependencies]',
+      'serde = { version = "1.0.219" }',
+      '',
+    ].join('\n');
+    const updatedCargo = updateCargoTomlVersion(sampleCargo, '1.3.0-beta.2');
+    assert.match(updatedCargo, /^version = "1\.3\.0-beta\.2"$/m);
+    assert.match(updatedCargo, /serde = \{ version = "1\.0\.219" \}/);
+
+    const manifestPre = JSON.parse(
+      updateManifestVersion(
+        JSON.stringify({ manifest_version: 3, name: 'WebDesk', version: '1.0.0' }),
+        validateSemver('1.3.0-beta.2'),
+      ),
+    );
+    assert.equal(manifestPre.version, '1.3.0');
+    assert.equal(manifestPre.version_name, '1.3.0-beta.2');
+
+    const manifestStable = JSON.parse(
+      updateManifestVersion(JSON.stringify(manifestPre), validateSemver('1.3.0')),
+    );
+    assert.equal(manifestStable.version, '1.3.0');
+    assert.equal(manifestStable.version_name, undefined);
+
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'webdesk-bump-version-'));
+    try {
+      for (const rel of [
+        'package.json',
+        'frontend/package.json',
+        'extension/package.json',
+        'packages/shared/package.json',
+      ]) {
+        const abs = path.join(tmpRoot, rel);
+        fs.mkdirSync(path.dirname(abs), { recursive: true });
+        fs.writeFileSync(abs, `${JSON.stringify({ name: rel, version: '1.0.0' }, null, 2)}\n`);
+      }
+      fs.mkdirSync(path.join(tmpRoot, 'backend'), { recursive: true });
+      fs.writeFileSync(path.join(tmpRoot, 'backend', 'Cargo.toml'), sampleCargo);
+      fs.mkdirSync(path.join(tmpRoot, 'extension', 'public'), { recursive: true });
+      fs.writeFileSync(
+        path.join(tmpRoot, 'extension', 'public', 'manifest.json'),
+        `${JSON.stringify({ manifest_version: 3, version: '1.0.0' }, null, 2)}\n`,
+      );
+
+      // Dry-run does not modify disk or invoke cargo
+      const cargoCalls = [];
+      const dryRes = await bumpWorkspaceVersion('1.1.0-alpha.1', {
+        baseDir: tmpRoot,
+        dryRun: true,
+        runCargoFn: async (args) => {
+          cargoCalls.push(args);
+          return { code: 0 };
+        },
+      });
+      assert.equal(dryRes.updatedFiles.length, 6);
+      assert.equal(dryRes.cargoLockUpdated, false);
+      assert.equal(cargoCalls.length, 0);
+      assert.equal(
+        JSON.parse(fs.readFileSync(path.join(tmpRoot, 'package.json'), 'utf8')).version,
+        '1.0.0',
+      );
+
+      // Real run updates all 6 files and invokes cargo update --workspace --offline
+      const realRes = await bumpWorkspaceVersion('1.1.0-alpha.1', {
+        baseDir: tmpRoot,
+        runCargoFn: async (args) => {
+          cargoCalls.push(args);
+          return { code: 0 };
+        },
+      });
+      assert.equal(realRes.updatedFiles.length, 6);
+      assert.equal(realRes.cargoLockUpdated, true);
+      assert.equal(cargoCalls.length, 1);
+      assert.deepEqual(cargoCalls[0].slice(0, 4), [
+        'update',
+        '--workspace',
+        '--offline',
+        '--manifest-path',
+      ]);
+      assert.equal(
+        JSON.parse(fs.readFileSync(path.join(tmpRoot, 'packages/shared/package.json'), 'utf8'))
+          .version,
+        '1.1.0-alpha.1',
+      );
+      const bumpedManifest = JSON.parse(
+        fs.readFileSync(path.join(tmpRoot, 'extension/public/manifest.json'), 'utf8'),
+      );
+      assert.equal(bumpedManifest.version, '1.1.0');
+      assert.equal(bumpedManifest.version_name, '1.1.0-alpha.1');
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
   });
 });

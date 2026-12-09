@@ -1,5 +1,5 @@
 import type React from 'react';
-import { Suspense, useEffect } from 'react';
+import { Suspense, useEffect, useId } from 'react';
 import { SlidersHorizontal, User } from 'lucide-react';
 import { lazyWithRetry } from '@/components/ErrorBoundary';
 import { useAuthStore } from '@/store/useAuthStore';
@@ -35,6 +35,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose, ini
   const settingsTab = useModalStore((s) => s.settingsTab);
   const setSettingsTab = useModalStore((s) => s.setSettingsTab);
   const openModal = useModalStore((s) => s.openModal);
+  const advancedSwitchId = useId();
 
   const activeTab: SettingsTabId = settingsTab;
 
@@ -180,9 +181,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose, ini
           </h2>
 
           <div className="flex items-center gap-3.5 shrink-0">
-            <label className="inline-flex items-center gap-2 text-xs text-[var(--mac-text-secondary)] cursor-pointer select-none">
+            <label
+              htmlFor={advancedSwitchId}
+              className="inline-flex items-center gap-2 text-xs text-[var(--mac-text-secondary)] cursor-pointer select-none"
+            >
               <span className="font-medium text-[var(--mac-text-primary)]">高级设置</span>
               <MacSwitch
+                id={advancedSwitchId}
                 checked={showAdvanced}
                 onChange={(val) => updateSettings({ layout: { showAdvancedSettings: val } })}
                 ariaLabel="显示高级设置"

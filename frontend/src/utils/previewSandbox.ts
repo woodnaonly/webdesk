@@ -85,7 +85,6 @@ function buildZenPreset(): DesktopConfig {
   ];
 
   const dock: DockItem[] = [
-    { id: 'zen-dock-ai', type: 'tool', action: 'ai-chat', name: 'AI 助手' },
     { id: 'zen-dock-wp', type: 'system', action: 'wallpaper', name: '壁纸库' },
     { id: 'zen-dock-set', type: 'system', action: 'settings', name: '设置' },
   ];
@@ -197,13 +196,6 @@ function buildDeveloperPreset(): DesktopConfig {
           name: 'Hacker News',
           size: '2x2',
           config: { source: 'hackernews', limit: 10 },
-        },
-        {
-          id: 'dev-ai-card',
-          type: 'widget',
-          widgetType: 'ai',
-          name: 'AI 代码助手',
-          size: '2x1',
         },
         {
           id: 'dev-clock-utc',
@@ -420,13 +412,6 @@ function buildCreativePreset(): DesktopConfig {
           config: { category: 'd', showAuthor: true },
         },
         {
-          id: 'cre-ai',
-          type: 'widget',
-          widgetType: 'ai',
-          name: '脑暴伙伴',
-          size: '2x1',
-        },
-        {
           id: 'cre-notes',
           type: 'widget',
           widgetType: 'notes',
@@ -532,7 +517,7 @@ export const PREVIEW_PRESETS: readonly PreviewPresetDefinition[] = [
     id: 'developer',
     aliases: ['developer', 'preset-developer', 'dev'],
     name: '开发者工作台',
-    tagline: 'GitHub / HN 双源技术热榜 + AI 提问 + JSON/二维码极客工具箱',
+    tagline: 'GitHub / HN 双源技术热榜 + UTC 世界时钟 + JSON/二维码极客工具箱',
     accentGradient: 'linear-gradient(135deg, #1d4ed8 0%, #1e1b4b 100%)',
     buildConfig: buildDeveloperPreset,
   },
@@ -548,7 +533,7 @@ export const PREVIEW_PRESETS: readonly PreviewPresetDefinition[] = [
     id: 'creative',
     aliases: ['creative', 'preset-creative', 'design'],
     name: '创意灵感舱',
-    tagline: '日出日落暖调主题、灵感便签、AI 脑暴与全球设计素材直达',
+    tagline: '日出日落暖调主题、灵感便签、多语翻译与全球设计素材直达',
     accentGradient: 'linear-gradient(135deg, #db2777 0%, #9a3412 100%)',
     buildConfig: buildCreativePreset,
   },

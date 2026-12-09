@@ -1,5 +1,5 @@
 import type React from 'react';
-import { createContext, useCallback, useContext, useMemo, useRef } from 'react';
+import { useCallback, useMemo, useRef } from 'react';
 import {
   DndContext,
   DragOverlay,
@@ -14,6 +14,16 @@ import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
 import { createDesktopCollisionDetection } from './dnd/collisionDetection';
 import { DesktopDragOverlayContent, EditModeFloatingBar } from './dnd/DesktopDragOverlay';
+import {
+  DesktopDndActionsContext,
+  DesktopDndActiveContext,
+  DesktopDndGridFeedbackContext,
+  DesktopDndOverlayTargetsContext,
+  useActiveDrag,
+  useDesktopGridDnd,
+  useDesktopOverlayDnd,
+  useRegisterFolderPanel,
+} from './dnd/dndContexts';
 import type {
   ActiveDragMeta,
   DesktopDndGridFeedbackValue,
@@ -23,44 +33,13 @@ import type {
 import { useAltQuickLaunch } from './dnd/useAltQuickLaunch';
 import { useDesktopDragFeedback } from './dnd/useDesktopDragFeedback';
 
+export { useActiveDrag, useDesktopGridDnd, useDesktopOverlayDnd, useRegisterFolderPanel };
 export type {
   ActiveDragMeta,
   DesktopDndGridFeedbackValue,
   DesktopDndOverlayTargetsValue,
   DragZone,
 };
-
-const DesktopDndActiveContext = createContext<ActiveDragMeta | null>(null);
-
-const DesktopDndGridFeedbackContext = createContext<DesktopDndGridFeedbackValue>({
-  mergeTargetId: null,
-  centerHoverTargetId: null,
-  altBadgesVisible: false,
-});
-
-const DesktopDndOverlayTargetsContext = createContext<DesktopDndOverlayTargetsValue>({
-  hoveredPageDotIndex: null,
-  isDockDropActive: false,
-  isDraggingOutOfFolder: false,
-});
-
-const DesktopDndActionsContext = createContext<(el: HTMLElement | null) => void>(() => {});
-
-export function useActiveDrag(): ActiveDragMeta | null {
-  return useContext(DesktopDndActiveContext);
-}
-
-export function useDesktopGridDnd(): DesktopDndGridFeedbackValue {
-  return useContext(DesktopDndGridFeedbackContext);
-}
-
-export function useDesktopOverlayDnd(): DesktopDndOverlayTargetsValue {
-  return useContext(DesktopDndOverlayTargetsContext);
-}
-
-export function useRegisterFolderPanel(): (el: HTMLElement | null) => void {
-  return useContext(DesktopDndActionsContext);
-}
 
 export const DesktopDndCoordinator: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const safePageIndex = useDesktopStore((s) =>

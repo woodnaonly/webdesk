@@ -41,6 +41,10 @@ export interface ModalShellProps {
   backdropClassName?: string;
   closeOnBackdrop?: boolean;
   closeOnEscape?: boolean;
+  /** Optional hook invoked before default Escape close; call `event.preventDefault()` to keep modal open. */
+  onEscapeKeyDown?: (event: KeyboardEvent) => void;
+  /** Render children directly inside the dialog overlay without the default rounded card wrapper. */
+  framelessContent?: boolean;
   zIndexClass?: string;
   ariaLabel?: string;
 }
@@ -53,6 +57,8 @@ export const ModalShell: React.FC<ModalShellProps> = ({
   backdropClassName = '',
   closeOnBackdrop = true,
   closeOnEscape = true,
+  onEscapeKeyDown,
+  framelessContent = false,
   zIndexClass = 'z-50',
   ariaLabel,
 }) => {
@@ -61,9 +67,13 @@ export const ModalShell: React.FC<ModalShellProps> = ({
   useFocusTrap(dialogRef, open && isTopModal);
 
   useEffect(() => {
-    if (!open || !closeOnEscape || !isTopModal) return;
+    if (!open || !isTopModal) return;
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !e.defaultPrevented) {
+        onEscapeKeyDown?.(e);
+        if (e.defaultPrevented || !closeOnEscape) {
+          return;
+        }
         e.preventDefault();
         e.stopPropagation();
         onClose();
@@ -71,7 +81,7 @@ export const ModalShell: React.FC<ModalShellProps> = ({
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [open, closeOnEscape, isTopModal, onClose]);
+  }, [open, closeOnEscape, onEscapeKeyDown, isTopModal, onClose]);
 
   if (!open) return null;
 
@@ -89,12 +99,16 @@ export const ModalShell: React.FC<ModalShellProps> = ({
         }
       }}
     >
-      <div
-        className={`relative overflow-hidden rounded-[12px] glass-modal-shadow animate-modal-in border border-white/30 dark:border-white/12 ${className}`}
-        onMouseDown={(e) => e.stopPropagation()}
-      >
-        {children}
-      </div>
+      {framelessContent ? (
+        children
+      ) : (
+        <div
+          className={`relative overflow-hidden rounded-[12px] glass-modal-shadow animate-modal-in border border-white/30 dark:border-white/12 ${className}`}
+          onMouseDown={(e) => e.stopPropagation()}
+        >
+          {children}
+        </div>
+      )}
     </div>
   );
 };
@@ -122,6 +136,7 @@ export const MacCloseButton: React.FC<MacCloseButtonProps> = ({
 );
 
 export interface MacSwitchProps {
+  id?: string;
   checked: boolean;
   onChange: (checked: boolean) => void;
   disabled?: boolean;
@@ -129,12 +144,14 @@ export interface MacSwitchProps {
 }
 
 export const MacSwitch: React.FC<MacSwitchProps> = ({
+  id,
   checked,
   onChange,
   disabled = false,
   ariaLabel,
 }) => (
   <button
+    id={id}
     type="button"
     role="switch"
     aria-checked={checked}

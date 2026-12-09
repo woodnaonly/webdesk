@@ -1,7 +1,6 @@
 import type React from 'react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Sparkles,
   Cloud,
   CloudOff,
   Loader2,
@@ -13,6 +12,9 @@ import {
   Eye,
   EyeOff,
   MoreHorizontal,
+  Plus,
+  Image as ImageIcon,
+  Settings,
 } from 'lucide-react';
 import { useAuthStore } from '@/store/useAuthStore';
 import { useDesktopStore } from '@/store/useDesktopStore';
@@ -171,18 +173,6 @@ export const TopBar: React.FC = () => {
         </button>
       )}
 
-      {/* Quick AI Assistant Button */}
-      <button
-        type="button"
-        onClick={() => openModal('aiChat')}
-        title="打开 AI 快捷助手"
-        aria-label="打开 AI 快捷助手"
-        className="flex h-8 items-center gap-1.5 rounded-full border border-white/25 bg-black/22 px-2 text-xs font-medium text-white/95 backdrop-blur-md transition-all duration-150 hover:bg-black/38 active:scale-95 sm:px-3"
-      >
-        <Sparkles className="h-3.5 w-3.5 text-indigo-300" />
-        <span className="hidden sm:inline">AI 助手</span>
-      </button>
-
       {/* Chrome Extensions Manager Button (Chromium desktop only, hidden on < 640px narrow viewports) */}
       {showExtensionsButton && (
         <button
@@ -316,6 +306,47 @@ export const TopBar: React.FC = () => {
                 <span>扩展管理</span>
               </button>
             )}
+
+            <div className="my-1 border-t border-black/10 dark:border-white/12" />
+
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                openModal('addIcon');
+                setMobileMenuOpen(false);
+              }}
+              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-black/8 dark:hover:bg-white/12"
+            >
+              <Plus className="h-3.5 w-3.5 text-sky-500 dark:text-sky-300" />
+              <span>添加图标</span>
+            </button>
+
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                openModal('wallpaper');
+                setMobileMenuOpen(false);
+              }}
+              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-black/8 dark:hover:bg-white/12"
+            >
+              <ImageIcon className="h-3.5 w-3.5 text-pink-500 dark:text-pink-300" />
+              <span>更换壁纸</span>
+            </button>
+
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                openModal('settings');
+                setMobileMenuOpen(false);
+              }}
+              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-black/8 dark:hover:bg-white/12"
+            >
+              <Settings className="h-3.5 w-3.5 text-slate-500 dark:text-slate-300" />
+              <span>系统设置</span>
+            </button>
           </div>
         )}
       </div>

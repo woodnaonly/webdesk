@@ -1,5 +1,5 @@
 import type React from 'react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Puzzle,
   Search,
@@ -19,6 +19,7 @@ import {
   Download,
   Lock,
 } from 'lucide-react';
+import { useCopyToClipboard } from '@/hooks/useCopyToClipboard';
 import { isChromeExtension } from '@/utils/extensionBridge';
 import {
   type ChromeExtensionInfo,
@@ -95,17 +96,7 @@ export const ExtensionManagerModal: React.FC<ExtensionManagerModalProps> = ({ op
   const [confirmUninstallId, setConfirmUninstallId] = useState<string | null>(null);
   const [uninstallingId, setUninstallingId] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
-  const [copiedDevDir, setCopiedDevDir] = useState(false);
-  const copyTimerRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (copyTimerRef.current !== null) {
-        window.clearTimeout(copyTimerRef.current);
-        copyTimerRef.current = null;
-      }
-    };
-  }, []);
+  const { copied: copiedDevDir, copy: copyDevDir } = useCopyToClipboard(1800);
 
   const loadExtensions = useCallback(async () => {
     if (!inExtension) return;
@@ -262,19 +253,7 @@ export const ExtensionManagerModal: React.FC<ExtensionManagerModalProps> = ({ op
   };
 
   const handleCopyDevDir = async () => {
-    try {
-      await navigator.clipboard.writeText(DEV_EXTENSION_RELATIVE_DIR);
-      setCopiedDevDir(true);
-      if (copyTimerRef.current !== null) {
-        window.clearTimeout(copyTimerRef.current);
-      }
-      copyTimerRef.current = window.setTimeout(() => {
-        copyTimerRef.current = null;
-        setCopiedDevDir(false);
-      }, 1800);
-    } catch {
-      // Ignore clipboard failure
-    }
+    await copyDevDir(DEV_EXTENSION_RELATIVE_DIR);
   };
 
   return (

@@ -21,6 +21,8 @@ import {
   normalizeServerBaseUrl,
   type PendingExtensionBookmark,
   QUOTA_LIMITS,
+  type WebDeskPreloadGlobal,
+  type WebDeskPreloadPayload,
 } from '@webdesk/shared';
 
 export {
@@ -36,6 +38,8 @@ export {
   IPV6_HOST_PERMISSION_ERROR_MESSAGE,
   normalizeServerBaseUrl,
   type PendingExtensionBookmark,
+  type WebDeskPreloadGlobal,
+  type WebDeskPreloadPayload,
 };
 
 export const DEFAULT_EXT_SERVER_URL = DEFAULT_OFFICIAL_SERVER_URL;
@@ -46,20 +50,6 @@ export const MAX_PENDING_EXTENSION_BOOKMARKS = QUOTA_LIMITS.MAX_PENDING_BOOKMARK
 
 export function getPendingBookmarkStorageKey(id: string): string {
   return buildPendingBookmarkKey(id);
-}
-
-export interface WebDeskPreloadPayload extends Record<string, unknown> {
-  __preloadError?: boolean;
-  __preloadSessionResolved?: boolean;
-  __clearSensitive?: () => void;
-  clearSensitive?: () => void;
-}
-
-export interface WebDeskPreloadGlobal {
-  __WEBDESK_PRELOAD__?: Promise<WebDeskPreloadPayload> & {
-    clearSensitive?: () => void;
-  };
-  __WEBDESK_CLEAR_PRELOAD__?: () => void;
 }
 
 export function getChromeApi(): ChromeApiLike | null {

@@ -15,8 +15,6 @@ import {
   registerSessionExpiredHandler,
   resetSessionExpiredLockForTests,
 } from '../src/api/client.ts';
-import { aiApi } from '../src/api/endpoints.ts';
-import { streamSseRequest } from '../src/api/sseClient.ts';
 import { createDefaultDesktopConfig } from '../src/data/defaultPresets.ts';
 import {
   connectCloudSyncEngine,
@@ -284,102 +282,7 @@ describe('2. Concurrent 401 short-window idempotent lock in notifySessionExpired
   });
 });
 
-describe('3. SSE client early [DONE] reader.cancel() and UTF-8 streaming', () => {
-  it('cancels the underlying ReadableStream reader immediately upon receiving data: [DONE]', async () => {
-    installMockDom();
-    delete globalRecord.chrome;
-
-    const encoder = new TextEncoder();
-    let streamCancelled = false;
-    let pullCount = 0;
-
-    globalThis.fetch = async () => {
-      const stream = new ReadableStream<Uint8Array>({
-        pull(controller) {
-          pullCount += 1;
-          if (pullCount === 1) {
-            // Split a multi-byte UTF-8 character ("你") across chunks to verify stream decoding
-            const firstChunk = encoder.encode('data: {"choices":[{"delta":{"content":"你');
-            controller.enqueue(firstChunk.slice(0, firstChunk.length - 1));
-            return;
-          }
-          if (pullCount === 2) {
-            const firstChunk = encoder.encode('你');
-            const rest = encoder.encode(
-              '好"}}]}\n\ndata: [DONE]\n\ndata: {"choices":[{"delta":{"content":"SHOULD_NOT_READ"}}]}\n\n',
-            );
-            const combined = new Uint8Array(1 + rest.length);
-            combined[0] = firstChunk[firstChunk.length - 1];
-            combined.set(rest, 1);
-            controller.enqueue(combined);
-            return;
-          }
-          // Keep stream open indefinitely if not cancelled!
-        },
-        cancel() {
-          streamCancelled = true;
-        },
-      });
-
-      return new Response(stream, {
-        status: 200,
-        headers: { 'Content-Type': 'text/event-stream; charset=utf-8' },
-      });
-    };
-
-    const chunks: string[] = [];
-    let doneCount = 0;
-    const errors: Error[] = [];
-
-    await aiApi.streamChat(
-      { model: 'gpt-4o-mini', messages: [{ role: 'user', content: 'hi' }] },
-      (delta) => chunks.push(delta),
-      () => {
-        doneCount += 1;
-      },
-      (err) => errors.push(err),
-    );
-
-    assert.deepEqual(errors, []);
-    assert.equal(doneCount, 1);
-    assert.equal(chunks.join(''), '你好');
-    assert.equal(
-      streamCancelled,
-      true,
-      'Receiving data: [DONE] must proactively call reader.cancel() to release the stream',
-    );
-  });
-
-  it('triggers 401 session expiration cleanly in streamSseRequest', async () => {
-    installMockDom();
-    delete globalRecord.chrome;
-
-    let expiredMsg: string | undefined;
-    registerSessionAuthStatusGetter(() => true);
-    registerSessionExpiredHandler((msg) => {
-      expiredMsg = msg;
-    });
-
-    globalThis.fetch = async () =>
-      new Response(JSON.stringify({ code: 401, message: 'SSE 鉴权失效' }), {
-        status: 401,
-        headers: { 'Content-Type': 'application/json' },
-      });
-
-    const errors: Error[] = [];
-    await streamSseRequest({
-      path: '/ai/chat',
-      body: { stream: true },
-      onData: () => {},
-      onError: (err) => errors.push(err),
-    });
-
-    assert.equal(errors.length, 1);
-    assert.equal(expiredMsg, 'SSE 鉴权失效');
-  });
-});
-
-describe('4. disconnectCloudSyncEngine symmetrical listener cleanup & shared ITEM_SIZES', () => {
+describe('3. disconnectCloudSyncEngine symmetrical listener cleanup & shared ITEM_SIZES', () => {
   it('removes all 5 window/document lifecycle listeners and cancels pending timers on disconnect', () => {
     const { winTracker, docTracker } = installMockDom();
 
@@ -475,7 +378,8 @@ describe('4. disconnectCloudSyncEngine symmetrical listener cleanup & shared ITE
 
     for (const panelFile of [
       'components/modals/settings/GeneralPanels.tsx',
-      'components/modals/settings/IconAndLayoutPanels.tsx',
+      'components/modals/settings/IconSettingsPanel.tsx',
+      'components/modals/settings/LayoutSettingsPanel.tsx',
       'components/modals/settings/WallpaperSettingsPanel.tsx',
     ]) {
       const src = fs.readFileSync(path.join(FRONTEND_SRC, panelFile), 'utf8');

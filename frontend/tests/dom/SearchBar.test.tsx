@@ -55,6 +55,8 @@ describe('SearchBar real DOM interactions', () => {
     const user = userEvent.setup();
     const openSpy = vi.spyOn(window, 'open').mockImplementation(() => null);
     const suggestSpy = vi.spyOn(searchApi, 'suggest').mockResolvedValue({
+      query: 'vitest',
+      engine: 'baidu',
       suggestions: ['vitest testing library', 'vitest happy dom', 'vitest coverage'],
     });
 
@@ -100,7 +102,11 @@ describe('SearchBar real DOM interactions', () => {
 
   it('focuses and selects input on global webdesk:focus-search shortcut, and closes on Escape', async () => {
     const user = userEvent.setup();
-    vi.spyOn(searchApi, 'suggest').mockResolvedValue({ suggestions: [] });
+    vi.spyOn(searchApi, 'suggest').mockResolvedValue({
+      query: '',
+      engine: 'baidu',
+      suggestions: [],
+    });
 
     render(<SearchBar />);
 
@@ -136,7 +142,11 @@ describe('SearchBar real DOM interactions', () => {
 
   it('switches search engines via Tab/Shift+Tab cycling and via engine switcher dropdown', async () => {
     const user = userEvent.setup();
-    vi.spyOn(searchApi, 'suggest').mockResolvedValue({ suggestions: [] });
+    vi.spyOn(searchApi, 'suggest').mockResolvedValue({
+      query: '',
+      engine: 'baidu',
+      suggestions: [],
+    });
 
     const enabledEngines = useDesktopStore.getState().searchEngines.filter((e) => e.enabled);
     expect(enabledEngines.length).toBeGreaterThanOrEqual(3);
@@ -175,7 +185,11 @@ describe('SearchBar real DOM interactions', () => {
   it('detects direct URL input, pre-selects direct navigation row, and opens URL on Enter', async () => {
     const user = userEvent.setup();
     const openSpy = vi.spyOn(window, 'open').mockImplementation(() => null);
-    vi.spyOn(searchApi, 'suggest').mockResolvedValue({ suggestions: [] });
+    vi.spyOn(searchApi, 'suggest').mockResolvedValue({
+      query: '',
+      engine: 'baidu',
+      suggestions: [],
+    });
 
     render(<SearchBar />);
 

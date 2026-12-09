@@ -50,7 +50,9 @@ export const TodoWidget: React.FC<TodoWidgetProps> = ({ item }) => {
       : '待办清单';
   const hideCompleted = Boolean(item.config?.hideCompleted);
   const filterPriority =
-    item.config?.filterPriority === 'high' || item.config?.filterPriority === 'medium'
+    item.config?.filterPriority === 'high' ||
+    item.config?.filterPriority === 'medium' ||
+    item.config?.filterPriority === 'low'
       ? item.config.filterPriority
       : 'all';
 
@@ -69,6 +71,9 @@ export const TodoWidget: React.FC<TodoWidgetProps> = ({ item }) => {
     }
     if (filterPriority === 'medium') {
       return todos.filter((t) => t.priority === 'high' || (t.priority ?? 'medium') === 'medium');
+    }
+    if (filterPriority === 'low') {
+      return todos.filter((t) => t.priority === 'low');
     }
     return todos;
   }, [todos, filterPriority]);

@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Check, Copy, Quote, RefreshCw, X } from 'lucide-react';
 import { widgetsApi } from '@/api/endpoints';
 import { toast } from '@/components/desktop/ToastContainer';
+import { useCopyToClipboard } from '@/hooks/useCopyToClipboard';
 import { usePageVisibility } from '@/hooks/usePageVisibility';
 import type { DesktopItem, QuoteResponse } from '@/types';
 import { ActionPopover } from './ActionPopover';
@@ -59,7 +60,7 @@ export const QuotesWidget: React.FC<QuotesWidgetProps> = ({ item }) => {
   );
   const [loading, setLoading] = useState(false);
   const [animating, setAnimating] = useState(false);
-  const [copied, setCopied] = useState(false);
+  const { copied, copy: copyToClipboard } = useCopyToClipboard(1600);
   const [popoverOpen, setPopoverOpen] = useState(false);
 
   const cardRef = useRef<HTMLDivElement | null>(null);
@@ -129,13 +130,9 @@ export const QuotesWidget: React.FC<QuotesWidgetProps> = ({ item }) => {
     e.stopPropagation();
     const sourceLine = formatQuoteSource(quote);
     const fullText = sourceLine ? `${quote.text} —— ${sourceLine}` : quote.text;
-    try {
-      await navigator.clipboard.writeText(fullText);
-      setCopied(true);
+    const ok = await copyToClipboard(fullText);
+    if (ok) {
       toast.success('已复制语录到剪贴板');
-      window.setTimeout(() => setCopied(false), 1600);
-    } catch {
-      // Ignore clipboard permission errors
     }
   };
 

@@ -29,7 +29,7 @@ export const PomodoroProgressRing: React.FC<PomodoroProgressRingProps> = ({
       className="relative flex items-center justify-center shrink-0"
       style={{ width: sizePx, height: sizePx }}
     >
-      <svg width={sizePx} height={sizePx} className="-rotate-90">
+      <svg width={sizePx} height={sizePx} className="-rotate-90" aria-hidden="true">
         <circle
           cx={sizePx / 2}
           cy={sizePx / 2}

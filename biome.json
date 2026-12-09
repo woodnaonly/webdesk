@@ -11,10 +11,11 @@
       "frontend/src/**",
       "frontend/tests/**",
       "frontend/vite.config.ts",
+      "frontend/vitest.config.ts",
       "extension/src/**",
       "extension/tests/**",
       "extension/vite.config.ts",
-      "extension/public/preload.js",
+      "extension/vitest.config.ts",
       "packages/shared/src/**",
       "packages/shared/tests/**",
       "scripts/**",
@@ -73,42 +74,5 @@
         "useIterableCallbackReturn": "warn"
       }
     }
-  },
-  "overrides": [
-    {
-      "includes": [
-        "extension/src/popup/PopupApp.tsx",
-        "frontend/src/components/modals/EditItemModal.tsx",
-        "frontend/src/components/modals/SearchEngineModal.tsx",
-        "frontend/src/components/modals/SettingsModal.tsx",
-        "frontend/src/components/modals/auth/LoginForm.tsx",
-        "frontend/src/components/modals/auth/ProfilePanel.tsx",
-        "frontend/src/components/modals/auth/RegisterForm.tsx",
-        "frontend/src/components/modals/shared/IconAppearanceEditor.tsx",
-        "frontend/src/components/modals/wallpaper/WallpaperGalleryGrid.tsx",
-        "frontend/src/components/tools/QrCodeModal.tsx",
-        "frontend/src/components/tools/ai-chat/AiSettingsPanel.tsx"
-      ],
-      "linter": {
-        "rules": {
-          "a11y": {
-            "noLabelWithoutControl": "off"
-          }
-        }
-      }
-    },
-    {
-      "includes": [
-        "frontend/src/components/widgets/WorldClockWidget.tsx",
-        "frontend/src/components/widgets/pomodoro/PomodoroStatsPopover.tsx"
-      ],
-      "linter": {
-        "rules": {
-          "a11y": {
-            "noSvgWithoutTitle": "off"
-          }
-        }
-      }
-    }
-  ]
+  }
 }

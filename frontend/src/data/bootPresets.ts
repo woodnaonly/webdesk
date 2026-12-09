@@ -1014,17 +1014,6 @@ export const BOOT_PRESETS: BootPresetsSource = {
           "description": "实时城市天气与未来几日预报"
         },
         {
-          "id": "widget-ai",
-          "type": "widget",
-          "name": "AI助手",
-          "size": "2x2",
-          "widgetType": "ai",
-          "action": "ai-chat",
-          "bgColor": "#4F46E5",
-          "iconText": "AI",
-          "description": "快捷 AI 提问卡片，支持 OpenAI 兼容流式对话"
-        },
-        {
           "id": "widget-todo",
           "type": "widget",
           "name": "待办清单",
@@ -1396,15 +1385,6 @@ export const BOOT_PRESETS: BootPresetsSource = {
       "bgColor": "#2932E1"
     },
     {
-      "id": "dock-ai-assistant",
-      "type": "tool",
-      "name": "AI助手",
-      "icon": "",
-      "iconText": "AI",
-      "bgColor": "#4F46E5",
-      "action": "ai-chat"
-    },
-    {
       "id": "dock-settings",
       "type": "system",
       "name": "设置",
@@ -1503,7 +1483,7 @@ export const BOOT_PRESETS: BootPresetsSource = {
       {
         "id": "note-welcome-1",
         "title": "欢迎使用 WebDesk 云桌面",
-        "content": "支持拖拽排序、图标合文件夹、多页滑动切换、必应每日壁纸与内置 AI 快捷对话助手。所有数据可一键同步至云端。",
+        "content": "支持拖拽排序、图标合文件夹、多页滑动切换、必应每日壁纸与多种实用桌面小组件。所有数据可一键同步至云端。",
         "updatedAt": "2026-12-07T09:00:00Z"
       }
     ],

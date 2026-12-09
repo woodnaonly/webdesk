@@ -18,15 +18,33 @@ pub fn is_safe_idb_asset_url(raw: &str) -> bool {
 }
 
 /// Check whether `raw` is a safe same-origin relative asset path (`/uploads/...` only).
+/// Enforces a strict path-segment character whitelist (`[A-Za-z0-9._-]`) and rejects
+/// `..`, `\\`, `//`, control/whitespace characters, percent-encoding (`%2e`/`%2f`/`%5c`), `?`, and `#`.
 pub fn is_safe_relative_asset_path(raw: &str) -> bool {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+    let Some(rest) = trimmed.strip_prefix("/uploads/") else {
+        return false;
+    };
+    if rest.is_empty()
+        || trimmed.starts_with("//")
+        || trimmed.contains("..")
+        || trimmed.contains('\\')
+        || trimmed.contains('%')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
         return false;
     }
-    trimmed.starts_with("/uploads/")
-        && !trimmed.starts_with("//")
-        && !trimmed.contains("..")
-        && !trimmed.contains('\\')
+
+    rest.split('/').all(|segment| {
+        !segment.is_empty()
+            && segment != "."
+            && segment != ".."
+            && segment
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    })
 }
 
 /// Check whether `raw` is a safe raster `data:image/(png|jpeg|jpg|webp|gif|ico|x-icon);base64,...` URI.
@@ -184,6 +202,41 @@ pub fn is_safe_css_color_or_gradient(raw: &str) -> bool {
     depth == 0
 }
 
+/// Check whether `raw` is a safe `https://` URL.
+pub fn is_safe_https_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    if trimmed.len() <= 8 || !trimmed[..8].eq_ignore_ascii_case("https://") {
+        return false;
+    }
+    match Url::parse(trimmed) {
+        Ok(parsed) => {
+            parsed.scheme() == "https" && parsed.host_str().is_some_and(|h| !h.is_empty())
+        }
+        Err(_) => false,
+    }
+}
+
+/// Validate custom font URLs (`https://` or `/uploads/` only, aligned with `BASELINE_CSP` `font-src 'self' data: https:;`).
+pub fn validate_safe_font_url(raw: &str, field_label: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if trimmed.len() > 2048 {
+        return Err(format!("{field_label}长度不能超过 2048 个字符"));
+    }
+    if is_safe_https_url(trimmed) || is_safe_relative_asset_path(trimmed) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{field_label}仅支持 https:// 或 /uploads/ 站内路径（与内容安全策略 font-src 对齐）"
+        ))
+    }
+}
+
 /// Validate external link or custom font URLs (`http://`, `https://`, or `/uploads/`).
 pub fn validate_safe_link_or_font_url(raw: &str, field_label: &str) -> Result<(), String> {
     let trimmed = raw.trim();
@@ -329,6 +382,12 @@ pub fn validate_json_value_depth(
 }
 
 pub fn is_safe_blob_asset_url(raw: &str) -> bool {
+    is_safe_blob_asset_url_for_origins(raw, &[])
+}
+
+/// Check whether `raw` is a safe `blob:` asset URL from loopback dev origins, browser extension origins,
+/// or a configured trusted production `https://` origin (`allowed_origins`), rejecting third-party `blob:https://...`.
+pub fn is_safe_blob_asset_url_for_origins(raw: &str, allowed_origins: &[String]) -> bool {
     let trimmed = raw.trim();
     if trimmed.len() <= 5
         || trimmed.len() > 2048
@@ -341,10 +400,19 @@ pub fn is_safe_blob_asset_url(raw: &str) -> bool {
     }
     match Url::parse(&trimmed[5..]) {
         Ok(inner) => match inner.scheme() {
-            // Only allow loopback dev origins or browser extension origins; disallow third-party `blob:https://...`
             "http" => inner
                 .host_str()
                 .is_some_and(crate::config::is_loopback_host),
+            "https" => {
+                if !inner.username().is_empty() || inner.password().is_some() {
+                    return false;
+                }
+                let inner_origin = inner.origin().ascii_serialization();
+                allowed_origins.iter().any(|allowed| {
+                    let norm = allowed.trim().trim_end_matches('/');
+                    norm.eq_ignore_ascii_case(&inner_origin)
+                })
+            }
             "chrome-extension" | "moz-extension" => inner
                 .host_str()
                 .is_some_and(crate::is_valid_extension_id_token),
@@ -357,6 +425,10 @@ pub fn is_safe_blob_asset_url(raw: &str) -> bool {
 /// Check whether `raw` is an allowed asset URL inside user `custom_css` (`url(...)` / `image-set(...)`).
 /// Only permits `/uploads/...` (excluding `/api/`), `idb://...`, `blob:...`, and safe raster `data:image/...;base64,...`.
 pub fn is_safe_custom_css_asset_url(raw: &str) -> bool {
+    is_safe_custom_css_asset_url_for_origins(raw, &[])
+}
+
+pub fn is_safe_custom_css_asset_url_for_origins(raw: &str, allowed_origins: &[String]) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.chars().any(|c| c.is_control())
@@ -369,13 +441,10 @@ pub fn is_safe_custom_css_asset_url(raw: &str) -> bool {
     }
 
     if trimmed.starts_with("/uploads/") {
-        return !trimmed.starts_with("//")
-            && !trimmed.contains("..")
-            && !trimmed.contains('\\')
-            && !trimmed.chars().any(char::is_whitespace);
+        return is_safe_relative_asset_path(trimmed);
     }
 
     is_safe_idb_asset_url(trimmed)
-        || is_safe_blob_asset_url(trimmed)
+        || is_safe_blob_asset_url_for_origins(trimmed, allowed_origins)
         || is_safe_raster_data_image_url(trimmed)
 }

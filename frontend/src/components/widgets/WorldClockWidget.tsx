@@ -39,6 +39,33 @@ interface ResolvedZonedTime {
   isDaytime: boolean;
 }
 
+const ZONED_DTF_CACHE = new Map<string, Intl.DateTimeFormat>();
+const MAX_CACHED_TIMEZONE_FORMATTERS = 64;
+
+function getCachedZonedDateTimeFormat(timeZone: string): Intl.DateTimeFormat {
+  const existing = ZONED_DTF_CACHE.get(timeZone);
+  if (existing) return existing;
+  const formatter = new Intl.DateTimeFormat('zh-CN', {
+    timeZone,
+    year: 'numeric',
+    month: 'numeric',
+    day: 'numeric',
+    weekday: 'short',
+    hour: 'numeric',
+    minute: 'numeric',
+    second: 'numeric',
+    hour12: false,
+  });
+  if (ZONED_DTF_CACHE.size >= MAX_CACHED_TIMEZONE_FORMATTERS) {
+    const oldestKey = ZONED_DTF_CACHE.keys().next().value;
+    if (oldestKey !== undefined) {
+      ZONED_DTF_CACHE.delete(oldestKey);
+    }
+  }
+  ZONED_DTF_CACHE.set(timeZone, formatter);
+  return formatter;
+}
+
 function resolveZonedTime(
   now: Date,
   timezone: string,
@@ -57,17 +84,7 @@ function resolveZonedTime(
   let weekdayShort = '';
 
   try {
-    const dtf = new Intl.DateTimeFormat('zh-CN', {
-      timeZone: safeTz,
-      year: 'numeric',
-      month: 'numeric',
-      day: 'numeric',
-      weekday: 'short',
-      hour: 'numeric',
-      minute: 'numeric',
-      second: 'numeric',
-      hour12: false,
-    });
+    const dtf = getCachedZonedDateTimeFormat(safeTz);
     const parts = dtf.formatToParts(now);
     for (const p of parts) {
       if (p.type === 'year') year = Number(p.value) || year;
@@ -144,7 +161,10 @@ const AnalogClockDial: React.FC<{
       height={sizePx}
       viewBox={`0 0 ${sizePx} ${sizePx}`}
       className="shrink-0 drop-shadow-sm"
+      role="img"
+      aria-label={`时钟表盘 ${String(hour24).padStart(2, '0')}:${String(minute).padStart(2, '0')}`}
     >
+      <title>{`时钟表盘 ${String(hour24).padStart(2, '0')}:${String(minute).padStart(2, '0')}`}</title>
       <circle
         cx={cx}
         cy={cy}

@@ -2,8 +2,8 @@
 /**
  * Zero-dependency cross-platform `.env` initializer for WebDesk Docker Compose deployments.
  *
- * Generates `.env` from `.env.example` with cryptographically strong, distinct 32-byte
- * (64-hex) `JWT_SECRET` and `AI_ENCRYPTION_KEY` values — replacing non-portable `sed -i`
+ * Generates `.env` from `.env.example` with a cryptographically strong 32-byte
+ * (64-hex) `JWT_SECRET` value — replacing non-portable `sed -i`
  * and `openssl` commands across Windows PowerShell, macOS, and Linux.
  */
 
@@ -28,7 +28,7 @@ Options:
                      unless --origin is explicitly provided
   --origin=<url>     Set CORS_ORIGINS (single origin or comma-separated origins, e.g. https://desk.example.com)
   --force            Overwrite an existing destination .env file
-  --fill-missing     If destination .env already exists, only fill blank JWT_SECRET / AI_ENCRYPTION_KEY
+  --fill-missing     If destination .env already exists, only fill a blank JWT_SECRET
   --http-local       Set COOKIE_SECURE=false for local/LAN HTTP testing
   --bind-loopback    Set BIND_HOST=127.0.0.1 for same-host reverse-proxy deployments
   --dry-run          Preview generated changes without writing to disk
@@ -204,7 +204,6 @@ export function renderEnvContent(
   sourceText,
   {
     jwtSecret = generateSecretHex(32),
-    aiEncryptionKey = generateSecretHex(32),
     onlyIfEmpty = false,
     httpLocal = false,
     bindLoopback = false,
@@ -212,11 +211,6 @@ export function renderEnvContent(
     origin = null,
   } = {},
 ) {
-  let effectiveAiKey = aiEncryptionKey;
-  while (effectiveAiKey === jwtSecret) {
-    effectiveAiKey = generateSecretHex(32);
-  }
-
   const normalized = sourceText.replace(/\r\n/g, '\n');
   const hadTrailingNewline = normalized.endsWith('\n');
   let lines = hadTrailingNewline ? normalized.slice(0, -1).split('\n') : normalized.split('\n');
@@ -226,10 +220,6 @@ export function renderEnvContent(
   const jwtRes = setOrAppendEnvKey(lines, 'JWT_SECRET', jwtSecret, { onlyIfEmpty });
   lines = jwtRes.lines;
   if (jwtRes.updated) changedKeys.push('JWT_SECRET');
-
-  const aiRes = setOrAppendEnvKey(lines, 'AI_ENCRYPTION_KEY', effectiveAiKey, { onlyIfEmpty });
-  lines = aiRes.lines;
-  if (aiRes.updated) changedKeys.push('AI_ENCRYPTION_KEY');
 
   if (httpLocal) {
     const cookieRes = setOrAppendEnvKey(lines, 'COOKIE_SECURE', 'false');
@@ -269,6 +259,37 @@ export function renderEnvContent(
   };
 }
 
+export function extractEnvValue(content, key) {
+  const match = String(content ?? '').match(new RegExp(`^\\s*${key}\\s*=(.*)$`, 'm'));
+  return match ? match[1].trim() : null;
+}
+
+export function buildPostInitNotices(content, { origin = null } = {}) {
+  const notices = [];
+  const cookieSecure = (extractEnvValue(content, 'COOKIE_SECURE') ?? '').toLowerCase();
+  const corsOrigins = extractEnvValue(content, 'CORS_ORIGINS') ?? '';
+  const hasDefaultLocalhostOrigin =
+    /(?:^|,)http:\/\/localhost:3000(?:,|$)/.test(corsOrigins) ||
+    /(?:^|,)http:\/\/127\.0\.0\.1:3000(?:,|$)/.test(corsOrigins);
+
+  if (!origin && cookieSecure === 'true' && hasDefaultLocalhostOrigin) {
+    notices.push(
+      '[init-env] NOTICE: COOKIE_SECURE=true while CORS_ORIGINS is still set to http://localhost:3000.\n' +
+        '  - Local / LAN plain HTTP testing: re-run with `--http-local --force` (sets COOKIE_SECURE=false so browsers send login cookies over HTTP).\n' +
+        '  - Production HTTPS behind reverse proxy: re-run with `--bind-loopback --origin=https://desk.example.com --force`.',
+    );
+  }
+
+  const allowRegistration = (extractEnvValue(content, 'ALLOW_REGISTRATION') ?? '').toLowerCase();
+  if (allowRegistration !== 'false') {
+    notices.push(
+      '[init-env] TIP: For personal self-hosted instances, set ALLOW_REGISTRATION=false (or MAX_USERS=1) in .env and restart after registering your first account.',
+    );
+  }
+
+  return notices;
+}
+
 export function initEnvFile(options) {
   const {
     templatePath,
@@ -285,7 +306,7 @@ export function initEnvFile(options) {
   const targetExists = fs.existsSync(outPath);
   if (targetExists && !force && !fillMissing) {
     throw new Error(
-      `Destination "${outPath}" already exists. Pass --fill-missing to populate empty secrets or --force to overwrite.`,
+      `Destination "${outPath}" already exists. Pass --fill-missing to populate an empty secret or --force to overwrite.`,
     );
   }
 
@@ -315,11 +336,14 @@ export function initEnvFile(options) {
     }
   }
 
+  const notices = buildPostInitNotices(content, { origin });
+
   return {
     outPath,
     sourcePath,
     changedKeys,
     dryRun,
+    notices,
   };
 }
 
@@ -344,11 +368,17 @@ function main() {
       console.log(
         `[init-env] DRY RUN — Would write ${relOut} (updated keys: ${result.changedKeys.join(', ') || 'none'}).`,
       );
+      for (const notice of result.notices) {
+        console.log(notice);
+      }
       return;
     }
     console.log(
       `[init-env] OK — Generated ${relOut} (updated keys: ${result.changedKeys.join(', ') || 'none'}).`,
     );
+    for (const notice of result.notices) {
+      console.log(notice);
+    }
     console.log('[init-env] Next steps:');
     console.log('  1. Review CORS_ORIGINS / COOKIE_SECURE / BIND_HOST in .env as needed.');
     console.log('  2. Start with GHCR prebuilt image: docker compose up -d');

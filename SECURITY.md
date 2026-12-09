@@ -36,18 +36,16 @@ WebDesk 仅对当前最新的主线发布版本提供安全修复支持：
 
 在公网或多人环境中自托管 WebDesk 时，请务必逐项核对以下安全配置：
 
-- [ ] **高熵独立密钥与 Docker Secrets / 平滑轮换**：使用 `node scripts/init-env.mjs`（或 `webdesk-backend --init-env` / `openssl rand -hex 32`）生成独立的 `JWT_SECRET` 与 `AI_ENCRYPTION_KEY`（均不少于 32 字节且互不相同）；支持通过 `JWT_SECRET_FILE` / `AI_ENCRYPTION_KEY_FILE` 从 Docker Secrets 文件挂载加载，轮换时通过 `JWT_SECRET_PREVIOUS` / `AI_ENCRYPTION_KEY_PREVIOUS` 实现无停机过渡。
+- [ ] **高熵密钥与 Docker Secrets / 平滑轮换**：使用 `node scripts/init-env.mjs`（或 `webdesk-backend --init-env` / `openssl rand -hex 32`）生成高熵 `JWT_SECRET`（不少于 32 字节）；支持通过 `JWT_SECRET_FILE` 从 Docker Secrets 文件挂载加载，轮换时通过 `JWT_SECRET_PREVIOUS`（或 `JWT_SECRET_PREVIOUS_FILE`）实现无停机过渡。
 - [ ] **生产模式与禁用开发模式**：确保 `WEBDESK_ENV=production` 且 `DEV_MODE=false`（后端启动时会拒绝在生产环境启用 `DEV_MODE=true`）。
 - [ ] **强制 HTTPS 与 Cookie 安全**：公网 HTTPS 反向代理后保持 `COOKIE_SECURE=true`；仅在本机或内网纯 HTTP 调试时设为 `false`。
 - [ ] **反代回环隔离与可信边界**：
   - 同机使用 Nginx / Caddy / Traefik 反代时，在 `.env` 中设置 `BIND_HOST=127.0.0.1`，防止外部流量绕过反代直连容器 3000 端口；
   - 仅在受控反代后开启 `TRUST_PROXY_HEADERS=true`，并将反代来源 IP/网段（Docker Bridge 场景含 `172.16.0.0/12`）精确配置到 `TRUSTED_PROXIES`。
 - [ ] **严格 CORS 与扩展白名单**：将 `CORS_ORIGINS` 收紧为实际部署域名（禁止 `*`），按需配置 `ALLOWED_EXTENSION_IDS`。
-- [ ] **注册与用户规模控制**：个人私有自托管在完成首个账号注册后，建议设置 `ALLOW_REGISTRATION=false`（或通过 `MAX_USERS=1` 限制最大注册人数）。
-- [ ] **AI 代理与 SSRF 防护**：
-  - 非本地公网自定义 `baseUrl` 强制要求 `https://`；公网部署保持 `AI_REQUIRE_AUTH_FOR_PROXY=true` 与 `AI_ALLOW_LOCAL_BASE_URL=false`；
-  - 仅在自托管需访问本机或局域网 Ollama / LM Studio 时开启 `AI_ALLOW_LOCAL_BASE_URL=true`，并通过 `AI_ALLOWED_LOCAL_PORTS`（默认 `11434,1234`）与 `AI_ALLOWED_LOCAL_HOSTS` 严格限定允许访问的主机与端口。
-- [ ] **可选指标端点鉴权**：若启用 Prometheus `/metrics` / `/api/v1/metrics` 采集，请配置高熵 `METRICS_TOKEN` 并避免将指标端点暴露至公网（未配置时默认返回 `404` 关闭）。
+- [ ] **注册与用户规模控制**：个人私有自托管在完成首个账号注册后，建议设置 `ALLOW_REGISTRATION=false`（或通过 `MAX_USERS=1` 限制最大注册人数）；若不希望公网匿名写入 6 位桌面分享短码，可设置 `SHARE_REQUIRE_AUTH=true`。
+- [ ] **SSRF 与出站代理防护**：后端出站 HTTP 客户端统一启用 `.no_proxy()` 与 DNS 解析级私网/回环/链路本地/云元数据 IP 阻断；配置外置 `DAILY_HOT_API_URL` 时仍强制拦截云元数据与链路本地地址。
+- [ ] **可选指标端点鉴权**：若启用 Prometheus `/metrics` / `/api/v1/metrics` 采集，请配置长度不少于 32 字节的高熵 `METRICS_TOKEN`（生产/严格模式强制校验长度 >= 32 字节并附带鉴权失败限流）并避免将指标端点暴露至公网（未配置时默认返回 `404` 关闭）。
 - [ ] **最小权限容器运行**：
   - 默认 `docker-compose.yml` 已启用 `read_only: true`、`no-new-privileges:true`、`cap_drop: [ALL]`；
   - 在 Kubernetes 或极致无特权场景中，优先使用 `runtime-rootless` 构建目标或预先 `chown -R 1000:1000 ./data` 并启用 `user: "1000:1000"` + 移除 `cap_add`。

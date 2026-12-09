@@ -156,7 +156,7 @@ export const AboutSettingsPanel: React.FC = () => {
       <CardGroup title="核心特性">
         <div className="p-4 grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs text-[var(--mac-text-primary)]">
           {[
-            '5 档尺寸自由跨区拖拽、建夹与 10 款多实例微件',
+            '5 档尺寸自由跨区拖拽、建夹与 9 款多实例微件',
             '19 款搜索引擎 + 同屏本地书签/便签/工具混合直达',
             'Iconify 20万+ 在线矢量图标着色与 2x 安全光栅化',
             '6 位短码免登录 Gzip 快传、扫码试玩与 4 套预设画廊',

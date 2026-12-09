@@ -22,9 +22,10 @@ use crate::{
         ClientIp,
     },
     models::{
-        ApiResponse, AppState, AuthResponse, DeleteAccountRequest, DeleteAccountResponse,
-        LoginRequest, LogoutResponse, RegisterRequest, UpdatePasswordRequest, UpdateProfileRequest,
-        UpdatedResponse, UserProfile, UserRow, ARGON2_ACQUIRE_TIMEOUT,
+        is_safe_relative_asset_path, ApiResponse, AppState, AuthResponse, DeleteAccountRequest,
+        DeleteAccountResponse, LoginRequest, LogoutResponse, RegisterRequest,
+        UpdatePasswordRequest, UpdateProfileRequest, UpdatedResponse, UserProfile, UserRow,
+        ARGON2_ACQUIRE_TIMEOUT,
     },
 };
 
@@ -84,7 +85,7 @@ fn validate_avatar_url(raw: &str) -> AppResult<Option<String>> {
         return Err(AppError::BadRequest("头像链接包含非法字符".to_string()));
     }
     if trimmed.starts_with("/uploads/") {
-        if trimmed.contains("..") || trimmed.contains('\\') {
+        if !is_safe_relative_asset_path(trimmed) {
             return Err(AppError::BadRequest("无效的站内头像路径".to_string()));
         }
         return Ok(Some(trimmed.to_string()));

@@ -15,7 +15,8 @@ fn print_cli_help() {
             "  webdesk-backend --reset-password <user> [<new_password>] Reset user password & revoke active tokens\n",
             "  webdesk-backend --backup <output_db_path>                Online SQLite backup via VACUUM INTO\n",
             "  webdesk-backend --init-env [<output_path>] [--force]     Generate .env with strong random secrets\n",
-            "  webdesk-backend --help                                   Show this help message\n"
+            "  webdesk-backend --version, -V                            Show version information\n",
+            "  webdesk-backend --help, -h                               Show this help message\n"
         ),
         env!("CARGO_PKG_VERSION")
     );
@@ -28,8 +29,17 @@ fn resolve_database_url_from_env() -> String {
         .unwrap_or_else(|| "sqlite:data/webdesk.db?mode=rwc".to_string())
 }
 
-#[tokio::main]
-async fn main() {
+fn build_current_thread_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap_or_else(|err| {
+            eprintln!("Error: failed to initialize lightweight runtime: {err}");
+            std::process::exit(1);
+        })
+}
+
+fn main() {
     if !Path::new(".env").exists() && Path::new("backend/.env").is_file() {
         let _ = dotenvy::from_path("backend/.env");
     } else {
@@ -38,10 +48,17 @@ async fn main() {
 
     let args: Vec<String> = std::env::args().skip(1).collect();
 
+    // Handle all CLI subcommands BEFORE creating a multi-threaded Tokio runtime so
+    // lightweight invocations (`--healthcheck`, `--version`, `--help`, `--init-env`, etc.)
+    // never spawn N CPU-core worker threads or hit tight container `pids_limit` budgets.
     if let Some(first) = args.first().map(String::as_str) {
         match first {
             "--help" | "-h" => {
                 print_cli_help();
+                return;
+            }
+            "--version" | "-V" => {
+                println!("webdesk-backend {}", env!("CARGO_PKG_VERSION"));
                 return;
             }
             "--healthcheck" => {
@@ -50,54 +67,8 @@ async fn main() {
                     .and_then(|raw| raw.trim().parse::<u16>().ok())
                     .filter(|&p| p > 0)
                     .unwrap_or(3000);
-                let ok = webdesk_backend::run_healthcheck_probe(port).await;
+                let ok = webdesk_backend::run_healthcheck_probe_sync(port);
                 std::process::exit(if ok { 0 } else { 1 });
-            }
-            "--reset-password" => {
-                let Some(account) = args.get(1) else {
-                    eprintln!(
-                        "Error: --reset-password requires <username> (and optional <new_password> or WEBDESK_NEW_PASSWORD/stdin)"
-                    );
-                    std::process::exit(1);
-                };
-                let new_password =
-                    match ops::resolve_cli_new_password(args.get(2).map(String::as_str)) {
-                        Ok(pw) => pw,
-                        Err(err) => {
-                            eprintln!("Error: {err}");
-                            std::process::exit(1);
-                        }
-                    };
-                let db_url = resolve_database_url_from_env();
-                match ops::run_reset_password_cli(&db_url, account, new_password).await {
-                    Ok(()) => {
-                        println!(
-                            "Password reset succeeded for account '{account}'; all previous tokens revoked."
-                        );
-                        return;
-                    }
-                    Err(err) => {
-                        eprintln!("Error: {err}");
-                        std::process::exit(1);
-                    }
-                }
-            }
-            "--backup" => {
-                let Some(out_arg) = args.get(1) else {
-                    eprintln!("Error: --backup requires <output_db_path>");
-                    std::process::exit(1);
-                };
-                let db_url = resolve_database_url_from_env();
-                match ops::run_backup_cli(&db_url, Path::new(out_arg)).await {
-                    Ok(()) => {
-                        println!("SQLite backup written cleanly to {out_arg}");
-                        return;
-                    }
-                    Err(err) => {
-                        eprintln!("Error: {err}");
-                        std::process::exit(1);
-                    }
-                }
             }
             "--init-env" => {
                 let force = args.iter().any(|a| a == "--force");
@@ -118,6 +89,54 @@ async fn main() {
                     }
                 }
             }
+            "--reset-password" => {
+                let Some(account) = args.get(1) else {
+                    eprintln!(
+                        "Error: --reset-password requires <username> (and optional <new_password> or WEBDESK_NEW_PASSWORD/stdin)"
+                    );
+                    std::process::exit(1);
+                };
+                let new_password =
+                    match ops::resolve_cli_new_password(args.get(2).map(String::as_str)) {
+                        Ok(pw) => pw,
+                        Err(err) => {
+                            eprintln!("Error: {err}");
+                            std::process::exit(1);
+                        }
+                    };
+                let db_url = resolve_database_url_from_env();
+                let rt = build_current_thread_runtime();
+                match rt.block_on(ops::run_reset_password_cli(&db_url, account, new_password)) {
+                    Ok(()) => {
+                        println!(
+                            "Password reset succeeded for account '{account}'; all previous tokens revoked."
+                        );
+                        return;
+                    }
+                    Err(err) => {
+                        eprintln!("Error: {err}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            "--backup" => {
+                let Some(out_arg) = args.get(1) else {
+                    eprintln!("Error: --backup requires <output_db_path>");
+                    std::process::exit(1);
+                };
+                let db_url = resolve_database_url_from_env();
+                let rt = build_current_thread_runtime();
+                match rt.block_on(ops::run_backup_cli(&db_url, Path::new(out_arg))) {
+                    Ok(()) => {
+                        println!("SQLite backup written cleanly to {out_arg}");
+                        return;
+                    }
+                    Err(err) => {
+                        eprintln!("Error: {err}");
+                        std::process::exit(1);
+                    }
+                }
+            }
             other if other.starts_with('-') => {
                 eprintln!("Unknown CLI option: {other}");
                 print_cli_help();
@@ -127,6 +146,17 @@ async fn main() {
         }
     }
 
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap_or_else(|err| {
+            eprintln!("Error: failed to initialize Tokio runtime: {err}");
+            std::process::exit(1);
+        });
+    rt.block_on(run_server());
+}
+
+async fn run_server() {
     let raw_log_format = std::env::var("LOG_FORMAT").unwrap_or_else(|_| "text".to_string());
     ops::init_tracing(&raw_log_format);
 

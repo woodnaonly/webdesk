@@ -76,12 +76,13 @@ export const WEB_STORAGE_KEYS = {
   GUEST_DIRTY: 'webdesk_guest_dirty',
   CLOUD_DIRTY: 'webdesk_cloud_dirty',
   CLOUD_DIRTY_USER_PREFIX: 'webdesk_cloud_dirty:',
-  AI_CONFIG: 'webdesk_ai_config_v1',
-  AI_CONFIG_USER_PREFIX: 'webdesk_ai_config_v1:',
-  AI_SESSIONS: 'webdesk_ai_sessions_v1',
-  AI_SESSIONS_USER_PREFIX: 'webdesk_ai_sessions_v1:',
   POTATO_DETECT: 'webdesk_potato_detect_v1',
 } as const;
+
+export const SESSION_PRIVACY_PREFIXES = [
+  WEB_STORAGE_KEYS.USER_CONFIG_PREFIX,
+  WEB_STORAGE_KEYS.CLOUD_DIRTY_USER_PREFIX,
+] as const;
 
 export const EXTENSION_STORAGE_KEYS = {
   SERVER_URL: 'webdesk_server_url',
@@ -125,6 +126,21 @@ export interface ExtensionMetadata {
   updatedAt: number;
 }
 
+export interface WebDeskPreloadPayload extends Record<string, unknown> {
+  __preloadError?: boolean;
+  __preloadErrorMessage?: string;
+  __preloadSessionResolved?: boolean;
+  __clearSensitive?: () => void;
+  clearSensitive?: () => void;
+}
+
+export interface WebDeskPreloadGlobal {
+  __WEBDESK_PRELOAD__?: Promise<WebDeskPreloadPayload> & {
+    clearSensitive?: () => void;
+  };
+  __WEBDESK_CLEAR_PRELOAD__?: () => void;
+}
+
 export function buildAccountScopedStorageKey(
   baseKey: string,
   userId?: string | number | null,
@@ -153,7 +169,6 @@ export const WIDGET_TYPES = [
   'notes',
   'pomodoro',
   'translate',
-  'ai',
   'clock',
   'countdown',
   'hotlist',
@@ -168,7 +183,6 @@ export const WidgetTypeEnum = {
   NOTES: 'notes',
   POMODORO: 'pomodoro',
   TRANSLATE: 'translate',
-  AI: 'ai',
   CLOCK: 'clock',
   COUNTDOWN: 'countdown',
   HOTLIST: 'hotlist',
@@ -190,7 +204,6 @@ export const SYSTEM_ACTIONS = [
   'guide',
   'json-tool',
   'qrcode-tool',
-  'ai-chat',
   'translate-tool',
 ] as const;
 export type SystemAction = (typeof SYSTEM_ACTIONS)[number];
@@ -258,7 +271,6 @@ export const DEFAULT_EXTENSION_ID = 'gcjapfhfjkajhphodmbapdfgafoodajg' as const;
 export const DEFAULT_TRUSTED_PROXIES = ['127.0.0.1/32', '::1/128'] as const;
 
 export const RATE_LIMIT_DEFAULTS = {
-  AI_CHAT_PER_MIN: 30,
   DIRECTORY_PROXY_PER_MIN: 60,
   UPLOAD_PER_MIN: 20,
   CONFIG_WRITE_PER_MIN: 60,
@@ -287,5 +299,4 @@ export const QUOTA_LIMITS = {
   MAX_AUTO_BACKUPS: 20,
   MAX_PENDING_BOOKMARKS: 200,
   MIN_PROD_JWT_SECRET_BYTES: 32,
-  MIN_PROD_ENCRYPTION_KEY_BYTES: 32,
 } as const;

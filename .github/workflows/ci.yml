@@ -73,8 +73,7 @@ jobs:
         working-directory: backend
         run: cargo test --locked
 
-      - name: Run Cargo dependency security audit (strict on scheduled runs, advisory on PR/push)
-        continue-on-error: ${{ github.event_name != 'schedule' }}
+      - name: Run Cargo dependency security audit (blocking gate)
         uses: rustsec/audit-check@v2.0.0
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
@@ -114,14 +113,13 @@ jobs:
       - name: Run Biome formatting check
         run: pnpm format:check
 
-      - name: Audit production npm dependencies (strict on scheduled runs, advisory on PR/push)
-        continue-on-error: ${{ github.event_name != 'schedule' }}
+      - name: Audit production npm dependencies (blocking high/critical gate)
         run: pnpm audit --prod --audit-level=high --registry=https://registry.npmjs.org
 
       - name: Run TypeScript typecheck (shared, app, tests & extension)
         run: pnpm typecheck
 
-      - name: Run shared, scripts, frontend & extension unit tests
+      - name: Run shared, scripts, frontend & extension unit and DOM tests
         run: pnpm test:shared && pnpm test:scripts && pnpm test:frontend && pnpm test:extension
 
       - name: Build frontend & MV3 extension
@@ -130,12 +128,11 @@ jobs:
       - name: Audit Chrome Web Store Manifest V3 policy
         run: pnpm audit:extension
 
-      - name: Build & verify Firefox MV3 extension
+      - name: Build & audit Firefox MV3 extension
         run: |
           set -euo pipefail
-          pnpm --dir extension build:firefox
-          test -f extension/dist-firefox/manifest.json
-          node -e 'const fs = require("node:fs"); const m = JSON.parse(fs.readFileSync("extension/dist-firefox/manifest.json", "utf8")); if (!m.browser_specific_settings?.gecko?.id || !Array.isArray(m.background?.scripts) || m.minimum_chrome_version !== undefined) { throw new Error("Invalid Firefox MV3 manifest"); }'
+          pnpm build:firefox
+          pnpm audit:firefox
 
       - name: Package Chrome MV3 extension ZIP (reusing built dist)
         run: pnpm zip:extension
@@ -181,7 +178,7 @@ jobs:
       - name: Audit Chrome MV3 manifest on Windows
         run: pnpm audit:manifest
 
-      - name: Run shared, frontend & extension unit tests on Windows
+      - name: Run shared, frontend & extension unit and DOM tests on Windows
         run: |
           pnpm test:shared
           pnpm test:frontend
@@ -197,14 +194,15 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
+      - name: Lint docker-entrypoint.sh with ShellCheck
+        run: shellcheck docker-entrypoint.sh
+
       - name: Validate Docker Compose configurations (GHCR, Docker Secrets & local build override)
         run: |
           set -euo pipefail
           JWT_SECRET="ci-validation-jwt-secret-at-least-32-bytes-long-01" \
-          AI_ENCRYPTION_KEY="ci-validation-ai-encryption-key-distinct-32-bytes" \
             docker compose config -q
           JWT_SECRET_FILE="/run/secrets/jwt_secret" \
-          AI_ENCRYPTION_KEY_FILE="/run/secrets/ai_encryption_key" \
             docker compose config -q
           docker compose -f docker-compose.yml -f docker-compose.build.yml config -q
 
@@ -237,16 +235,16 @@ jobs:
           vuln-type: 'os,library'
           severity: 'HIGH,CRITICAL'
 
-      - name: Verify offline CLI subcommands (--help & --init-env) on read-only runtime image
+      - name: Verify offline CLI subcommands (--help, --version & --init-env) on read-only runtime image
         run: |
           set -euo pipefail
           INIT_ENV_DIR="${RUNNER_TEMP}/webdesk-ci-init-env"
           mkdir -p "${INIT_ENV_DIR}"
           docker run --rm --read-only webdesk:ci-verify --help
+          docker run --rm --read-only webdesk:ci-verify --version
           docker run --rm --read-only -v "${INIT_ENV_DIR}:/out" webdesk:ci-verify --init-env /out/.env
           test -s "${INIT_ENV_DIR}/.env"
           grep -q '^JWT_SECRET=' "${INIT_ENV_DIR}/.env"
-          grep -q '^AI_ENCRYPTION_KEY=' "${INIT_ENV_DIR}/.env"
 
       - name: Run default runtime container smoke & HEALTHCHECK verification
         run: |
@@ -269,7 +267,6 @@ jobs:
             -v "${SMOKE_DATA_DIR}:/app/data" \
             -p 127.0.0.1:3000:3000 \
             -e JWT_SECRET="ci-smoke-test-jwt-secret-at-least-32-bytes-long-01" \
-            -e AI_ENCRYPTION_KEY="ci-smoke-test-ai-encryption-key-distinct-32-bytes" \
             -e COOKIE_SECURE="false" \
             webdesk:ci-verify
           trap 'docker inspect --format="{{json .State.Health}}" webdesk-ci-smoke || true; docker logs webdesk-ci-smoke || true; docker rm -f webdesk-ci-smoke >/dev/null 2>&1 || true' EXIT
@@ -306,7 +303,6 @@ jobs:
             -v "${NONROOT_DATA_DIR}:/app/data" \
             -p 127.0.0.1:3001:3000 \
             -e JWT_SECRET="ci-smoke-test-jwt-secret-at-least-32-bytes-long-01" \
-            -e AI_ENCRYPTION_KEY="ci-smoke-test-ai-encryption-key-distinct-32-bytes" \
             -e COOKIE_SECURE="false" \
             webdesk:ci-verify-rootless
           trap 'docker inspect --format="{{json .State.Health}}" webdesk-ci-nonroot || true; docker logs webdesk-ci-nonroot || true; docker rm -f webdesk-ci-nonroot >/dev/null 2>&1 || true' EXIT

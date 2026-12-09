@@ -238,11 +238,23 @@ describe('Service Worker (frontend/public/sw.js) runtime policy', () => {
             return bucket.get(toKey(req));
           },
           async put(req: Request | string, res: MockResponse) {
-            bucket.set(toKey(req), res);
+            const key = toKey(req);
+            bucket.delete(key);
+            bucket.set(key, res);
           },
           async add(req: Request | string) {
             const res = await fetchMock(req);
-            bucket.set(toKey(req), res);
+            const key = toKey(req);
+            bucket.delete(key);
+            bucket.set(key, res);
+          },
+          async delete(req: Request | string) {
+            return bucket.delete(toKey(req));
+          },
+          async keys() {
+            return Array.from(bucket.keys()).map((key) => ({
+              url: new URL(key, 'https://desk.example.com').href,
+            }));
           },
         };
       },
@@ -408,13 +420,13 @@ describe('Service Worker (frontend/public/sw.js) runtime policy', () => {
 
     await harness.dispatchLifecycle('install');
     assert.equal(harness.skipWaitingCalled, true);
-    assert.ok(harness.store.get('webdesk-pwa-v1')?.has('/index.html'));
-    assert.ok(harness.store.get('webdesk-pwa-v1')?.has('/manifest.webmanifest'));
+    assert.ok(harness.store.get('webdesk-pwa-dev')?.has('/index.html'));
+    assert.ok(harness.store.get('webdesk-pwa-dev')?.has('/manifest.webmanifest'));
 
     await harness.dispatchLifecycle('activate');
     assert.equal(harness.clientsClaimCalled, true);
     assert.equal(harness.store.has('webdesk-pwa-v0'), false, 'Old SW cache must be deleted');
-    assert.equal(harness.store.has('webdesk-pwa-v1'), true, 'Active SW cache must remain');
+    assert.equal(harness.store.has('webdesk-pwa-dev'), true, 'Active SW cache must remain');
     assert.equal(harness.store.has('other-app-cache'), true, 'Unrelated caches must be untouched');
   });
 
@@ -500,10 +512,57 @@ describe('Service Worker (frontend/public/sw.js) runtime policy', () => {
       url: 'https://desk.example.com/assets/no-store.js',
     });
     assert.equal(
-      harness.store.get('webdesk-pwa-v1')?.has('/assets/no-store.js'),
+      harness.store.get('webdesk-pwa-dev')?.has('/assets/no-store.js'),
       false,
       'Cache-Control: no-store must not be cached',
     );
+  });
+
+  it('evicts oldest /assets/* cache entries using LRU cap while preserving recently accessed assets', async () => {
+    const harness = createSwHarness({
+      fetchImpl: async (req) => {
+        const urlStr = typeof req === 'string' ? req : req.url;
+        return makeResponse(`asset:${new URL(urlStr).pathname}`, {
+          headers: { 'content-type': 'application/javascript; charset=utf-8' },
+        });
+      },
+    });
+
+    // Populate 80 hashed assets (0..79)
+    for (let i = 0; i < 80; i += 1) {
+      await harness.dispatchFetch({
+        url: `https://desk.example.com/assets/chunk-${i}.js`,
+      });
+    }
+
+    // Touch chunk-0 so it moves to the MRU tail and survives eviction
+    const hitChunk0 = await harness.dispatchFetch({
+      url: 'https://desk.example.com/assets/chunk-0.js',
+    });
+    assert.equal(hitChunk0.response?.body, 'asset:/assets/chunk-0.js');
+
+    // Fetch 5 more hashed assets (80..84) -> should evict oldest untouched entries (chunk-1..chunk-5)
+    for (let i = 80; i < 85; i += 1) {
+      await harness.dispatchFetch({
+        url: `https://desk.example.com/assets/chunk-${i}.js`,
+      });
+    }
+
+    const bucket = harness.store.get('webdesk-pwa-dev');
+    assert.ok(bucket, 'Active SW cache bucket must exist');
+    const assetKeys = Array.from(bucket.keys()).filter((k) => k.startsWith('/assets/'));
+    assert.equal(assetKeys.length, 80, 'Hashed /assets/* cache must be bounded to LRU cap (80)');
+    assert.equal(
+      bucket.has('/assets/chunk-0.js'),
+      true,
+      'Recently touched chunk-0 must survive LRU',
+    );
+    assert.equal(
+      bucket.has('/assets/chunk-1.js'),
+      false,
+      'Oldest untouched chunk-1 must be evicted',
+    );
+    assert.equal(bucket.has('/assets/chunk-84.js'), true, 'Newest chunk-84 must be retained');
   });
 });
 
@@ -1035,12 +1094,12 @@ describe('WallpaperLayer caching/storage resilience and GuideModal copy', () => 
     assert.match(wallpaperSource, /requestIdleCallback/);
   });
 
-  it('updates GuideModal widget count to 10 and documents Ctrl/Cmd+K & Ctrl/Cmd+Shift+?', () => {
+  it('updates GuideModal widget count to 9 and documents Ctrl/Cmd+K & Ctrl/Cmd+Shift+?', () => {
     const guideSource = fs.readFileSync(
       path.join(FRONTEND_SRC_DIR, 'components/modals/GuideModal.tsx'),
       'utf8',
     );
-    assert.match(guideSource, /10 款开箱即用小组件/);
+    assert.match(guideSource, /9 款开箱即用小组件/);
     assert.doesNotMatch(guideSource, /5 款开箱即用小组件/);
     assert.match(guideSource, /Ctrl\/Cmd \+ K/);
     assert.match(guideSource, /Ctrl\/Cmd \+ Shift \+ \?/);

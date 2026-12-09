@@ -7,17 +7,8 @@ import {
 } from '../src/utils/cssSafety.ts';
 import { isSafeColorOrGradient } from '../src/utils/bookmarks.ts';
 import {
-  GUEST_AI_CONFIG_STORAGE_KEY,
-  GUEST_AI_SESSIONS_STORAGE_KEY,
-  getAiConfigStorageKeyForUser,
-  getAiSessionsStorageKeyForUser,
-  readAccountScopedAiConfig,
-  readAccountScopedAiSessions,
-  sanitizeStoredAiConfig,
-  sanitizeStoredAiMessage,
-  sanitizeStoredAiSessions,
-  saveAccountScopedAiConfig,
-  saveAccountScopedAiSessions,
+  GUEST_CONFIG_STORAGE_KEY,
+  getConfigStorageKeyForUser,
   type StorageLike,
 } from '../src/utils/accountStorage.ts';
 import {
@@ -36,7 +27,6 @@ import {
 } from '../src/utils/extensionBridge.ts';
 import { mergeWithDefaults } from '../src/store/desktop/configSanitizer.ts';
 import { createDefaultSettings, loadPresetsAsync } from '../src/data/defaultPresets.ts';
-import type { LocalAiConfig } from '../src/types/index.ts';
 import {
   API_ERROR_CODES,
   API_SUCCESS_CODE,
@@ -323,86 +313,7 @@ describe('P0-P3 security & architecture regressions', () => {
     });
   });
 
-  describe('2. Account-isolated AI storage & extensionBridge token single source of truth', () => {
-    const DEFAULT_AI: LocalAiConfig = {
-      baseUrl: 'https://api.openai.com/v1',
-      apiKey: '',
-      model: 'gpt-4o-mini',
-      syncEnabled: false,
-      systemPrompt: '默认提示词',
-    };
-
-    it('isolates AI configs & chat sessions per userId and repairs corrupted JSON entries', () => {
-      const storage = createMemoryStorage();
-
-      assert.equal(getAiConfigStorageKeyForUser(null), GUEST_AI_CONFIG_STORAGE_KEY);
-      assert.equal(getAiConfigStorageKeyForUser(101), 'webdesk_ai_config_v1:101');
-      assert.equal(getAiSessionsStorageKeyForUser(null), GUEST_AI_SESSIONS_STORAGE_KEY);
-      assert.equal(getAiSessionsStorageKeyForUser('202'), 'webdesk_ai_sessions_v1:202');
-
-      // User 101 saves private unmanaged API key & confidential session
-      saveAccountScopedAiConfig(
-        { ...DEFAULT_AI, apiKey: 'sk-user-101-secret', model: 'deepseek-chat' },
-        101,
-        storage,
-      );
-      saveAccountScopedAiSessions(
-        [
-          {
-            id: 'chat-101',
-            title: 'User 101 私密对话',
-            messages: [{ role: 'user', content: '我的私有密钥架构' }],
-            updatedAt: '2026-12-08T08:00:00.000Z',
-          },
-        ],
-        101,
-        storage,
-      );
-
-      // Guest and User 202 never see User 101's API key or chat sessions
-      assert.equal(readAccountScopedAiConfig(null, DEFAULT_AI, storage).apiKey, '');
-      assert.equal(readAccountScopedAiConfig(202, DEFAULT_AI, storage).apiKey, '');
-      assert.deepEqual(readAccountScopedAiSessions(null, storage), []);
-      assert.deepEqual(readAccountScopedAiSessions(202, storage), []);
-
-      // User 101 reads back own isolated data accurately
-      assert.equal(
-        readAccountScopedAiConfig(101, DEFAULT_AI, storage).apiKey,
-        'sk-user-101-secret',
-      );
-      assert.equal(readAccountScopedAiSessions(101, storage)[0]?.title, 'User 101 私密对话');
-
-      // Runtime guards filter out corrupted sessions/messages without crashing
-      const dirtySessions: unknown = [
-        null,
-        'not-an-object',
-        { id: '', title: '空 ID', messages: [] },
-        { id: 'broken-msgs', title: '非数组消息', messages: { bad: true } },
-        {
-          id: '  valid-session  ',
-          title: '部分损坏消息修复',
-          messages: [
-            null,
-            { role: 'hacker', content: '非法角色' },
-            { role: 'user', content: 12345 },
-            { role: 'user', content: '保留正常提问' },
-            { role: 'assistant', content: '保留正常回答' },
-          ],
-          updatedAt: '',
-        },
-      ];
-      const repaired = sanitizeStoredAiSessions(dirtySessions);
-      assert.equal(repaired.length, 1);
-      assert.equal(repaired[0].id, 'valid-session');
-      assert.deepEqual(repaired[0].messages, [
-        { role: 'user', content: '保留正常提问' },
-        { role: 'assistant', content: '保留正常回答' },
-      ]);
-
-      assert.equal(sanitizeStoredAiMessage({ role: 'invalid', content: 'x' }), null);
-      assert.deepEqual(sanitizeStoredAiConfig(['bad-array'], DEFAULT_AI), DEFAULT_AI);
-    });
-
+  describe('2. extensionBridge token single source of truth', () => {
     it('keeps Web mode JWT strictly memory-only and actively purges legacy localStorage tokens', async () => {
       const localStorage = installMockWindow('https://webdesk.dyos.top');
       delete globalRecord.chrome;
@@ -532,12 +443,12 @@ describe('P0-P3 security & architecture regressions', () => {
 
       // Verify storage key parity between @webdesk/shared and frontend modules
       assert.equal(
-        buildAccountScopedStorageKey(WEB_STORAGE_KEYS.AI_CONFIG, 42),
-        getAiConfigStorageKeyForUser(42),
+        buildAccountScopedStorageKey(WEB_STORAGE_KEYS.GUEST_CONFIG, 42),
+        getConfigStorageKeyForUser(42),
       );
       assert.equal(
-        buildAccountScopedStorageKey(WEB_STORAGE_KEYS.AI_CONFIG, null),
-        GUEST_AI_CONFIG_STORAGE_KEY,
+        buildAccountScopedStorageKey(WEB_STORAGE_KEYS.GUEST_CONFIG, null),
+        GUEST_CONFIG_STORAGE_KEY,
       );
       assert.equal(buildPendingBookmarkKey('abc'), getPendingBookmarkStorageKey('abc'));
       assert.equal(EXTENSION_STORAGE_KEYS.AUTH_TOKEN, EXT_STORAGE_KEYS.AUTH_TOKEN);
@@ -545,6 +456,7 @@ describe('P0-P3 security & architecture regressions', () => {
       // Verify widget, tile size, share TTL type guards, and aligned 100MB upload quota
       assert.equal(isWidgetType('pomodoro'), true);
       assert.equal(isWidgetType('hotlist'), true);
+      assert.equal(isWidgetType('ai'), false);
       assert.equal(isWidgetType('non-existent'), false);
       assert.equal(isItemSize('4x2'), true);
       assert.equal(isItemSize('8x8'), false);
@@ -552,7 +464,7 @@ describe('P0-P3 security & architecture regressions', () => {
       assert.equal(isShareTtl('30d'), false);
       assert.equal(QUOTA_LIMITS.DEFAULT_MAX_UPLOAD_QUOTA_MB, 100);
       assert.equal(QUOTA_LIMITS.MAX_PENDING_BOOKMARKS, MAX_PENDING_EXTENSION_BOOKMARKS);
-      assert.equal(RATE_LIMIT_DEFAULTS.AI_CHAT_PER_MIN, 30);
+      assert.equal(RATE_LIMIT_DEFAULTS.CONFIG_WRITE_PER_MIN, 60);
       assert.equal(RATE_LIMIT_DEFAULTS.DIRECTORY_PROXY_PER_MIN, 60);
     });
 
@@ -598,6 +510,91 @@ describe('P0-P3 security & architecture regressions', () => {
       const presets = await loadPresetsAsync();
       assert.ok(Array.isArray(presets.directoryLinks) && presets.directoryLinks.length > 0);
       assert.ok(Array.isArray(presets.curatedWallpapers) && presets.curatedWallpapers.length > 0);
+    });
+
+    it('safely drops deprecated legacy AI widgets, tools, and dock entries during mergeWithDefaults without crashing', () => {
+      const legacyConfig = {
+        pages: [
+          {
+            id: 'page-legacy',
+            name: '旧版桌面',
+            items: [
+              {
+                id: 'legacy-ai-widget',
+                type: 'widget',
+                name: 'AI 快捷问答',
+                size: '2x2',
+                widgetType: 'ai',
+                config: { prompt: 'hello' },
+              },
+              {
+                id: 'legacy-ai-tool',
+                type: 'tool',
+                name: 'AI 助手',
+                size: '1x1',
+                action: 'ai-chat',
+                config: { toolId: 'ai' },
+              },
+              {
+                id: 'legacy-folder',
+                type: 'folder',
+                name: '工具箱',
+                size: '1x1',
+                children: [
+                  {
+                    id: 'nested-ai-action',
+                    type: 'system',
+                    name: '旧 AI 入口',
+                    size: '1x1',
+                    action: 'ai-chat',
+                  },
+                  {
+                    id: 'valid-child-link',
+                    type: 'link',
+                    name: 'GitHub',
+                    size: '1x1',
+                    url: 'https://github.com',
+                  },
+                ],
+              },
+              {
+                id: 'valid-weather-widget',
+                type: 'widget',
+                name: '天气',
+                size: '2x2',
+                widgetType: 'weather',
+              },
+            ],
+          },
+        ],
+        dock: [
+          { id: 'dock-legacy-ai', type: 'system', name: 'AI 助手', action: 'ai-chat' },
+          { id: 'dock-valid-settings', type: 'system', name: '设置', action: 'settings' },
+          {
+            id: 'dock-valid-link',
+            type: 'link',
+            name: 'MDN',
+            url: 'https://developer.mozilla.org',
+          },
+        ],
+        aiConfig: { model: 'gpt-4o-mini', apiKey: 'legacy-unused' },
+      } as unknown as Parameters<typeof mergeWithDefaults>[0];
+
+      const sanitized = mergeWithDefaults(legacyConfig);
+      assert.equal(sanitized.pages.length, 1);
+      const itemIds = sanitized.pages[0].items.map((item) => item.id);
+      assert.deepEqual(itemIds, ['legacy-folder', 'valid-weather-widget']);
+
+      const folder = sanitized.pages[0].items[0];
+      assert.deepEqual(
+        folder.children?.map((child) => child.id),
+        ['valid-child-link'],
+      );
+
+      assert.deepEqual(
+        sanitized.dock.map((item) => item.id),
+        ['dock-valid-settings', 'dock-valid-link'],
+      );
     });
   });
 });

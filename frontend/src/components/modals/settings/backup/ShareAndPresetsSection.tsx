@@ -3,6 +3,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { Check, Copy, Download, Eye, Loader2, Palette, QrCode, Share2 } from 'lucide-react';
 import { DEFAULT_OFFICIAL_SERVER_URL } from '@webdesk/shared';
 import { shareApi } from '@/api/endpoints';
+import { useCopyToClipboard } from '@/hooks/useCopyToClipboard';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import type { CreateShareResponse, ShareTtl } from '@/types';
 import { getServerBaseUrl, normalizeServerBaseUrl } from '@/utils/extensionBridge';
@@ -63,7 +64,8 @@ export const ShareAndPresetsSection: React.FC<ShareAndPresetsSectionProps> = ({
   const [shareCreating, setShareCreating] = useState(false);
   const [shareResult, setShareResult] = useState<CreateShareResponse | null>(null);
   const [shareQrDataUrl, setShareQrDataUrl] = useState<string>('');
-  const [copiedShareField, setCopiedShareField] = useState<'code' | 'link' | null>(null);
+  const codeClipboard = useCopyToClipboard(1800);
+  const linkClipboard = useCopyToClipboard(1800);
 
   const [pullCodeInput, setPullCodeInput] = useState('');
   const [pullBusyMode, setPullBusyMode] = useState<'preview' | 'apply' | null>(null);
@@ -146,12 +148,12 @@ export const ShareAndPresetsSection: React.FC<ShareAndPresetsSectionProps> = ({
   };
 
   const handleCopyText = async (text: string, field: 'code' | 'link') => {
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopiedShareField(field);
-      window.setTimeout(() => setCopiedShareField(null), 1800);
-    } catch {
-      // ignore
+    if (field === 'code') {
+      linkClipboard.reset();
+      await codeClipboard.copy(text);
+    } else {
+      codeClipboard.reset();
+      await linkClipboard.copy(text);
     }
   };
 
@@ -296,7 +298,7 @@ export const ShareAndPresetsSection: React.FC<ShareAndPresetsSectionProps> = ({
                     onClick={() => void handleCopyText(shareResult.code, 'code')}
                     className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium bg-white/85 dark:bg-white/12 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] hover:border-[#1890ff] cursor-pointer"
                   >
-                    {copiedShareField === 'code' ? (
+                    {codeClipboard.copied ? (
                       <>
                         <Check className="w-3.5 h-3.5 text-emerald-500" />
                         已复制短码
@@ -316,7 +318,7 @@ export const ShareAndPresetsSection: React.FC<ShareAndPresetsSectionProps> = ({
                     onClick={() => void handleCopyText(sharePreviewUrl, 'link')}
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-[#1890ff] hover:bg-[#1677ff] text-white shadow-sm cursor-pointer"
                   >
-                    {copiedShareField === 'link' ? (
+                    {linkClipboard.copied ? (
                       <>
                         <Check className="w-3.5 h-3.5" />
                         已复制试玩链接

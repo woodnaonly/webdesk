@@ -1,10 +1,11 @@
 use crate::models::dto::{DesktopConfig, DesktopItem};
 
 use super::{
-    css::validate_safe_custom_css,
+    css::validate_safe_custom_css_with_origins,
     url::{
-        validate_json_value_depth, validate_optional_css_color, validate_safe_icon_value,
-        validate_safe_link_or_font_url, validate_safe_wallpaper_value, validate_unit_ratio,
+        validate_json_value_depth, validate_optional_css_color, validate_safe_font_url,
+        validate_safe_icon_value, validate_safe_link_or_font_url, validate_safe_wallpaper_value,
+        validate_unit_ratio,
     },
 };
 
@@ -67,7 +68,6 @@ fn validate_desktop_item_tree(
                     | "notes"
                     | "pomodoro"
                     | "translate"
-                    | "ai"
                     | "clock"
                     | "countdown"
                     | "hotlist"
@@ -129,6 +129,13 @@ fn validate_desktop_item_tree(
 
 /// Validate incoming `DesktopConfig` fields while remaining 100% forward/backward compatible.
 pub fn validate_desktop_config(config: &DesktopConfig) -> Result<(), String> {
+    validate_desktop_config_with_origins(config, &[])
+}
+
+pub fn validate_desktop_config_with_origins(
+    config: &DesktopConfig,
+    allowed_origins: &[String],
+) -> Result<(), String> {
     if config.pages.len() > MAX_DESKTOP_PAGES {
         return Err(format!("桌面分页数量不能超过 {} 页", MAX_DESKTOP_PAGES));
     }
@@ -200,7 +207,7 @@ pub fn validate_desktop_config(config: &DesktopConfig) -> Result<(), String> {
     }
 
     if let Some(ref css) = config.settings.layout.custom_css {
-        validate_safe_custom_css(css)?;
+        validate_safe_custom_css_with_origins(css, allowed_origins)?;
     }
 
     if let Some(ref font_family) = config.settings.layout.custom_font_family {
@@ -213,7 +220,7 @@ pub fn validate_desktop_config(config: &DesktopConfig) -> Result<(), String> {
         if font_url.len() > 2048 {
             return Err("自定义字体链接长度不能超过 2048 个字符".to_string());
         }
-        validate_safe_link_or_font_url(font_url, "自定义字体链接")?;
+        validate_safe_font_url(font_url, "自定义字体链接")?;
     }
 
     if !config.settings.wallpaper.value.trim().is_empty() {
@@ -592,6 +599,7 @@ mod tests {
             "data:image/svg+xml;base64,PHN2ZyBvbmxvYWQ9YWxlcnQoMSk+PC9zdmc+",
             "//evil.example.com/payload.js",
             "/uploads/../etc/passwd",
+            "/uploads/%2e%2e/etc/passwd",
         ] {
             let mut bad_font = cfg.clone();
             bad_font.settings.layout.custom_font_url = Some(bad_url.to_string());
@@ -623,6 +631,32 @@ mod tests {
                 "gradient wallpaper validator should reject {bad_url}"
             );
         }
+
+        // custom_font_url MUST align with BASELINE_CSP (`font-src 'self' data: https:;`):
+        // reject plaintext `http://` while accepting `https://` and `/uploads/`.
+        let mut http_font = cfg.clone();
+        http_font.settings.layout.custom_font_url =
+            Some("http://cdn.example.com/font.woff2".to_string());
+        assert!(http_font.validate().is_err());
+        let mut https_font = cfg.clone();
+        https_font.settings.layout.custom_font_url =
+            Some("https://cdn.example.com/font.woff2".to_string());
+        assert!(https_font.validate().is_ok());
+
+        // Production same-origin `blob:https://...` allowed when origin is in `allowed_origins`,
+        // while third-party `blob:https://evil.example.com/...` remains rejected.
+        let mut prod_blob_cfg = cfg.clone();
+        prod_blob_cfg.settings.layout.custom_css = Some(
+            r#".hero { background-image: url("blob:https://desk.example.com/550e8400-e29b-41d4-a716-446655440000"); }"#
+                .to_string(),
+        );
+        assert!(prod_blob_cfg.validate().is_err());
+        assert!(prod_blob_cfg
+            .validate_with_origins(&["https://desk.example.com".to_string()])
+            .is_ok());
+        assert!(prod_blob_cfg
+            .validate_with_origins(&["https://other.example.com".to_string()])
+            .is_err());
     }
 
     #[test]

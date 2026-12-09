@@ -36,36 +36,88 @@ use crate::{
 
 const JSON_API_BODY_LIMIT_BYTES: usize = 1024 * 1024; // 1 MB default for regular JSON APIs
 
+/// Resolve the probe `(connect_host, http_host_header)` pair for `--healthcheck`.
+fn healthcheck_probe_target(host: &str, port: u16) -> (String, String) {
+    let cleaned = host.trim().trim_matches(['[', ']']);
+    if cleaned.is_empty() || cleaned == "0.0.0.0" {
+        ("127.0.0.1".to_string(), format!("127.0.0.1:{port}"))
+    } else if cleaned == "::" {
+        ("::1".to_string(), format!("[::1]:{port}"))
+    } else if cleaned.parse::<std::net::Ipv6Addr>().is_ok() {
+        (cleaned.to_string(), format!("[{cleaned}]:{port}"))
+    } else {
+        (cleaned.to_string(), format!("{cleaned}:{port}"))
+    }
+}
+
 /// Build the local `--healthcheck` probe URL for the configured `HOST` and `PORT`.
 /// Maps wildcard bind addresses `0.0.0.0` -> `127.0.0.1` and `::` -> `[::1]`,
 /// and probes the actual bound IP/host directly otherwise.
 pub fn healthcheck_probe_url(host: &str, port: u16) -> String {
-    let cleaned = host.trim().trim_matches(['[', ']']);
-    if cleaned.is_empty() || cleaned == "0.0.0.0" {
-        format!("http://127.0.0.1:{port}/api/v1/health")
-    } else if cleaned == "::" {
-        format!("http://[::1]:{port}/api/v1/health")
-    } else if cleaned.parse::<std::net::Ipv6Addr>().is_ok() {
-        format!("http://[{cleaned}]:{port}/api/v1/health")
-    } else {
-        format!("http://{cleaned}:{port}/api/v1/health")
+    let (_, host_header) = healthcheck_probe_target(host, port);
+    format!("http://{host_header}/api/v1/health")
+}
+
+/// Zero-runtime synchronous CLI `--healthcheck` HTTP/1.1 probe over `std::net::TcpStream` (3s timeout).
+/// Runs before Tokio initialization so high-core hosts never hit container `pids_limit` during healthchecks.
+pub fn run_healthcheck_probe_for_host_sync(host: &str, port: u16) -> bool {
+    use std::{
+        io::{Read, Write},
+        net::{TcpStream, ToSocketAddrs},
+        time::Duration,
+    };
+
+    let (connect_host, host_header) = healthcheck_probe_target(host, port);
+    let timeout = Duration::from_secs(3);
+    let Ok(addrs) = (connect_host.as_str(), port).to_socket_addrs() else {
+        return false;
+    };
+
+    for addr in addrs {
+        let Ok(mut stream) = TcpStream::connect_timeout(&addr, timeout) else {
+            continue;
+        };
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(timeout));
+        let req = format!(
+            "GET /api/v1/health HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: webdesk-healthcheck\r\nConnection: close\r\n\r\n"
+        );
+        if stream.write_all(req.as_bytes()).is_err() {
+            continue;
+        }
+        let mut buf = [0u8; 256];
+        let Ok(n) = stream.read(&mut buf) else {
+            continue;
+        };
+        if n == 0 {
+            continue;
+        }
+        let head = String::from_utf8_lossy(&buf[..n]);
+        if let Some(status_line) = head.lines().next() {
+            let mut parts = status_line.split_whitespace();
+            if let (Some(proto), Some(code)) = (parts.next(), parts.next()) {
+                if proto.starts_with("HTTP/1.") && code == "200" {
+                    return true;
+                }
+            }
+        }
     }
+
+    false
+}
+
+/// Zero-runtime synchronous CLI `--healthcheck` HTTP probe reading `HOST` env var (default `127.0.0.1`).
+pub fn run_healthcheck_probe_sync(port: u16) -> bool {
+    let host = std::env::var("HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
+    run_healthcheck_probe_for_host_sync(&host, port)
 }
 
 /// Lightweight built-in CLI `--healthcheck` HTTP probe (3s timeout), IPv4/IPv6 loopback aware.
 pub async fn run_healthcheck_probe_for_host(host: &str, port: u16) -> bool {
-    let Ok(client) = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(std::time::Duration::from_secs(3))
-        .build()
-    else {
-        return false;
-    };
-    let url = healthcheck_probe_url(host, port);
-    match client.get(&url).send().await {
-        Ok(resp) => resp.status().as_u16() == 200,
-        Err(_) => false,
-    }
+    let host_owned = host.to_string();
+    tokio::task::spawn_blocking(move || run_healthcheck_probe_for_host_sync(&host_owned, port))
+        .await
+        .unwrap_or(false)
 }
 
 /// Lightweight built-in CLI `--healthcheck` HTTP probe reading `HOST` env var (default `127.0.0.1`).
@@ -567,7 +619,10 @@ mod tests {
             )
             .as_bytes(),
         );
-        png_body.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        png_body.extend_from_slice(&[
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
+            b'D', b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        ]);
         png_body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
 
         let up_res: Value = client

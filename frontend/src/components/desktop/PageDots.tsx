@@ -5,7 +5,7 @@ import { Pin, Plus } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
-import { useActiveDrag, useDesktopOverlayDnd } from './DesktopDndCoordinator';
+import { useActiveDrag, useDesktopOverlayDnd } from './dnd/dndContexts';
 import { toast } from './ToastContainer';
 
 interface PageDotMeta {

@@ -40,6 +40,7 @@ export function packExtension(options?: {
   distDir?: string;
   releaseDir?: string;
   outZipPath?: string;
+  target?: 'chrome' | 'firefox';
   date?: Date;
   sourceDateEpoch?: string | number | null;
   skipVerify?: boolean;

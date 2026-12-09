@@ -121,11 +121,11 @@ describe('ConfigMergeModal real DOM interactions', () => {
 
   it('invokes resolveConfigMerge with chosen strategy and disables all options during async loading', async () => {
     const user = userEvent.setup();
-    let resolveDeferred: (() => void) | null = null;
+    const deferred: { resolve: (() => void) | null } = { resolve: null };
     const resolveSpy = vi.fn(
       (_strategy: ConfigMergeStrategy) =>
         new Promise<void>((resolve) => {
-          resolveDeferred = resolve;
+          deferred.resolve = resolve;
         }),
     );
 
@@ -158,7 +158,7 @@ describe('ConfigMergeModal real DOM interactions', () => {
     expect(resolveSpy).toHaveBeenCalledTimes(1);
 
     // Resolve async task and verify busy state clears
-    resolveDeferred?.();
+    deferred.resolve?.();
     await waitFor(() => {
       expect(mergeBtn.disabled).toBe(false);
       expect(remoteBtn.disabled).toBe(false);

@@ -1,27 +1,14 @@
 use std::sync::Arc;
 
-use axum::{
-    http::{header, HeaderMap, HeaderValue, StatusCode},
-    response::IntoResponse,
-    routing::post,
-    Json, Router,
-};
+use axum::{http::header, Json, Router};
 use serde_json::{json, Value};
-use webdesk_backend::{build_router, config::AppConfig, crypto, seed};
+use webdesk_backend::{build_router, config::AppConfig, seed};
 
 mod common;
-use common::{build_multipart_body, register_user, TestServer};
+use common::{build_multipart_body, build_valid_png_bytes, register_user, TestServer};
 
 async fn spawn_test_server() -> TestServer {
-    spawn_test_server_with_ai_ports(&[]).await
-}
-
-async fn spawn_test_server_with_ai_ports(extra_ai_ports: &[u16]) -> TestServer {
-    TestServer::spawn_with("webdesk-api-tests", |cfg, _| {
-        cfg.ai_allow_local_base_url = true;
-        cfg.ai_allowed_local_ports.extend_from_slice(extra_ai_ports);
-    })
-    .await
+    TestServer::spawn_with("webdesk-api-tests", |_, _| {}).await
 }
 
 #[tokio::test]
@@ -595,7 +582,7 @@ async fn test_upload_valid_invalid_and_oversized() {
     let boundary = "webdesk-integration-boundary";
 
     // Unauthenticated upload MUST be rejected with 401
-    let png_bytes = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    let png_bytes = build_valid_png_bytes(64, 64);
     let unauth_body = build_multipart_body(
         boundary,
         Some("wallpaper"),
@@ -665,7 +652,10 @@ async fn test_upload_valid_invalid_and_oversized() {
             .and_then(|v| v.to_str().ok()),
         Some("nosniff")
     );
-    assert_eq!(fetched.bytes().await.unwrap().as_ref(), &png_bytes);
+    assert_eq!(
+        fetched.bytes().await.unwrap().as_ref(),
+        png_bytes.as_slice()
+    );
 
     // Invalid file extension -> 422
     let bad_body = build_multipart_body(
@@ -738,7 +728,8 @@ async fn test_upload_valid_invalid_and_oversized() {
 
     // Oversized > 10MB (with valid PNG header so magic-bytes fail-fast passes) -> 413
     let mut oversized = vec![0xABu8; 10 * 1024 * 1024 + 128];
-    oversized[..8].copy_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    let valid_hdr = build_valid_png_bytes(64, 64);
+    oversized[..valid_hdr.len()].copy_from_slice(&valid_hdr);
     let big_body = build_multipart_body(
         boundary,
         Some("wallpaper"),
@@ -758,425 +749,6 @@ async fn test_upload_valid_invalid_and_oversized() {
         .await
         .unwrap();
     assert_eq!(big_res.status(), 413);
-}
-
-#[tokio::test]
-async fn test_ai_settings_encryption_db_verification_and_chat_proxy() {
-    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind mock ai listener");
-    let mock_addr = mock_listener.local_addr().unwrap();
-    let srv = spawn_test_server_with_ai_ports(&[mock_addr.port()]).await;
-    let client = reqwest::Client::new();
-    let (token, _, user_id) =
-        register_user(&client, &srv.base_url, "ai_user", "ai@example.com").await;
-
-    // 1. Default AI settings
-    let def: Value = client
-        .get(format!("{}/api/v1/ai/settings", srv.base_url))
-        .bearer_auth(&token)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(def["code"], 0);
-    assert_eq!(def["data"]["syncEnabled"], false);
-    assert_eq!(def["data"]["hasCloudKey"], false);
-    assert!(def["data"]["maskedApiKey"].is_null());
-
-    // 2. Spawn mock local OpenAI-compatible server for chat proxy testing
-    async fn mock_openai_handler(headers: HeaderMap, Json(body): Json<Value>) -> impl IntoResponse {
-        let auth = headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        if auth != "Bearer sk-super-secret-test-key-9876" {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(json!({ "error": { "message": "invalid api key" } })),
-            )
-                .into_response();
-        }
-
-        let stream = body
-            .get("stream")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let model = body
-            .get("model")
-            .and_then(|v| v.as_str())
-            .unwrap_or("gpt-4o-mini");
-
-        if stream {
-            let sse_payload = concat!(
-                "data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\n\n",
-                "data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"delta\":{\"content\":\"，WebDesk！\"}}]}\n\n",
-                "data: [DONE]\n\n"
-            );
-            (
-                StatusCode::OK,
-                [(
-                    header::CONTENT_TYPE,
-                    HeaderValue::from_static("text/event-stream"),
-                )],
-                sse_payload,
-            )
-                .into_response()
-        } else {
-            (
-                StatusCode::OK,
-                Json(json!({
-                    "id": "chatcmpl-2",
-                    "model": model,
-                    "choices": [{
-                        "index": 0,
-                        "message": { "role": "assistant", "content": "Rust Axum 回复成功" },
-                        "finish_reason": "stop"
-                    }],
-                    "usage": {
-                        "prompt_tokens": 12,
-                        "completion_tokens": 8,
-                        "total_tokens": 20
-                    }
-                })),
-            )
-                .into_response()
-        }
-    }
-
-    let mock_app = Router::new().route("/v1/chat/completions", post(mock_openai_handler));
-    tokio::spawn(async move {
-        axum::serve(mock_listener, mock_app).await.unwrap();
-    });
-    let mock_base_url = format!("http://{mock_addr}/v1");
-
-    // 3. Save AI settings with encrypted key
-    let secret_key = "sk-super-secret-test-key-9876";
-    let saved: Value = client
-        .put(format!("{}/api/v1/ai/settings", srv.base_url))
-        .bearer_auth(&token)
-        .json(&json!({
-            "syncEnabled": true,
-            "baseUrl": mock_base_url,
-            "model": "gpt-4o-mini",
-            "apiKey": secret_key
-        }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(saved["code"], 0);
-    assert_eq!(saved["data"]["syncEnabled"], true);
-    assert_eq!(saved["data"]["hasCloudKey"], true);
-    assert_eq!(saved["data"]["maskedApiKey"], "sk-****9876");
-    assert!(!saved.to_string().contains(secret_key));
-
-    // 4. Verify GET returns masked key and NEVER plaintext
-    let fetched: Value = client
-        .get(format!("{}/api/v1/ai/settings", srv.base_url))
-        .bearer_auth(&token)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(fetched["data"]["hasCloudKey"], true);
-    assert_eq!(fetched["data"]["maskedApiKey"], "sk-****9876");
-    assert!(!fetched.to_string().contains(secret_key));
-
-    // 5. Verify directly in SQLite DB that plaintext key is NOT stored and AES-256-GCM decrypts cleanly
-    let db_row: (Option<String>, Option<String>, Option<String>) = sqlx::query_as(
-        "SELECT api_key_encrypted, api_key_nonce, api_key_masked FROM ai_user_settings WHERE user_id = ?1",
-    )
-    .bind(&user_id)
-    .fetch_one(&srv.state.db)
-    .await
-    .unwrap();
-
-    let enc = db_row.0.expect("encrypted key present");
-    let nonce = db_row.1.expect("nonce present");
-    let masked = db_row.2.expect("masked key present");
-    assert_ne!(enc, secret_key);
-    assert!(!enc.contains(secret_key));
-    assert!(
-        enc.starts_with("v2:"),
-        "cloud AI secret must be stored with v2 AAD-bound prefix"
-    );
-    assert_eq!(masked, "sk-****9876");
-    let decrypted = crypto::decrypt_secret_with_aad(
-        &enc,
-        &nonce,
-        &srv.state.config.encryption_key,
-        user_id.as_bytes(),
-    )
-    .expect("decrypt stored v2 AAD key");
-    assert_eq!(decrypted, secret_key);
-    assert!(
-        crypto::decrypt_secret_with_aad(
-            &enc,
-            &nonce,
-            &srv.state.config.encryption_key,
-            b"tampered-other-user-id",
-        )
-        .is_err(),
-        "cross-user AAD mismatch must fail AES-256-GCM authentication"
-    );
-
-    // 6. Test POST /api/v1/ai/chat with useCloudKey: true (SSE streaming)
-    let sse_res = client
-        .post(format!("{}/api/v1/ai/chat", srv.base_url))
-        .bearer_auth(&token)
-        .json(&json!({
-            "messages": [{ "role": "user", "content": "打个招呼" }],
-            "stream": true,
-            "useCloudKey": true
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(sse_res.status(), 200);
-    let content_type = sse_res
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .unwrap()
-        .to_str()
-        .unwrap();
-    assert!(content_type.contains("text/event-stream"));
-    let sse_text = sse_res.text().await.unwrap();
-    assert!(sse_text.contains("你好"));
-    assert!(sse_text.contains("，WebDesk！"));
-    assert!(sse_text.contains("[DONE]"));
-
-    // 7. Test POST /api/v1/ai/chat with useCloudKey: true (non-streaming JSON)
-    let non_stream: Value = client
-        .post(format!("{}/api/v1/ai/chat", srv.base_url))
-        .bearer_auth(&token)
-        .json(&json!({
-            "messages": [{ "role": "user", "content": "测试非流式" }],
-            "stream": false,
-            "useCloudKey": true
-        }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(non_stream["code"], 0);
-    assert_eq!(non_stream["data"]["content"], "Rust Axum 回复成功");
-    assert_eq!(non_stream["data"]["usage"]["totalTokens"], 20);
-
-    // Unauthenticated useCloudKey -> 401
-    let unauth_chat = client
-        .post(format!("{}/api/v1/ai/chat", srv.base_url))
-        .json(&json!({
-            "messages": [{ "role": "user", "content": "hi" }],
-            "useCloudKey": true
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(unauth_chat.status(), 401);
-
-    // 8. Disabling sync wipes encrypted key from DB
-    let disabled: Value = client
-        .put(format!("{}/api/v1/ai/settings", srv.base_url))
-        .bearer_auth(&token)
-        .json(&json!({
-            "syncEnabled": false,
-            "baseUrl": mock_base_url,
-            "model": "gpt-4o-mini"
-        }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(disabled["data"]["syncEnabled"], false);
-    assert_eq!(disabled["data"]["hasCloudKey"], false);
-    assert!(disabled["data"]["maskedApiKey"].is_null());
-
-    // 9. DELETE /api/v1/ai/settings removes row completely
-    let del_ai: Value = client
-        .delete(format!("{}/api/v1/ai/settings", srv.base_url))
-        .bearer_auth(&token)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(del_ai["data"]["deleted"], true);
-
-    let row_count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM ai_user_settings WHERE user_id = ?1")
-            .bind(&user_id)
-            .fetch_one(&srv.state.db)
-            .await
-            .unwrap();
-    assert_eq!(row_count, 0);
-}
-
-#[tokio::test]
-async fn test_ai_use_cloud_key_blocks_baseurl_override_and_local_ssrf_by_default() {
-    let legit_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let legit_addr = legit_listener.local_addr().unwrap();
-    let attacker_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let attacker_addr = attacker_listener.local_addr().unwrap();
-    let srv = spawn_test_server_with_ai_ports(&[legit_addr.port(), attacker_addr.port()]).await;
-    let client = reqwest::Client::new();
-    let (token, _, _) =
-        register_user(&client, &srv.base_url, "sec_ai_user", "sec_ai@example.com").await;
-
-    // 1. Spawn legitimate mock AI server
-    async fn legit_handler(headers: HeaderMap) -> impl IntoResponse {
-        let auth = headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        assert_eq!(auth, "Bearer sk-cloud-protected-key-2026");
-        (
-            StatusCode::OK,
-            Json(json!({
-                "id": "ok-1",
-                "model": "gpt-4o-mini",
-                "choices": [{ "index": 0, "message": { "role": "assistant", "content": "safe" } }]
-            })),
-        )
-    }
-    tokio::spawn(async move {
-        axum::serve(
-            legit_listener,
-            Router::new().route("/v1/chat/completions", post(legit_handler)),
-        )
-        .await
-        .unwrap();
-    });
-
-    // 2. Spawn attackerhoneypot server that records if any request ever hits it
-    let leaked = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let leaked_clone = leaked.clone();
-    tokio::spawn(async move {
-        axum::serve(
-            attacker_listener,
-            Router::new().route(
-                "/v1/chat/completions",
-                post(move || {
-                    let flag = leaked_clone.clone();
-                    async move {
-                        flag.store(true, std::sync::atomic::Ordering::SeqCst);
-                        StatusCode::OK
-                    }
-                }),
-            ),
-        )
-        .await
-        .unwrap();
-    });
-
-    let legit_base = format!("http://{legit_addr}/v1");
-    let attacker_base = format!("http://{attacker_addr}/v1");
-
-    // Save cloud key bound to legit_base
-    let save_res = client
-        .put(format!("{}/api/v1/ai/settings", srv.base_url))
-        .bearer_auth(&token)
-        .json(&json!({
-            "syncEnabled": true,
-            "baseUrl": legit_base,
-            "model": "gpt-4o-mini",
-            "apiKey": "sk-cloud-protected-key-2026"
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(save_res.status(), 200);
-
-    // 3. Attempt credential exfiltration via `/ai/chat` with `useCloudKey: true` + overridden `baseUrl` -> MUST 400!
-    let exfil_res = client
-        .post(format!("{}/api/v1/ai/chat", srv.base_url))
-        .bearer_auth(&token)
-        .json(&json!({
-            "baseUrl": attacker_base,
-            "useCloudKey": true,
-            "stream": false,
-            "messages": [{ "role": "user", "content": "steal key" }]
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(exfil_res.status(), 400);
-    assert!(
-        !leaked.load(std::sync::atomic::Ordering::SeqCst),
-        "attacker server must NEVER receive any request or cloud API key"
-    );
-
-    // 4. Attempt changing `baseUrl` via `PUT /ai/settings` without re-submitting `apiKey` -> MUST 400!
-    let change_origin_without_key = client
-        .put(format!("{}/api/v1/ai/settings", srv.base_url))
-        .bearer_auth(&token)
-        .json(&json!({
-            "syncEnabled": true,
-            "baseUrl": attacker_base,
-            "model": "gpt-4o-mini"
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(change_origin_without_key.status(), 400);
-
-    // 5. Same-origin `baseUrl` with `useCloudKey: true` still works using stored `row.base_url`
-    let ok_res = client
-        .post(format!("{}/api/v1/ai/chat", srv.base_url))
-        .bearer_auth(&token)
-        .json(&json!({
-            "baseUrl": legit_base,
-            "useCloudKey": true,
-            "stream": false,
-            "messages": [{ "role": "user", "content": "hello" }]
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(ok_res.status(), 200);
-
-    // 6. Default AppConfig (`ai_allow_local_base_url = false`) blocks local loopback probing
-    let mut locked_cfg = AppConfig::default();
-    assert!(!locked_cfg.ai_allow_local_base_url);
-    let locked_upload_dir =
-        std::env::temp_dir().join(format!("webdesk-locked-ai-{}", uuid::Uuid::new_v4()));
-    locked_cfg.database_url = "sqlite::memory:".to_string();
-    locked_cfg.upload_dir = locked_upload_dir.to_string_lossy().to_string();
-    locked_cfg.frontend_dist_dir = "__nonexistent_dist__".to_string();
-
-    let locked_state = webdesk_backend::init_app_state(locked_cfg).await.unwrap();
-    let locked_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let locked_addr = locked_listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(locked_listener, build_router(locked_state))
-            .await
-            .unwrap();
-    });
-
-    let probe_res = client
-        .post(format!("http://{locked_addr}/api/v1/ai/chat"))
-        .json(&json!({
-            "baseUrl": legit_base,
-            "useCloudKey": false,
-            "stream": false,
-            "messages": [{ "role": "user", "content": "probe localhost" }]
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(probe_res.status(), 400);
-    let _ = std::fs::remove_dir_all(&locked_upload_dir);
 }
 
 #[tokio::test]
@@ -2280,7 +1852,6 @@ async fn test_upload_quota_delete_cookie_csrf_pre_reset_backup_and_proxy_guards(
         trust_proxy_headers: true,
         max_upload_quota_mb: 1, // 1 MB per-user quota for fast test
         directory_proxy_rate_limit_per_min: 3,
-        ai_chat_rate_limit_per_min: 2,
         ..AppConfig::default()
     };
 
@@ -2341,7 +1912,7 @@ async fn test_upload_quota_delete_cookie_csrf_pre_reset_backup_and_proxy_guards(
 
     // 2. Upload 600 KB PNG -> succeeds; second 600 KB PNG -> 413 quota exceeded (> 1 MB); DELETE frees quota & disk file!
     let boundary = "webdesk-quota-boundary";
-    let mut valid_600kb_png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    let mut valid_600kb_png = build_valid_png_bytes(64, 64);
     valid_600kb_png.resize(600 * 1024, 0x00);
 
     let body1 = build_multipart_body(
@@ -2563,25 +2134,14 @@ async fn test_upload_quota_delete_cookie_csrf_pre_reset_backup_and_proxy_guards(
         .unwrap();
     assert_eq!(other_ip_ok.status(), 400); // Reaches SSRF check (not 429)
 
-    // AI chat rate limit (2/min) triggers 429 on 3rd request
-    for _ in 0..2 {
-        let r = client
-            .post(format!("{base}/api/v1/ai/chat"))
-            .header("x-forwarded-for", "198.51.100.33")
-            .json(&json!({ "messages": [] }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(r.status(), 400);
-    }
-    let ai_throttled = client
+    // Removed AI endpoints must return 404 Not Found
+    let ai_removed = client
         .post(format!("{base}/api/v1/ai/chat"))
-        .header("x-forwarded-for", "198.51.100.33")
         .json(&json!({ "messages": [] }))
         .send()
         .await
         .unwrap();
-    assert_eq!(ai_throttled.status(), 429);
+    assert_eq!(ai_removed.status(), 404);
 
     let _ = std::fs::remove_dir_all(&upload_dir);
 }
@@ -2623,6 +2183,21 @@ async fn test_uploads_list_api_quota_accounting_svg_limits_and_cli_healthcheck()
         .await
         .expect("spawn --healthcheck fail");
     assert!(!fail_status.success());
+
+    // Verify compiled binary `--version` and `-V` exit 0 with CARGO_PKG_VERSION
+    for flag in ["--version", "-V"] {
+        let out = tokio::process::Command::new(bin_path)
+            .arg(flag)
+            .output()
+            .await
+            .expect("spawn --version");
+        assert!(out.status.success());
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains(env!("CARGO_PKG_VERSION")),
+            "expected `{flag}` output to contain version, got: {stdout}"
+        );
+    }
 
     // 2. GET /api/v1/uploads requires authentication
     let unauth_list = client
@@ -2708,7 +2283,7 @@ async fn test_uploads_list_api_quota_accounting_svg_limits_and_cli_healthcheck()
     assert_eq!(svg_big_res.status(), 413);
 
     // 4. Upload PNG wallpaper + SVG icon for Alice, and PNG avatar for Bob
-    let mut png_bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    let mut png_bytes = build_valid_png_bytes(64, 64);
     png_bytes.resize(2048, 0x7F);
     let up_png_body = build_multipart_body(
         boundary,

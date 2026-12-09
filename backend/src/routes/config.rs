@@ -190,7 +190,9 @@ async fn save_config(
     AppJson(req): AppJson<SaveConfigRequest>,
 ) -> AppResult<Json<ApiResponse<SaveConfigResponse>>> {
     enforce_config_write_rate_limit(&state, &auth.user_id)?;
-    req.config.validate().map_err(AppError::BadRequest)?;
+    req.config
+        .validate_with_origins(&state.config.cors_origins)
+        .map_err(AppError::BadRequest)?;
     let config_json = serde_json::to_string(&req.config)
         .map_err(|e| AppError::BadRequest(format!("配置序列化失败: {e}")))?;
 
@@ -467,7 +469,8 @@ async fn create_backup(
     let current_version = current_row.as_ref().map(|(_, v)| *v).unwrap_or(0);
 
     let config_json = if let Some(cfg) = req.config {
-        cfg.validate().map_err(AppError::BadRequest)?;
+        cfg.validate_with_origins(&state.config.cors_origins)
+            .map_err(AppError::BadRequest)?;
         serde_json::to_string(&cfg)
             .map_err(|e| AppError::BadRequest(format!("配置序列化失败: {e}")))?
     } else if let Some((existing_json, _)) = current_row {
@@ -539,7 +542,7 @@ async fn restore_backup(
         .map_err(|e| AppError::Internal(format!("backup config JSON corrupted: {e}")))?;
 
     restored_config
-        .validate()
+        .validate_with_origins(&state.config.cors_origins)
         .map_err(|msg| AppError::UnprocessableEntity(format!("备份配置安全校验失败: {msg}")))?;
 
     // Save pre-restore safety snapshot if user already has a cloud config

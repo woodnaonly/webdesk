@@ -306,13 +306,6 @@ export const SHARED_CONSTANT_SPECS = [
   },
   // Rate Limit Baselines
   {
-    name: 'AI_CHAT_PER_MIN',
-    kind: 'number',
-    tsRegex: /\bAI_CHAT_PER_MIN\s*:\s*([^,\n}]+)/,
-    rustNames: ['DEFAULT_AI_CHAT_RATE_LIMIT_PER_MIN'],
-    rustRegex: /\bconst\s+DEFAULT_AI_CHAT_RATE_LIMIT_PER_MIN\s*:\s*[A-Za-z0-9_]+\s*=\s*([^;]+);/,
-  },
-  {
     name: 'DIRECTORY_PROXY_PER_MIN',
     kind: 'number',
     tsRegex: /\bDIRECTORY_PROXY_PER_MIN\s*:\s*([^,\n}]+)/,
@@ -578,26 +571,6 @@ export function verifySharedConstants(baseDir = rootDir, specs = SHARED_CONSTANT
   return { ok: errors.length === 0, errors, verified };
 }
 
-function extractStringArrayLiteral(source, varName) {
-  const regex = new RegExp(`\\b(?:var|const|let)\\s+${varName}\\s*=\\s*\\[([\\s\\S]*?)\\]\\s*;`);
-  const match = source.match(regex);
-  if (!match) return null;
-  const items = [];
-  const itemRegex = /['"]([^'"]+)['"]/g;
-  let m = itemRegex.exec(match[1]);
-  while (m) {
-    items.push(m[1]);
-    m = itemRegex.exec(match[1]);
-  }
-  return items;
-}
-
-function extractStringVarLiteral(source, varName) {
-  const regex = new RegExp(`\\b(?:var|const|let)\\s+${varName}\\s*=\\s*['"]([^'"]+)['"]\\s*;`);
-  const match = source.match(regex);
-  return match ? match[1] : null;
-}
-
 function extractConstObjectStrings(source, objName) {
   const regex = new RegExp(
     `\\bexport\\s+const\\s+${objName}\\s*=\\s*\\{([\\s\\S]*?)\\}\\s*as\\s+const`,
@@ -615,26 +588,26 @@ function extractConstObjectStrings(source, objName) {
 }
 
 /**
- * Verifies that preload storage keys stay strictly synchronized with `WEB_STORAGE_KEYS` and
- * `EXTENSION_STORAGE_KEYS` in `packages/shared/src/`:
- * - When TypeScript preload sources exist under `extension/src/preload/`, verifies that they
- *   import `EXTENSION_STORAGE_KEYS`, `WEB_STORAGE_KEYS`, and `normalizeServerBaseUrl` directly
- *   from `@webdesk/shared` and reference every required boot/privacy key without hardcoding.
- * - Otherwise falls back to checking legacy plain-JS `extension/public/preload.js` literals.
+ * Verifies that TypeScript preload sources under `extension/src/preload/` stay strictly
+ * synchronized with `WEB_STORAGE_KEYS`, `EXTENSION_STORAGE_KEYS`, and `SESSION_PRIVACY_PREFIXES`
+ * in `packages/shared/src/` (no hardcoded duplicate storage keys).
  */
 export function verifyPreloadStorageKeys(baseDir = rootDir) {
   const sharedSrcDir = path.join(baseDir, 'packages', 'shared', 'src');
   const tsPreloadDir = path.join(baseDir, 'extension', 'src', 'preload');
-  const legacyPreloadPath = path.join(baseDir, 'extension', 'public', 'preload.js');
   const errors = [];
 
   const tsFiles = walkFilesByExt(sharedSrcDir, '.ts');
   let webKeys = null;
   let extKeys = null;
+  let hasPrivacyPrefixesExport = false;
   for (const filePath of tsFiles) {
     const text = fs.readFileSync(filePath, 'utf8');
     if (!webKeys) webKeys = extractConstObjectStrings(text, 'WEB_STORAGE_KEYS');
     if (!extKeys) extKeys = extractConstObjectStrings(text, 'EXTENSION_STORAGE_KEYS');
+    if (/\bexport\s+const\s+SESSION_PRIVACY_PREFIXES\b/.test(text)) {
+      hasPrivacyPrefixesExport = true;
+    }
   }
 
   if (!webKeys || !extKeys) {
@@ -647,105 +620,54 @@ export function verifyPreloadStorageKeys(baseDir = rootDir) {
     };
   }
 
+  if (!hasPrivacyPrefixesExport) {
+    errors.push('packages/shared/src/: missing exported SESSION_PRIVACY_PREFIXES constant');
+  }
+
   const tsPreloadFiles = walkFilesByExt(tsPreloadDir, '.ts');
-  if (tsPreloadFiles.length > 0) {
-    const combinedPreloadTs = tsPreloadFiles
-      .map((filePath) => fs.readFileSync(filePath, 'utf8'))
-      .join('\n');
-
-    const requiredSharedImports = [
-      'EXTENSION_STORAGE_KEYS',
-      'WEB_STORAGE_KEYS',
-      'normalizeServerBaseUrl',
-    ];
-    for (const symbol of requiredSharedImports) {
-      const importRe = new RegExp(
-        `import\\s*\\{[\\s\\S]*?\\b${symbol}\\b[\\s\\S]*?\\}\\s*from\\s*['"]@webdesk/shared['"]`,
-      );
-      if (!importRe.test(combinedPreloadTs)) {
-        errors.push(
-          `extension/src/preload/: expected "${symbol}" to be imported directly from "@webdesk/shared"`,
-        );
-      }
-    }
-
-    const requiredKeyRefs = [
-      'EXTENSION_STORAGE_KEYS.SERVER_URL',
-      'EXTENSION_STORAGE_KEYS.AUTH_TOKEN',
-      'EXTENSION_STORAGE_KEYS.AUTH_STORAGE_MODE',
-      'WEB_STORAGE_KEYS.BOUND_USER_ID',
-      'WEB_STORAGE_KEYS.USER_CONFIG_PREFIX',
-      'WEB_STORAGE_KEYS.AI_SESSIONS_USER_PREFIX',
-      'WEB_STORAGE_KEYS.AI_CONFIG_USER_PREFIX',
-    ];
-    for (const ref of requiredKeyRefs) {
-      if (!combinedPreloadTs.includes(ref)) {
-        errors.push(`extension/src/preload/: missing canonical shared key reference "${ref}"`);
-      }
-    }
-
-    if (fs.existsSync(legacyPreloadPath)) {
-      errors.push(
-        `Legacy extension/public/preload.js must be removed once TypeScript preload exists under extension/src/preload/`,
-      );
-    }
-
-    return { ok: errors.length === 0, errors, checked: 4 };
+  if (tsPreloadFiles.length === 0) {
+    return {
+      ok: false,
+      errors: [`Missing TypeScript preload sources under ${tsPreloadDir}`],
+      checked: 0,
+    };
   }
 
-  if (!fs.existsSync(legacyPreloadPath)) {
-    return { ok: false, errors: [`Missing preload script: ${legacyPreloadPath}`], checked: 0 };
-  }
+  const combinedPreloadTs = tsPreloadFiles
+    .map((filePath) => fs.readFileSync(filePath, 'utf8'))
+    .join('\n');
 
-  const preloadText = fs.readFileSync(legacyPreloadPath, 'utf8');
-  const localKeys = extractStringArrayLiteral(preloadText, 'PRELOAD_LOCAL_KEYS');
-  const sessionKeys = extractStringArrayLiteral(preloadText, 'PRELOAD_SESSION_KEYS');
-  const boundUserIdKey = extractStringVarLiteral(preloadText, 'BOUND_USER_ID_KEY');
-  const privacyPrefixes = extractStringArrayLiteral(preloadText, 'SESSION_PRIVACY_PREFIXES');
-
-  const expectedLocalKeys = [
-    extKeys.get('SERVER_URL'),
-    extKeys.get('AUTH_TOKEN'),
-    extKeys.get('AUTH_STORAGE_MODE'),
+  const requiredSharedImports = [
+    'EXTENSION_STORAGE_KEYS',
+    'WEB_STORAGE_KEYS',
+    'SESSION_PRIVACY_PREFIXES',
+    'normalizeServerBaseUrl',
   ];
-  const expectedSessionKeys = [extKeys.get('AUTH_TOKEN')];
-  const expectedBoundUserId = webKeys.get('BOUND_USER_ID');
-  const expectedPrivacyPrefixes = [
-    webKeys.get('USER_CONFIG_PREFIX'),
-    webKeys.get('AI_SESSIONS_USER_PREFIX'),
-    webKeys.get('AI_CONFIG_USER_PREFIX'),
-  ];
-
-  const compareArrays = (label, actual, expected) => {
-    if (!actual) {
-      errors.push(`extension/public/preload.js: missing ${label}`);
-      return;
-    }
-    const sortedActual = [...actual].sort();
-    const sortedExpected = [...expected].sort();
-    if (
-      sortedActual.length !== sortedExpected.length ||
-      sortedActual.some((val, idx) => val !== sortedExpected[idx])
-    ) {
-      errors.push(
-        `Preload storage key drift in ${label}: preload.js (${JSON.stringify(actual)}) !== shared constants (${JSON.stringify(expected)})`,
-      );
-    }
-  };
-
-  compareArrays('PRELOAD_LOCAL_KEYS', localKeys, expectedLocalKeys);
-  compareArrays('PRELOAD_SESSION_KEYS', sessionKeys, expectedSessionKeys);
-  compareArrays('SESSION_PRIVACY_PREFIXES', privacyPrefixes, expectedPrivacyPrefixes);
-
-  if (!boundUserIdKey) {
-    errors.push('extension/public/preload.js: missing BOUND_USER_ID_KEY');
-  } else if (boundUserIdKey !== expectedBoundUserId) {
-    errors.push(
-      `Preload storage key drift in BOUND_USER_ID_KEY: preload.js (${JSON.stringify(boundUserIdKey)}) !== shared constants (${JSON.stringify(expectedBoundUserId)})`,
+  for (const symbol of requiredSharedImports) {
+    const importRe = new RegExp(
+      `import\\s*\\{[\\s\\S]*?\\b${symbol}\\b[\\s\\S]*?\\}\\s*from\\s*['"]@webdesk/shared(?:/[a-z-]+)?['"]`,
     );
+    if (!importRe.test(combinedPreloadTs)) {
+      errors.push(
+        `extension/src/preload/: expected "${symbol}" to be imported directly from "@webdesk/shared"`,
+      );
+    }
   }
 
-  return { ok: errors.length === 0, errors, checked: 4 };
+  const requiredKeyRefs = [
+    'EXTENSION_STORAGE_KEYS.SERVER_URL',
+    'EXTENSION_STORAGE_KEYS.AUTH_TOKEN',
+    'EXTENSION_STORAGE_KEYS.AUTH_STORAGE_MODE',
+    'WEB_STORAGE_KEYS.BOUND_USER_ID',
+    'SESSION_PRIVACY_PREFIXES',
+  ];
+  for (const ref of requiredKeyRefs) {
+    if (!combinedPreloadTs.includes(ref)) {
+      errors.push(`extension/src/preload/: missing canonical shared key reference "${ref}"`);
+    }
+  }
+
+  return { ok: errors.length === 0, errors, checked: requiredKeyRefs.length };
 }
 
 /**
@@ -827,7 +749,7 @@ function runMain() {
     .join(', ');
   console.log(
     `[check-shared-constants] OK — Verified ${result.verified.length} cross-language constants, ` +
-      `${preloadResult.checked} preload.js key groups, and ${runtimeDepsResult.checked} shared runtime dependencies: ${summary}.`,
+      `${preloadResult.checked} preload key references, and ${runtimeDepsResult.checked} shared runtime dependencies: ${summary}.`,
   );
 }
 

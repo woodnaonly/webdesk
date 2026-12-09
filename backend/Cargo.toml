@@ -14,8 +14,6 @@ serde_json = "1"
 tower-http = { version = "0.6", features = ["cors", "fs", "trace", "limit"] }
 argon2 = "0.5"
 jsonwebtoken = "9"
-aes-gcm = "0.10"
-base64 = "0.22"
 rand = "0.8"
 sha2 = "0.10"
 reqwest = { version = "0.12", features = ["json", "stream", "rustls-tls"], default-features = false }
@@ -23,8 +21,6 @@ chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-futures-util = "0.3"
-tokio-stream = "0.1"
 regex = "1"
 url = "2"
 thiserror = "2"

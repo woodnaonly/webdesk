@@ -1,6 +1,8 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  MAX_SINGLE_DATA_ICON_BYTES,
+  MAX_TOTAL_DATA_ICONS_BYTES,
   exportConfigToJson,
   exportToNetscapeBookmarks,
   parseConfigFromJson,
@@ -285,5 +287,56 @@ describe('bookmarks Netscape HTML & JSON config import/export', () => {
     assert.equal(imported.widgetData.todos.length, 2);
     assert.equal(imported.widgetData.todos[0].text, '修复待办白屏');
     assert.equal(imported.widgetData.todos[1].priority, 'high');
+  });
+
+  it('downgrades oversized or over-budget data:image/* icons to getFaviconUrl during Netscape HTML import', () => {
+    const oversizedIcon = `data:image/png;base64,${'A'.repeat(MAX_SINGLE_DATA_ICON_BYTES + 128)}`;
+    const mediumPayloadSize = Math.min(MAX_SINGLE_DATA_ICON_BYTES - 100, 3800);
+    const mediumIcon = `data:image/png;base64,${'B'.repeat(mediumPayloadSize)}`;
+
+    // 1. Single icon exceeding 4KB falls back to origin favicon
+    const singleOverflowHtml = `<!DOCTYPE NETSCAPE-Bookmark-file-1>
+      <DL><p>
+        <DT><A HREF="https://small-icon.example.com/app" ICON="${VALID_PNG_ICON}">Small Icon</A>
+        <DT><A HREF="https://huge-icon.example.com/app" ICON="${oversizedIcon}">Huge Icon</A>
+      </DL><p>`;
+    const parsedSingle = parseNetscapeBookmarks(singleOverflowHtml);
+    assert.equal(parsedSingle.length, 2);
+    assert.equal(parsedSingle[0].icon, VALID_PNG_ICON);
+    assert.equal(parsedSingle[1].icon, 'https://huge-icon.example.com/favicon.ico');
+
+    // 2. Cumulative data:image/* icons exceeding total budget fall back for overflow entries
+    const countToExceedBudget = Math.ceil(MAX_TOTAL_DATA_ICONS_BYTES / mediumIcon.length) + 5;
+    const bulkRows = Array.from(
+      { length: countToExceedBudget },
+      (_, idx) =>
+        `<DT><A HREF="https://site-${idx}.example.com" ICON="${mediumIcon}">Site ${idx}</A>`,
+    ).join('\n');
+    const parsedBulk = parseNetscapeBookmarks(
+      `<!DOCTYPE NETSCAPE-Bookmark-file-1><DL><p>${bulkRows}</DL><p>`,
+    );
+    assert.equal(parsedBulk.length, countToExceedBudget);
+
+    let preservedCount = 0;
+    let totalPreservedChars = 0;
+    let downgradedCount = 0;
+    for (const [idx, item] of parsedBulk.entries()) {
+      if (item.icon?.startsWith('data:image/')) {
+        preservedCount += 1;
+        totalPreservedChars += item.icon.length;
+      } else {
+        downgradedCount += 1;
+        assert.equal(item.icon, `https://site-${idx}.example.com/favicon.ico`);
+      }
+    }
+    assert.ok(preservedCount > 0, 'Earlier icons within cumulative budget should be preserved');
+    assert.ok(
+      downgradedCount > 0,
+      'Icons exceeding cumulative budget must downgrade to favicon URL',
+    );
+    assert.ok(
+      totalPreservedChars <= MAX_TOTAL_DATA_ICONS_BYTES,
+      'Total preserved data:image/* size must stay within budget',
+    );
   });
 });

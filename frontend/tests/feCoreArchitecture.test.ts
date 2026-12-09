@@ -12,7 +12,6 @@ import {
   registerSessionAuthStatusGetter,
   registerSessionExpiredHandler,
 } from '../src/api/client.ts';
-import { aiApi } from '../src/api/endpoints.ts';
 import { BOOT_PRESETS } from '../src/data/bootPresets.ts';
 import { MINIMAL_DEFAULT_SETTINGS } from '../src/data/minimalDefaults.ts';
 import {
@@ -69,16 +68,8 @@ import {
   isItemType,
   isSystemAction,
   type DesktopConfig,
-  type LocalAiConfig,
 } from '../src/types/index.ts';
-import {
-  BOUND_USER_ID_STORAGE_KEY,
-  clearAccountScopedSessionAiKey,
-  getAiConfigStorageKeyForUser,
-  readAccountScopedAiConfig,
-  saveAccountScopedAiConfig,
-  type StorageLike,
-} from '../src/utils/accountStorage.ts';
+import { BOUND_USER_ID_STORAGE_KEY, type StorageLike } from '../src/utils/accountStorage.ts';
 import { sanitizeCustomCss, sanitizeCustomCssUrl } from '../src/utils/cssSafety.ts';
 import { setAuthToken } from '../src/utils/extensionBridge.ts';
 
@@ -219,7 +210,7 @@ describe('1. bootPresets.ts <-> docs/presets.json strict parity & lazy chunk bou
     );
   });
 
-  it('enforces cold-boot bundle decoupling for ModalSuspenseFallback, widgetRegistry, useAuthStore and lazy useAiStore', async () => {
+  it('enforces cold-boot bundle decoupling for ModalSuspenseFallback, widgetRegistry, and useAuthStore', async () => {
     const modalHostSource = fs.readFileSync(
       path.join(REPO_ROOT, 'frontend/src/components/modals/ModalHost.tsx'),
       'utf8',
@@ -250,17 +241,9 @@ describe('1. bootPresets.ts <-> docs/presets.json strict parity & lazy chunk bou
       'utf8',
     );
     assert.ok(
-      !/^\s*import\s+(?!type\b).*useAiStore/m.test(authStoreSource),
-      'useAuthStore.ts must not statically import useAiStore.ts',
-    );
-    assert.ok(
       !/^\s*import\s+(?!type\b).*configMerge/m.test(authStoreSource),
       'useAuthStore.ts must not statically import configMerge.ts',
     );
-
-    // Dynamic import of useAiStore should NOT eagerly hydrate localStorage sessions at module init
-    const { useAiStore } = await import('../src/store/useAiStore.ts');
-    assert.equal(useAiStore.getState().isHydrated, false);
   });
 
   it('keeps heavy catalog unhydrated on cold boot until loadPresetsAsync() resolves', async () => {
@@ -320,25 +303,11 @@ describe('2. Web Cookie mode 401 session expiration & @webdesk/shared runtime en
     assert.equal(expiredMessages.length, 2);
     assert.equal(expiredMessages[1], '上传鉴权失效');
 
-    // 4) aiApi.streamChat 401 in authenticated Web Cookie mode triggers session expiration
-    authenticated = true;
-    globalThis.fetch = async () => jsonResponse(401, { code: 401, message: 'AI 会话过期' });
-    const streamErrors: Error[] = [];
-    await aiApi.streamChat(
-      { model: 'gpt-4o-mini', messages: [{ role: 'user', content: 'hi' }], useCloudKey: true },
-      () => {},
-      () => {},
-      (err) => streamErrors.push(err),
-    );
-    assert.equal(streamErrors.length, 1);
-    assert.equal(expiredMessages.length, 3);
-    assert.equal(expiredMessages[2], 'AI 会话过期');
-
-    // 5) Auth flow endpoints (/auth/login) returning 401 wrong password must NEVER trigger session expiry
+    // 4) Auth flow endpoints (/auth/login) returning 401 wrong password must NEVER trigger session expiry
     authenticated = true;
     globalThis.fetch = async () => jsonResponse(401, { code: 401, message: '账号或密码错误' });
     await assert.rejects(() => apiRequest('/auth/login', { method: 'POST', body: {} }));
-    assert.equal(expiredMessages.length, 3);
+    assert.equal(expiredMessages.length, 2);
   });
 
   it('rejects malformed HTTP 200 JSON responses that violate @webdesk/shared ApiResponse envelope', async () => {
@@ -882,52 +851,12 @@ describe('4. Cloud sync initial hydration recovery, offline auto-reconnect & 409
   });
 });
 
-describe('5. Session-only AI API Key isolation, DesktopItem type guards & modular DesktopStore slices', () => {
-  it('keeps AI apiKey out of localStorage when persistKeyLocally === false while preserving session usability', () => {
-    const localDisk = createMemoryStorage();
-    const tabSession = createMemoryStorage();
-
-    const defaults: LocalAiConfig = {
-      baseUrl: 'https://api.openai.com/v1',
-      apiKey: '',
-      model: 'gpt-4o-mini',
-      syncEnabled: false,
-      persistKeyLocally: false,
-    };
-
-    saveAccountScopedAiConfig(
-      { ...defaults, apiKey: 'sk-ephemeral-tab-only', persistKeyLocally: false },
-      null,
-      localDisk,
-      tabSession,
-    );
-
-    const rawOnDisk = JSON.parse(localDisk.getItem(getAiConfigStorageKeyForUser(null)) ?? '{}') as {
-      apiKey?: string;
-      persistKeyLocally?: boolean;
-    };
-    assert.equal(rawOnDisk.apiKey, '', 'Plaintext API key must NOT be written to localStorage');
-    assert.equal(rawOnDisk.persistKeyLocally, false);
-
-    // Reading within the same tab session restores the key seamlessly
-    const withinSession = readAccountScopedAiConfig(null, defaults, localDisk, tabSession);
-    assert.equal(withinSession.apiKey, 'sk-ephemeral-tab-only');
-
-    // Opening a brand-new browser session (empty sessionStorage + cleared memory) sees empty apiKey
-    clearAccountScopedSessionAiKey(null, tabSession);
-    const afterTabClose = readAccountScopedAiConfig(
-      null,
-      defaults,
-      localDisk,
-      createMemoryStorage(),
-    );
-    assert.equal(afterTabClose.apiKey, '');
-  });
-
+describe('5. DesktopItem type guards & modular DesktopStore slices', () => {
   it('validates DesktopItem & WidgetConfigMap type guards and modular DesktopStore slices', () => {
     assert.equal(isItemType('widget'), true);
     assert.equal(isItemType('invalid'), false);
-    assert.equal(isSystemAction('ai-chat'), true);
+    assert.equal(isSystemAction('settings'), true);
+    assert.equal(isSystemAction('ai-chat'), false);
     assert.equal(isSystemAction('nope'), false);
 
     const weatherTile = {

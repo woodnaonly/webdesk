@@ -31,6 +31,3 @@ export type {
   ModalType,
   ModalStoreState,
 } from './useModalStore';
-
-export { useAiStore } from './useAiStore';
-export type { AiChatSession, AiStoreState } from './useAiStore';

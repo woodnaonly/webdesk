@@ -1,23 +1,20 @@
-use std::{
-    env, fmt,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    path::Path,
-    str::FromStr,
+use std::{env, fmt, net::IpAddr, path::Path};
+
+pub use crate::infra::ip_net::{
+    default_trusted_proxies, parse_trusted_proxies, parse_trusted_proxies_strict, IpNet,
 };
 
 pub const DEFAULT_DEV_JWT_SECRET: &str = "webdesk-dev-jwt-secret-change-in-production";
-pub const DEFAULT_DEV_ENCRYPTION_KEY: &str = "webdesk-dev-ai-encryption-key-change-in-production";
 pub const DEFAULT_EXTENSION_ID: &str = "gcjapfhfjkajhphodmbapdfgafoodajg";
 pub const DEFAULT_MAX_UPLOAD_QUOTA_MB: u64 = 100;
 pub const DEFAULT_UPLOAD_RATE_LIMIT_PER_MIN: usize = 20;
-pub const DEFAULT_AI_CHAT_RATE_LIMIT_PER_MIN: usize = 30;
 pub const DEFAULT_DIRECTORY_PROXY_RATE_LIMIT_PER_MIN: usize = 60;
-pub const DEFAULT_MAX_CONCURRENT_AI_STREAMS: usize = 32;
 pub const DEFAULT_ARGON2_MAX_CONCURRENCY: usize = 6;
 pub const DEFAULT_ALLOW_REGISTRATION: bool = true;
-pub const DEFAULT_AI_ALLOWED_LOCAL_PORTS: &[u16] = &[11434, 1234];
+pub const DEFAULT_SHARE_REQUIRE_AUTH: bool = false;
 pub const MIN_JWT_EXPIRES_DAYS: i64 = 1;
 pub const MAX_JWT_EXPIRES_DAYS: i64 = 365;
+pub const MIN_METRICS_TOKEN_BYTES: usize = 32;
 
 #[derive(Clone)]
 pub struct AppConfig {
@@ -31,25 +28,18 @@ pub struct AppConfig {
     pub jwt_secret: String,
     pub jwt_secret_previous: Option<String>,
     pub jwt_expires_days: i64,
-    pub encryption_key: String,
-    pub encryption_key_previous: Option<String>,
     pub cookie_secure: bool,
     pub cors_origins: Vec<String>,
     pub allowed_extension_ids: Vec<String>,
     pub allow_registration: bool,
     pub max_users: Option<u64>,
-    pub ai_allow_local_base_url: bool,
-    pub ai_allowed_local_ports: Vec<u16>,
-    pub ai_allowed_local_hosts: Vec<String>,
-    pub ai_require_auth_for_proxy: bool,
+    pub share_require_auth: bool,
     pub daily_hot_api_url: Option<String>,
     pub trust_proxy_headers: bool,
     pub trusted_proxies: Vec<IpNet>,
     pub max_upload_quota_mb: u64,
     pub upload_rate_limit_per_min: usize,
-    pub ai_chat_rate_limit_per_min: usize,
     pub directory_proxy_rate_limit_per_min: usize,
-    pub max_concurrent_ai_streams: usize,
     pub argon2_max_concurrency: usize,
     pub log_format: String,
     pub metrics_token: Option<String>,
@@ -71,34 +61,21 @@ impl fmt::Debug for AppConfig {
                 &self.jwt_secret_previous.as_ref().map(|_| "[REDACTED]"),
             )
             .field("jwt_expires_days", &self.jwt_expires_days)
-            .field("encryption_key", &"[REDACTED]")
-            .field(
-                "encryption_key_previous",
-                &self.encryption_key_previous.as_ref().map(|_| "[REDACTED]"),
-            )
             .field("cookie_secure", &self.cookie_secure)
             .field("cors_origins", &self.cors_origins)
             .field("allowed_extension_ids", &self.allowed_extension_ids)
             .field("allow_registration", &self.allow_registration)
             .field("max_users", &self.max_users)
-            .field("ai_allow_local_base_url", &self.ai_allow_local_base_url)
-            .field("ai_allowed_local_ports", &self.ai_allowed_local_ports)
-            .field("ai_allowed_local_hosts", &self.ai_allowed_local_hosts)
-            .field("ai_require_auth_for_proxy", &self.ai_require_auth_for_proxy)
+            .field("share_require_auth", &self.share_require_auth)
             .field("daily_hot_api_url", &self.daily_hot_api_url)
             .field("trust_proxy_headers", &self.trust_proxy_headers)
             .field("trusted_proxies", &self.trusted_proxies)
             .field("max_upload_quota_mb", &self.max_upload_quota_mb)
             .field("upload_rate_limit_per_min", &self.upload_rate_limit_per_min)
             .field(
-                "ai_chat_rate_limit_per_min",
-                &self.ai_chat_rate_limit_per_min,
-            )
-            .field(
                 "directory_proxy_rate_limit_per_min",
                 &self.directory_proxy_rate_limit_per_min,
             )
-            .field("max_concurrent_ai_streams", &self.max_concurrent_ai_streams)
             .field("argon2_max_concurrency", &self.argon2_max_concurrency)
             .field("log_format", &self.log_format)
             .field(
@@ -145,51 +122,6 @@ where
     }
 
     Ok(None)
-}
-
-pub fn parse_ai_allowed_local_hosts_strict(
-    raw: Option<&str>,
-    fail_fast: bool,
-) -> Result<Vec<String>, String> {
-    let Some(raw_val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(Vec::new());
-    };
-
-    let mut out = Vec::new();
-    for token in raw_val.split(',') {
-        let normalized = crate::net_guard::normalize_host_for_policy(token);
-        if normalized.is_empty() {
-            continue;
-        }
-        let invalid_chars = normalized.contains("://")
-            || normalized.contains('/')
-            || normalized.contains('?')
-            || normalized.contains('#')
-            || normalized.contains('@')
-            || normalized.chars().any(|c| c.is_whitespace());
-        let forbidden_target = crate::net_guard::is_metadata_hostname(&normalized)
-            || normalized
-                .parse::<IpAddr>()
-                .is_ok_and(crate::net_guard::is_always_disallowed_ip);
-
-        if invalid_chars || forbidden_target {
-            if fail_fast {
-                return Err(format!(
-                    "安全启动校验失败：AI_ALLOWED_LOCAL_HOSTS 包含非法或受禁用的主机条目 \"{token}\""
-                ));
-            }
-            tracing::warn!(
-                value = %token,
-                "Invalid or forbidden host in AI_ALLOWED_LOCAL_HOSTS, ignoring entry"
-            );
-            continue;
-        }
-
-        if !out.contains(&normalized) {
-            out.push(normalized);
-        }
-    }
-    Ok(out)
 }
 
 fn parse_bool_strict<F>(
@@ -285,264 +217,6 @@ pub fn resolve_default_path(primary: &str, root_fallback: &str) -> String {
     }
 }
 
-/// Lightweight zero-dependency IPv4/IPv6 network prefix (supports bare IPs and CIDR notation).
-/// Normalizes IPv6-mapped IPv4 addresses (`::ffff:a.b.c.d`) for consistent matching.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IpNet {
-    V4 { network: u32, prefix_len: u8 },
-    V6 { network: u128, prefix_len: u8 },
-}
-
-impl IpNet {
-    pub fn new_v4(addr: Ipv4Addr, prefix_len: u8) -> Result<Self, String> {
-        if prefix_len > 32 {
-            return Err(format!(
-                "IPv4 prefix length {prefix_len} out of range (0..=32)"
-            ));
-        }
-        let mask = if prefix_len == 0 {
-            0
-        } else {
-            u32::MAX << (32 - prefix_len)
-        };
-        Ok(Self::V4 {
-            network: u32::from(addr) & mask,
-            prefix_len,
-        })
-    }
-
-    pub fn new_v6(addr: Ipv6Addr, prefix_len: u8) -> Result<Self, String> {
-        if prefix_len > 128 {
-            return Err(format!(
-                "IPv6 prefix length {prefix_len} out of range (0..=128)"
-            ));
-        }
-        if let Some(v4) = addr.to_ipv4_mapped() {
-            if prefix_len >= 96 {
-                return Self::new_v4(v4, prefix_len - 96);
-            }
-        }
-        let mask = if prefix_len == 0 {
-            0
-        } else {
-            u128::MAX << (128 - prefix_len)
-        };
-        Ok(Self::V6 {
-            network: u128::from(addr) & mask,
-            prefix_len,
-        })
-    }
-
-    pub fn contains(&self, ip: IpAddr) -> bool {
-        let normalized = match ip {
-            IpAddr::V6(v6) => v6
-                .to_ipv4_mapped()
-                .map(IpAddr::V4)
-                .unwrap_or(IpAddr::V6(v6)),
-            IpAddr::V4(v4) => IpAddr::V4(v4),
-        };
-
-        match (*self, normalized) {
-            (
-                Self::V4 {
-                    network,
-                    prefix_len,
-                },
-                IpAddr::V4(v4),
-            ) => {
-                let mask = if prefix_len == 0 {
-                    0
-                } else {
-                    u32::MAX << (32 - prefix_len)
-                };
-                (u32::from(v4) & mask) == network
-            }
-            (
-                Self::V6 {
-                    network,
-                    prefix_len,
-                },
-                IpAddr::V6(v6),
-            ) => {
-                let mask = if prefix_len == 0 {
-                    0
-                } else {
-                    u128::MAX << (128 - prefix_len)
-                };
-                (u128::from(v6) & mask) == network
-            }
-            (
-                Self::V6 {
-                    network,
-                    prefix_len,
-                },
-                IpAddr::V4(_),
-            ) => {
-                if let IpAddr::V6(raw_v6) = ip {
-                    let mask = if prefix_len == 0 {
-                        0
-                    } else {
-                        u128::MAX << (128 - prefix_len)
-                    };
-                    (u128::from(raw_v6) & mask) == network
-                } else {
-                    false
-                }
-            }
-            _ => false,
-        }
-    }
-}
-
-impl From<IpAddr> for IpNet {
-    fn from(ip: IpAddr) -> Self {
-        match ip {
-            IpAddr::V4(v4) => Self::new_v4(v4, 32).expect("valid /32"),
-            IpAddr::V6(v6) => Self::new_v6(v6, 128).expect("valid /128"),
-        }
-    }
-}
-
-impl From<Ipv4Addr> for IpNet {
-    fn from(v4: Ipv4Addr) -> Self {
-        Self::new_v4(v4, 32).expect("valid /32")
-    }
-}
-
-impl From<Ipv6Addr> for IpNet {
-    fn from(v6: Ipv6Addr) -> Self {
-        Self::new_v6(v6, 128).expect("valid /128")
-    }
-}
-
-impl FromStr for IpNet {
-    type Err = String;
-
-    fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return Err("empty IP/CIDR string".to_string());
-        }
-
-        if let Some((addr_part, prefix_part)) = trimmed.split_once('/') {
-            let clean_addr = addr_part.trim().trim_matches(['[', ']']);
-            let ip: IpAddr = clean_addr
-                .parse()
-                .map_err(|_| format!("invalid IP address in CIDR: {raw}"))?;
-            let prefix_len: u8 = prefix_part
-                .trim()
-                .parse()
-                .map_err(|_| format!("invalid CIDR prefix length: {raw}"))?;
-
-            match ip {
-                IpAddr::V4(v4) => Self::new_v4(v4, prefix_len),
-                IpAddr::V6(v6) => Self::new_v6(v6, prefix_len),
-            }
-        } else {
-            let clean_addr = trimmed.trim_matches(['[', ']']);
-            let ip: IpAddr = clean_addr
-                .parse()
-                .map_err(|_| format!("invalid IP address: {raw}"))?;
-            Ok(Self::from(ip))
-        }
-    }
-}
-
-impl fmt::Display for IpNet {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match *self {
-            Self::V4 {
-                network,
-                prefix_len,
-            } => write!(f, "{}/{}", Ipv4Addr::from(network), prefix_len),
-            Self::V6 {
-                network,
-                prefix_len,
-            } => write!(f, "{}/{}", Ipv6Addr::from(network), prefix_len),
-        }
-    }
-}
-
-pub fn default_trusted_proxies() -> Vec<IpNet> {
-    vec![
-        IpNet::from(Ipv4Addr::LOCALHOST),
-        IpNet::from(Ipv6Addr::LOCALHOST),
-    ]
-}
-
-pub fn parse_trusted_proxies(raw: Option<&str>) -> Vec<IpNet> {
-    parse_trusted_proxies_strict(raw, false).unwrap_or_else(|_| default_trusted_proxies())
-}
-
-pub fn parse_trusted_proxies_strict(
-    raw: Option<&str>,
-    fail_fast: bool,
-) -> Result<Vec<IpNet>, String> {
-    let Some(raw_val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(default_trusted_proxies());
-    };
-
-    let mut out = Vec::new();
-    for token in raw_val.split(',') {
-        let trimmed = token.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        match trimmed.parse::<IpNet>() {
-            Ok(net) => {
-                if !out.contains(&net) {
-                    out.push(net);
-                }
-            }
-            Err(_) => {
-                if fail_fast {
-                    return Err(format!(
-                        "安全启动校验失败：TRUSTED_PROXIES 包含非法的 IP/CIDR 条目 \"{trimmed}\""
-                    ));
-                }
-                tracing::warn!(value = %trimmed, "Invalid IP or CIDR in TRUSTED_PROXIES, ignoring entry");
-            }
-        }
-    }
-    Ok(out)
-}
-
-pub fn parse_ai_allowed_local_ports_strict(
-    raw: Option<&str>,
-    fail_fast: bool,
-) -> Result<Vec<u16>, String> {
-    let Some(raw_val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(DEFAULT_AI_ALLOWED_LOCAL_PORTS.to_vec());
-    };
-
-    let mut out = Vec::new();
-    for token in raw_val.split(',') {
-        let trimmed = token.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        match trimmed.parse::<u16>() {
-            Ok(port) if port > 0 => {
-                if !out.contains(&port) {
-                    out.push(port);
-                }
-            }
-            _ => {
-                if fail_fast {
-                    return Err(format!(
-                        "安全启动校验失败：AI_ALLOWED_LOCAL_PORTS 包含非法的端口条目 \"{trimmed}\"，必须为 1..=65535 整数"
-                    ));
-                }
-                tracing::warn!(value = %trimmed, "Invalid port in AI_ALLOWED_LOCAL_PORTS, ignoring entry");
-            }
-        }
-    }
-    if out.is_empty() {
-        return Ok(DEFAULT_AI_ALLOWED_LOCAL_PORTS.to_vec());
-    }
-    Ok(out)
-}
-
 impl AppConfig {
     pub fn try_from_env() -> Result<Self, String> {
         Self::try_from_lookup(|name| env::var(name).ok())
@@ -562,7 +236,13 @@ impl AppConfig {
             webdesk_env.trim().to_ascii_lowercase().as_str(),
             "production" | "prod"
         );
-        let strict_env = is_prod_env || !is_loopback_host(&host);
+
+        // Parse TRUST_PROXY_HEADERS up front so `strict_env` stays 100% consistent with `validate_security`
+        // (loopback behind a reverse proxy with TRUST_PROXY_HEADERS=true is treated as a strict deployment).
+        let preliminary_strict = is_prod_env || !is_loopback_host(&host);
+        let trust_proxy_headers =
+            parse_bool_strict(&get_var, "TRUST_PROXY_HEADERS", false, preliminary_strict)?;
+        let strict_env = is_prod_env || !is_loopback_host(&host) || trust_proxy_headers;
 
         let port = match get_var("PORT") {
             Some(raw) if !raw.trim().is_empty() => match raw.trim().parse::<u16>() {
@@ -633,20 +313,6 @@ impl AppConfig {
             _ => 7,
         };
 
-        let enc_key_env = read_secret_from_env_or_file(
-            &get_var,
-            &["AI_ENCRYPTION_KEY", "ENCRYPTION_KEY"],
-            "AI_ENCRYPTION_KEY_FILE",
-        )?;
-        let using_default_enc = enc_key_env.is_none();
-        let encryption_key = enc_key_env.unwrap_or_else(|| DEFAULT_DEV_ENCRYPTION_KEY.to_string());
-        let encryption_key_previous = read_secret_from_env_or_file(
-            &get_var,
-            &["AI_ENCRYPTION_KEY_PREVIOUS"],
-            "AI_ENCRYPTION_KEY_PREVIOUS_FILE",
-        )?
-        .filter(|prev| prev != &encryption_key);
-
         let cookie_secure = parse_bool_strict(&get_var, "COOKIE_SECURE", false, strict_env)?;
 
         let cors_raw = get_var("CORS_ORIGINS")
@@ -699,20 +365,10 @@ impl AppConfig {
             _ => None,
         };
 
-        let ai_allow_local_base_url =
-            parse_bool_strict(&get_var, "AI_ALLOW_LOCAL_BASE_URL", false, strict_env)?;
-        let ai_allowed_local_ports = parse_ai_allowed_local_ports_strict(
-            get_var("AI_ALLOWED_LOCAL_PORTS").as_deref(),
-            strict_env,
-        )?;
-        let ai_allowed_local_hosts = parse_ai_allowed_local_hosts_strict(
-            get_var("AI_ALLOWED_LOCAL_HOSTS").as_deref(),
-            strict_env,
-        )?;
-        let ai_require_auth_for_proxy = parse_bool_strict(
+        let share_require_auth = parse_bool_strict(
             &get_var,
-            "AI_REQUIRE_AUTH_FOR_PROXY",
-            strict_env,
+            "SHARE_REQUIRE_AUTH",
+            DEFAULT_SHARE_REQUIRE_AUTH,
             strict_env,
         )?;
 
@@ -746,8 +402,6 @@ impl AppConfig {
             None => None,
         };
 
-        let trust_proxy_headers =
-            parse_bool_strict(&get_var, "TRUST_PROXY_HEADERS", false, strict_env)?;
         let trusted_proxies =
             parse_trusted_proxies_strict(get_var("TRUSTED_PROXIES").as_deref(), strict_env)?;
 
@@ -780,19 +434,6 @@ impl AppConfig {
             _ => DEFAULT_UPLOAD_RATE_LIMIT_PER_MIN,
         };
 
-        let ai_chat_rate_limit_per_min = match get_var("AI_CHAT_RATE_LIMIT_PER_MIN") {
-            Some(raw) if !raw.trim().is_empty() => match raw.trim().parse::<usize>() {
-                Ok(n) if n > 0 => n,
-                _ if strict_env => {
-                    return Err(format!(
-                        "安全启动校验失败：AI_CHAT_RATE_LIMIT_PER_MIN 环境变量值无效（{raw:?}），必须为正整数"
-                    ));
-                }
-                _ => DEFAULT_AI_CHAT_RATE_LIMIT_PER_MIN,
-            },
-            _ => DEFAULT_AI_CHAT_RATE_LIMIT_PER_MIN,
-        };
-
         let directory_proxy_rate_limit_per_min = match get_var("DIRECTORY_PROXY_RATE_LIMIT_PER_MIN")
         {
             Some(raw) if !raw.trim().is_empty() => match raw.trim().parse::<usize>() {
@@ -805,19 +446,6 @@ impl AppConfig {
                 _ => DEFAULT_DIRECTORY_PROXY_RATE_LIMIT_PER_MIN,
             },
             _ => DEFAULT_DIRECTORY_PROXY_RATE_LIMIT_PER_MIN,
-        };
-
-        let max_concurrent_ai_streams = match get_var("AI_MAX_CONCURRENT_STREAMS") {
-            Some(raw) if !raw.trim().is_empty() => match raw.trim().parse::<usize>() {
-                Ok(n) if (1..=1024).contains(&n) => n,
-                _ if strict_env => {
-                    return Err(format!(
-                        "安全启动校验失败：AI_MAX_CONCURRENT_STREAMS 环境变量值无效（{raw:?}），必须在 1..=1024 范围内"
-                    ));
-                }
-                _ => DEFAULT_MAX_CONCURRENT_AI_STREAMS,
-            },
-            _ => DEFAULT_MAX_CONCURRENT_AI_STREAMS,
         };
 
         let argon2_max_concurrency = match get_var("ARGON2_MAX_CONCURRENCY") {
@@ -863,25 +491,18 @@ impl AppConfig {
             jwt_secret,
             jwt_secret_previous,
             jwt_expires_days,
-            encryption_key,
-            encryption_key_previous,
             cookie_secure,
             cors_origins,
             allowed_extension_ids,
             allow_registration,
             max_users,
-            ai_allow_local_base_url,
-            ai_allowed_local_ports,
-            ai_allowed_local_hosts,
-            ai_require_auth_for_proxy,
+            share_require_auth,
             daily_hot_api_url,
             trust_proxy_headers,
             trusted_proxies,
             max_upload_quota_mb,
             upload_rate_limit_per_min,
-            ai_chat_rate_limit_per_min,
             directory_proxy_rate_limit_per_min,
-            max_concurrent_ai_streams,
             argon2_max_concurrency,
             log_format,
             metrics_token,
@@ -892,11 +513,6 @@ impl AppConfig {
         if using_default_jwt || cfg.jwt_secret == DEFAULT_DEV_JWT_SECRET {
             tracing::warn!(
                 "Using default development JWT_SECRET; set a strong >=32-byte JWT_SECRET before exposing this server."
-            );
-        }
-        if using_default_enc || cfg.encryption_key == DEFAULT_DEV_ENCRYPTION_KEY {
-            tracing::warn!(
-                "Using default development AI_ENCRYPTION_KEY; set a strong >=32-byte AI_ENCRYPTION_KEY before exposing this server."
             );
         }
 
@@ -913,8 +529,9 @@ impl AppConfig {
     /// Enforce security guardrails:
     /// - Always reject `DEV_MODE=true` when `WEBDESK_ENV=production`.
     /// - Always reject wildcard `"*"` in `CORS_ORIGINS` and out-of-range `JWT_EXPIRES_DAYS` (`1..=365`).
-    /// - Reject default, `< 32`-byte, or identical `JWT_SECRET` / `AI_ENCRYPTION_KEY` secrets whenever
-    ///   binding to a non-loopback `HOST`, running in `WEBDESK_ENV=production`, or enabling `TRUST_PROXY_HEADERS=true`.
+    /// - Reject default or `< 32`-byte `JWT_SECRET` (and `< 32`-byte `METRICS_TOKEN` when configured)
+    ///   whenever binding to a non-loopback `HOST`, running in `WEBDESK_ENV=production`, or enabling
+    ///   `TRUST_PROXY_HEADERS=true`.
     pub fn validate_security(&self, is_production_env: bool) -> Result<(), String> {
         if is_production_env && self.dev_mode {
             return Err(
@@ -959,21 +576,12 @@ impl AppConfig {
             );
         }
 
-        if self.encryption_key.trim().is_empty()
-            || self.encryption_key == DEFAULT_DEV_ENCRYPTION_KEY
-            || self.encryption_key.len() < 32
-        {
-            return Err(
-                "安全启动校验失败：生产环境或非本机回环监听模式下，必须设置长度不少于 32 字节的非默认 AI_ENCRYPTION_KEY 环境变量"
-                    .to_string(),
-            );
-        }
-
-        if self.jwt_secret.trim() == self.encryption_key.trim() {
-            return Err(
-                "安全启动校验失败：JWT_SECRET 与 AI_ENCRYPTION_KEY 严禁使用相同密钥，请分别配置独立的随机高熵密钥"
-                    .to_string(),
-            );
+        if let Some(ref metrics_token) = self.metrics_token {
+            if metrics_token.len() < MIN_METRICS_TOKEN_BYTES {
+                return Err(format!(
+                    "安全启动校验失败：生产环境或严格模式下，已配置的 METRICS_TOKEN 长度不能少于 {MIN_METRICS_TOKEN_BYTES} 字节"
+                ));
+            }
         }
 
         Ok(())
@@ -1008,8 +616,6 @@ impl Default for AppConfig {
             jwt_secret: DEFAULT_DEV_JWT_SECRET.to_string(),
             jwt_secret_previous: None,
             jwt_expires_days: 7,
-            encryption_key: DEFAULT_DEV_ENCRYPTION_KEY.to_string(),
-            encryption_key_previous: None,
             cookie_secure: false,
             cors_origins: vec![
                 "http://localhost:5173".to_string(),
@@ -1018,18 +624,13 @@ impl Default for AppConfig {
             allowed_extension_ids: vec![DEFAULT_EXTENSION_ID.to_string()],
             allow_registration: DEFAULT_ALLOW_REGISTRATION,
             max_users: None,
-            ai_allow_local_base_url: false,
-            ai_allowed_local_ports: DEFAULT_AI_ALLOWED_LOCAL_PORTS.to_vec(),
-            ai_allowed_local_hosts: Vec::new(),
-            ai_require_auth_for_proxy: false,
+            share_require_auth: DEFAULT_SHARE_REQUIRE_AUTH,
             daily_hot_api_url: None,
             trust_proxy_headers: false,
             trusted_proxies: default_trusted_proxies(),
             max_upload_quota_mb: DEFAULT_MAX_UPLOAD_QUOTA_MB,
             upload_rate_limit_per_min: DEFAULT_UPLOAD_RATE_LIMIT_PER_MIN,
-            ai_chat_rate_limit_per_min: DEFAULT_AI_CHAT_RATE_LIMIT_PER_MIN,
             directory_proxy_rate_limit_per_min: DEFAULT_DIRECTORY_PROXY_RATE_LIMIT_PER_MIN,
-            max_concurrent_ai_streams: DEFAULT_MAX_CONCURRENT_AI_STREAMS,
             argon2_max_concurrency: DEFAULT_ARGON2_MAX_CONCURRENCY,
             log_format: "text".to_string(),
             metrics_token: None,
@@ -1045,7 +646,7 @@ mod tests {
     fn test_default_config_is_locked_down() {
         let cfg = AppConfig::default();
         assert!(!cfg.dev_mode);
-        assert!(!cfg.ai_allow_local_base_url);
+        assert!(!cfg.share_require_auth);
         assert!(!cfg.trust_proxy_headers);
         assert_eq!(cfg.trusted_proxies, default_trusted_proxies());
         assert_eq!(cfg.max_upload_quota_mb, 100);
@@ -1077,54 +678,87 @@ mod tests {
 
         // Short JWT secret (< 32 bytes) -> fail
         cfg.jwt_secret = "too-short-jwt-secret".to_string();
-        cfg.encryption_key = "custom-strong-ai-encryption-key-2026".to_string();
         assert!(cfg.validate_security(false).is_err());
 
-        // Valid >= 32-byte JWT secret + default encryption key -> fail
+        // Valid >= 32-byte JWT secret + out-of-bounds jwt_expires_days -> fail
         cfg.jwt_secret = "0123456789abcdef0123456789abcdef-strong".to_string();
-        cfg.encryption_key = DEFAULT_DEV_ENCRYPTION_KEY.to_string();
-        assert!(cfg.validate_security(false).is_err());
-
-        // Valid >= 32-byte JWT secret + short encryption key (< 32 bytes) -> fail
-        cfg.encryption_key = "short-enc-key-under-32b".to_string();
-        assert!(cfg.validate_security(false).is_err());
-
-        // Both >= 32 bytes BUT identical -> fail (key domain separation required)
-        cfg.encryption_key = cfg.jwt_secret.clone();
-        assert!(cfg.validate_security(false).is_err());
-        assert!(cfg.validate_security(true).is_err());
-
-        // Out-of-bounds jwt_expires_days -> fail
-        cfg.encryption_key = "custom-strong-ai-encryption-key-2026".to_string();
         cfg.jwt_expires_days = 366;
         assert!(cfg.validate_security(false).is_err());
         cfg.jwt_expires_days = 0;
         assert!(cfg.validate_security(false).is_err());
         cfg.jwt_expires_days = 7;
 
-        // Both strong (>= 32 bytes) and distinct -> pass
+        // Short METRICS_TOKEN (< 32 bytes) in strict mode -> fail
+        cfg.metrics_token = Some("short-metrics-token".to_string());
+        assert!(cfg.validate_security(false).is_err());
+        assert!(cfg.validate_security(true).is_err());
+
+        // Strong METRICS_TOKEN (>= 32 bytes) -> pass
+        cfg.metrics_token = Some("metrics-token-strong-secret-at-least-32-bytes".to_string());
         assert!(cfg.validate_security(false).is_ok());
         assert!(cfg.validate_security(true).is_ok());
-
-        // Also verify `try_from_lookup` executes `validate_security` strict branches and clamps JWT_EXPIRES_DAYS
-        let prod_same_keys = AppConfig::try_from_lookup(|k| match k {
-            "WEBDESK_ENV" => Some("production".to_string()),
-            "JWT_SECRET" => Some("same-32-byte-secret-value-for-both-keys!!".to_string()),
-            "AI_ENCRYPTION_KEY" => Some("same-32-byte-secret-value-for-both-keys!!".to_string()),
-            _ => None,
-        });
-        assert!(prod_same_keys.is_err());
 
         let clamped_days_cfg = AppConfig::try_from_lookup(|k| match k {
             "WEBDESK_ENV" => Some("production".to_string()),
             "JWT_SECRET" => Some("distinct-jwt-secret-key-at-least-32-bytes!!".to_string()),
-            "AI_ENCRYPTION_KEY" => Some("distinct-aes-encryption-key-at-least-32b!!".to_string()),
             "JWT_EXPIRES_DAYS" => Some("999999999999".to_string()),
             _ => None,
         })
-        .expect("distinct strong secrets should pass in production");
+        .expect("strong secret should pass in production");
         assert_eq!(clamped_days_cfg.jwt_expires_days, MAX_JWT_EXPIRES_DAYS);
         assert_eq!(clamped_days_cfg.jwt_max_age_secs(), 365 * 86_400);
+    }
+
+    #[test]
+    fn test_trust_proxy_headers_enforces_strict_env_fail_fast_even_on_loopback() {
+        // Loopback + TRUST_PROXY_HEADERS=true MUST enforce strict_env parsing & secret rules
+        let invalid_port = AppConfig::try_from_lookup(|k| match k {
+            "HOST" => Some("127.0.0.1".to_string()),
+            "TRUST_PROXY_HEADERS" => Some("true".to_string()),
+            "JWT_SECRET" => Some("strong-jwt-secret-for-proxy-mode-32bytes!".to_string()),
+            "PORT" => Some("not-a-port".to_string()),
+            _ => None,
+        });
+        assert!(
+            invalid_port.is_err(),
+            "TRUST_PROXY_HEADERS=true must fail fast on invalid PORT even on 127.0.0.1"
+        );
+
+        let invalid_max_users = AppConfig::try_from_lookup(|k| match k {
+            "HOST" => Some("127.0.0.1".to_string()),
+            "TRUST_PROXY_HEADERS" => Some("true".to_string()),
+            "JWT_SECRET" => Some("strong-jwt-secret-for-proxy-mode-32bytes!".to_string()),
+            "MAX_USERS" => Some("oops".to_string()),
+            _ => None,
+        });
+        assert!(
+            invalid_max_users.is_err(),
+            "TRUST_PROXY_HEADERS=true must fail fast on invalid MAX_USERS even on 127.0.0.1"
+        );
+
+        let short_metrics = AppConfig::try_from_lookup(|k| match k {
+            "HOST" => Some("127.0.0.1".to_string()),
+            "TRUST_PROXY_HEADERS" => Some("true".to_string()),
+            "JWT_SECRET" => Some("strong-jwt-secret-for-proxy-mode-32bytes!".to_string()),
+            "METRICS_TOKEN" => Some("too-short".to_string()),
+            _ => None,
+        });
+        assert!(
+            short_metrics.is_err(),
+            "TRUST_PROXY_HEADERS=true must reject METRICS_TOKEN < 32 bytes"
+        );
+
+        let valid_proxy = AppConfig::try_from_lookup(|k| match k {
+            "HOST" => Some("127.0.0.1".to_string()),
+            "TRUST_PROXY_HEADERS" => Some("true".to_string()),
+            "JWT_SECRET" => Some("strong-jwt-secret-for-proxy-mode-32bytes!".to_string()),
+            "SHARE_REQUIRE_AUTH" => Some("true".to_string()),
+            "METRICS_TOKEN" => Some("metrics-token-strong-secret-at-least-32-bytes".to_string()),
+            _ => None,
+        })
+        .expect("valid loopback + TRUST_PROXY_HEADERS config should pass");
+        assert!(valid_proxy.trust_proxy_headers);
+        assert!(valid_proxy.share_require_auth);
     }
 
     #[test]
@@ -1159,51 +793,5 @@ mod tests {
         let keep_primary =
             resolve_default_path("__nonexistent_primary__", "__nonexistent_fallback__");
         assert_eq!(keep_primary, "__nonexistent_primary__");
-    }
-
-    #[test]
-    fn test_ai_require_auth_for_proxy_defaults_and_overrides() {
-        // Local loopback dev defaults to false
-        let dev_cfg = AppConfig::try_from_lookup(|_| None).expect("default loopback config");
-        assert!(!dev_cfg.ai_require_auth_for_proxy);
-
-        // Explicitly enabling in local dev works
-        let dev_enabled = AppConfig::try_from_lookup(|k| match k {
-            "AI_REQUIRE_AUTH_FOR_PROXY" => Some("true".to_string()),
-            _ => None,
-        })
-        .expect("dev explicit true");
-        assert!(dev_enabled.ai_require_auth_for_proxy);
-
-        // Production env defaults to true
-        let prod_cfg = AppConfig::try_from_lookup(|k| match k {
-            "WEBDESK_ENV" => Some("production".to_string()),
-            "JWT_SECRET" => Some("distinct-jwt-secret-key-at-least-32-bytes!!".to_string()),
-            "AI_ENCRYPTION_KEY" => Some("distinct-aes-encryption-key-at-least-32b!!".to_string()),
-            _ => None,
-        })
-        .expect("prod config");
-        assert!(prod_cfg.ai_require_auth_for_proxy);
-
-        // Non-loopback host also defaults to true
-        let non_loopback_cfg = AppConfig::try_from_lookup(|k| match k {
-            "HOST" => Some("0.0.0.0".to_string()),
-            "JWT_SECRET" => Some("distinct-jwt-secret-key-at-least-32-bytes!!".to_string()),
-            "AI_ENCRYPTION_KEY" => Some("distinct-aes-encryption-key-at-least-32b!!".to_string()),
-            _ => None,
-        })
-        .expect("non-loopback config");
-        assert!(non_loopback_cfg.ai_require_auth_for_proxy);
-
-        // Explicit opt-out in production works
-        let prod_opt_out = AppConfig::try_from_lookup(|k| match k {
-            "WEBDESK_ENV" => Some("production".to_string()),
-            "JWT_SECRET" => Some("distinct-jwt-secret-key-at-least-32-bytes!!".to_string()),
-            "AI_ENCRYPTION_KEY" => Some("distinct-aes-encryption-key-at-least-32b!!".to_string()),
-            "AI_REQUIRE_AUTH_FOR_PROXY" => Some("false".to_string()),
-            _ => None,
-        })
-        .expect("prod explicit false");
-        assert!(!prod_opt_out.ai_require_auth_for_proxy);
     }
 }

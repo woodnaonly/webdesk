@@ -1,5 +1,5 @@
 import type React from 'react';
-import { TEXT_COLOR_SWATCHES } from '@/data/defaultPresets';
+import { TEXT_COLOR_SWATCHES } from '@/data/constants';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
 import type { TranslateEngine } from '@/types';

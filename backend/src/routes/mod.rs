@@ -1,4 +1,7 @@
-use std::sync::{atomic::Ordering, Arc};
+use std::{
+    sync::{atomic::Ordering, Arc},
+    time::Duration,
+};
 
 use axum::{
     extract::State,
@@ -12,10 +15,10 @@ use sha2::{Digest, Sha256};
 use crate::{
     db,
     error::AppError,
-    models::{ApiResponse, AppState, HealthData, MAX_CONCURRENT_ANON_AI_STREAMS},
+    middleware::ClientIp,
+    models::{ApiResponse, AppState, HealthData},
 };
 
-pub mod ai;
 pub mod auth;
 pub mod config;
 pub mod directory;
@@ -24,6 +27,9 @@ pub mod share;
 pub mod upload;
 pub mod wallpaper;
 pub mod widgets;
+
+const METRICS_AUTH_FAILURE_WINDOW: Duration = Duration::from_secs(60);
+const METRICS_AUTH_FAILURE_LIMIT_PER_MIN: usize = 10;
 
 async fn health(State(state): State<Arc<AppState>>) -> (StatusCode, Json<ApiResponse<HealthData>>) {
     let read_ok = !state.read_db.is_closed()
@@ -91,15 +97,43 @@ fn extract_metrics_token(headers: &HeaderMap) -> Option<&str> {
 }
 
 /// Optional Prometheus text exposition endpoint (`/metrics` and `/api/v1/metrics`),
-/// strictly disabled (404) when `METRICS_TOKEN` is unset, and Bearer/header-token gated when enabled.
-pub async fn metrics_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+/// strictly disabled (404) when `METRICS_TOKEN` is unset, Bearer/header-token gated when enabled,
+/// and protected by per-IP sliding-window authentication-failure rate limiting.
+pub async fn metrics_handler(
+    State(state): State<Arc<AppState>>,
+    client_ip: ClientIp,
+    headers: HeaderMap,
+) -> Response {
     let Some(expected_token) = state.config.metrics_token.as_deref() else {
         return AppError::NotFound("接口不存在".to_string()).into_response();
     };
 
+    let rl_key = format!("metrics_auth_fail:{}", client_ip.rate_key);
+    if !state.metrics_rate_limiter.check_allowed(
+        &rl_key,
+        METRICS_AUTH_FAILURE_WINDOW,
+        METRICS_AUTH_FAILURE_LIMIT_PER_MIN,
+    ) {
+        tracing::warn!(
+            event = "metrics.auth.rate_limited",
+            client_ip = %client_ip.raw,
+            "Metrics endpoint auth-failure rate limit exceeded (429)"
+        );
+        return AppError::TooManyRequests("监控指标鉴权失败次数过多，请稍后再试".to_string())
+            .into_response();
+    }
+
     let authorized = extract_metrics_token(&headers)
         .is_some_and(|provided| constant_time_eq(provided.as_bytes(), expected_token.as_bytes()));
     if !authorized {
+        state
+            .metrics_rate_limiter
+            .record_event(&rl_key, METRICS_AUTH_FAILURE_WINDOW);
+        tracing::warn!(
+            event = "metrics.auth.failed",
+            client_ip = %client_ip.raw,
+            "Metrics endpoint authentication failed (401)"
+        );
         return AppError::Unauthorized("缺少或无效的监控指标令牌".to_string()).into_response();
     }
 
@@ -108,20 +142,14 @@ pub async fn metrics_handler(State(state): State<Arc<AppState>>, headers: Header
         let guard = state.memory_cache.read().await;
         (guard.len(), guard.total_bytes())
     };
-    let authed_ai_active = state
-        .config
-        .max_concurrent_ai_streams
-        .saturating_sub(state.ai_stream_semaphore.available_permits());
-    let anon_ai_active = MAX_CONCURRENT_ANON_AI_STREAMS
-        .saturating_sub(state.anon_ai_stream_semaphore.available_permits());
     let rate_limit_keys = state.auth_rate_limiter.total_keys_len()
         + state.share_rate_limiter.len()
         + state.proxy_rate_limiter.len()
         + state.search_rate_limiter.len()
         + state.widget_rate_limiter.len()
-        + state.ai_rate_limiter.len()
         + state.upload_rate_limiter.len()
-        + state.write_rate_limiter.len();
+        + state.write_rate_limiter.len()
+        + state.metrics_rate_limiter.len();
     let uptime_secs = state.started_at.elapsed().as_secs();
 
     let body = format!(
@@ -165,16 +193,6 @@ pub async fn metrics_handler(State(state): State<Arc<AppState>>, headers: Header
             "webdesk_sqlite_pool_connections{{pool=\"write\",state=\"idle\"}} {db_w_idle}\n",
             "webdesk_sqlite_pool_connections{{pool=\"read\",state=\"size\"}} {db_r_size}\n",
             "webdesk_sqlite_pool_connections{{pool=\"read\",state=\"idle\"}} {db_r_idle}\n",
-            "# HELP webdesk_ai_streams_active Active AI proxy stream leases.\n",
-            "# TYPE webdesk_ai_streams_active gauge\n",
-            "webdesk_ai_streams_active{{tier=\"authenticated\"}} {ai_auth_active}\n",
-            "webdesk_ai_streams_active{{tier=\"anonymous\"}} {ai_anon_active}\n",
-            "# HELP webdesk_ai_streams_started_total Total AI streaming responses initiated.\n",
-            "# TYPE webdesk_ai_streams_started_total counter\n",
-            "webdesk_ai_streams_started_total {ai_started}\n",
-            "# HELP webdesk_ai_stream_errors_total Total AI streaming mid-stream terminations (timeout/limit/upstream error).\n",
-            "# TYPE webdesk_ai_stream_errors_total counter\n",
-            "webdesk_ai_stream_errors_total {ai_errors}\n",
             "# HELP webdesk_rate_limit_tracked_keys Total active rate-limit keys tracked in memory.\n",
             "# TYPE webdesk_rate_limit_tracked_keys gauge\n",
             "webdesk_rate_limit_tracked_keys {rl_keys}\n"
@@ -196,10 +214,6 @@ pub async fn metrics_handler(State(state): State<Arc<AppState>>, headers: Header
         db_w_idle = state.db.num_idle(),
         db_r_size = state.read_db.size(),
         db_r_idle = state.read_db.num_idle(),
-        ai_auth_active = authed_ai_active,
-        ai_anon_active = anon_ai_active,
-        ai_started = m.ai_streams_started.load(Ordering::Relaxed),
-        ai_errors = m.ai_stream_errors.load(Ordering::Relaxed),
         rl_keys = rate_limit_keys,
     );
 
@@ -224,7 +238,6 @@ pub fn api_router() -> Router<Arc<AppState>> {
         .merge(search::router())
         .merge(wallpaper::router())
         .merge(widgets::router())
-        .merge(ai::router())
         .merge(share::router())
         .fallback(|| async { AppError::NotFound("接口不存在".to_string()) })
 }

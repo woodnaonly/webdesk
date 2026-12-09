@@ -1,12 +1,7 @@
 {
   "extends": "./tsconfig.src.json",
   "compilerOptions": {
-    "typeRoots": [
-      "./node_modules/@types",
-      "../../node_modules/@types",
-      "../../frontend/node_modules/@types",
-      "../../extension/node_modules/@types"
-    ],
+    "typeRoots": ["./node_modules/@types", "../../node_modules/@types"],
     "types": ["node"]
   },
   "include": ["src/**/*.ts", "tests/**/*.ts"]

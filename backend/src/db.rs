@@ -16,15 +16,19 @@ const SHARES_AND_INDEXES_MIGRATION_SQL: &str =
     include_str!("../migrations/0003_shares_and_indexes.sql");
 const CACHE_AND_INDEX_CLEANUP_MIGRATION_SQL: &str =
     include_str!("../migrations/0004_cache_and_index_cleanup.sql");
+const DROP_AI_CONFIGS_MIGRATION_SQL: &str = include_str!("../migrations/0005_drop_ai_configs.sql");
 pub const MIGRATION_0001_INIT: &str = "0001_init";
 pub const MIGRATION_0002_USERS_TOKEN_VERSION: &str = "0002_users_token_version";
 pub const MIGRATION_0003_SHARES_AND_INDEXES: &str = "0003_shares_and_indexes";
 pub const MIGRATION_0004_CACHE_AND_INDEX_CLEANUP: &str = "0004_cache_and_index_cleanup";
+pub const MIGRATION_0005_DROP_AI_CONFIGS: &str = "0005_drop_ai_configs";
 
 /// Maximum total rows retained in `cache_entries` after periodic cleanup (watermark protection).
 pub const MAX_CACHE_ENTRIES_ROWS: i64 = 10_000;
 /// Maximum total rows retained in `shares` (global watermark protection).
 pub const MAX_SHARES_ROWS: i64 = 10_000;
+/// Maximum total serialized JSON bytes retained in `shares` (128 MB global byte watermark).
+pub const MAX_SHARES_TOTAL_BYTES: i64 = 128 * 1024 * 1024;
 
 /// Format a UTC timestamp as fixed-width RFC 3339 with millisecond precision (`YYYY-MM-DDTHH:MM:SS.mmmZ`)
 /// so lexicographical SQLite `TEXT` comparisons (`<=`, `>`, `ORDER BY`) are always exact and unambiguous.
@@ -178,6 +182,13 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<(), sqlx::Error> {
             .execute(&mut *tx)
             .await?;
         record_migration_tx(&mut tx, MIGRATION_0004_CACHE_AND_INDEX_CLEANUP).await?;
+    }
+
+    if !applied.contains(MIGRATION_0005_DROP_AI_CONFIGS) {
+        sqlx::raw_sql(DROP_AI_CONFIGS_MIGRATION_SQL)
+            .execute(&mut *tx)
+            .await?;
+        record_migration_tx(&mut tx, MIGRATION_0005_DROP_AI_CONFIGS).await?;
     }
 
     tx.commit().await?;
@@ -371,9 +382,9 @@ pub async fn purge_expired_cache(pool: &SqlitePool) -> Result<u64, sqlx::Error> 
     purge_expired_cache_with_watermark(pool, MAX_CACHE_ENTRIES_ROWS).await
 }
 
-/// Purge expired `shares` rows (`expires_at <= now`) and enforce `MAX_SHARES_ROWS` global watermark.
+/// Purge expired `shares` rows (`expires_at <= now`) and enforce `MAX_SHARES_ROWS` + `MAX_SHARES_TOTAL_BYTES` watermarks.
 pub async fn purge_expired_shares(pool: &SqlitePool) -> Result<u64, sqlx::Error> {
-    purge_expired_shares_with_watermark(pool, MAX_SHARES_ROWS).await
+    purge_expired_shares_with_watermarks(pool, MAX_SHARES_ROWS, MAX_SHARES_TOTAL_BYTES).await
 }
 
 /// Enforce a global row watermark on `shares`, evicting oldest rows (`created_at ASC, rowid ASC`) first.
@@ -407,17 +418,96 @@ pub async fn enforce_shares_watermark(
     Ok(res.rows_affected())
 }
 
+/// Enforce a global total-bytes watermark on `shares.value_json`, evicting oldest rows
+/// (`created_at ASC, rowid ASC`) in bounded batches until total bytes <= `max_total_bytes`.
+pub async fn enforce_shares_byte_watermark(
+    pool: &SqlitePool,
+    max_total_bytes: i64,
+) -> Result<u64, sqlx::Error> {
+    if max_total_bytes <= 0 {
+        return Ok(0);
+    }
+    let mut total_bytes: i64 =
+        sqlx::query_scalar("SELECT COALESCE(SUM(LENGTH(CAST(value_json AS BLOB))), 0) FROM shares")
+            .fetch_one(pool)
+            .await?;
+    if total_bytes <= max_total_bytes {
+        return Ok(0);
+    }
+
+    let mut removed_total = 0u64;
+    while total_bytes > max_total_bytes {
+        let oldest: Vec<(String, i64)> = sqlx::query_as(
+            r#"
+            SELECT code, LENGTH(CAST(value_json AS BLOB)) AS byte_len
+            FROM shares
+            ORDER BY created_at ASC, rowid ASC
+            LIMIT 100
+            "#,
+        )
+        .fetch_all(pool)
+        .await?;
+        if oldest.is_empty() {
+            break;
+        }
+
+        let mut to_delete: Vec<String> = Vec::new();
+        for (code, byte_len) in oldest {
+            to_delete.push(code);
+            total_bytes = total_bytes.saturating_sub(byte_len);
+            if total_bytes <= max_total_bytes {
+                break;
+            }
+        }
+
+        let mut qb: sqlx::QueryBuilder<Sqlite> =
+            sqlx::QueryBuilder::new("DELETE FROM shares WHERE code IN (");
+        let mut separated = qb.separated(", ");
+        for code in &to_delete {
+            separated.push_bind(code);
+        }
+        separated.push_unseparated(")");
+        let res = qb.build().execute(pool).await?;
+        removed_total = removed_total.saturating_add(res.rows_affected());
+        if res.rows_affected() == 0 {
+            break;
+        }
+    }
+
+    Ok(removed_total)
+}
+
+/// Enforce both row-count and total-byte watermarks on `shares`.
+pub async fn enforce_shares_watermarks(
+    pool: &SqlitePool,
+    max_rows: i64,
+    max_total_bytes: i64,
+) -> Result<u64, sqlx::Error> {
+    let row_evicted = enforce_shares_watermark(pool, max_rows).await?;
+    let byte_evicted = enforce_shares_byte_watermark(pool, max_total_bytes).await?;
+    Ok(row_evicted.saturating_add(byte_evicted))
+}
+
 /// Purge expired `shares` rows strictly when `expires_at <= now`, then enforce `max_rows` watermark.
 pub async fn purge_expired_shares_with_watermark(
     pool: &SqlitePool,
     max_rows: i64,
+) -> Result<u64, sqlx::Error> {
+    purge_expired_shares_with_watermarks(pool, max_rows, MAX_SHARES_TOTAL_BYTES).await
+}
+
+/// Purge expired `shares` rows strictly when `expires_at <= now`, then enforce row & byte watermarks.
+pub async fn purge_expired_shares_with_watermarks(
+    pool: &SqlitePool,
+    max_rows: i64,
+    max_total_bytes: i64,
 ) -> Result<u64, sqlx::Error> {
     let now_str = utc_now_rfc3339();
     let expired_res = sqlx::query("DELETE FROM shares WHERE expires_at <= ?1")
         .bind(now_str)
         .execute(pool)
         .await?;
-    let wm_removed = enforce_shares_watermark(pool, max_rows).await?;
+    let wm_removed = enforce_shares_watermarks(pool, max_rows, max_total_bytes).await?;
     Ok(expired_res.rows_affected().saturating_add(wm_removed))
 }
 
@@ -753,7 +843,7 @@ mod tests {
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN (
                 'users', 'user_configs', 'config_backups', 'directory_categories',
                 'directory_links', 'wallpapers', 'wallpaper_favorites', 'uploads',
-                'ai_user_settings', 'cache_entries'
+                'cache_entries', 'shares'
             )",
         )
         .fetch_one(&pool)
@@ -761,11 +851,19 @@ mod tests {
         .expect("query tables");
         assert_eq!(count, 10);
 
+        let dropped_ai_tables: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('ai_user_settings', 'user_ai_configs')",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("query dropped ai tables");
+        assert_eq!(dropped_ai_tables, 0);
+
         // Verify `_schema_migrations` records applied versions and preserves `applied_at` on re-run
         let migrations_first = list_applied_migrations(&pool)
             .await
             .expect("list migrations");
-        assert_eq!(migrations_first.len(), 4);
+        assert_eq!(migrations_first.len(), 5);
         assert_eq!(migrations_first[0].0, MIGRATION_0001_INIT);
         assert_eq!(migrations_first[1].0, MIGRATION_0002_USERS_TOKEN_VERSION);
         assert_eq!(migrations_first[2].0, MIGRATION_0003_SHARES_AND_INDEXES);
@@ -773,6 +871,7 @@ mod tests {
             migrations_first[3].0,
             MIGRATION_0004_CACHE_AND_INDEX_CLEANUP
         );
+        assert_eq!(migrations_first[4].0, MIGRATION_0005_DROP_AI_CONFIGS);
 
         // Verify migration 0004 created `idx_cache_entries_updated_at` and dropped redundant `idx_uploads_user`
         let has_cache_updated_idx: i64 = sqlx::query_scalar(
@@ -864,11 +963,44 @@ mod tests {
         }));
 
         let applied = list_applied_migrations(&pool).await.unwrap();
-        assert_eq!(applied.len(), 4);
+        assert_eq!(applied.len(), 5);
         assert_eq!(applied[0].0, MIGRATION_0001_INIT);
         assert_eq!(applied[1].0, MIGRATION_0002_USERS_TOKEN_VERSION);
         assert_eq!(applied[2].0, MIGRATION_0003_SHARES_AND_INDEXES);
         assert_eq!(applied[3].0, MIGRATION_0004_CACHE_AND_INDEX_CLEANUP);
+        assert_eq!(applied[4].0, MIGRATION_0005_DROP_AI_CONFIGS);
+    }
+
+    #[tokio::test]
+    async fn test_shares_byte_watermark_evicts_oldest_entries() {
+        let pool = init_db("sqlite::memory:").await.unwrap();
+        let now = Utc::now();
+        let expires = format_utc_rfc3339(now + ChronoDuration::hours(24));
+        let payload = "x".repeat(100);
+
+        for idx in 0..5 {
+            let created = format_utc_rfc3339(now + ChronoDuration::seconds(idx));
+            sqlx::query(
+                "INSERT INTO shares (code, value_json, expires_at, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?4)",
+            )
+            .bind(format!("CODE0{idx}"))
+            .bind(&payload)
+            .bind(&expires)
+            .bind(&created)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let evicted = enforce_shares_byte_watermark(&pool, 250).await.unwrap();
+        assert_eq!(evicted, 3);
+
+        let remaining: Vec<String> =
+            sqlx::query_scalar("SELECT code FROM shares ORDER BY created_at ASC")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(remaining, vec!["CODE03", "CODE04"]);
     }
 
     #[tokio::test]

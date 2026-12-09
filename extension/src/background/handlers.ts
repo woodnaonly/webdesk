@@ -108,7 +108,7 @@ function defaultSetBadgeFeedback(text: string, color: string): void {
 }
 
 export function isIgnorableDuplicateMenuError(message: string | undefined): boolean {
-  return typeof message === 'string' && /duplicate\s+id/i.test(message);
+  return typeof message === 'string' && /(?:duplicate\s+id|already\s+exists)/i.test(message);
 }
 
 export function defaultCreateContextMenuItem(def: ContextMenuItemDefinition): Promise<boolean> {
@@ -261,6 +261,7 @@ export function createServiceWorkerController(deps: ServiceWorkerControllerDeps 
       }
 
       if (!allSucceeded) {
+        await removeAllContextMenus();
         lastAppliedMenuSignature = null;
         await clearPersistedMenuSignature();
         return { rebuilt: false, signature, itemCount: createdCount };

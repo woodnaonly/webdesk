@@ -13,8 +13,6 @@ const EMERGENCY_CLEAR_KEYS = [
   BOUND_USER_ID_STORAGE_KEY,
   WEB_STORAGE_KEYS.GUEST_DIRTY,
   WEB_STORAGE_KEYS.CLOUD_DIRTY,
-  WEB_STORAGE_KEYS.AI_CONFIG,
-  WEB_STORAGE_KEYS.AI_SESSIONS,
   'webdesk_note_colors_v1',
   'webdesk_last_bing_rotate_date',
   WEB_STORAGE_KEYS.POTATO_DETECT,
@@ -25,8 +23,6 @@ function shouldPurgeEmergencyKey(key: string): boolean {
   return (
     key.startsWith(USER_CONFIG_STORAGE_PREFIX) ||
     key.startsWith(CLOUD_DIRTY_USER_PREFIX) ||
-    key.startsWith(WEB_STORAGE_KEYS.AI_CONFIG_USER_PREFIX) ||
-    key.startsWith(WEB_STORAGE_KEYS.AI_SESSIONS_USER_PREFIX) ||
     key.startsWith(EXTENSION_STORAGE_KEYS.PENDING_ADD_PREFIX) ||
     key.startsWith('webdesk_custom_css')
   );

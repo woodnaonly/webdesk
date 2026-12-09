@@ -11,6 +11,11 @@ import { sanitizeHttpUrl } from './urlSafety.ts';
 
 export * from './tileStyleSafety.ts';
 
+export const MAX_BOOKMARK_HTML_BYTES = 10 * 1024 * 1024;
+export const BOOKMARK_IMPORT_WARN_COUNT = 500;
+export const MAX_SINGLE_DATA_ICON_BYTES = 4 * 1024;
+export const MAX_TOTAL_DATA_ICONS_BYTES = 256 * 1024;
+
 type RawBookmarkNode =
   | { kind: 'folder'; name: string; children: RawBookmarkNode[] }
   | { kind: 'link'; href: string; icon?: string; title: string };
@@ -114,6 +119,7 @@ export function parseNetscapeBookmarks(html: string): DesktopItem[] {
   if (rootNodes.length === 0) return [];
 
   const result: DesktopItem[] = [];
+  let totalDataIconBytes = 0;
 
   const createLinkItem = (node: Extract<RawBookmarkNode, { kind: 'link' }>): DesktopItem | null => {
     const href = node.href.trim();
@@ -121,7 +127,18 @@ export function parseNetscapeBookmarks(html: string): DesktopItem[] {
     const url = sanitizeHttpUrl(normalizeUrl(href));
     if (!url) return null;
     const name = node.title || url;
-    const iconAttr = sanitizeHttpUrl(node.icon, true);
+    let iconAttr = sanitizeHttpUrl(node.icon, true);
+    if (iconAttr && /^data:image\//i.test(iconAttr)) {
+      const iconBytes = iconAttr.length;
+      if (
+        iconBytes > MAX_SINGLE_DATA_ICON_BYTES ||
+        totalDataIconBytes + iconBytes > MAX_TOTAL_DATA_ICONS_BYTES
+      ) {
+        iconAttr = '';
+      } else {
+        totalDataIconBytes += iconBytes;
+      }
+    }
 
     return {
       id: createId('bm'),

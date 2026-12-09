@@ -17,6 +17,7 @@ export function verifyExtensionManifest(options?: {
   repoRootDir?: string;
   distDir?: string;
   verifyDist?: boolean;
+  target?: 'chrome' | 'firefox';
   expectedOfficialServerUrl?: string;
 }): {
   ok: boolean;

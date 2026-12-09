@@ -1,4 +1,5 @@
 import {
+  chromeStorageLocalGet,
   DEFAULT_OFFICIAL_SERVER_URL,
   EXTENSION_STORAGE_KEYS,
   type ExtensionAuthStorageMode,
@@ -80,6 +81,9 @@ export default function OptionsApp() {
   const [meta, setMeta] = useState<ExtensionMetadata | null>(null);
 
   const [clearingAuth, setClearingAuth] = useState(false);
+  const [confirmingClearAuth, setConfirmingClearAuth] = useState(false);
+  const [authClearNotice, setAuthClearNotice] = useState<string | null>(null);
+  const [authClearWarning, setAuthClearWarning] = useState<string | null>(null);
   const [copiedExtId, setCopiedExtId] = useState(false);
   const [copyExtIdError, setCopyExtIdError] = useState<string | null>(null);
   const copiedExtIdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -183,7 +187,7 @@ export default function OptionsApp() {
       if (api?.storage?.local) {
         try {
           const [data, authSnapshot] = await Promise.all([
-            api.storage.local.get([EXTENSION_STORAGE_KEYS.SERVER_URL, EXTENSION_STORAGE_KEYS.META]),
+            chromeStorageLocalGet([EXTENSION_STORAGE_KEYS.SERVER_URL, EXTENSION_STORAGE_KEYS.META]),
             readExtensionAuthTokenAndMode(),
           ]);
           if (!mounted) return;
@@ -280,6 +284,9 @@ export default function OptionsApp() {
   const handleClearAuth = async () => {
     if (clearingAuth) return;
     setClearingAuth(true);
+    setConfirmingClearAuth(false);
+    setAuthClearNotice(null);
+    setAuthClearWarning(null);
     const targetServerUrl = normalizeServerBaseUrl(savedServerUrl) || DEFAULT_OFFICIAL_SERVER_URL;
 
     let oldToken = authToken;
@@ -294,9 +301,12 @@ export default function OptionsApp() {
       }
     }
 
+    let remoteRevoked = true;
     try {
       if (oldToken) {
-        await revokeRemoteSessionBestEffort(targetServerUrl, oldToken, { timeoutMs: 3000 });
+        remoteRevoked = await revokeRemoteSessionBestEffort(targetServerUrl, oldToken, {
+          timeoutMs: 3000,
+        });
       }
     } finally {
       await clearExtensionAuthTokenEverywhere();
@@ -306,6 +316,13 @@ export default function OptionsApp() {
       const clearedMeta = await clearExtensionStoredMetadataUser(meta);
       setMeta(clearedMeta);
       setAuthToken(null);
+      if (oldToken && !remoteRevoked) {
+        setAuthClearWarning(
+          '已清除本地登录凭证，但远端会话撤销请求未成功（后端可能离线或网络受限），原令牌在自然过期前仍可能有效。',
+        );
+      } else {
+        setAuthClearNotice('已安全退出远端会话并清除本地登录凭证。');
+      }
       setClearingAuth(false);
     }
   };
@@ -457,7 +474,7 @@ export default function OptionsApp() {
               <div>
                 <h2 className="text-sm font-semibold ext-text-primary">WebDesk Rust 后端地址</h2>
                 <p className="text-xs ext-text-muted">
-                  云同步、AI 对话代理、天气与壁纸上传接口均连接至此服务器
+                  云同步、天气、热榜、翻译与壁纸上传接口均连接至此服务器
                 </p>
               </div>
             </div>
@@ -467,6 +484,7 @@ export default function OptionsApp() {
             <div className="flex flex-col sm:flex-row gap-2">
               <input
                 type="url"
+                aria-label="WebDesk Rust 后端服务器地址"
                 value={serverInput}
                 onChange={(e) => setServerInputValue(e.target.value)}
                 placeholder={DEFAULT_OFFICIAL_SERVER_URL}
@@ -511,8 +529,8 @@ export default function OptionsApp() {
                     </div>
                     <p className="text-[11px] opacity-90">
                       在局域网或公网使用未加密的 <code className="font-mono">http://</code>{' '}
-                      传输时，您的账号登录凭证（JWT）与第三方 AI
-                      密钥可能被中间人嗅探或劫持。强烈建议配置 HTTPS（TLS）反向代理。
+                      传输时，您的账号登录凭证（JWT）与同步配置可能被中间人嗅探或劫持。强烈建议配置
+                      HTTPS（TLS）反向代理。
                     </p>
                   </div>
                 </div>
@@ -523,7 +541,7 @@ export default function OptionsApp() {
                     onChange={(e) => setInsecureHttpConfirmedValue(e.target.checked)}
                     className="rounded accent-amber-500 cursor-pointer"
                   />
-                  <span>我知晓明文 HTTP 会暴露登录凭证与 AI 密钥风险</span>
+                  <span>我知晓明文 HTTP 会暴露登录凭证风险</span>
                 </label>
               </div>
             )}
@@ -661,22 +679,65 @@ export default function OptionsApp() {
               </div>
             </div>
 
-            {authToken && (
-              <button
-                type="button"
-                disabled={clearingAuth}
-                onClick={() => void handleClearAuth()}
-                className="h-8 px-3 rounded-lg ext-btn-danger text-xs flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
-              >
-                {clearingAuth ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                ) : (
-                  <LogOut className="w-3.5 h-3.5" />
-                )}
-                <span>清除登录凭证</span>
-              </button>
-            )}
+            {authToken &&
+              (confirmingClearAuth ? (
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    disabled={clearingAuth}
+                    onClick={() => void handleClearAuth()}
+                    className="h-8 px-3 rounded-lg ext-btn-danger text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    {clearingAuth ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <LogOut className="w-3.5 h-3.5" />
+                    )}
+                    <span>确认清除</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={clearingAuth}
+                    onClick={() => setConfirmingClearAuth(false)}
+                    className="h-8 px-2.5 rounded-lg ext-btn-subtle text-xs transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    取消
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  disabled={clearingAuth}
+                  onClick={() => {
+                    setAuthClearNotice(null);
+                    setAuthClearWarning(null);
+                    setConfirmingClearAuth(true);
+                  }}
+                  className="h-8 px-3 rounded-lg ext-btn-danger text-xs flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  {clearingAuth ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <LogOut className="w-3.5 h-3.5" />
+                  )}
+                  <span>清除登录凭证</span>
+                </button>
+              ))}
           </div>
+
+          {authClearWarning && (
+            <div className="rounded-xl px-3.5 py-2.5 ext-badge-amber text-xs flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>{authClearWarning}</span>
+            </div>
+          )}
+
+          {authClearNotice && (
+            <div className="rounded-xl px-3.5 py-2 ext-badge-sky text-xs flex items-center gap-2">
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+              <span>{authClearNotice}</span>
+            </div>
+          )}
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div className="ext-glass-card rounded-xl p-3.5 flex items-center justify-between gap-3">

@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useDroppable } from '@dnd-kit/core';
 import { SortableContext, horizontalListSortingStrategy, useSortable } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
@@ -7,8 +8,14 @@ import { useModalStore } from '@/store/useModalStore';
 import type { DockItem } from '@/types';
 import { resolveAssetUrl } from '@/utils/extensionBridge';
 import { openUrl } from '@/utils/layout';
-import { useActiveDrag, useDesktopOverlayDnd } from './DesktopDndCoordinator';
+import { useActiveDrag, useDesktopOverlayDnd } from './dnd/dndContexts';
 import { TileIconVisual, triggerSystemAction } from './TileVisual';
+
+interface DockTooltipState {
+  label: string;
+  x: number;
+  y: number;
+}
 
 interface SortableDockItemProps {
   item: DockItem;
@@ -18,10 +25,20 @@ interface SortableDockItemProps {
   showLabels: boolean;
   openInNewTab: boolean;
   onContextMenu: (e: React.MouseEvent, item: DockItem) => void;
+  onTooltipChange: (tooltip: DockTooltipState | null) => void;
 }
 
 const SortableDockItem: React.FC<SortableDockItemProps> = React.memo(
-  ({ item, index, iconSize, iconRadius, showLabels, openInNewTab, onContextMenu }) => {
+  ({
+    item,
+    index,
+    iconSize,
+    iconRadius,
+    showLabels,
+    openInNewTab,
+    onContextMenu,
+    onTooltipChange,
+  }) => {
     const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
       id: `dock:${item.id}`,
       data: {
@@ -33,6 +50,27 @@ const SortableDockItem: React.FC<SortableDockItemProps> = React.memo(
     });
 
     const isHighlighted = useModalStore((s) => s.highlightedItemId === item.id);
+    const buttonRef = useRef<HTMLButtonElement | null>(null);
+
+    useEffect(() => {
+      if (isDragging) {
+        onTooltipChange(null);
+      }
+    }, [isDragging, onTooltipChange]);
+
+    const showTooltipForButton = useCallback(() => {
+      if (showLabels || isDragging || !buttonRef.current) return;
+      const rect = buttonRef.current.getBoundingClientRect();
+      onTooltipChange({
+        label: item.name,
+        x: rect.left + rect.width / 2,
+        y: rect.top - 10,
+      });
+    }, [isDragging, item.name, onTooltipChange, showLabels]);
+
+    const hideTooltip = useCallback(() => {
+      onTooltipChange(null);
+    }, [onTooltipChange]);
 
     const style: React.CSSProperties = {
       transform: CSS.Transform.toString(transform),
@@ -42,6 +80,7 @@ const SortableDockItem: React.FC<SortableDockItemProps> = React.memo(
 
     const handleClick = (e: React.MouseEvent) => {
       e.stopPropagation();
+      onTooltipChange(null);
       if (item.type === 'system' || item.type === 'tool') {
         triggerSystemAction(item.action);
         return;
@@ -62,20 +101,21 @@ const SortableDockItem: React.FC<SortableDockItemProps> = React.memo(
           isDragging ? 'opacity-40' : ''
         }`}
       >
-        {/* Hover Tooltip */}
-        {!showLabels && !isDragging && (
-          <div className="pointer-events-none absolute -top-9 left-1/2 z-40 -translate-x-1/2 scale-90 rounded-[10px] border border-white/40 bg-[#eee5e6]/85 px-2.5 py-1 text-[11px] font-medium whitespace-nowrap text-[#222] opacity-0 shadow-md backdrop-blur-xl transition-all duration-150 group-hover:-translate-y-1 group-hover:scale-100 group-hover:opacity-100 dark:border-white/15 dark:bg-zinc-900/85 dark:text-zinc-100">
-            {item.name}
-          </div>
-        )}
-
         <button
+          ref={buttonRef}
           type="button"
           {...buttonDndAttributes}
           {...listeners}
           aria-label={item.name}
           onClick={handleClick}
-          onContextMenu={(e) => onContextMenu(e, item)}
+          onMouseEnter={showTooltipForButton}
+          onMouseLeave={hideTooltip}
+          onFocus={showTooltipForButton}
+          onBlur={hideTooltip}
+          onContextMenu={(e) => {
+            onTooltipChange(null);
+            onContextMenu(e, item);
+          }}
           className={`flex cursor-pointer flex-col items-center rounded-[inherit] outline-none transition-transform duration-150 ease-out hover:-translate-y-1.5 hover:scale-110 active:scale-95 focus-visible:ring-2 focus-visible:ring-[#1890ff] focus-visible:ring-offset-2 focus-visible:ring-offset-transparent ${
             isHighlighted ? 'tile-highlight-pulse' : ''
           }`}
@@ -116,6 +156,7 @@ export const DockBar: React.FC = () => {
   const activeDrag = useActiveDrag();
   const { isDockDropActive } = useDesktopOverlayDnd();
   const [hovered, setHovered] = useState(false);
+  const [tooltip, setTooltip] = useState<DockTooltipState | null>(null);
   const [isNarrowViewport, setIsNarrowViewport] = useState<boolean>(() =>
     typeof window !== 'undefined' && typeof window.matchMedia === 'function'
       ? window.matchMedia('(max-width: 639px)').matches
@@ -138,6 +179,7 @@ export const DockBar: React.FC = () => {
     const onOutsidePointerDown = (e: PointerEvent) => {
       if (dockContainerRef.current && !dockContainerRef.current.contains(e.target as Node)) {
         setHovered(false);
+        setTooltip(null);
       }
     };
     document.addEventListener('pointerdown', onOutsidePointerDown);
@@ -216,52 +258,84 @@ export const DockBar: React.FC = () => {
       <div
         ref={dockContainerRef}
         onMouseEnter={() => setHovered(true)}
-        onMouseLeave={() => setHovered(false)}
+        onMouseLeave={() => {
+          setHovered(false);
+          setTooltip(null);
+        }}
         className="fixed bottom-[max(0.5rem,env(safe-area-inset-bottom))] left-1/2 z-30 max-w-[calc(100vw-1rem)] transition-transform duration-200 ease-out"
         style={{
           transform: `translate(-50%, ${isRevealed ? '0' : 'calc(100% + 16px)'})`,
         }}
       >
         <SortableContext items={dockSortableIds} strategy={horizontalListSortingStrategy}>
-          <div
-            ref={setDockDropRef}
-            className={`glass-dock desktop-scrollbar flex max-w-[95vw] items-center gap-2 overflow-x-auto overscroll-x-contain rounded-[16px] px-2 py-1.5 transition-all duration-150 sm:gap-3.5 sm:px-3 sm:py-2 ${
-              isDockDropActive
-                ? 'scale-[1.03] ring-2 ring-sky-400 shadow-[0_0_24px_rgba(56,189,248,0.45)]'
-                : ''
-            }`}
-            style={{
-              backgroundColor: dockBg,
-              minHeight: `${effectiveIconSize + (isNarrowViewport ? 12 : 16)}px`,
-              minWidth: dock.length === 0 ? `${effectiveIconSize + 48}px` : undefined,
-            }}
-          >
-            {dock.length === 0 ? (
-              <span className="px-3 text-xs font-medium text-white/85">拖入此处固定到 Dock</span>
-            ) : (
-              dock.map((item, idx) => (
-                <React.Fragment key={item.id}>
-                  {idx === dividerIndex && (
-                    <div
-                      className="mx-0.5 w-px shrink-0 self-stretch rounded-full bg-white/35"
-                      style={{ marginBlock: '6px' }}
+          <div ref={setDockDropRef} className="relative pt-3 -mt-3">
+            {/* Visual frosted-glass Dock surface seated beneath the 12px hover headroom */}
+            <div
+              aria-hidden="true"
+              className={`glass-dock pointer-events-none absolute inset-x-0 top-3 bottom-0 rounded-[16px] transition-all duration-150 ${
+                isDockDropActive
+                  ? 'scale-[1.03] ring-2 ring-sky-400 shadow-[0_0_24px_rgba(56,189,248,0.45)]'
+                  : ''
+              }`}
+              style={{ backgroundColor: dockBg }}
+            />
+
+            {/* Scrollable track with transparent top padding so lifted/scaled icons are never clipped */}
+            <div
+              onScroll={() => setTooltip(null)}
+              className="desktop-scrollbar relative flex max-w-[95vw] items-center gap-2 overflow-x-auto overscroll-x-contain rounded-[16px] px-2 pt-[18px] pb-1.5 -mt-3 sm:gap-3.5 sm:px-3 sm:pt-[20px] sm:pb-2"
+              style={{
+                minHeight: `${effectiveIconSize + (isNarrowViewport ? 24 : 28)}px`,
+                minWidth: dock.length === 0 ? `${effectiveIconSize + 48}px` : undefined,
+              }}
+            >
+              {dock.length === 0 ? (
+                <span className="px-3 text-xs font-medium text-white/85">拖入此处固定到 Dock</span>
+              ) : (
+                dock.map((item, idx) => (
+                  <React.Fragment key={item.id}>
+                    {idx === dividerIndex && (
+                      <div
+                        className="mx-0.5 w-px shrink-0 self-stretch rounded-full bg-white/35"
+                        style={{ marginBlock: '6px' }}
+                      />
+                    )}
+                    <SortableDockItem
+                      item={item}
+                      index={idx}
+                      iconSize={effectiveIconSize}
+                      iconRadius={dockIconRadius}
+                      showLabels={dockSettings.showLabels}
+                      openInNewTab={openInNewTab}
+                      onContextMenu={handleDockContextMenu}
+                      onTooltipChange={setTooltip}
                     />
-                  )}
-                  <SortableDockItem
-                    item={item}
-                    index={idx}
-                    iconSize={effectiveIconSize}
-                    iconRadius={dockIconRadius}
-                    showLabels={dockSettings.showLabels}
-                    openInNewTab={openInNewTab}
-                    onContextMenu={handleDockContextMenu}
-                  />
-                </React.Fragment>
-              ))
-            )}
+                  </React.Fragment>
+                ))
+              )}
+            </div>
           </div>
         </SortableContext>
       </div>
+
+      {/* Floating Dock Tooltip rendered via Portal to escape overflow-x-auto clipping */}
+      {tooltip &&
+        !dockSettings.showLabels &&
+        !activeDrag &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            role="tooltip"
+            className="pointer-events-none fixed z-50 -translate-x-1/2 -translate-y-full rounded-[10px] border border-white/40 bg-[#eee5e6]/90 px-2.5 py-1 text-[11px] font-medium whitespace-nowrap text-[#222] shadow-md backdrop-blur-xl dark:border-white/15 dark:bg-zinc-900/90 dark:text-zinc-100"
+            style={{
+              left: `${tooltip.x}px`,
+              top: `${tooltip.y}px`,
+            }}
+          >
+            {tooltip.label}
+          </div>,
+          document.body,
+        )}
     </>
   );
 };

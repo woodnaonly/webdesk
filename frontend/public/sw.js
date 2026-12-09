@@ -8,17 +8,21 @@
  *   - `/uploads` & `/uploads/*` (user-uploaded private / mutable media)
  *   - Requests carrying an `Authorization` header
  *   - Cross-origin or non-HTTP(S) requests
- * - Cache-First:
- *   - Content-hashed Vite build assets under `/assets/*`
+ * - Cache-First with bounded LRU eviction:
+ *   - Content-hashed Vite build assets under `/assets/*` (capped at `MAX_HASHED_ASSET_ENTRIES`)
  * - Stale-While-Revalidate (SWR):
  *   - Same-origin static assets (`/icons/*`, `/manifest.webmanifest`, etc.)
  * - Network-First with offline cache fallback (`/index.html` / `/`):
  *   - SPA document navigations so offline reloads never white-screen
- * - Automatic old cache version cleanup on `activate`
+ * - Automatic old cache version cleanup on `activate` (build-injected unique `CACHE_VERSION`)
  */
 
 const CACHE_PREFIX = 'webdesk-pwa-';
-const CACHE_VERSION = 'webdesk-pwa-v1';
+const BUILD_CACHE_VERSION = '__WEBDESK_SW_CACHE_VERSION__';
+const CACHE_VERSION = BUILD_CACHE_VERSION.startsWith('__WEBDESK_')
+  ? 'webdesk-pwa-dev'
+  : BUILD_CACHE_VERSION;
+const MAX_HASHED_ASSET_ENTRIES = 80;
 
 const PRECACHE_URLS = [
   '/',
@@ -39,7 +43,11 @@ function isNetworkOnlyRequest(request, url) {
   const pathname = url.pathname || '';
   if (pathname === '/api' || pathname.startsWith('/api/')) return true;
   if (pathname === '/uploads' || pathname.startsWith('/uploads/')) return true;
-  if (request.headers && typeof request.headers.has === 'function' && request.headers.has('authorization')) {
+  if (
+    request.headers &&
+    typeof request.headers.has === 'function' &&
+    request.headers.has('authorization')
+  ) {
     return true;
   }
 
@@ -83,6 +91,35 @@ function isStaticAssetPath(pathname) {
   );
 }
 
+async function trimHashedAssetCache(cache, maxEntries) {
+  if (!cache || typeof cache.keys !== 'function' || typeof cache.delete !== 'function') {
+    return;
+  }
+  const keys = await cache.keys();
+  const assetKeys = [];
+  for (const keyReq of keys) {
+    try {
+      const keyUrl = new URL(typeof keyReq === 'string' ? keyReq : keyReq.url, self.location.origin);
+      if (isHashedAssetPath(keyUrl.pathname)) {
+        assetKeys.push(keyReq);
+      }
+    } catch {
+      // Ignore malformed keys
+    }
+  }
+  const overflow = assetKeys.length - maxEntries;
+  if (overflow <= 0) return;
+  await Promise.allSettled(assetKeys.slice(0, overflow).map((staleReq) => cache.delete(staleReq)));
+}
+
+async function touchCacheEntryLru(cache, request, response) {
+  if (!cache || typeof cache.delete !== 'function' || typeof cache.put !== 'function') {
+    return;
+  }
+  await cache.delete(request);
+  await cache.put(request, response);
+}
+
 async function handleNavigationRequest(request) {
   const cache = await caches.open(CACHE_VERSION);
   try {
@@ -113,15 +150,22 @@ async function handleNavigationRequest(request) {
   }
 }
 
-async function handleCacheFirst(request) {
+async function handleCacheFirst(request, event) {
   const cache = await caches.open(CACHE_VERSION);
   const cached = await cache.match(request);
   if (cached) {
+    const touchPromise = touchCacheEntryLru(cache, request, cached.clone()).catch(() => undefined);
+    if (event && typeof event.waitUntil === 'function') {
+      event.waitUntil(touchPromise);
+    } else {
+      void touchPromise;
+    }
     return cached;
   }
   const networkResponse = await fetch(request);
   if (isCacheableResponse(networkResponse)) {
     await cache.put(request, networkResponse.clone());
+    await trimHashedAssetCache(cache, MAX_HASHED_ASSET_ENTRIES);
   }
   return networkResponse;
 }
@@ -205,7 +249,7 @@ self.addEventListener('fetch', (event) => {
   }
 
   if (isHashedAssetPath(url.pathname)) {
-    event.respondWith(handleCacheFirst(request));
+    event.respondWith(handleCacheFirst(request, event));
     return;
   }
 

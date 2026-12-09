@@ -1,0 +1,251 @@
+import { isWidgetType } from '@webdesk/shared';
+import type { ItemSize, ItemType, SystemAction, WidgetType } from '@webdesk/shared';
+import type { TranslateEngine, WidgetConfigMap, WidgetData } from './widgets.ts';
+
+export interface TileShellStyle {
+  opacity?: number;
+  borderRadius?: number;
+  glass?: boolean;
+  bgTint?: string;
+  frameless?: boolean;
+}
+
+export interface DesktopItem {
+  id: string;
+  type: ItemType;
+  name: string;
+  size: ItemSize;
+  url?: string;
+  icon?: string;
+  iconText?: string;
+  bgColor?: string;
+  description?: string;
+  /** Child items when type === 'folder' */
+  children?: DesktopItem[];
+  /** Built-in widget kind when type === 'widget' */
+  widgetType?: WidgetType;
+  /** Built-in modal/app action when type === 'system' | 'tool' */
+  action?: SystemAction;
+  /** Instance-level configuration for multi-instance widgets & custom behaviors */
+  config?: Record<string, unknown>;
+  /** Instance-level tile shell style overrides */
+  shell?: TileShellStyle;
+}
+
+export type TypedWidgetDesktopItem<W extends WidgetType = WidgetType> = Omit<
+  DesktopItem,
+  'type' | 'widgetType' | 'config'
+> & {
+  type: 'widget';
+  widgetType: W;
+  config?: WidgetConfigMap[W] & Record<string, unknown>;
+};
+
+export type FolderDesktopItem = Omit<DesktopItem, 'type' | 'children'> & {
+  type: 'folder';
+  children: DesktopItem[];
+};
+
+export type LinkDesktopItem = Omit<DesktopItem, 'type' | 'url'> & {
+  type: 'link';
+  url: string;
+};
+
+export type ActionDesktopItem = Omit<DesktopItem, 'type'> & {
+  type: 'system' | 'tool';
+  action?: SystemAction;
+};
+
+export function isDesktopWidgetItem<W extends WidgetType = WidgetType>(
+  item: DesktopItem | null | undefined,
+  expectedWidgetType?: W,
+): item is TypedWidgetDesktopItem<W> {
+  if (item?.type !== 'widget' || !isWidgetType(item.widgetType)) {
+    return false;
+  }
+  return expectedWidgetType === undefined || item.widgetType === expectedWidgetType;
+}
+
+export function isDesktopFolderItem(
+  item: DesktopItem | null | undefined,
+): item is FolderDesktopItem {
+  return Boolean(item && item.type === 'folder' && Array.isArray(item.children));
+}
+
+export function isDesktopLinkItem(item: DesktopItem | null | undefined): item is LinkDesktopItem {
+  return Boolean(
+    item && item.type === 'link' && typeof item.url === 'string' && item.url.length > 0,
+  );
+}
+
+export function isDesktopActionItem(
+  item: DesktopItem | null | undefined,
+): item is ActionDesktopItem {
+  return Boolean(item && (item.type === 'system' || item.type === 'tool'));
+}
+
+export function getTypedWidgetConfig<W extends WidgetType>(
+  item: DesktopItem | null | undefined,
+  widgetType: W,
+): Partial<WidgetConfigMap[W]> {
+  if (!isDesktopWidgetItem(item, widgetType)) {
+    return {};
+  }
+  const rawConfig = item.config;
+  if (!rawConfig || typeof rawConfig !== 'object' || Array.isArray(rawConfig)) {
+    return {};
+  }
+  return rawConfig as Partial<WidgetConfigMap[W]>;
+}
+
+export interface DesktopPage {
+  id: string;
+  name: string;
+  items: DesktopItem[];
+  /** Locked as primary home page at index 0 */
+  pinned?: boolean;
+}
+
+export interface DockItem {
+  id: string;
+  type: 'link' | 'system' | 'tool';
+  name: string;
+  url?: string;
+  icon?: string;
+  iconText?: string;
+  bgColor?: string;
+  action?: SystemAction;
+}
+
+export interface SearchEngine {
+  id: string;
+  name: string;
+  /** URL template containing `{query}` placeholder */
+  url: string;
+  icon?: string;
+  enabled: boolean;
+  defaultActive?: boolean;
+  isCustom?: boolean;
+}
+
+export type SettingsTabId =
+  | 'openMode'
+  | 'searchBar'
+  | 'dock'
+  | 'icon'
+  | 'clock'
+  | 'wallpaper'
+  | 'layout'
+  | 'backup'
+  | 'reset'
+  | 'about';
+
+export interface OpenModeSettings {
+  iconOpenInNewTab: boolean;
+  searchOpenInNewTab: boolean;
+}
+
+export interface SearchBarSettings {
+  visible: boolean;
+  height: number;
+  borderRadius: number;
+  opacity: number;
+  showHistory: boolean;
+  showSuggestions: boolean;
+  enableTranslate: boolean;
+  autoClearInput: boolean;
+  placeholder: string;
+  preferredTranslateEngine?: TranslateEngine;
+  localSearchFirst?: boolean;
+}
+
+export interface DockSettings {
+  visible: boolean;
+  autoHide: boolean;
+  iconSize: number;
+  opacity: number;
+  showDivider: boolean;
+  showLabels: boolean;
+}
+
+export interface IconSettings {
+  size: number;
+  borderRadius: number;
+  opacity: number;
+  gapX: number;
+  gapY: number;
+  showName: boolean;
+  nameFontSize: number;
+  nameColor: string;
+  maxWidth: number;
+}
+
+export interface ClockSettings {
+  visible: boolean;
+  format24h: boolean;
+  showSeconds: boolean;
+  showDate: boolean;
+  showWeekday: boolean;
+  showLunar: boolean;
+  fontSize: number;
+  fontWeight: number;
+  color: string;
+  showGreeting?: boolean;
+  greetingName?: string;
+  showNaturalWeather?: boolean;
+}
+
+export type WallpaperType = 'image' | 'solid' | 'gradient' | 'bing';
+
+export interface WallpaperSettings {
+  type: WallpaperType;
+  value: string;
+  thumbnail?: string;
+  blur: number;
+  maskOpacity: number;
+  autoRotateBing: boolean;
+}
+
+export type LayoutMode = 'widget' | 'minimal';
+export type ThemeMode = 'light' | 'dark' | 'auto' | 'sunset';
+export type PotatoModePref = 'auto' | 'on' | 'off';
+
+export interface LayoutSettings {
+  mode: LayoutMode;
+  theme: ThemeMode;
+  scrollSwitchPage: boolean;
+  showPageIndicator: boolean;
+  showAdvancedSettings?: boolean;
+  potatoMode?: PotatoModePref;
+  customFontFamily?: string;
+  customFontUrl?: string;
+  customCss?: string;
+}
+
+export interface UserSettings {
+  openMode: OpenModeSettings;
+  searchBar: SearchBarSettings;
+  dock: DockSettings;
+  icon: IconSettings;
+  clock: ClockSettings;
+  wallpaper: WallpaperSettings;
+  layout: LayoutSettings;
+}
+
+export interface DesktopConfig {
+  pages: DesktopPage[];
+  dock: DockItem[];
+  searchEngines: SearchEngine[];
+  activeEngineId: string;
+  searchHistory: string[];
+  settings: UserSettings;
+  favoriteWallpapers: string[];
+  widgetData: WidgetData;
+  extra?: Record<string, unknown>;
+}
+
+export interface PotatoDetectCachePayload {
+  isSoftware: boolean;
+  renderer?: string;
+  checkedAt?: number;
+}

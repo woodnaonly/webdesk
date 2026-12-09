@@ -6,11 +6,11 @@ macOS 毛玻璃风格浏览器云桌面配套扩展，无缝复用 `frontend/` �
 - **工具栏快捷收藏弹窗**：基于 `activeTab` 自动识别当前活动标签页标题、网址与图标，一键收藏到指定桌面页面、文件夹或底部 Dock（支持 `1x1` / `2x1` / `2x2` 尺寸与底色选择），并通过 `chrome.runtime.getContexts` 与 `chrome.storage.onChanged` 实时同步已打开的新标签页。
 - **网页右键菜单收藏**：在任意网页空白处或链接上右键，直接收藏到 WebDesk 云桌面并在工具栏图标展示状态徽章反馈。
 - **快捷键直达**：按下 `Alt + Shift + W` 快速打开 WebDesk 云桌面。
-- **按需可选权限（Chrome Web Store 最小权限合规；支持 Chromium Chrome / Edge MV3 ≥ 116，同时提供实验性 Firefox MV3 ≥ 121 构建）**：
+- **按需可选权限（Chrome Web Store 最小权限合规；支持 Chromium Chrome / Edge MV3 ≥ 116，同时提供实验性 Firefox MV3 ≥ 128 构建）**：
   - 默认权限仅保留 `storage`、`contextMenus`、`activeTab`；
   - **浏览器书签直读（`bookmarks`）**与**内置扩展管理（`management`）**均列为 `optional_permissions`，仅在用户在云桌面内点击对应功能时按需弹窗申请；
   - 默认 `host_permissions` 仅包含官方服务端 `https://webdesk.dyos.top/*`；本机开发地址（`http://localhost/*`、`http://127.0.0.1/*`）及自定义自建后端地址均属于 `optional_host_permissions`，在保存或测试连接时按需弹窗授权。
-- **在线服务与可选 Rust 云同步**：默认连接官方服务端 `https://webdesk.dyos.top`（支持在扩展设置页切换为自建 Rust 服务器，切换不同域名时自动清理旧登录会话以隔离凭证），提供天气、全网热榜、每日一言、搜索联想、图标解析、页内小窗预检、翻译、AI 代理、6 位短码桌面分享及登录后的 `Authorization: Bearer` 云同步。
+- **在线服务与可选 Rust 云同步**：默认连接官方服务端 `https://webdesk.dyos.top`（支持在扩展设置页切换为自建 Rust 服务器，切换不同域名时自动清理旧登录会话以隔离凭证），提供天气、全网热榜、每日一言、搜索联想、图标解析、页内小窗预检、翻译、6 位短码桌面分享及登录后的 `Authorization: Bearer` 云同步。
 
 ---
 
@@ -75,8 +75,9 @@ extension/
 | `pnpm test:extension` | 运行 `extension/tests/**/*.test.ts` 扩展单元测试 |
 | `pnpm audit:manifest` | 审计源码 `extension/public/manifest.json` 的 MV3 最小权限、CSP 与版本一致性 |
 | `pnpm build:extension` | 生成扩展图标、类型检查并构建 `extension/dist`（含同步 IIFE `dist/preload.js`） |
-| `pnpm --dir extension build:firefox` | 基于 `extension/dist` 生成 Firefox MV3 产物目录 `extension/dist-firefox`（实验性支持 Firefox ≥ 121） |
+| `pnpm --dir extension build:firefox` | 基于 `extension/dist` 生成 Firefox MV3 产物目录 `extension/dist-firefox`（实验性支持 Firefox ≥ 128） |
 | `pnpm audit:extension` | 审计构建产物 `extension/dist` 的 `manifest.json` 及全部引用静态资源完整性 |
+| `pnpm --dir extension audit:firefox` | 审计 Firefox MV3 构建产物 `extension/dist-firefox` 的 `gecko` 配置、`background.scripts` 静态导入图及全部静态资源 |
 | `pnpm pack:extension` | 构建扩展、执行 `audit:extension` 并打包提审归档至 `extension/release/webdesk-extension-v<version>.zip` |
 | `pnpm check` | 运行 Monorepo 全栈总门禁（Rust 格式/Clippy/测试 + 前端与扩展 Lint/类型检查/单测/构建/MV3 审计） |
 | `node scripts/backup-sqlite.mjs` | 自建配套 Rust 云同步服务端时，执行 SQLite WAL 在线热备与 `uploads/` 归档（支持 `--keep-days=14` 与 `--help`） |
@@ -108,11 +109,11 @@ pnpm pack:extension
    - 点击工具栏拼图图标将 **WebDesk 云桌面** 固定到工具栏，随时一键收藏网页；
    - 如需修改 Rust 后端服务地址，可右键扩展图标 → **「选项」**，或在弹窗底部点击 **「服务器设置」**。
 
-### Firefox MV3 构建与加载状态（实验性支持，Firefox ≥ 121）
+### Firefox MV3 构建与加载状态（实验性支持，Firefox ≥ 128）
 
 WebDesk 扩展现已提供 Firefox MV3 构建流水线（`pnpm --dir extension build && pnpm --dir extension build:firefox`），产物输出至 `extension/dist-firefox/`：
 
-- 自动将 `background.service_worker` 转换为 Firefox MV3 支持的 `background.scripts`（保留 `type: "module"`），移除 `minimum_chrome_version`，并注入 `browser_specific_settings.gecko`（`id: webdesk@dyos.top`，`strict_min_version: 121.0`）。
+- 自动将 `background.service_worker` 转换为 Firefox MV3 支持的 `background.scripts`（保留 `type: "module"`），移除 `minimum_chrome_version`，并注入 `browser_specific_settings.gecko`（`id: webdesk@dyos.top`，`strict_min_version: 128.0`）。
 - 临时调试可在 Firefox 打开 `about:debugging#/runtime/this-firefox` → **「临时载入附加组件…」**，选择 `extension/dist-firefox/manifest.json`。
 - **关于 Firefox CORS 白名单（重要差异）**：Chrome / Edge 使用固定的 32 位扩展 ID 作为 `chrome-extension://<id>`；而 Firefox 会为每个浏览器配置文件随机生成独立的内部 UUID 作为 `Origin: moz-extension://<uuid>`（与固定附加组件 ID `webdesk@dyos.top` 不同）。自建生产后端（`DEV_MODE=false`）时，请直接在 Firefox 扩展设置页点击 **「一键复制 Origin UUID」** 并加入服务端 `ALLOWED_EXTENSION_IDS`。
 - 快捷键自定义入口：Firefox 用户请前往 `about:addons` → 右上角齿轮 → **「管理扩展快捷键」**。

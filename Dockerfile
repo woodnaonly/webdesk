@@ -55,9 +55,10 @@ RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
         target/release/deps/libwebdesk_backend* \
         target/release/webdesk-backend*
 
-# Layer 2: Compile actual backend source (backend/src/seed.rs embeds ../../docs/presets.json)
+# Layer 2: Compile actual backend source (backend/src/seed.rs embeds ../../docs/presets.json & backend/src/ops.rs embeds ../../.env.example)
 WORKDIR /workspace
 COPY docs/presets.json ./docs/presets.json
+COPY .env.example ./.env.example
 COPY backend/migrations ./backend/migrations
 COPY backend/src ./backend/src
 

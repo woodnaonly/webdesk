@@ -2,8 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { SortableContext, rectSortingStrategy, useSortable } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
 import { Plus, X, ArrowUpRight, ExternalLink, Search } from 'lucide-react';
-import { useModalStackLayer } from '@/components/modals/modalStack';
-import { useFocusTrap } from '@/components/modals/useFocusTrap';
+import { ModalShell } from '@/components/modals/ModalShell';
 import { useProgressiveList } from '@/hooks/useProgressiveList';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
@@ -15,7 +14,7 @@ import {
   useDesktopGridDnd,
   useDesktopOverlayDnd,
   useRegisterFolderPanel,
-} from './DesktopDndCoordinator';
+} from './dnd/dndContexts';
 import { openFolderUrlsInBackground } from './desktopHelpers';
 import { TileIconVisual, triggerSystemAction } from './TileVisual';
 import { toast } from './ToastContainer';
@@ -170,25 +169,7 @@ export const FolderModal: React.FC = () => {
   const [adding, setAdding] = useState(false);
   const [newName, setNewName] = useState('');
   const [newUrl, setNewUrl] = useState('');
-  const dialogRef = useRef<HTMLDivElement>(null);
   const newUrlInputRef = useRef<HTMLInputElement>(null);
-
-  const isFolderOpen = Boolean(openFolderId && found);
-  const isTopModal = useModalStackLayer(isFolderOpen);
-  useFocusTrap(dialogRef, isFolderOpen && isTopModal);
-
-  useEffect(() => {
-    if (!isFolderOpen || !isTopModal) return;
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !e.defaultPrevented) {
-        e.preventDefault();
-        e.stopPropagation();
-        closeFolder();
-      }
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isFolderOpen, isTopModal, closeFolder]);
 
   const foundFolderId = found?.folder.id;
   const foundFolderName = found?.folder.name;
@@ -324,25 +305,21 @@ export const FolderModal: React.FC = () => {
   const isDraggingFolderChild = activeDrag?.zone === 'folder-item';
 
   return (
-    <div
-      ref={dialogRef}
-      tabIndex={-1}
-      role="dialog"
-      aria-modal="true"
-      aria-label={`文件夹：${folder.name}`}
-      onClick={() => {
-        if (!isDraggingFolderChild) {
-          closeFolder();
-        }
-      }}
-      className={`fixed inset-0 z-50 flex flex-col items-center justify-center px-4 outline-none transition-colors duration-200 ${
+    <ModalShell
+      open
+      onClose={closeFolder}
+      closeOnBackdrop={!isDraggingFolderChild}
+      framelessContent
+      ariaLabel={`文件夹：${folder.name}`}
+      backdropClassName={`flex-col px-4 transition-colors duration-200 ${
         isDraggingOutOfFolder
-          ? 'bg-sky-950/35 backdrop-blur-[3px]'
-          : 'bg-black/35 backdrop-blur-[6px]'
+          ? '!bg-sky-950/35 !backdrop-blur-[3px]'
+          : '!bg-black/35 !backdrop-blur-[6px]'
       }`}
     >
       {/* Floating Editable Folder Title */}
       <div
+        onMouseDown={(e) => e.stopPropagation()}
         onClick={(e) => e.stopPropagation()}
         className="animate-modal-in mb-4 flex w-full max-w-[820px] items-center justify-center gap-2"
       >
@@ -370,6 +347,7 @@ export const FolderModal: React.FC = () => {
       <div
         ref={registerFolderPanelElement}
         data-progressive-scroll-root="1"
+        onMouseDown={(e) => e.stopPropagation()}
         onClick={(e) => e.stopPropagation()}
         className={`glass-folder-modal animate-modal-in mac-scrollbar relative max-h-[72vh] min-h-[280px] w-[92vw] max-w-[820px] overflow-y-auto rounded-[20px] p-6 transition-all duration-150 sm:p-8 ${
           isDraggingOutOfFolder ? 'scale-[0.985] ring-2 ring-sky-400/75' : ''
@@ -540,6 +518,6 @@ export const FolderModal: React.FC = () => {
             : '提示：支持夹内拖拽排序、将图标拖出面板落回桌面，或按 Alt+1~9 快捷键直达'}
         </p>
       </div>
-    </div>
+    </ModalShell>
   );
 };

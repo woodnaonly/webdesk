@@ -18,6 +18,7 @@ import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import { buildCargoEnv } from './run-cargo.mjs';
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(scriptDir, '..');
@@ -64,40 +65,40 @@ export function parseCliArgs(argv) {
 }
 
 /**
- * Builds child process environment; on Windows automatically prepends `%USERPROFILE%\.cargo\bin`
- * (when present) into PATH without duplicating existing entries.
+ * Builds child process environment by reusing `run-cargo.mjs` `CARGO_HOME` and `.cargo/bin`
+ * discovery across Windows and POSIX without duplicating existing PATH entries.
  */
 export function buildChildEnv(
   baseEnv = process.env,
   {
     platform = process.platform,
-    homeDir = baseEnv.USERPROFILE || os.homedir(),
+    homeDir = baseEnv.USERPROFILE || baseEnv.HOME || os.homedir(),
     existsSync = fs.existsSync,
   } = {},
 ) {
-  const env = { ...baseEnv };
-  if (platform !== 'win32') {
-    return env;
+  return buildCargoEnv(baseEnv, { platform, homeDir, existsSync });
+}
+
+/**
+ * Checks whether `backend/.env` is missing before starting the Rust backend and returns a
+ * platform-appropriate hint message (or `null` when present).
+ */
+export function checkBackendEnvHint(
+  repoRoot = rootDir,
+  { platform = process.platform, existsSync = fs.existsSync } = {},
+) {
+  const backendEnvPath = path.join(repoRoot, 'backend', '.env');
+  if (existsSync(backendEnvPath)) {
+    return null;
   }
-
-  const cargoBin = path.win32.join(homeDir, '.cargo', 'bin');
-  if (!existsSync(cargoBin)) {
-    return env;
-  }
-
-  const pathKey = Object.keys(env).find((k) => k.toLowerCase() === 'path') || 'PATH';
-  const currentPath = env[pathKey] || '';
-  const entries = currentPath
-    .split(';')
-    .map((segment) => segment.trim().replace(/\\+$/, '').toLowerCase())
-    .filter(Boolean);
-  const normalizedCargoBin = cargoBin.replace(/\\+$/, '').toLowerCase();
-
-  if (!entries.includes(normalizedCargoBin)) {
-    env[pathKey] = currentPath ? `${cargoBin};${currentPath}` : cargoBin;
-  }
-
-  return env;
+  const copyCmd =
+    platform === 'win32'
+      ? 'Copy-Item backend\\.env.example backend\\.env'
+      : 'cp backend/.env.example backend/.env';
+  return (
+    `[dev-all] WARN: backend/.env not found — Rust backend will fall back to built-in defaults.\n` +
+    `[dev-all] TIP: Initialize local dev settings first with: ${copyCmd}\n`
+  );
 }
 
 /**
@@ -177,12 +178,23 @@ export function terminateChild(
   }
   try {
     if (platform === 'win32' && child.pid) {
-      const killer = spawnFn('taskkill', ['/pid', String(child.pid), '/T', '/F'], {
+      // Gentle termination first (`taskkill /T` without `/F`), escalating to `/F` only on SIGKILL timeout
+      const taskkillArgs =
+        signal === 'SIGKILL'
+          ? ['/pid', String(child.pid), '/T', '/F']
+          : ['/pid', String(child.pid), '/T'];
+      const killer = spawnFn('taskkill', taskkillArgs, {
         stdio: 'ignore',
         windowsHide: true,
       });
       if (killer && typeof killer.on === 'function') {
-        killer.on('error', () => {});
+        killer.on('error', () => {
+          try {
+            child.kill(signal);
+          } catch {
+            // Best-effort fallback if taskkill binary is unavailable
+          }
+        });
       }
       return;
     }
@@ -339,6 +351,11 @@ async function main() {
   if (opts.help) {
     printHelp();
     return;
+  }
+
+  const backendEnvHint = checkBackendEnvHint(rootDir);
+  if (backendEnvHint) {
+    process.stderr.write(backendEnvHint);
   }
 
   const services = buildServiceSpecs(opts);

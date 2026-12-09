@@ -1,4 +1,5 @@
 import type React from 'react';
+import { useId } from 'react';
 import { Check, Download, Heart, Loader2, RefreshCw } from 'lucide-react';
 import { MacSwitch } from '@/components/modals/ModalShell';
 import { useIdbAssetUrl } from '@/hooks/useIdbAssetUrl';
@@ -177,51 +178,62 @@ export const BingGalleryPanel: React.FC<BingGalleryPanelProps> = ({
   onRefreshBing,
   onApply,
   onToggleFavorite,
-}) => (
-  <div className="space-y-4">
-    <div className="bg-mac px-4 py-3 flex flex-wrap items-center justify-between gap-3">
-      <div>
-        <div className="text-[13px] font-semibold text-[var(--mac-text-primary)]">
-          必应每日 4K 精选壁纸
+}) => {
+  const autoRotateSwitchId = useId();
+  return (
+    <div className="space-y-4">
+      <div className="bg-mac px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <div className="text-[13px] font-semibold text-[var(--mac-text-primary)]">
+            必应每日 4K 精选壁纸
+          </div>
+          <div className="text-[11px] text-[var(--mac-text-secondary)]">
+            点击任意壁纸立即应用，支持一键收藏与高清原图下载
+          </div>
         </div>
-        <div className="text-[11px] text-[var(--mac-text-secondary)]">
-          点击任意壁纸立即应用，支持一键收藏与高清原图下载
+        <div className="flex items-center gap-3">
+          <label
+            htmlFor={autoRotateSwitchId}
+            className="flex items-center gap-2 text-xs text-[var(--mac-text-primary)] cursor-pointer select-none"
+          >
+            <span>每日自动更新</span>
+            <MacSwitch
+              id={autoRotateSwitchId}
+              checked={autoRotateBing}
+              onChange={onToggleAutoRotate}
+              ariaLabel="每日自动更新必应壁纸"
+            />
+          </label>
+          <button
+            type="button"
+            onClick={onRefreshBing}
+            disabled={bingLoading}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-white/75 dark:bg-white/10 border border-[var(--mac-card-border)] hover:border-[#1890ff] text-[var(--mac-text-primary)] cursor-pointer"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${bingLoading ? 'animate-spin' : ''}`} />
+            刷新
+          </button>
         </div>
       </div>
-      <div className="flex items-center gap-3">
-        <label className="flex items-center gap-2 text-xs text-[var(--mac-text-primary)]">
-          <span>每日自动更新</span>
-          <MacSwitch checked={autoRotateBing} onChange={onToggleAutoRotate} />
-        </label>
-        <button
-          type="button"
-          onClick={onRefreshBing}
-          disabled={bingLoading}
-          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-white/75 dark:bg-white/10 border border-[var(--mac-card-border)] hover:border-[#1890ff] text-[var(--mac-text-primary)] cursor-pointer"
-        >
-          <RefreshCw className={`w-3.5 h-3.5 ${bingLoading ? 'animate-spin' : ''}`} />
-          刷新
-        </button>
-      </div>
-    </div>
 
-    {bingLoading && bingList.length === 0 ? (
-      <div className="py-16 flex items-center justify-center gap-2 text-xs text-[var(--mac-text-secondary)]">
-        <Loader2 className="w-4 h-4 animate-spin" />
-        正在加载必应高清壁纸...
-      </div>
-    ) : (
-      <WallpaperImageGrid
-        items={bingList}
-        sourceType="bing"
-        currentWallpaperValue={currentWallpaperValue}
-        isFavorited={isFavorited}
-        onApply={onApply}
-        onToggleFavorite={onToggleFavorite}
-      />
-    )}
-  </div>
-);
+      {bingLoading && bingList.length === 0 ? (
+        <div className="py-16 flex items-center justify-center gap-2 text-xs text-[var(--mac-text-secondary)]">
+          <Loader2 className="w-4 h-4 animate-spin" />
+          正在加载必应高清壁纸...
+        </div>
+      ) : (
+        <WallpaperImageGrid
+          items={bingList}
+          sourceType="bing"
+          currentWallpaperValue={currentWallpaperValue}
+          isFavorited={isFavorited}
+          onApply={onApply}
+          onToggleFavorite={onToggleFavorite}
+        />
+      )}
+    </div>
+  );
+};
 
 export interface CuratedGalleryPanelProps {
   curatedSub: string;

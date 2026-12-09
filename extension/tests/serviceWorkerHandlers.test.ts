@@ -543,6 +543,10 @@ describe('Extension MV3 Service Worker Event Handlers', () => {
       simulatedError = { message: 'Cannot create item with duplicate id webdesk-add-page' };
       assert.equal(await defaultCreateContextMenuItem(sampleDef), true);
 
+      // Firefox duplicate context menu error phrasing
+      simulatedError = { message: 'The menu id webdesk-add-page already exists in menus.create' };
+      assert.equal(await defaultCreateContextMenuItem(sampleDef), true);
+
       simulatedError = { message: 'Context menu internal failure' };
       assert.equal(await defaultCreateContextMenuItem(sampleDef), false);
     } finally {
@@ -553,15 +557,18 @@ describe('Extension MV3 Service Worker Event Handlers', () => {
       }
     }
 
-    // 2. Partial creation failure must NOT write persisted signature, clears stale signature, and retries next time
+    // 2. Partial creation failure must clean up partial menus, clear stale signature, and retry next time
     let persistedSig: string | null = 'stale-sig';
     let clearCount = 0;
+    let removeAllCount = 0;
     let shouldFailCreate = true;
     const createdIds: string[] = [];
 
     const controller = createServiceWorkerController({
       hasContextMenusCreate: () => true,
-      removeAllContextMenus: async () => undefined,
+      removeAllContextMenus: async () => {
+        removeAllCount += 1;
+      },
       createContextMenuItem: async (def) => {
         createdIds.push(def.id);
         if (shouldFailCreate && def.id === MENU_ID_ADD_LINK) {
@@ -587,6 +594,11 @@ describe('Extension MV3 Service Worker Event Handlers', () => {
     assert.equal(failedRebuild.rebuilt, false);
     assert.equal(persistedSig, null);
     assert.equal(clearCount, 1);
+    assert.equal(
+      removeAllCount,
+      2,
+      'Expected removeAllContextMenus before creation AND again for cleanup after partial failure',
+    );
 
     // 3. Cold wakeup with no persisted signature runs non-forced fallback and succeeds on retry
     shouldFailCreate = false;

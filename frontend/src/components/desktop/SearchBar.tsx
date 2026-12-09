@@ -8,10 +8,11 @@ import { useSearchKeyboardNav } from '@/hooks/useSearchKeyboardNav';
 import { executeRegisteredTool } from '@/registry/toolRegistry';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
-import type { SearchEngine, TranslateEngine } from '@/types';
-import { resolveAssetUrl } from '@/utils/extensionBridge';
-import { getFallbackColor, getFallbackIconText, openUrl } from '@/utils/layout';
+import type { SearchEngine } from '@/types';
+import { openUrl } from '@/utils/layout';
 import { sanitizeHttpUrl } from '@/utils/urlSafety';
+import type { QuickTranslateControllerHandle } from './search/QuickTranslateController';
+import { SearchEngineBadge } from './search/SearchEngineBadge';
 import { triggerSystemAction } from './TileVisual';
 import { toast } from './ToastContainer';
 
@@ -40,111 +41,12 @@ function detectDirectUrlFallback(raw: string): string | null {
   return null;
 }
 
-const SearchEngineBadge: React.FC<{ engine: SearchEngine; size?: number }> = ({
-  engine,
-  size = 20,
-}) => {
-  const iconSrc = sanitizeHttpUrl(resolveAssetUrl(engine.icon), true);
-  const [imgState, setImgState] = useState<{ src: string; failed: boolean; loaded: boolean }>({
-    src: iconSrc,
-    failed: false,
-    loaded: false,
-  });
-
-  const failed = imgState.src === iconSrc && imgState.failed;
-  const loaded = imgState.src === iconSrc && imgState.loaded;
-  const showImg = Boolean(iconSrc) && !failed && loaded;
-
-  return (
-    <span
-      className="relative flex shrink-0 items-center justify-center overflow-hidden rounded-[4px] text-[10px] font-bold text-white"
-      style={{
-        width: size,
-        height: size,
-        backgroundColor: showImg ? 'transparent' : getFallbackColor(engine.id || engine.name),
-      }}
-    >
-      {!showImg && <span>{getFallbackIconText(engine.name).slice(0, 1)}</span>}
-      {iconSrc && !failed && (
-        <img
-          src={iconSrc}
-          alt={engine.name}
-          width={size}
-          height={size}
-          onLoad={(e) => {
-            if (e.currentTarget.naturalWidth > 0) {
-              setImgState({ src: iconSrc, failed: false, loaded: true });
-            } else {
-              setImgState({ src: iconSrc, failed: true, loaded: false });
-            }
-          }}
-          onError={() => setImgState({ src: iconSrc, failed: true, loaded: false })}
-          className={`shrink-0 rounded-[4px] object-contain ${
-            showImg ? 'opacity-100' : 'pointer-events-none absolute opacity-0'
-          }`}
-          style={{ width: size, height: size }}
-        />
-      )}
-    </span>
-  );
-};
-
-interface LazySearchAssistBridgeProps {
-  query: string;
-  engineId: string;
-  suggestionsEnabled: boolean;
-  onSyncResults: (
-    directUrl: string | null,
-    localHits: OmniSearchHit[],
-    suggestions: string[],
-  ) => void;
-  clearSuggestionsRef: React.MutableRefObject<() => void>;
-}
-
 const EMPTY_LOCAL_HITS: OmniSearchHit[] = [];
 const EMPTY_SUGGESTIONS: string[] = [];
 
-const LazySearchAssistBridge = lazyWithRetry(async () => {
-  const [{ useOmniSearch }, { useSearchSuggestions }] = await Promise.all([
-    import('@/hooks/useOmniSearch'),
-    import('@/hooks/useSearchSuggestions'),
-  ]);
-
-  const SearchAssistBridge: React.FC<LazySearchAssistBridgeProps> = ({
-    query,
-    engineId,
-    suggestionsEnabled,
-    onSyncResults,
-    clearSuggestionsRef,
-  }) => {
-    const { directUrl, localHits } = useOmniSearch(query, 6);
-    const { suggestions, clearSuggestions } = useSearchSuggestions({
-      query,
-      engineId,
-      enabled: suggestionsEnabled,
-    });
-
-    useEffect(() => {
-      clearSuggestionsRef.current = clearSuggestions;
-    }, [clearSuggestions, clearSuggestionsRef]);
-
-    useEffect(() => {
-      onSyncResults(directUrl, localHits, suggestions);
-    }, [directUrl, localHits, onSyncResults, suggestions]);
-
-    return null;
-  };
-
-  return { default: SearchAssistBridge };
-});
-
-interface LazyQuickTranslateControllerProps {
-  query: string;
-  trimmedQuery: string;
-  runTriggerSeq: number;
-  externalTriggerSeq: number;
-  clearTriggerSeq: number;
-}
+const LazySearchAssistBridge = lazyWithRetry(() =>
+  import('./search/SearchAssistBridge').then((m) => ({ default: m.SearchAssistBridge })),
+);
 
 const LazyEngineSwitcherDropdown = lazyWithRetry(() =>
   import('./search/EngineSwitcherDropdown').then((m) => ({ default: m.EngineSwitcherDropdown })),
@@ -162,157 +64,11 @@ const LazySearchHistoryDropdown = lazyWithRetry(() =>
   })),
 );
 
-/**
- * On-demand lazy wrapper for inline quick translation:
- * keeps both `QuickTranslatePanel` and `useQuickTranslate` completely out of the cold-boot entry chunk
- * until the user explicitly activates the translate toggle or shortcut.
- */
-const LazyQuickTranslateController = lazyWithRetry(async () => {
-  const [{ QuickTranslatePanel }, translateMod] = await Promise.all([
-    import('./search/QuickTranslatePanel'),
-    import('@/hooks/useQuickTranslate'),
-  ]);
-
-  const QuickTranslateController: React.FC<LazyQuickTranslateControllerProps> = ({
-    query,
-    trimmedQuery,
-    runTriggerSeq,
-    externalTriggerSeq,
-    clearTriggerSeq,
-  }) => {
-    const [translateTarget, setTranslateTarget] = useState<'auto' | 'en' | 'zh' | 'ja'>('auto');
-    const [copiedTranslate, setCopiedTranslate] = useState(false);
-    const copiedTimerRef = useRef<number | null>(null);
-    const lastHandledRunSeqRef = useRef(0);
-    const lastHandledExternalSeqRef = useRef(0);
-    const lastHandledClearSeqRef = useRef(clearTriggerSeq);
-
-    const {
-      preferredEngine: preferredTranslateEngine,
-      loading: translateLoading,
-      result: translateResult,
-      errorMsg: translateError,
-      selectPreferredEngine,
-      runTranslate: executeQuickTranslate,
-      clearTranslate,
-    } = translateMod.useQuickTranslate({
-      fallbackErrorMessage: '内置翻译暂不可用，可点击下方引擎一键外跳查看',
-      populateFallbackResultOnError: true,
-    });
-
-    const resolvedTranslateTo = translateMod.resolveTranslateTargetLang(
-      trimmedQuery,
-      translateTarget,
-    ) as 'en' | 'zh' | 'ja';
-
-    const runTranslate = useCallback(
-      async (
-        textToTranslate: string,
-        targetLang: 'auto' | 'en' | 'zh' | 'ja' = translateTarget,
-        engineOverride?: TranslateEngine,
-      ) => {
-        await executeQuickTranslate({
-          text: textToTranslate,
-          fromLang: 'auto',
-          toLang: targetLang,
-          providerOverride: engineOverride ?? preferredTranslateEngine,
-        });
-      },
-      [executeQuickTranslate, preferredTranslateEngine, translateTarget],
-    );
-
-    useEffect(() => {
-      return () => {
-        if (copiedTimerRef.current !== null) {
-          window.clearTimeout(copiedTimerRef.current);
-          copiedTimerRef.current = null;
-        }
-      };
-    }, []);
-
-    useEffect(() => {
-      if (runTriggerSeq > lastHandledRunSeqRef.current) {
-        lastHandledRunSeqRef.current = runTriggerSeq;
-        if (query.trim()) {
-          void runTranslate(query);
-        }
-      }
-    }, [query, runTranslate, runTriggerSeq]);
-
-    useEffect(() => {
-      if (externalTriggerSeq > lastHandledExternalSeqRef.current) {
-        lastHandledExternalSeqRef.current = externalTriggerSeq;
-        const extUrl = translateMod.buildExternalTranslateUrl(
-          preferredTranslateEngine,
-          trimmedQuery,
-          resolvedTranslateTo,
-          translateResult?.externalLinks,
-        );
-        openUrl(extUrl, true);
-      }
-    }, [
-      externalTriggerSeq,
-      preferredTranslateEngine,
-      resolvedTranslateTo,
-      translateResult?.externalLinks,
-      trimmedQuery,
-    ]);
-
-    useEffect(() => {
-      if (clearTriggerSeq > lastHandledClearSeqRef.current) {
-        lastHandledClearSeqRef.current = clearTriggerSeq;
-        clearTranslate();
-      }
-    }, [clearTranslate, clearTriggerSeq]);
-
-    const handleSelectTranslateEngine = (engineId: TranslateEngine) => {
-      selectPreferredEngine(engineId);
-      if (query.trim()) {
-        void runTranslate(query, translateTarget, engineId);
-      }
-    };
-
-    const handleCopyTranslation = async () => {
-      if (!translateResult?.translatedText) return;
-      try {
-        await navigator.clipboard.writeText(translateResult.translatedText);
-        setCopiedTranslate(true);
-        toast.success('译文已复制');
-        if (copiedTimerRef.current !== null) {
-          window.clearTimeout(copiedTimerRef.current);
-        }
-        copiedTimerRef.current = window.setTimeout(() => {
-          copiedTimerRef.current = null;
-          setCopiedTranslate(false);
-        }, 1800);
-      } catch {
-        toast.error('复制失败');
-      }
-    };
-
-    return (
-      <QuickTranslatePanel
-        trimmedQuery={trimmedQuery}
-        preferredTranslateEngine={preferredTranslateEngine}
-        translateTarget={translateTarget}
-        resolvedTranslateTo={resolvedTranslateTo}
-        translateLoading={translateLoading}
-        translateResult={translateResult}
-        translateError={translateError}
-        copiedTranslate={copiedTranslate}
-        onSelectTranslateEngine={handleSelectTranslateEngine}
-        onChangeTargetLang={(target) => {
-          setTranslateTarget(target);
-          if (trimmedQuery) void runTranslate(query, target);
-        }}
-        onRunTranslate={() => void runTranslate(query)}
-        onCopyTranslation={() => void handleCopyTranslation()}
-      />
-    );
-  };
-
-  return { default: QuickTranslateController };
-});
+const LazyQuickTranslateController = lazyWithRetry(() =>
+  import('./search/QuickTranslateController').then((m) => ({
+    default: m.QuickTranslateController,
+  })),
+);
 
 export const SearchBar: React.FC = () => {
   const searchBar = useDesktopStore((s) => s.settings.searchBar);
@@ -342,6 +98,7 @@ export const SearchBar: React.FC = () => {
 
   const containerRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const translateControllerRef = useRef<QuickTranslateControllerHandle | null>(null);
   const listboxBaseId = useId();
   const omniListboxId = `${listboxBaseId}-omni`;
   const historyListboxId = `${listboxBaseId}-history`;
@@ -360,9 +117,7 @@ export const SearchBar: React.FC = () => {
 
   // Inline quick translate state (lazy-loaded controller mounted only when translateOpen === true)
   const [translateOpen, setTranslateOpen] = useState(false);
-  const [translateRunSeq, setTranslateRunSeq] = useState(0);
-  const [translateExternalSeq, setTranslateExternalSeq] = useState(0);
-  const [translateClearSeq, setTranslateClearSeq] = useState(0);
+  const [translateAutoRunOnMount, setTranslateAutoRunOnMount] = useState(false);
 
   const enabledEngines = useMemo(() => {
     const list = searchEngines.filter((e) => e.enabled);
@@ -410,8 +165,7 @@ export const SearchBar: React.FC = () => {
 
   const closeTranslatePanel = useCallback(() => {
     setTranslateOpen(false);
-    setTranslateRunSeq(0);
-    setTranslateExternalSeq(0);
+    setTranslateAutoRunOnMount(false);
   }, []);
 
   const closeAllPopovers = useCallback(() => {
@@ -580,6 +334,7 @@ export const SearchBar: React.FC = () => {
   }, []);
 
   const handleOpenTranslateShortcut = useCallback(() => {
+    setTranslateAutoRunOnMount(false);
     setTranslateOpen(true);
     setEngineMenuOpen(false);
     setIsFocused(true);
@@ -588,11 +343,15 @@ export const SearchBar: React.FC = () => {
 
   const handleRunTranslateAction = useCallback(() => {
     if (!query.trim()) return;
-    setTranslateRunSeq((seq) => seq + 1);
+    if (translateControllerRef.current) {
+      translateControllerRef.current.runTranslate(query);
+    } else {
+      setTranslateAutoRunOnMount(true);
+    }
   }, [query]);
 
   const handleOpenExternalTranslate = useCallback(() => {
-    setTranslateExternalSeq((seq) => seq + 1);
+    translateControllerRef.current?.openExternal();
   }, []);
 
   const {
@@ -643,10 +402,8 @@ export const SearchBar: React.FC = () => {
   const handleToggleTranslate = () => {
     const nextOpen = !translateOpen;
     if (nextOpen) {
+      setTranslateAutoRunOnMount(Boolean(query.trim()));
       setTranslateOpen(true);
-      if (query.trim()) {
-        setTranslateRunSeq((seq) => seq + 1);
-      }
     } else {
       closeTranslatePanel();
     }
@@ -785,7 +542,7 @@ export const SearchBar: React.FC = () => {
             onClick={() => {
               setQuery('');
               clearSuggestions();
-              setTranslateClearSeq((seq) => seq + 1);
+              translateControllerRef.current?.clear();
               inputRef.current?.focus();
             }}
             className={`mr-1 flex h-7 w-7 shrink-0 items-center justify-center rounded-full transition-colors ${
@@ -929,9 +686,8 @@ export const SearchBar: React.FC = () => {
           <LazyQuickTranslateController
             query={query}
             trimmedQuery={trimmedQuery}
-            runTriggerSeq={translateRunSeq}
-            externalTriggerSeq={translateExternalSeq}
-            clearTriggerSeq={translateClearSeq}
+            autoRunOnMount={translateAutoRunOnMount}
+            controllerRef={translateControllerRef}
           />
         </Suspense>
       )}

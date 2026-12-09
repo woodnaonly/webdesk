@@ -13,7 +13,6 @@ export type { NotesWidgetProps } from './NotesWidget';
 export type { WeatherWidgetProps } from './WeatherWidget';
 export type { PomodoroWidgetProps } from './PomodoroWidget';
 export type { QuickTranslateWidgetProps } from './QuickTranslateWidget';
-export type { AiQuickWidgetProps } from './AiQuickWidget';
 export type { WorldClockWidgetProps } from './WorldClockWidget';
 export type { CountdownWidgetProps } from './CountdownWidget';
 export type { HotListWidgetProps } from './HotListWidget';

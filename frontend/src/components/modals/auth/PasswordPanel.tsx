@@ -116,7 +116,7 @@ export const PasswordPanel: React.FC<PasswordPanelProps> = ({
             </button>
           </div>
           <p className="text-[11px] leading-relaxed text-[var(--mac-text-secondary)]">
-            注销后将永久删除云端配置、历史备份快照、上传壁纸与 AI 加密凭据，且不可恢复。
+            注销后将永久删除云端配置、历史备份快照与上传壁纸，且不可恢复。
           </p>
           {showDeleteConfirm && (
             <form onSubmit={(e) => void handleDeleteSubmit(e)} className="space-y-2.5 pt-1">

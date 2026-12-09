@@ -119,6 +119,7 @@ export const WIDGET_CONFIG_SCHEMAS: Record<WidgetType, readonly ConfigFieldSchem
         { label: '全部任务', value: 'all' },
         { label: '仅高优先级', value: 'high' },
         { label: '中/高优先级', value: 'medium' },
+        { label: '低优先级', value: 'low' },
       ],
     },
     {
@@ -193,21 +194,6 @@ export const WIDGET_CONFIG_SCHEMAS: Record<WidgetType, readonly ConfigFieldSchem
         { label: '日本語 (ja)', value: 'ja' },
         { label: '한국어 (ko)', value: 'ko' },
       ],
-    },
-  ],
-
-  ai: [
-    {
-      key: 'title',
-      label: '卡片标题',
-      type: 'text',
-      defaultValue: 'AI 快捷助手',
-    },
-    {
-      key: 'placeholder',
-      label: '输入框提示语',
-      type: 'text',
-      defaultValue: '输入问题，回车对话...',
     },
   ],
 

@@ -22,9 +22,8 @@ WebDesk 是一套开箱即用的个人云桌面与浏览器新标签页全栈套
 
 - **毛玻璃桌面与多尺寸磁贴**：支持 `1x1` / `2x1` / `1x2` / `2x2` / `4x2` 多尺寸磁贴、多分页管理、拖拽排序与合并文件夹、自定义灵动 Dock、浅色 / 深色 / 跟随系统 / 日落四档主题，以及双击时钟一键切换极简模式。
 - **页内小窗速览**：内置 `/api/v1/directory/check-embed` 响应头安全预检，支持页内悬浮小窗浏览网页，不可嵌入站点自动提示一键新标签页打开。
-- **10 款实用小组件与内置工具**：天气、待办、便签、番茄钟、快捷翻译、AI 流式对话助手、世界时钟、倒数纪念日、全网热榜、每日一言，外加 JSON 格式化、二维码生成、书签导入导出、浏览器扩展管理与 17 分类 161 站点导航库。
-- **AI 快捷代理与云端加密同步**：解决浏览器跨域调用 OpenAI 兼容接口问题，云端 AI API Key 采用 AES-256-GCM 加密存储且永不回传明文，并支持 `AI_ALLOWED_LOCAL_PORTS` 端口白名单安全连接本地 Ollama / LM Studio。
-- **免登录 6 位短码快传**：无需账号即可通过 6 位无歧义短码（15 分钟 / 24 小时 / 7 天）在不同设备间安全迁移脱敏后的桌面布局。
+- **9 款实用小组件与内置工具**：天气、待办、便签、番茄钟、快捷翻译、世界时钟、倒数纪念日、全网热榜、每日一言，外加 JSON 格式化、二维码生成、书签导入导出、浏览器扩展管理与 17 分类 161 站点导航库。
+- **免登录 6 位短码快传**：无需账号即可通过 6 位无歧义短码（15 分钟 / 24 小时 / 7 天）在不同设备间安全迁移脱敏后的桌面布局（亦可通过 `SHARE_REQUIRE_AUTH=true` 收紧为登录后创建）。
 - **生产级安全与数据可靠性**：Argon2id 密码哈希、`token_version` 即时全端吊销、自助注销账号（`DELETE /api/v1/user/me`）、DNS 解析级 SSRF 防护、上传魔数校验与 SVG 深度净化、乐观锁云同步与分组历史快照（手动 / 自动 / 恢复前 / 重置前）。
 
 ## 技术架构
@@ -36,16 +35,16 @@ WebDesk 是一套开箱即用的个人云桌面与浏览器新标签页全栈套
 └─────────────┬─────────────┘      └──────────────────┬──────────────────┘
               │          @webdesk/shared              │
               └───────────────────┬───────────────────┘
-                                  ▼ HTTPS / REST / SSE
+                                  ▼ HTTPS / REST
 ┌────────────────────────────────────────────────────────────────────────┐
 │            WebDesk Rust Backend (Axum 0.8 + Tokio + SQLx 0.8)          │
 │  • 统一静态托管 SPA + CSP 沙箱 /uploads + 编译期内置 docs/presets.json    │
-│  • Auth (Argon2id + HS256 JWT + token_version) + AES-256-GCM           │
+│  • Auth (Argon2id + HS256 JWT + token_version)                         │
 │  • SafeDnsResolver SSRF Guard + 分片滑动窗口限流 + 双层内存/SQLite 缓存   │
 └─────────────────────────────────┬──────────────────────────────────────┘
                                   ▼ Local Disk (WAL Dual-Pool)
                    ┌──────────────────────────────┐
-                   │   SQLite WAL (11 Core Tables) │
+                   │   SQLite WAL (10 Core Tables) │
                    │   + ./data/uploads            │
                    └──────────────────────────────┘
 ```
@@ -64,7 +63,7 @@ WebDesk 是一套开箱即用的个人云桌面与浏览器新标签页全栈套
 ### 第 1 步：生成 `.env` 与高强度随机密钥（跨平台零依赖）
 
 ```bash
-# 推荐：使用 Node.js >= 22 零依赖脚本一键生成 .env 与独立 32 字节随机 JWT_SECRET / AI_ENCRYPTION_KEY
+# 推荐：使用 Node.js >= 22 零依赖脚本一键生成 .env 与 32 字节高熵随机 JWT_SECRET
 node scripts/init-env.mjs
 
 # 常见快捷场景：
@@ -78,7 +77,7 @@ node scripts/init-env.mjs --http-local --port=8080
 
 ```bash
 cp .env.example .env
-# 用 openssl rand -hex 32 生成两把不同密钥分别填入 JWT_SECRET 与 AI_ENCRYPTION_KEY
+# 用 openssl rand -hex 32 生成高熵随机密钥填入 JWT_SECRET
 ```
 
 ### 第 2 步：拉取预构建镜像并启动
@@ -122,37 +121,34 @@ DOCKER_TARGET=runtime-rootless docker compose -f docker-compose.yml -f docker-co
 | --- | --- | --- | --- |
 | `WEBDESK_IMAGE` | `ghcr.io/woodnaonly/webdesk:latest` | 否 | Compose 拉取的容器镜像地址与版本号（生产建议锁定如 `:1.0.0`） |
 | `BIND_HOST` | `0.0.0.0` | 否 | 宿主机端口绑定网卡；同机反向代理强烈建议设为 `127.0.0.1` |
+| `HOST` | `0.0.0.0`（本地默认 `127.0.0.1`） | 否 | 后端进程监听网卡地址；绑定非回环地址时自动触发严格安全密钥校验 |
 | `PORT` | `3000` | 否 | 宿主机对外映射端口（容器内部固定监听 `3000`） |
 | `MEM_LIMIT` | `512m` | 否 | Docker Compose 容器内存硬上限 |
 | `WEBDESK_ENV` | `production` | 推荐 | 设为 `production` 时强制启用高强度密钥门禁，且禁止同时开启 `DEV_MODE=true` |
-| `JWT_SECRET` | 无 | **是** | HS256 JWT 签名密钥（>= 32 字节，严禁与 `AI_ENCRYPTION_KEY` 相同；也支持 `JWT_SECRET_FILE`） |
+| `DEV_MODE` | `false` | 否 | 本地开发模式开关（生产必须为 `false`，且与 `WEBDESK_ENV=production` 互斥） |
+| `FRONTEND_DIST_DIR` | `/app/frontend-dist`（本地 `../frontend/dist`） | 否 | 前端 SPA 构建产物目录，存在 `index.html` 时自动托管静态页面与 History 回退 |
+| `PRESETS_PATH` | `../docs/presets.json`（可选覆盖） | 否 | 可选预置数据 JSON 覆盖路径；未设置或文件不存在时使用编译期内嵌的 `docs/presets.json` |
+| `JWT_SECRET` | 无 | **是** | HS256 JWT 签名密钥（>= 32 字节；也支持 `JWT_SECRET_FILE`） |
 | `JWT_SECRET_FILE` / `JWT_SECRET_PREVIOUS` | 空 | 否 | Docker Secrets 密钥文件路径（`*_FILE`）与上一代轮换密钥（`*_PREVIOUS` / `*_PREVIOUS_FILE`） |
-| `AI_ENCRYPTION_KEY` | 无 | **是** | 云端 AI Key AES-256-GCM 主密钥（>= 32 字节，严禁与 `JWT_SECRET` 相同；也支持 `AI_ENCRYPTION_KEY_FILE`） |
-| `AI_ENCRYPTION_KEY_FILE` / `AI_ENCRYPTION_KEY_PREVIOUS` | 空 | 否 | Docker Secrets 密钥文件路径与上一代轮换密钥（解密后自动透明升级为新密钥密文） |
 | `JWT_EXPIRES_DAYS` | `7` | 否 | JWT 会话有效天数（`1..=365`） |
 | `COOKIE_SECURE` | `true`（Compose） | 推荐 | HTTPS 公网部署保持 `true`；纯 HTTP 调试需设为 `false` |
 | `CORS_ORIGINS` | `http://localhost:3000,http://127.0.0.1:3000` | 推荐 | 允许跨域与 Cookie CSRF 校验的 Web 来源白名单（逗号分隔，禁止 `*`；严格同源自动放行） |
 | `ALLOWED_EXTENSION_IDS` | `gcjapfhfjkajhphodmbapdfgafoodajg` | 否 | 允许跨域访问的浏览器扩展 ID 白名单（英文逗号分隔） |
 | `ALLOW_REGISTRATION` | `true` | 否 | 是否允许新用户注册；个人私有实例在首号注册完成后可设为 `false` |
-| `MAX_USERS` | 空（不限制） | 否 | 可选最大注册用户数上限（例如个人单用户设为 `1`） |
-| `TRUST_PROXY_HEADERS` | `false` | 否 | 需与 `TRUSTED_PROXIES` 同时满足才会解析 `X-Forwarded-For` / `X-Real-IP` |
+| `MAX_USERS` | 空（不限制） | 否 | 可选最大注册用户数硬上限（非负整数，`0` 等效关闭注册，个人单用户可设为 `1`） |
+| `TRUST_PROXY_HEADERS` | `false` | 否 | 需与 `TRUSTED_PROXIES` 同时满足才会解析 `X-Forwarded-For` / `X-Real-IP`（开启时同步进入严格密钥模式） |
 | `TRUSTED_PROXIES` | `127.0.0.1/32,::1/128` | 否 | 受信任反代 IP/CIDR 白名单（Docker Bridge 同机反代需追加 `172.16.0.0/12`） |
 | `MAX_UPLOAD_QUOTA_MB` | `100` | 否 | 单用户累计上传文件存储总配额（MB，单文件硬限 10MB，SVG 硬限 256KB） |
 | `UPLOAD_RATE_LIMIT_PER_MIN` | `20` | 否 | 文件上传接口每分钟滑动窗口请求上限 |
 | `ARGON2_MAX_CONCURRENCY` | `6` | 否 | Argon2id 密码哈希/校验并发信号量上限（`1..=64`） |
-| `AI_REQUIRE_AUTH_FOR_PROXY` | `true` | 推荐 | 要求登录才可调用 `POST /api/v1/ai/chat`，防公网匿名滥用 |
-| `AI_CHAT_RATE_LIMIT_PER_MIN` | `30` | 否 | AI 对话代理每分钟限流上限（已登录按用户计数，匿名按 IP 计数） |
-| `AI_MAX_CONCURRENT_STREAMS` | `32` | 否 | AI 对话代理全局并发请求上限（覆盖流式与非流式） |
+| `SHARE_REQUIRE_AUTH` | `false` | 否 | 是否要求登录后才可调用 `POST /api/v1/share` 创建 6 位桌面分享短码 |
 | `DIRECTORY_PROXY_RATE_LIMIT_PER_MIN` | `60` | 否 | 站点图标抓取与小窗嵌入预检接口每分钟限流上限 |
 | `DAILY_HOT_API_URL` | 空 | 否 | 可选外置 `DailyHotApi` 地址（允许 Docker 私网容器如 `http://dailyhot:6688`，仍阻断云元数据 IP；失败自动回退原生抓取） |
-| `AI_ALLOW_LOCAL_BASE_URL` | `false` | 否 | 是否允许 AI 代理通过 `http://` 访问本机/白名单内网模型（公网地址强制 `https://`，公网部署务必保持 `false`） |
-| `AI_ALLOWED_LOCAL_PORTS` | `11434,1234` | 否 | `AI_ALLOW_LOCAL_BASE_URL=true` 时允许访问的目标端口白名单（Ollama / LM Studio） |
-| `AI_ALLOWED_LOCAL_HOSTS` | 空（仅回环） | 否 | `AI_ALLOW_LOCAL_BASE_URL=true` 时额外放行的内网主机名/IP 白名单（如 `host.docker.internal,192.168.1.50`） |
 | `DATABASE_URL` | `sqlite:/app/data/webdesk.db?mode=rwc` | 否 | SQLite 连接串（入口脚本自动推导数据目录与 DB 前缀权限） |
 | `UPLOAD_DIR` | `/app/data/uploads` | 否 | 上传目录（入口脚本自动同步维护同级 `.<basename>_tmp` 暂存目录权限） |
 | `RUST_LOG` | `info` | 否 | 服务端日志级别（`trace \| debug \| info \| warn \| error`） |
 | `LOG_FORMAT` | `text` | 否 | 服务端日志格式（`text` 文本 \| `json` 单行结构化 JSON） |
-| `METRICS_TOKEN` | 空（关闭） | 否 | 可选 Prometheus `/metrics` 与 `/api/v1/metrics` 鉴权令牌（未设置时返回 `404`） |
+| `METRICS_TOKEN` | 空（关闭） | 否 | 可选 Prometheus `/metrics` 与 `/api/v1/metrics` 鉴权令牌（未设置时返回 `404`；生产/严格模式要求长度 >= 32 字节） |
 
 ### 内置 Rust 运维 CLI 与 Docker Secrets
 
@@ -173,13 +169,13 @@ docker run --rm -v "$PWD:/out" ghcr.io/woodnaonly/webdesk:latest --init-env /out
 docker compose exec -u 1000:1000 webdesk /app/webdesk-backend --healthcheck
 ```
 
-> **Docker Secrets 与无停机密钥轮换**：支持通过 `JWT_SECRET_FILE` / `AI_ENCRYPTION_KEY_FILE` 从只读文件（如 `/run/secrets/jwt_secret`）加载密钥；轮换密钥时，将旧密钥移入 `JWT_SECRET_PREVIOUS` / `AI_ENCRYPTION_KEY_PREVIOUS` 并填入新密钥重启即可平滑过渡。
+> **Docker Secrets 与无停机密钥轮换**：支持通过 `JWT_SECRET_FILE` 从只读文件（如 `/run/secrets/jwt_secret`）加载密钥；轮换密钥时，将旧密钥移入 `JWT_SECRET_PREVIOUS`（或 `JWT_SECRET_PREVIOUS_FILE`）并填入新密钥重启即可平滑过渡。
 
 ---
 
 ## 反向代理配置示例
 
-所有反向代理配置需共同确保：**关闭 AI SSE 接口缓冲**、**放行 12MB 上传请求体**、**正确传递真实客户端 IP**（同时在 `.env` 中设置 `BIND_HOST=127.0.0.1`、`TRUST_PROXY_HEADERS=true`、`TRUSTED_PROXIES=127.0.0.1/32,::1/128,172.16.0.0/12` 与 `CORS_ORIGINS=https://desk.example.com`）。
+所有反向代理配置需共同确保：**放行 12MB 上传请求体**、**正确传递真实客户端 IP**（同时在 `.env` 中设置 `BIND_HOST=127.0.0.1`、`TRUST_PROXY_HEADERS=true`、`TRUSTED_PROXIES=127.0.0.1/32,::1/128,172.16.0.0/12` 与 `CORS_ORIGINS=https://desk.example.com`）。
 
 ### 1. Nginx
 
@@ -192,22 +188,7 @@ server {
     # ssl_certificate / ssl_certificate_key ...
     client_max_body_size 2m;
 
-    # 1. AI 流式对话 SSE：关闭代理缓冲并放宽长推理流读超时
-    location = /api/v1/ai/chat {
-        proxy_pass http://127.0.0.1:3000;
-        proxy_http_version 1.1;
-        proxy_set_header Connection "";
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_buffering off;
-        proxy_cache off;
-        chunked_transfer_encoding on;
-        proxy_read_timeout 600s;
-    }
-
-    # 2. 图片上传接口：对齐后端 12MB 路由限额
+    # 1. 图片上传接口：对齐后端 12MB 路由限额
     location = /api/v1/upload {
         client_max_body_size 12m;
         proxy_pass http://127.0.0.1:3000;
@@ -218,7 +199,7 @@ server {
         proxy_set_header X-Forwarded-Proto $scheme;
     }
 
-    # 3. 其余 API、/uploads 静态沙箱与前端 SPA
+    # 2. 其余 API、/uploads 静态沙箱与前端 SPA
     location / {
         proxy_pass http://127.0.0.1:3000;
         proxy_http_version 1.1;
@@ -230,30 +211,13 @@ server {
 }
 ```
 
-### 2. Caddy（自动 HTTPS + 零缓冲流式转发）
+### 2. Caddy（自动 HTTPS）
 
 ```caddyfile
 desk.example.com {
-    # 排除 AI SSE 接口压缩，避免压缩缓冲区阻塞实时流式输出
-    @not_ai not path /api/v1/ai/chat
-    encode @not_ai zstd gzip
+    encode zstd gzip
 
-    # 1. AI 流式对话接口：flush_interval -1 立即透传每个 SSE 块并放宽长推理超时
-    handle /api/v1/ai/chat {
-        request_body {
-            max_size 2MB
-        }
-        reverse_proxy 127.0.0.1:3000 {
-            flush_interval -1
-            header_up X-Real-IP {remote_host}
-            transport http {
-                response_header_timeout 600s
-                read_timeout 600s
-            }
-        }
-    }
-
-    # 2. 上传接口放行 12MB
+    # 1. 上传接口放行 12MB
     handle /api/v1/upload {
         request_body {
             max_size 12MB
@@ -263,7 +227,7 @@ desk.example.com {
         }
     }
 
-    # 3. 其余路由保持 2MB 精简请求体上限
+    # 2. 其余路由保持 2MB 精简请求体上限
     handle {
         request_body {
             max_size 2MB
@@ -277,7 +241,7 @@ desk.example.com {
 
 ### 3. Traefik v3（Docker Labels 动态配置示例）
 
-将以下 `labels` 与反代网络追加至 `docker-compose.override.yml`（Traefik 默认透传 SSE 流；**务必在 `.env` 中设置 `TRUST_PROXY_HEADERS=true` 并将 `traefik-public` 所在 Docker 网段加入 `TRUSTED_PROXIES`**，例如 `TRUSTED_PROXIES=127.0.0.1/32,::1/128,172.16.0.0/12`，以便后端准确解析真实客户端 IP）：
+将以下 `labels` 与反代网络追加至 `docker-compose.override.yml`（**务必在 `.env` 中设置 `TRUST_PROXY_HEADERS=true` 并将 `traefik-public` 所在 Docker 网段加入 `TRUSTED_PROXIES`**，例如 `TRUSTED_PROXIES=127.0.0.1/32,::1/128,172.16.0.0/12`，以便后端准确解析真实客户端 IP）：
 
 ```yaml
 services:
@@ -290,7 +254,6 @@ services:
       - "traefik.http.routers.webdesk.entrypoints=websecure"
       - "traefik.http.routers.webdesk.tls.certresolver=letsencrypt"
       - "traefik.http.services.webdesk.loadbalancer.server.port=3000"
-      - "traefik.http.services.webdesk.loadbalancer.responseforwarding.flushinterval=-1"
       - "traefik.http.middlewares.webdesk-buffering.buffering.maxRequestBodyBytes=12582912"
       - "traefik.http.routers.webdesk.middlewares=webdesk-buffering"
 
@@ -352,18 +315,18 @@ node scripts/restore-sqlite.mjs --archive=./backups/webdesk-full-YYYYMMDD-HHMMSS
 
 ### Linux / macOS 定时热备（`crontab -e`）
 
-> **权限提示**：容器内进程以 UID `1000`（`webdesk`）运行并持有 `./data/webdesk.db` 及 `-wal`/`-shm` 属主。建议优先以 **UID `1000` 用户**运行下方定时任务（与容器文件属主一致，且不会产生 root 属主的 WAL/SHM 侧车文件）；若必须通过 `root` 的 crontab 执行，请确认 `./data` 权限或改用容器内置 `--backup` CLI。
+> **权限与日志提示**：容器内进程以 UID `1000`（`webdesk`）运行并持有 `./data/webdesk.db` 及 `-wal`/`-shm` 属主。建议优先以 **UID `1000` 用户**运行下方定时任务（与容器文件属主一致，且不会产生 root 属主的 WAL/SHM 侧车文件）；若必须通过 `root` 的 crontab 执行，请确认 `./data` 权限或改用容器内置 `--backup` CLI。在 Node.js 22 上调用内置 `node:sqlite` 时建议附加 `--no-warnings=ExperimentalWarning`，避免定时任务日志产生无关告警。
 
 ```cron
 # 每天凌晨 03:15 执行 WebDesk 在线热备并保留最近 14 天归档
-15 3 * * * cd /opt/webdesk && /usr/bin/node scripts/backup-sqlite.mjs --db=./data/webdesk.db --out-dir=./backups --keep-days=14 >> /var/log/webdesk-backup.log 2>&1
+15 3 * * * cd /opt/webdesk && /usr/bin/node --no-warnings=ExperimentalWarning scripts/backup-sqlite.mjs --db=./data/webdesk.db --out-dir=./backups --keep-days=14 >> /var/log/webdesk-backup.log 2>&1
 ```
 
 ### Windows 定时热备（PowerShell 计划任务）
 
 ```powershell
 $action = New-ScheduledTaskAction -Execute "node.exe" `
-  -Argument "scripts/backup-sqlite.mjs --db=./data/webdesk.db --out-dir=./backups --keep-days=14" `
+  -Argument "--no-warnings=ExperimentalWarning scripts/backup-sqlite.mjs --db=./data/webdesk.db --out-dir=./backups --keep-days=14" `
   -WorkingDirectory "C:\srv\webdesk"
 $trigger = New-ScheduledTaskTrigger -Daily -At 3:15AM
 Register-ScheduledTask -TaskName "WebDesk-SQLite-Backup" -Action $action -Trigger $trigger -Description "Daily WebDesk SQLite WAL online backup"
@@ -405,19 +368,24 @@ pnpm dev -- --with-extension
 | 命令 | 说明 |
 | --- | --- |
 | `pnpm init:env` | 基于 `.env.example` 跨平台生成 `.env` 与高熵随机生产密钥 |
+| `pnpm bump:version <ver>` | 统一升级工作区全部 6 处版本号并离线刷新 `backend/Cargo.lock` |
+| `pnpm backup:db` / `pnpm restore:db` | 执行 SQLite WAL 在线热备与备份校验/引导恢复 |
 | `pnpm dev` / `pnpm dev:backend` / `pnpm dev:frontend` / `pnpm dev:extension` | 全栈或单模块本地开发服务 |
 | `pnpm check:presets` / `pnpm sync:presets` | 校验或从 `docs/presets.json` 同步前端首屏冷启动预设 |
 | `pnpm check:constants` | 校验 `packages/shared/src/` 与 `backend/src/` 全量跨语言共享常量一致性 |
-| `pnpm lint:web` | 校验 UTF-8 无 BOM、`.sh` LF 行尾、pnpm `catalog:`、Rust 工具链六处版本一致性（并防重复 `backend/rust-toolchain.toml`）及静态安全审计 |
+| `pnpm lint:web` | 校验 UTF-8 无 BOM、`.sh` LF 行尾、pnpm `catalog:`、Rust 工具链六处版本一致性、Dockerfile `include_str!` 资源校验及静态安全审计 |
 | `pnpm lint:biome` / `pnpm format:check` | 运行 Biome 静态 lint 门禁与代码格式检查 |
 | `pnpm lint:backend` / `pnpm fmt:backend` | 运行 `cargo clippy --locked --all-targets -- -D warnings` 与 `cargo fmt --check` |
-| `pnpm typecheck` / `pnpm test` / `pnpm build` | 全工作区类型检查、单元测试（含 `--locked` 后端测试）与生产构建 |
+| `pnpm typecheck` / `pnpm test` / `pnpm build` | 全工作区类型检查、单元测试与前端/扩展 DOM 测试（含 `--locked` 后端测试）与生产构建 |
 | `pnpm pack:extension` | 构建 Chrome MV3 扩展、执行清单/CSP/产物审计并打包确定性提审 ZIP |
+| `pnpm build:firefox` / `pnpm audit:firefox` | 构建并审计实验性 Firefox MV3 扩展产物（要求 Firefox `>= 128.0`） |
 | `pnpm check` | **全栈一键总门禁**：顺序执行所有校验、lint、类型检查、测试、构建与扩展审计 |
 
 ---
 
-## Chrome / Edge 浏览器扩展加载
+## Chrome / Edge 与 Firefox（实验性）浏览器扩展加载
+
+### Chrome / Edge（MV3）
 
 ```bash
 pnpm pack:extension
@@ -425,11 +393,19 @@ pnpm pack:extension
 
 构建产物位于 `extension/dist/`，提审压缩包位于 `extension/release/webdesk-extension-v<version>.zip`。在 `chrome://extensions/` 或 `edge://extensions/` 开启 **开发者模式** → **加载已解压的扩展程序** 选择 `extension/dist` 即可使用。
 
+### Firefox（MV3 实验性支持，要求 Firefox >= 128.0）
+
+```bash
+pnpm build:firefox && pnpm audit:firefox
+```
+
+构建产物位于 `extension/dist-firefox/`（自动转换 `browser_specific_settings.gecko` 与 `background.scripts`）。在 `about:debugging#/runtime/this-firefox` 点击 **临时载入附加组件** 并选择 `extension/dist-firefox/manifest.json` 即可体验。
+
 ---
 
 ## 相关文档与开源治理
 
-- 接口契约、安全机制与 11 表数据库 DDL：[docs/api-contract.md](docs/api-contract.md)
+- 接口契约、安全机制与 10 表数据库 DDL：[docs/api-contract.md](docs/api-contract.md)
 - 视觉设计系统、右键菜单规范与预置数据：[docs/design-and-presets.md](docs/design-and-presets.md)
 - Chrome 扩展双语隐私权政策：[docs/privacy-policy.html](docs/privacy-policy.html)
 - 浏览器扩展构建与使用说明：[extension/README.md](extension/README.md)

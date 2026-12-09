@@ -6,7 +6,12 @@ import {
   type RawBootPresetItem,
   type RawBootPresetPage,
 } from './bootPresets.ts';
-import { ICON_FALLBACK_COLORS, pickFallbackColor } from './constants.ts';
+import {
+  CUSTOM_ICON_BG_SWATCHES,
+  ICON_FALLBACK_COLORS,
+  TEXT_COLOR_SWATCHES,
+  pickFallbackColor,
+} from './constants.ts';
 import {
   toItemSize,
   toItemType,
@@ -37,7 +42,9 @@ import type {
 } from '../types/index.ts';
 
 export {
+  CUSTOM_ICON_BG_SWATCHES,
   ICON_FALLBACK_COLORS,
+  TEXT_COLOR_SWATCHES,
   pickFallbackColor,
   toItemSize,
   toItemType,
@@ -481,31 +488,6 @@ export async function loadWallpaperGalleryAsync(): Promise<WallpaperGalleryPrese
     curatedWallpapers: presets.curatedWallpapers,
   };
 }
-
-/** Quick clock & label text color swatches (8 colors) */
-export const TEXT_COLOR_SWATCHES: readonly string[] = [
-  '#FFFFFF',
-  '#AAAAAA',
-  '#525252',
-  '#DC2626',
-  '#F97316',
-  '#A16207',
-  '#16A34A',
-  '#0EA5E9',
-];
-
-/** Custom icon background swatches (8 colors + transparent) */
-export const CUSTOM_ICON_BG_SWATCHES: readonly string[] = [
-  'rgb(20, 236, 243)',
-  '#4D4DFF',
-  '#F04006',
-  '#A93400',
-  '#3AAB75',
-  '#00CAFC',
-  '#F0DC82',
-  '#F57918',
-  'transparent',
-];
 
 function deepClone<T>(value: T): T {
   if (typeof structuredClone === 'function') {

@@ -4,14 +4,8 @@ import {
   ACTION_FEEDBACK_BADGE_STALE_MS,
   API_ERROR_CODES,
   API_SUCCESS_CODE,
+  type ApiEnvelope,
   BACKUP_SOURCES,
-  DEFAULT_OFFICIAL_SERVER_URL,
-  DIRECTORY_FALLBACK_COLORS,
-  EXTENSION_STORAGE_KEYS,
-  ICON_FALLBACK_COLORS,
-  PENDING_BADGE_BG_COLOR,
-  QUOTA_LIMITS,
-  RATE_LIMIT_DEFAULTS,
   buildPendingBookmarkKey,
   callChromeCallbackOrPromise,
   callChromeSafe,
@@ -22,14 +16,19 @@ import {
   chromeStorageSessionRemoveAsync,
   chromeStorageSessionSetAsync,
   countPendingBookmarksInStorage,
+  DEFAULT_OFFICIAL_SERVER_URL,
+  DIRECTORY_FALLBACK_COLORS,
   decodeJwtExp,
   decodeJwtPayload,
   deriveFaviconFromUrl,
+  EXTENSION_STORAGE_KEYS,
+  type ExtensionMetadata,
   enqueuePendingBookmark,
   extractWebHostname,
   formatPendingBadgeText,
   getActionFeedbackBadgeTimestamp,
   healStalePendingFeedbackBadge,
+  ICON_FALLBACK_COLORS,
   isApiErrorEnvelope,
   isApiSuccessEnvelope,
   isBackupSource,
@@ -42,19 +41,25 @@ import {
   isValidPendingExtensionBookmark,
   normalizeExtensionAuthStorageMode,
   normalizeServerBaseUrl,
+  PENDING_BADGE_BG_COLOR,
+  type PendingExtensionBookmark,
   pickFallbackColor,
+  QUOTA_LIMITS,
+  RATE_LIMIT_DEFAULTS,
   recordActionFeedbackBadgeTimestamp,
   resolveHostPermissionTarget,
+  SESSION_PRIVACY_PREFIXES,
+  SYSTEM_ACTIONS,
   sanitizeBookmarkFaviconUrl,
   sanitizeHttpUrl,
   sanitizeIconCandidateUrl,
   syncActionBadgeForCount,
   validateAndNormalizeWebUrl,
   validateServerUrlInput,
+  WEB_STORAGE_KEYS,
+  type WebDeskPreloadPayload,
+  WIDGET_TYPES,
   withPendingQueueLock,
-  type ApiEnvelope,
-  type ExtensionMetadata,
-  type PendingExtensionBookmark,
 } from '../src/index.ts';
 
 function encodeBase64Url(input: string): string {
@@ -800,5 +805,25 @@ describe('@webdesk/shared P3: lock ordering, dedup counting, getByPrefix fallbac
     assert.equal(sanitizeHttpUrl('idb://wp-abc123', true), 'idb://wp-abc123');
     assert.equal(sanitizeHttpUrl('data:image/svg+xml;base64,PHN2Zz4=', true), '');
     assert.equal(sanitizeHttpUrl('javascript:alert(1)', true), '');
+  });
+
+  it('exports canonical SESSION_PRIVACY_PREFIXES & WebDeskPreloadPayload and excludes removed AI contracts', () => {
+    assert.deepEqual(
+      [...SESSION_PRIVACY_PREFIXES],
+      [WEB_STORAGE_KEYS.USER_CONFIG_PREFIX, WEB_STORAGE_KEYS.CLOUD_DIRTY_USER_PREFIX],
+    );
+    assert.equal((WIDGET_TYPES as readonly string[]).includes('ai'), false);
+    assert.equal((SYSTEM_ACTIONS as readonly string[]).includes('ai-chat'), false);
+    assert.equal('AI_CHAT_PER_MIN' in RATE_LIMIT_DEFAULTS, false);
+    assert.equal('MIN_PROD_ENCRYPTION_KEY_BYTES' in QUOTA_LIMITS, false);
+    assert.equal('AI_CONFIG' in WEB_STORAGE_KEYS, false);
+    assert.equal('AI_SESSIONS' in WEB_STORAGE_KEYS, false);
+
+    const payload: WebDeskPreloadPayload = {
+      [EXTENSION_STORAGE_KEYS.SERVER_URL]: DEFAULT_OFFICIAL_SERVER_URL,
+      __preloadSessionResolved: true,
+    };
+    assert.equal(payload[EXTENSION_STORAGE_KEYS.SERVER_URL], DEFAULT_OFFICIAL_SERVER_URL);
+    assert.equal(payload.__preloadSessionResolved, true);
   });
 });

@@ -1,4 +1,5 @@
 import {
+  chromeStorageLocalGet,
   DEFAULT_OFFICIAL_SERVER_URL,
   EXTENSION_STORAGE_KEYS,
   enqueuePendingBookmark,
@@ -24,13 +25,12 @@ import {
   Sparkles,
   User,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { type ServerConnectionTestResult, testServerConnection } from '@/api/client';
 import {
   type ExtensionMetadata,
   type ExtensionMetaPage,
   hasExtensionHostPermission,
-  isDefaultPermittedServer,
   normalizeServerBaseUrl,
   readExtensionAuthTokenAndMode,
 } from '@/utils/extensionBridge';
@@ -88,6 +88,16 @@ function sanitizePopupFavicon(rawIcon: string | undefined | null, pageUrl: strin
 }
 
 export default function PopupApp() {
+  const titleInputId = useId();
+  const urlInputId = useId();
+  const customIconInputId = useId();
+  const targetTypeLabelId = useId();
+  const pageSelectId = useId();
+  const folderSelectId = useId();
+
+  const mountedRef = useRef(true);
+  const pingRequestSeqRef = useRef(0);
+
   const [title, setTitle] = useState('');
   const [url, setUrl] = useState('');
   const [favicon, setFavicon] = useState('');
@@ -134,12 +144,16 @@ export default function PopupApp() {
 
   const pingBackend = useCallback(
     async (targetUrl: string, options?: { forceRefresh?: boolean }) => {
+      const seq = ++pingRequestSeqRef.current;
+      const isStale = () => !mountedRef.current || pingRequestSeqRef.current !== seq;
+
       // Short-circuit immediately when offline unless the user explicitly clicked manual refresh.
       if (
         !options?.forceRefresh &&
         typeof navigator !== 'undefined' &&
         navigator.onLine === false
       ) {
+        if (isStale()) return;
         setHostPermissionMissing(false);
         setHealth({
           ok: false,
@@ -150,19 +164,19 @@ export default function PopupApp() {
         return;
       }
 
-      if (!isDefaultPermittedServer(targetUrl)) {
-        const hasPerm = await hasExtensionHostPermission(targetUrl);
-        if (!hasPerm) {
-          setHostPermissionMissing(true);
-          setHealth(null);
-          setCheckingHealth(false);
-          return;
-        }
+      const hasPerm = await hasExtensionHostPermission(targetUrl);
+      if (isStale()) return;
+      if (!hasPerm) {
+        setHostPermissionMissing(true);
+        setHealth(null);
+        setCheckingHealth(false);
+        return;
       }
       setHostPermissionMissing(false);
 
       if (!options?.forceRefresh) {
         const cached = await getCachedPopupServerHealth<ServerConnectionTestResult>(targetUrl);
+        if (isStale()) return;
         if (cached) {
           setHealth(cached);
           setCheckingHealth(false);
@@ -172,7 +186,9 @@ export default function PopupApp() {
 
       setCheckingHealth(true);
       const result = await testServerConnection(targetUrl);
+      if (isStale()) return;
       await setCachedPopupServerHealth(targetUrl, result);
+      if (isStale()) return;
       setHealth(result);
       setCheckingHealth(false);
     },
@@ -180,6 +196,7 @@ export default function PopupApp() {
   );
 
   useEffect(() => {
+    mountedRef.current = true;
     let active = true;
     const api = getChromeSafe();
 
@@ -192,7 +209,7 @@ export default function PopupApp() {
       if (api?.storage?.local) {
         try {
           const [data, authSnapshot] = await Promise.all([
-            api.storage.local.get([EXTENSION_STORAGE_KEYS.META, EXTENSION_STORAGE_KEYS.SERVER_URL]),
+            chromeStorageLocalGet([EXTENSION_STORAGE_KEYS.META, EXTENSION_STORAGE_KEYS.SERVER_URL]),
             readExtensionAuthTokenAndMode(),
           ]);
           if (!active) return;
@@ -257,6 +274,7 @@ export default function PopupApp() {
     void loadInitialState();
     return () => {
       active = false;
+      mountedRef.current = false;
     };
   }, [pingBackend]);
 
@@ -347,13 +365,14 @@ export default function PopupApp() {
     setSubmitting(true);
     try {
       const api = getChromeSafe();
-      let liveSynced = false;
-
-      if (api?.storage?.local) {
-        await enqueuePendingBookmark(entry, QUOTA_LIMITS.MAX_PENDING_BOOKMARKS);
-        liveSynced = await hasActiveWebDeskNewTab();
-        void syncPendingQueueActionBadge();
+      if (!api?.storage?.local) {
+        setErrorMsg('当前非扩展运行时环境，无法写入扩展存储，请在浏览器扩展弹窗中重试');
+        return;
       }
+
+      await enqueuePendingBookmark(entry, QUOTA_LIMITS.MAX_PENDING_BOOKMARKS);
+      const liveSynced = await hasActiveWebDeskNewTab();
+      void syncPendingQueueActionBadge();
 
       const targetLabel =
         targetType === 'dock'
@@ -364,6 +383,7 @@ export default function PopupApp() {
               }`
             : (currentPage?.name ?? '桌面主页');
 
+      if (!mountedRef.current) return;
       setAddedInfo({
         title: validated.finalTitle,
         targetLabel,
@@ -371,10 +391,13 @@ export default function PopupApp() {
         authState,
       });
     } catch (err) {
+      if (!mountedRef.current) return;
       const detail = err instanceof Error && err.message ? `（${err.message}）` : '';
       setErrorMsg(`保存失败，扩展存储写入异常，请检查存储空间或权限后重试${detail}`);
     } finally {
-      setSubmitting(false);
+      if (mountedRef.current) {
+        setSubmitting(false);
+      }
     }
   };
 
@@ -557,8 +580,11 @@ export default function PopupApp() {
             {/* Title, URL & Optional Custom Icon Inputs */}
             <div className="space-y-2">
               <div>
-                <label className="block text-[11px] ext-text-secondary mb-1">网站名称</label>
+                <label htmlFor={titleInputId} className="block text-[11px] ext-text-secondary mb-1">
+                  网站名称
+                </label>
                 <input
+                  id={titleInputId}
                   type="text"
                   value={title}
                   onChange={(e) => setTitle(e.target.value)}
@@ -569,7 +595,9 @@ export default function PopupApp() {
               </div>
               <div>
                 <div className="flex items-center justify-between mb-1">
-                  <label className="block text-[11px] ext-text-secondary">网页地址</label>
+                  <label htmlFor={urlInputId} className="block text-[11px] ext-text-secondary">
+                    网页地址
+                  </label>
                   <button
                     type="button"
                     onClick={() => setShowCustomIconInput((prev) => !prev)}
@@ -580,6 +608,7 @@ export default function PopupApp() {
                   </button>
                 </div>
                 <input
+                  id={urlInputId}
                   type="text"
                   value={url}
                   onChange={(e) => {
@@ -598,7 +627,10 @@ export default function PopupApp() {
               {showCustomIconInput && (
                 <div>
                   <div className="flex items-center justify-between mb-1">
-                    <label className="block text-[11px] ext-text-secondary">
+                    <label
+                      htmlFor={customIconInputId}
+                      className="block text-[11px] ext-text-secondary"
+                    >
                       图标地址（可选，留空自动按网址派生）
                     </label>
                     {isFaviconManuallyEdited && (
@@ -616,6 +648,7 @@ export default function PopupApp() {
                     )}
                   </div>
                   <input
+                    id={customIconInputId}
                     type="text"
                     value={isFaviconManuallyEdited ? favicon : ''}
                     onChange={(e) => {
@@ -649,8 +682,14 @@ export default function PopupApp() {
 
             {/* Target Type Segmented Control */}
             <div>
-              <label className="block text-[11px] ext-text-secondary mb-1">收藏位置</label>
-              <div className="grid grid-cols-3 gap-1 p-1 rounded-xl ext-surface-inset">
+              <span id={targetTypeLabelId} className="block text-[11px] ext-text-secondary mb-1">
+                收藏位置
+              </span>
+              <div
+                role="group"
+                aria-labelledby={targetTypeLabelId}
+                className="grid grid-cols-3 gap-1 p-1 rounded-xl ext-surface-inset"
+              >
                 {(
                   [
                     { id: 'page', label: '桌面页面', icon: LayoutGrid },
@@ -664,6 +703,7 @@ export default function PopupApp() {
                     <button
                       key={item.id}
                       type="button"
+                      aria-pressed={active}
                       onClick={() => {
                         setTargetType(item.id);
                         setErrorMsg(null);
@@ -688,8 +728,14 @@ export default function PopupApp() {
                 className={`grid gap-2 ${targetType === 'folder' ? 'grid-cols-2' : 'grid-cols-1'}`}
               >
                 <div>
-                  <label className="block text-[11px] ext-text-secondary mb-1">目标页面</label>
+                  <label
+                    htmlFor={pageSelectId}
+                    className="block text-[11px] ext-text-secondary mb-1"
+                  >
+                    目标页面
+                  </label>
                   <select
+                    id={pageSelectId}
                     value={currentPage?.id ?? ''}
                     onChange={(e) => setSelectedPageId(e.target.value)}
                     className="ext-select w-full h-8 px-2 rounded-lg text-xs"
@@ -704,23 +750,36 @@ export default function PopupApp() {
 
                 {targetType === 'folder' && (
                   <div>
-                    <label className="block text-[11px] ext-text-secondary mb-1">目标文件夹</label>
                     {foldersInCurrentPage.length > 0 ? (
-                      <select
-                        value={selectedFolderId}
-                        onChange={(e) => setSelectedFolderId(e.target.value)}
-                        className="ext-select w-full h-8 px-2 rounded-lg text-xs"
-                      >
-                        {foldersInCurrentPage.map((folder) => (
-                          <option key={folder.id} value={folder.id}>
-                            {folder.name}
-                          </option>
-                        ))}
-                      </select>
+                      <>
+                        <label
+                          htmlFor={folderSelectId}
+                          className="block text-[11px] ext-text-secondary mb-1"
+                        >
+                          目标文件夹
+                        </label>
+                        <select
+                          id={folderSelectId}
+                          value={selectedFolderId}
+                          onChange={(e) => setSelectedFolderId(e.target.value)}
+                          className="ext-select w-full h-8 px-2 rounded-lg text-xs"
+                        >
+                          {foldersInCurrentPage.map((folder) => (
+                            <option key={folder.id} value={folder.id}>
+                              {folder.name}
+                            </option>
+                          ))}
+                        </select>
+                      </>
                     ) : (
-                      <div className="h-8 px-2 rounded-lg ext-surface-inset text-[11px] ext-text-muted flex items-center truncate">
-                        该页暂无文件夹
-                      </div>
+                      <>
+                        <span className="block text-[11px] ext-text-secondary mb-1">
+                          目标文件夹
+                        </span>
+                        <div className="h-8 px-2 rounded-lg ext-surface-inset text-[11px] ext-text-muted flex items-center truncate">
+                          该页暂无文件夹
+                        </div>
+                      </>
                     )}
                   </div>
                 )}
@@ -766,6 +825,8 @@ export default function PopupApp() {
                         type="button"
                         onClick={() => setBgColor(swatch)}
                         title={swatch}
+                        aria-label={`选择图标底色 ${swatch}`}
+                        aria-pressed={active}
                         className={`w-6 h-6 rounded-full flex items-center justify-center transition-transform cursor-pointer ${
                           active
                             ? 'ext-swatch-active scale-110'

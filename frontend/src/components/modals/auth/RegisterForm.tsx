@@ -1,5 +1,5 @@
 import type React from 'react';
-import { useState } from 'react';
+import { useId, useState } from 'react';
 import { Loader2, Mail } from 'lucide-react';
 import { validateRegisterInput } from './authValidation';
 
@@ -28,6 +28,11 @@ export const RegisterForm: React.FC<RegisterFormProps> = ({
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
+  const usernameInputId = useId();
+  const nicknameInputId = useId();
+  const emailInputId = useId();
+  const passwordInputId = useId();
+  const confirmPasswordInputId = useId();
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -64,8 +69,14 @@ export const RegisterForm: React.FC<RegisterFormProps> = ({
     <form onSubmit={(e) => void handleSubmit(e)} className="space-y-3">
       <div className="grid grid-cols-2 gap-3">
         <div className="space-y-1">
-          <label className="text-xs font-medium text-[var(--mac-text-primary)]">用户名 *</label>
+          <label
+            htmlFor={usernameInputId}
+            className="text-xs font-medium text-[var(--mac-text-primary)]"
+          >
+            用户名 *
+          </label>
           <input
+            id={usernameInputId}
             type="text"
             autoComplete="username"
             value={username}
@@ -75,8 +86,14 @@ export const RegisterForm: React.FC<RegisterFormProps> = ({
           />
         </div>
         <div className="space-y-1">
-          <label className="text-xs font-medium text-[var(--mac-text-primary)]">昵称</label>
+          <label
+            htmlFor={nicknameInputId}
+            className="text-xs font-medium text-[var(--mac-text-primary)]"
+          >
+            昵称
+          </label>
           <input
+            id={nicknameInputId}
             type="text"
             value={nickname}
             onChange={(e) => setNickname(e.target.value)}
@@ -87,12 +104,16 @@ export const RegisterForm: React.FC<RegisterFormProps> = ({
       </div>
 
       <div className="space-y-1">
-        <label className="text-xs font-medium text-[var(--mac-text-primary)]">
+        <label
+          htmlFor={emailInputId}
+          className="text-xs font-medium text-[var(--mac-text-primary)]"
+        >
           电子邮箱（可选）
         </label>
         <div className="relative">
           <Mail className="w-4 h-4 text-[var(--mac-text-secondary)] absolute left-3 top-1/2 -translate-y-1/2" />
           <input
+            id={emailInputId}
             type="email"
             autoComplete="email"
             value={email}
@@ -105,8 +126,14 @@ export const RegisterForm: React.FC<RegisterFormProps> = ({
 
       <div className="grid grid-cols-2 gap-3">
         <div className="space-y-1">
-          <label className="text-xs font-medium text-[var(--mac-text-primary)]">设置密码 *</label>
+          <label
+            htmlFor={passwordInputId}
+            className="text-xs font-medium text-[var(--mac-text-primary)]"
+          >
+            设置密码 *
+          </label>
           <input
+            id={passwordInputId}
             type="password"
             autoComplete="new-password"
             value={password}
@@ -116,8 +143,14 @@ export const RegisterForm: React.FC<RegisterFormProps> = ({
           />
         </div>
         <div className="space-y-1">
-          <label className="text-xs font-medium text-[var(--mac-text-primary)]">确认密码 *</label>
+          <label
+            htmlFor={confirmPasswordInputId}
+            className="text-xs font-medium text-[var(--mac-text-primary)]"
+          >
+            确认密码 *
+          </label>
           <input
+            id={confirmPasswordInputId}
             type="password"
             autoComplete="new-password"
             value={confirmPassword}

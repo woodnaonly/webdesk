@@ -9,12 +9,29 @@ use super::{HotListItem, HotSourceMeta, HOT_MAX_ITEMS};
 
 const HOT_TIMEOUT_SECS: u64 = 6;
 const HOT_BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const DAILY_HOT_UPSTREAM_SERVICE: &str = "hotlist:daily_hot";
+
+fn is_safe_http_url(u: &str) -> bool {
+    u.starts_with("http://") || u.starts_with("https://")
+}
+
+fn is_safe_alnum_id(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 128
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
 
 pub(crate) async fn fetch_from_daily_hot_api(
     state: &Arc<AppState>,
     base_url: &str,
     meta: HotSourceMeta,
 ) -> Option<Vec<HotListItem>> {
+    if state.upstream_breaker.is_open(DAILY_HOT_UPSTREAM_SERVICE) {
+        return None;
+    }
+
     let parsed_base = url::Url::parse(base_url).ok()?;
     net_guard::validate_admin_configured_service_url(&parsed_base, true).ok()?;
 
@@ -40,10 +57,16 @@ pub(crate) async fn fetch_from_daily_hot_api(
         {
             let items = parse_daily_hot_api_payload(&body);
             if !items.is_empty() {
+                state
+                    .upstream_breaker
+                    .record_success(DAILY_HOT_UPSTREAM_SERVICE);
                 return Some(items);
             }
         }
     }
+    state
+        .upstream_breaker
+        .record_default_failure(DAILY_HOT_UPSTREAM_SERVICE);
     None
 }
 
@@ -101,6 +124,24 @@ pub fn parse_daily_hot_api_payload(body: &Value) -> Vec<HotListItem> {
 }
 
 pub(crate) async fn fetch_native_hot_items(
+    state: &AppState,
+    source: &str,
+) -> Option<Vec<HotListItem>> {
+    let breaker_key = format!("hotlist:native:{source}");
+    if state.upstream_breaker.is_open(&breaker_key) {
+        return None;
+    }
+
+    let result = fetch_native_hot_items_uncached(&state.http_client, source).await;
+    if result.as_ref().is_some_and(|items| !items.is_empty()) {
+        state.upstream_breaker.record_success(&breaker_key);
+    } else {
+        state.upstream_breaker.record_default_failure(&breaker_key);
+    }
+    result
+}
+
+async fn fetch_native_hot_items_uncached(
     client: &reqwest::Client,
     source: &str,
 ) -> Option<Vec<HotListItem>> {
@@ -302,7 +343,11 @@ pub fn parse_github_hot(body: &Value) -> Vec<HotListItem> {
         let Some(title) = repo.get("full_name").and_then(value_to_clean_string) else {
             continue;
         };
-        let Some(url) = repo.get("html_url").and_then(value_to_clean_string) else {
+        let Some(url) = repo
+            .get("html_url")
+            .and_then(value_to_clean_string)
+            .filter(|u| is_safe_http_url(u))
+        else {
             continue;
         };
         let id = repo
@@ -350,8 +395,13 @@ pub fn parse_hackernews_hot(body: &Value) -> Vec<HotListItem> {
         let url = hit
             .get("url")
             .and_then(value_to_clean_string)
-            .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
-            .unwrap_or_else(|| format!("https://news.ycombinator.com/item?id={id}"));
+            .filter(|u| is_safe_http_url(u))
+            .unwrap_or_else(|| {
+                format!(
+                    "https://news.ycombinator.com/item?id={}",
+                    encode_uri_component(&id)
+                )
+            });
         let points = hit.get("points").and_then(|v| v.as_u64()).unwrap_or(0);
         let comments = hit
             .get("num_comments")
@@ -390,8 +440,8 @@ pub fn parse_v2ex_hot(body: &Value) -> Vec<HotListItem> {
         let url = item
             .get("url")
             .and_then(value_to_clean_string)
-            .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
-            .unwrap_or_else(|| format!("https://www.v2ex.com/t/{id}"));
+            .filter(|u| is_safe_http_url(u))
+            .unwrap_or_else(|| format!("https://www.v2ex.com/t/{}", encode_uri_component(&id)));
         let replies = item.get("replies").and_then(|v| v.as_u64()).unwrap_or(0);
         let hot = Some(format!("{replies} 回复"));
         let node_title = item
@@ -443,9 +493,15 @@ pub fn parse_bilibili_hot(body: &Value) -> Vec<HotListItem> {
         let url = item
             .get("short_link_v2")
             .and_then(value_to_clean_string)
-            .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
-            .or_else(|| bvid.map(|bv| format!("https://www.bilibili.com/video/{bv}")))
-            .or_else(|| aid.map(|av| format!("https://www.bilibili.com/video/av{av}")))
+            .filter(|u| is_safe_http_url(u))
+            .or_else(|| {
+                bvid.filter(|bv| is_safe_alnum_id(bv))
+                    .map(|bv| format!("https://www.bilibili.com/video/{bv}"))
+            })
+            .or_else(|| {
+                aid.filter(|av| !av.is_empty() && av.bytes().all(|b| b.is_ascii_digit()))
+                    .map(|av| format!("https://www.bilibili.com/video/av{av}"))
+            })
             .unwrap_or_else(|| "https://www.bilibili.com/v/popular/rank/all".to_string());
         let views = item
             .get("stat")
@@ -495,7 +551,7 @@ pub fn parse_juejin_hot(body: &Value) -> Vec<HotListItem> {
         let Some(title) = content.get("title").and_then(value_to_clean_string) else {
             continue;
         };
-        let url = format!("https://juejin.cn/post/{id}");
+        let url = format!("https://juejin.cn/post/{}", encode_uri_component(&id));
         let hot_num = row
             .get("content_counter")
             .and_then(|c| c.get("hot_rank").or_else(|| c.get("view")))
@@ -535,7 +591,7 @@ pub fn parse_sspai_hot(body: &Value) -> Vec<HotListItem> {
         let Some(title) = item.get("title").and_then(value_to_clean_string) else {
             continue;
         };
-        let url = format!("https://sspai.com/post/{id}");
+        let url = format!("https://sspai.com/post/{}", encode_uri_component(&id));
         let likes = item.get("like_count").and_then(|v| v.as_u64());
         let hot = likes.map(|l| format!("{l} 赞"));
         let desc = item

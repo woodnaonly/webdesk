@@ -30,4 +30,4 @@ assignees: []
 
 ## 日志与截图 / Logs & Screenshots
 
-请贴出脱敏后的报错日志（**切勿包含 `JWT_SECRET`、`AI_ENCRYPTION_KEY`、Cookie 或真实 API Key**）或相关截图。
+请贴出脱敏后的报错日志（**切勿包含 `JWT_SECRET`、`METRICS_TOKEN`、Cookie 或真实密码/凭据**）或相关截图。

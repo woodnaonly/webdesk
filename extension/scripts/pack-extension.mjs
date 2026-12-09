@@ -265,8 +265,16 @@ export function buildDeterministicZip(distDir, options = {}) {
 }
 
 export function packExtension(options = {}) {
+  const target = options.target ?? 'chrome';
+  if (target !== 'chrome' && target !== 'firefox') {
+    throw new Error(
+      `Unsupported pack target ${JSON.stringify(target)}: expected "chrome" or "firefox"`,
+    );
+  }
+
   const extensionDir = options.extensionDir ?? defaultExtensionDir;
-  const distDir = options.distDir ?? path.join(extensionDir, 'dist');
+  const distDir =
+    options.distDir ?? path.join(extensionDir, target === 'firefox' ? 'dist-firefox' : 'dist');
   const distManifestPath = path.join(distDir, 'manifest.json');
 
   if (!fs.existsSync(distManifestPath)) {
@@ -279,6 +287,7 @@ export function packExtension(options = {}) {
       repoRootDir: options.repoRootDir,
       distDir,
       verifyDist: true,
+      target,
       expectedOfficialServerUrl: options.expectedOfficialServerUrl,
     });
     if (!audit.ok) {
@@ -293,8 +302,8 @@ export function packExtension(options = {}) {
   const version = rawVersion.replace(/[^0-9A-Za-z._+-]/g, '-');
   const releaseDir = options.releaseDir ?? path.join(extensionDir, 'release');
   fs.mkdirSync(releaseDir, { recursive: true });
-  const outZipPath =
-    options.outZipPath ?? path.join(releaseDir, `webdesk-extension-v${version}.zip`);
+  const zipPrefix = target === 'firefox' ? 'webdesk-extension-firefox' : 'webdesk-extension';
+  const outZipPath = options.outZipPath ?? path.join(releaseDir, `${zipPrefix}-v${version}.zip`);
 
   const result = buildDeterministicZip(distDir, {
     date: options.date,
@@ -312,11 +321,26 @@ export function packExtension(options = {}) {
   };
 }
 
+function parsePackTarget(argv) {
+  let target = 'chrome';
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg.startsWith('--target=')) {
+      target = arg.slice('--target='.length).trim().toLowerCase();
+    } else if (arg === '--target' && typeof argv[i + 1] === 'string') {
+      target = argv[i + 1].trim().toLowerCase();
+      i += 1;
+    }
+  }
+  return target;
+}
+
 function runMain() {
   try {
-    const packed = packExtension();
+    const target = parsePackTarget(process.argv.slice(2));
+    const packed = packExtension({ target });
     console.log(
-      `[pack-extension] OK — Packed ${packed.entryNames.length} files into ${path.relative(process.cwd(), packed.outZipPath)} (${packed.buffer.length} bytes)`,
+      `[pack-extension:${target}] OK — Packed ${packed.entryNames.length} files into ${path.relative(process.cwd(), packed.outZipPath)} (${packed.buffer.length} bytes)`,
     );
   } catch (err) {
     console.error(`[pack-extension] ERROR: ${err instanceof Error ? err.message : String(err)}`);

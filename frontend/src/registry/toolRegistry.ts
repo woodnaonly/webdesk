@@ -8,7 +8,6 @@ export type ToolId =
   | 'bookmarks'
   | 'extensions'
   | 'guide'
-  | 'ai'
   | 'json'
   | 'qrcode'
   | 'translate';
@@ -174,21 +173,6 @@ export const TOOL_REGISTRY: Record<ToolId, ToolRegistryEntry> = {
     itemType: 'system',
     action: 'guide',
     trigger: { kind: 'modal', modalId: 'guide' },
-  }),
-
-  ai: makeToolEntry({
-    id: 'ai',
-    name: 'AI 助手',
-    description: '支持多会话流式对话与云端加密密钥同步的 AI 工作台',
-    category: 'utility',
-    keywords: ['AI', '助手', '对话', '大模型', 'ChatGPT', 'DeepSeek', 'Ollama', 'chat', 'llm'],
-    iconName: 'Sparkles',
-    gradient: 'linear-gradient(145deg, #8b5cf6 0%, #4f46e5 55%, #2563eb 100%)',
-    bgColor: '#4f46e5',
-    iconText: 'AI',
-    itemType: 'tool',
-    action: 'ai-chat',
-    trigger: { kind: 'modal', modalId: 'aiChat' },
   }),
 
   json: makeToolEntry({

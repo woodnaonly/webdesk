@@ -11,7 +11,6 @@ export type ModalId =
   | 'bookmarks'
   | 'jsonTool'
   | 'qrTool'
-  | 'aiChat'
   | 'backup'
   | 'editItem'
   | 'extensions'

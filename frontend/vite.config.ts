@@ -1,10 +1,43 @@
-import { defineConfig } from 'vite';
-import react from '@vitejs/plugin-react';
-import tailwindcss from '@tailwindcss/vite';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
+import tailwindcss from '@tailwindcss/vite';
+import react from '@vitejs/plugin-react';
+import { defineConfig, type Plugin } from 'vite';
+
+const SW_VERSION_PLACEHOLDER = '__WEBDESK_SW_CACHE_VERSION__';
+
+function injectSwCacheVersionPlugin(): Plugin {
+  let outDir = 'dist';
+  let bundleFingerprint = '';
+
+  return {
+    name: 'webdesk-sw-cache-version',
+    apply: 'build',
+    configResolved(config) {
+      outDir = config.build.outDir || 'dist';
+    },
+    generateBundle(_options, bundle) {
+      const hash = crypto.createHash('sha256');
+      for (const fileName of Object.keys(bundle).sort()) {
+        hash.update(fileName);
+      }
+      bundleFingerprint = hash.digest('hex').slice(0, 12);
+    },
+    closeBundle() {
+      const swDistPath = path.resolve(__dirname, outDir, 'sw.js');
+      if (!fs.existsSync(swDistPath)) return;
+      const source = fs.readFileSync(swDistPath, 'utf8');
+      if (!source.includes(SW_VERSION_PLACEHOLDER)) return;
+      const buildStamp = bundleFingerprint || Date.now().toString(36);
+      const versioned = source.replaceAll(SW_VERSION_PLACEHOLDER, `webdesk-pwa-${buildStamp}`);
+      fs.writeFileSync(swDistPath, versioned, 'utf8');
+    },
+  };
+}
 
 export default defineConfig({
-  plugins: [react(), tailwindcss()],
+  plugins: [react(), tailwindcss(), injectSwCacheVersionPlugin()],
   define: {
     __WEBDESK_IS_EXTENSION__: JSON.stringify(false),
   },
@@ -30,9 +63,6 @@ export default defineConfig({
             }
             if (normalized.includes('/node_modules/zustand/')) {
               return 'vendor-zustand';
-            }
-            if (normalized.includes('/node_modules/lucide-react/')) {
-              return 'vendor-icons';
             }
             if (normalized.includes('/node_modules/@dnd-kit/')) {
               return 'vendor-dnd';

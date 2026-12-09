@@ -1,17 +1,19 @@
 import type React from 'react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Search, Loader2, Sparkles, Palette, RefreshCw, Check } from 'lucide-react';
-import { CUSTOM_ICON_BG_SWATCHES } from '@/data/defaultPresets';
+import { CUSTOM_ICON_BG_SWATCHES } from '@/data/constants';
 import { sanitizeHttpUrl } from '@/utils/urlSafety';
 import { MacColorPicker } from './ModalShell';
 
 const ICONIFY_API_BASE = 'https://api.iconify.design';
+const ICONIFY_FETCH_TIMEOUT_MS = 10_000;
+const ICONIFY_COLOR_DEBOUNCE_MS = 180;
 const ICONIFY_TOKEN_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/i;
 const HEX_COLOR_RE = /^#[0-9a-f]{6}$/i;
 
 const POPULAR_KEYWORDS: ReadonlyArray<{ label: string; query: string }> = [
   { label: 'GitHub', query: 'github' },
-  { label: 'AI / 星火', query: 'sparkles' },
+  { label: '星火', query: 'sparkles' },
   { label: '终端', query: 'terminal' },
   { label: '代码', query: 'code' },
   { label: '云服务', query: 'cloud' },
@@ -72,6 +74,33 @@ function normalizeHexColor(color: string | undefined, fallback = '#ffffff'): str
   return fallback;
 }
 
+async function fetchIconifyWithTimeout(
+  url: string,
+  externalSignal?: AbortSignal,
+  timeoutMs = ICONIFY_FETCH_TIMEOUT_MS,
+): Promise<Response> {
+  const controller = new AbortController();
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, {
+      signal: controller.signal,
+      credentials: 'omit',
+      referrerPolicy: 'no-referrer',
+    });
+  } finally {
+    window.clearTimeout(timer);
+    externalSignal?.removeEventListener('abort', onExternalAbort);
+  }
+}
+
 /**
  * Defense-in-depth SVG geometry sanitizer & offscreen 128×128 (2x Retina) Canvas rasterizer.
  * Never returns `data:image/svg+xml`; always outputs raster `data:image/webp;base64,...`
@@ -90,7 +119,7 @@ export async function rasterizeIconifySvgToDataUri(
   const safeColor = normalizeHexColor(hexColor, '#ffffff');
   const svgUrl = `${ICONIFY_API_BASE}/${encodeURIComponent(parsed.prefix)}/${encodeURIComponent(parsed.name)}.svg`;
 
-  const response = await fetch(svgUrl, { signal });
+  const response = await fetchIconifyWithTimeout(svgUrl, signal);
   if (!response.ok) {
     throw new Error(`拉取矢量图标失败 (HTTP ${response.status})`);
   }
@@ -183,6 +212,7 @@ export const IconifyPicker: React.FC<IconifyPickerProps> = ({
 
   const selectedIdRef = useRef<string>(selectedId);
   const rasterAbortRef = useRef<AbortController | null>(null);
+  const colorDebounceRef = useRef<number | null>(null);
 
   useEffect(() => {
     selectedIdRef.current = selectedId;
@@ -199,9 +229,13 @@ export const IconifyPicker: React.FC<IconifyPickerProps> = ({
     }
   }, [initialIconifyId, initialColor]);
 
-  // Cleanup in-flight rasterization on unmount
+  // Cleanup in-flight rasterization and pending color debounce on unmount
   useEffect(() => {
     return () => {
+      if (colorDebounceRef.current !== null) {
+        window.clearTimeout(colorDebounceRef.current);
+        colorDebounceRef.current = null;
+      }
       rasterAbortRef.current?.abort();
     };
   }, []);
@@ -223,7 +257,7 @@ export const IconifyPicker: React.FC<IconifyPickerProps> = ({
       setError(null);
       try {
         const url = `${ICONIFY_API_BASE}/search?query=${encodeURIComponent(trimmed)}&limit=36`;
-        const res = await fetch(url, { signal: controller.signal });
+        const res = await fetchIconifyWithTimeout(url, controller.signal);
         if (!res.ok) {
           throw new Error(`搜索请求失败 (HTTP ${res.status})`);
         }
@@ -300,8 +334,16 @@ export const IconifyPicker: React.FC<IconifyPickerProps> = ({
   const handleColorChange = (nextColor: string) => {
     const normalized = normalizeHexColor(nextColor, '#ffffff');
     setIconColor(normalized);
+    if (colorDebounceRef.current !== null) {
+      window.clearTimeout(colorDebounceRef.current);
+      colorDebounceRef.current = null;
+    }
     if (selectedId && parseIconifyId(selectedId)) {
-      void applyIconAndColor(selectedId, normalized);
+      const targetId = selectedId;
+      colorDebounceRef.current = window.setTimeout(() => {
+        colorDebounceRef.current = null;
+        void applyIconAndColor(targetId, normalized);
+      }, ICONIFY_COLOR_DEBOUNCE_MS);
     }
   };
 
@@ -329,7 +371,7 @@ export const IconifyPicker: React.FC<IconifyPickerProps> = ({
           type="text"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
-          placeholder="输入英文关键词搜索（如 github, terminal, ai, book...）"
+          placeholder="输入英文关键词搜索（如 github, terminal, code, book...）"
           className="w-full pl-8 pr-8 py-1.5 rounded-lg text-xs bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] placeholder:text-[var(--mac-text-secondary)] focus:outline-none focus:ring-2 focus:ring-[#1890ff]/50"
         />
         {searching && (

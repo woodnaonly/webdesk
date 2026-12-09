@@ -18,6 +18,8 @@ import {
 import { useDesktopStore } from '@/store/useDesktopStore';
 import type { DesktopItem } from '@/types';
 import {
+  BOOKMARK_IMPORT_WARN_COUNT,
+  MAX_BOOKMARK_HTML_BYTES,
   downloadTextFile,
   exportConfigToJson,
   exportToNetscapeBookmarks,
@@ -104,6 +106,15 @@ export const BookmarksModal: React.FC<BookmarksModalProps> = ({ open, onClose })
     setNotice(null);
     if (!/\.(html?|htm)$/i.test(file.name) && !file.type.includes('html')) {
       setNotice({ type: 'err', text: '请选择浏览器导出的 .html 书签文件' });
+      return;
+    }
+    if (file.size > MAX_BOOKMARK_HTML_BYTES) {
+      const maxMb = Math.round(MAX_BOOKMARK_HTML_BYTES / (1024 * 1024));
+      setNotice({
+        type: 'err',
+        text: `书签文件体积超过 ${maxMb}MB 上限，请精简书签后再导入`,
+      });
+      setParsedItems(null);
       return;
     }
     try {
@@ -318,6 +329,17 @@ export const BookmarksModal: React.FC<BookmarksModalProps> = ({ open, onClose })
                   </span>
                 </div>
               </div>
+
+              {/* Large bookmark volume warning */}
+              {summary.linkCount >= BOOKMARK_IMPORT_WARN_COUNT && (
+                <div className="px-3 py-2 rounded-lg text-[11px] bg-amber-500/15 text-amber-800 dark:text-amber-200 border border-amber-500/30 flex items-start gap-2">
+                  <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-600 dark:text-amber-300" />
+                  <span>
+                    本次解析共包含 {summary.linkCount} 条书签（已自动对超大内嵌图标降级为在线
+                    Favicon 以防超出浏览器存储配额），建议作为新分页导入或分批整理。
+                  </span>
+                </div>
+              )}
 
               {/* Sample chips */}
               <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto mac-scrollbar">

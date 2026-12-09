@@ -1,3 +1,4 @@
+import { isHotlistSource } from '@webdesk/shared';
 import type React from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, ExternalLink, Flame, Maximize2, RefreshCw, X } from 'lucide-react';
@@ -31,12 +32,6 @@ const ALL_HOT_SOURCES: ReadonlyArray<{
   { id: 'zhihu', shortLabel: '知乎', fullName: '知乎热榜', accent: 'text-cyan-300' },
 ];
 
-const VALID_HOT_SOURCE_SET = new Set<string>(ALL_HOT_SOURCES.map((s) => s.id));
-
-function isHotSourceId(val: unknown): val is HotSourceId {
-  return typeof val === 'string' && VALID_HOT_SOURCE_SET.has(val);
-}
-
 const HOT_MEM_CACHE = new Map<HotSourceId, { data: HotListResponse; fetchedAt: number }>();
 const HOT_CACHE_TTL_MS = 5 * 60 * 1000;
 
@@ -65,7 +60,7 @@ export const HotListWidget: React.FC<HotListWidgetProps> = ({ item }) => {
   const iconOpenInNewTab = useDesktopStore((s) => s.settings.openMode.iconOpenInNewTab);
   const openIframePreview = useModalStore((s) => s.openIframePreview);
 
-  const primarySource: HotSourceId = isHotSourceId(item.config?.source)
+  const primarySource: HotSourceId = isHotlistSource(item.config?.source)
     ? item.config.source
     : 'github';
 
@@ -75,7 +70,7 @@ export const HotListWidget: React.FC<HotListWidgetProps> = ({ item }) => {
       : Array.isArray(item.config?.sources)
         ? item.config.sources
         : ['github', 'hackernews', 'v2ex', 'juejin', 'sspai'];
-    const valid = rawList.filter(isHotSourceId);
+    const valid = rawList.filter(isHotlistSource);
     const deduped = Array.from(new Set<HotSourceId>([primarySource, ...valid]));
     return deduped.length > 0 ? deduped : ['github', 'hackernews', 'v2ex'];
   }, [item.config?.enabledSources, item.config?.sources, primarySource]);

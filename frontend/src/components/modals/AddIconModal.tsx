@@ -301,7 +301,7 @@ export const AddIconModal: React.FC<AddIconModalProps> = ({ open, onClose }) => 
 
   const searchPlaceholder =
     addIconTab === 'widgets'
-      ? '搜索 10 款小组件...'
+      ? `搜索 ${WIDGET_LIST.length} 款小组件...`
       : addIconTab === 'tools'
         ? '搜索系统与内置工具...'
         : '搜索精选网站...';
@@ -411,7 +411,7 @@ export const AddIconModal: React.FC<AddIconModalProps> = ({ open, onClose }) => 
                 ['productivity', WIDGET_CATEGORY_LABELS.productivity],
                 ['lifestyle', WIDGET_CATEGORY_LABELS.lifestyle],
                 ['information', WIDGET_CATEGORY_LABELS.information],
-                ['ai-tools', WIDGET_CATEGORY_LABELS['ai-tools']],
+                ['tools', WIDGET_CATEGORY_LABELS.tools],
               ] as const
             ).map(([catId, label]) => {
               const active = widgetCategoryFilter === catId;
@@ -438,12 +438,13 @@ export const AddIconModal: React.FC<AddIconModalProps> = ({ open, onClose }) => 
         ) : addIconTab === 'tools' ? (
           <div className="hidden sm:block flex-1 p-3 text-[11px] text-[var(--mac-text-secondary)] leading-relaxed space-y-2">
             <p>
-              汇总全部 <strong className="text-[var(--mac-text-primary)]">9 项</strong>{' '}
+              汇总全部{' '}
+              <strong className="text-[var(--mac-text-primary)]">{TOOL_LIST.length} 项</strong>{' '}
               系统入口与极客效率工具。
             </p>
             <p>
-              误删「系统设置」「壁纸画廊」或「AI 助手」后，随时在此一键恢复到当前桌面页或固定回底部
-              Dock 栏。
+              误删「系统设置」「壁纸画廊」或「JSON
+              工具」后，随时在此一键恢复到当前桌面页或固定回底部 Dock 栏。
             </p>
           </div>
         ) : (

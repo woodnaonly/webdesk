@@ -12,8 +12,13 @@ import {
   getChromeGlobal,
   normalizeExtensionAuthStorageMode,
   normalizeServerBaseUrl,
+  SESSION_PRIVACY_PREFIXES,
   WEB_STORAGE_KEYS,
+  type WebDeskPreloadGlobal,
+  type WebDeskPreloadPayload,
 } from '@webdesk/shared';
+
+export { SESSION_PRIVACY_PREFIXES };
 
 export const PRELOAD_LOCAL_KEYS = [
   EXTENSION_STORAGE_KEYS.SERVER_URL,
@@ -23,23 +28,10 @@ export const PRELOAD_LOCAL_KEYS = [
 
 export const PRELOAD_SESSION_KEYS = [EXTENSION_STORAGE_KEYS.AUTH_TOKEN] as const;
 export const BOUND_USER_ID_KEY = WEB_STORAGE_KEYS.BOUND_USER_ID;
-export const SESSION_PRIVACY_PREFIXES = [
-  WEB_STORAGE_KEYS.USER_CONFIG_PREFIX,
-  WEB_STORAGE_KEYS.AI_SESSIONS_USER_PREFIX,
-  WEB_STORAGE_KEYS.AI_CONFIG_USER_PREFIX,
-] as const;
 
-export interface PreloadPayload extends Record<string, unknown> {
-  __preloadError?: boolean;
-  __preloadErrorMessage?: string;
-  __preloadSessionResolved?: boolean;
-  clearSensitive?: () => void;
-}
+export type PreloadPayload = WebDeskPreloadPayload;
 
-interface PreloadGlobalScope {
-  __WEBDESK_PRELOAD__?: Promise<PreloadPayload>;
-  __WEBDESK_CLEAR_PRELOAD__?: () => void;
-}
+type PreloadGlobalScope = WebDeskPreloadGlobal;
 
 function getWindowLocalStorage(): Storage | null {
   try {

@@ -142,7 +142,7 @@ export const ServerConfigSection: React.FC<ServerConfigSectionProps> = ({ inExte
                 </div>
                 <div className="text-[11px] opacity-90">
                   在局域网或公网通过明文 <code className="font-mono">http://</code>{' '}
-                  通信会暴露账号登录凭证与第三方 AI 密钥，强烈建议改用 HTTPS 加密传输。
+                  通信会暴露账号登录凭证与桌面数据，强烈建议改用 HTTPS 加密传输。
                 </div>
               </div>
             </div>
@@ -153,7 +153,7 @@ export const ServerConfigSection: React.FC<ServerConfigSectionProps> = ({ inExte
                 onChange={(e) => setInsecureHttpConfirmedValue(e.target.checked)}
                 className="rounded accent-amber-500 cursor-pointer"
               />
-              <span>我知晓明文 HTTP 会暴露登录凭证与 AI 密钥风险</span>
+              <span>我知晓明文 HTTP 会暴露登录凭证与桌面数据的风险</span>
             </label>
           </div>
         )}

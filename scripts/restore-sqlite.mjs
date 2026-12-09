@@ -29,6 +29,15 @@ export const DEFAULT_UPLOADS_DIR = 'uploads';
 const MAX_PAX_HEADER_BYTES = 1024 * 1024; // 1 MiB safety cap for PAX metadata blocks
 const MAX_META_JSON_BYTES = 1024 * 1024; // 1 MiB safety cap for backup-meta.json
 
+export function formatRemoveWalCommand(dbPath, platform = process.platform) {
+  const walPath = `${dbPath}-wal`;
+  const shmPath = `${dbPath}-shm`;
+  if (platform === 'win32') {
+    return `Remove-Item -Force -ErrorAction SilentlyContinue "${walPath}", "${shmPath}"`;
+  }
+  return `rm -f "${walPath}" "${shmPath}"`;
+}
+
 function printHelp() {
   console.log(`WebDesk SQLite Backup Verifier & Guided Restore Utility (Node.js >= 22, zero dependencies)
 
@@ -54,7 +63,7 @@ Safety Checklist (ALWAYS follow before --apply):
   1. Stop the running container / backend first:
        docker compose stop webdesk
   2. Remove stale SQLite WAL sidecars before starting the restored database:
-       rm -f ./data/webdesk.db-wal ./data/webdesk.db-shm
+       ${formatRemoveWalCommand('./data/webdesk.db')}
   3. Apply the verified backup and restart:
        node scripts/restore-sqlite.mjs --archive=./backups/webdesk-full-YYYYMMDD-HHMMSS.tar.gz --apply --force
        docker compose start webdesk`);
@@ -1034,7 +1043,7 @@ async function main() {
       console.log('  1. Stop WebDesk before touching live database files:');
       console.log('       docker compose stop webdesk');
       console.log('  2. Remove stale SQLite WAL sidecar files if present:');
-      console.log(`       rm -f "${targetDb}-wal" "${targetDb}-shm"`);
+      console.log(`       ${formatRemoveWalCommand(targetDb)}`);
       console.log('  3. Apply the verified backup:');
       console.log(
         `       node scripts/restore-sqlite.mjs --archive="${opts.archivePath}" --target-dir="${opts.targetDir}"${extraSuffix} --apply --force`,

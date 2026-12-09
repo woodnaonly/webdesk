@@ -5,7 +5,7 @@ import {
   Move,
   MousePointerClick,
   Blocks,
-  Bot,
+  Wrench,
   Bookmark,
   Keyboard,
   ArrowRight,
@@ -81,8 +81,8 @@ const GUIDE_TOPICS: GuideTopic[] = [
     badgeBg: 'bg-emerald-500',
     highlights: [
       {
-        title: '10 款开箱即用小组件',
-        desc: '内置实时天气、待办清单、快捷便签、番茄专注、快捷翻译、AI 快捷助手、世界时钟、倒数纪念日、全网热榜与每日一言。',
+        title: '9 款开箱即用小组件',
+        desc: '内置实时天气、待办清单、快捷便签、番茄专注、快捷翻译、世界时钟、倒数纪念日、全网热榜与每日一言。',
       },
       {
         title: '自适应多尺寸布局',
@@ -97,26 +97,26 @@ const GUIDE_TOPICS: GuideTopic[] = [
     cta: { label: '浏览桌面小组件', modal: 'addIcon' },
   },
   {
-    id: 'ai-tools',
-    title: 'AI 流式助手与效率工具箱',
-    subtitle: '集成 OpenAI 兼容 SSE 流式对话与开发者常用工具',
-    icon: Bot,
+    id: 'dev-tools',
+    title: '效率工具箱与多语翻译',
+    subtitle: '开箱即用的离线开发者工具与搜索栏快捷翻译',
+    icon: Wrench,
     badgeBg: 'bg-indigo-500',
     highlights: [
       {
-        title: 'AI SSE 实时流式对话',
-        desc: '支持自定义任意 OpenAI 兼容 Base URL、Model 与 API Key（如 OpenAI、DeepSeek、Moonshot 等），逐字流式输出。',
+        title: 'JSON 格式化与树形校验',
+        desc: '本地零上传解析 JSON，支持语法高亮、可折叠树形视图、压缩、转义与一键复制。',
       },
       {
-        title: '云端 AES 加密密钥同步',
-        desc: '登录后可选开启 AI 配置云同步，API Key 经服务端 AES-GCM 加密存储，换电脑无需重新配置。',
+        title: '离线高清二维码生成',
+        desc: '自定义前景色、背景色与容错等级，实时生成高清二维码并支持一键复制图片或下载 PNG。',
       },
       {
-        title: '内置开发者小工具',
-        desc: '集成 JSON 格式化校验工具与二维码在线生成工具，随手可用无需再开额外网页。',
+        title: '搜索栏多语对照翻译',
+        desc: '在搜索栏一键切换快捷翻译模式，聚合 Google / DeepL / 百度 / MyMemory 实时互译。',
       },
     ],
-    tip: '点击底部 Dock 栏或桌面上的「AI 助手」图标即可随时呼出多会话对话工作台。',
+    tip: '点击顶部工具图标或通过搜索栏输入工具名，即可随时直达内置效率工具。',
   },
   {
     id: 'bookmarks-backup',

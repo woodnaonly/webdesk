@@ -1,5 +1,5 @@
 import type React from 'react';
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useId, useMemo, useState } from 'react';
 import { Blocks, Folder, Pencil, RotateCcw, Trash2, Wrench, X } from 'lucide-react';
 import { SHELL_CONFIG_SCHEMA, getWidgetConfigSchema } from '@/registry/widgetConfigSchemas';
 import { getWidgetRegistryEntry } from '@/registry/widgetRegistry';
@@ -114,6 +114,7 @@ const EditItemModalForm: React.FC<EditItemModalFormProps> = ({
   const isWidget = item.type === 'widget';
   const isLink = item.type === 'link';
   const isSystemOrTool = item.type === 'system' || item.type === 'tool';
+  const widgetNameInputId = useId();
   const widgetEntry = isWidget ? getWidgetRegistryEntry(item.widgetType) : undefined;
   const supportedSizes: readonly ItemSize[] = isWidget
     ? (widgetEntry?.supportedSizes ?? ITEM_SIZES)
@@ -405,10 +406,14 @@ const EditItemModalForm: React.FC<EditItemModalFormProps> = ({
             {isWidget || isFolder ? (
               <>
                 <div className="space-y-1">
-                  <label className="text-xs font-medium text-[var(--mac-text-primary)]">
+                  <label
+                    htmlFor={widgetNameInputId}
+                    className="text-xs font-medium text-[var(--mac-text-primary)]"
+                  >
                     名称 *
                   </label>
                   <input
+                    id={widgetNameInputId}
                     type="text"
                     value={appearance.name}
                     onChange={(e) => appearance.setName(e.target.value)}

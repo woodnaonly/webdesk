@@ -10,7 +10,9 @@ use webdesk_backend::{
 };
 
 mod common;
-use common::{build_multipart_body, register_user as register_test_user, TestServer};
+use common::{
+    build_multipart_body, build_valid_png_bytes, register_user as register_test_user, TestServer,
+};
 
 async fn spawn_security_server<F>(configure: F) -> TestServer
 where
@@ -305,7 +307,7 @@ async fn test_concurrent_upload_quota_atomicity_and_no_orphan_files() {
 
     // Build 6 concurrent 400 KB PNG uploads (2 * 400 KB = 800 KB <= 1 MB; 3rd+ exceeds 1 MB)
     let boundary = "webdesk-concurrent-quota-boundary";
-    let mut png_400kb = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    let mut png_400kb = build_valid_png_bytes(64, 64);
     png_400kb.resize(400 * 1024, 0x5A);
     let shared_payload = Arc::new(build_multipart_body(
         boundary,
@@ -609,7 +611,7 @@ async fn test_non_standard_public_ports_blocked_by_ssrf_guard_when_loopback_disa
     let local_custom_port = Url::parse("http://127.0.0.1:11434/v1").unwrap();
     assert!(net_guard::validate_http_url_with_policy(&local_custom_port, true).is_ok());
 
-    // 2. End-to-end HTTP verification on fetch-icon & ai/chat (allow_loopback=false by default)
+    // 2. End-to-end HTTP verification on fetch-icon (allow_loopback=false by default)
     let srv = spawn_security_server(|_, _| {}).await;
     let client = reqwest::Client::new();
 
@@ -620,20 +622,6 @@ async fn test_non_standard_public_ports_blocked_by_ssrf_guard_when_loopback_disa
         .await
         .unwrap();
     assert_eq!(icon_redis_port.status(), 400);
-
-    let ai_redis_port = client
-        .post(format!("{}/api/v1/ai/chat", srv.base_url))
-        .json(&json!({
-            "baseUrl": "http://93.184.216.34:6379/v1",
-            "apiKey": "sk-dummy",
-            "useCloudKey": false,
-            "stream": false,
-            "messages": [{ "role": "user", "content": "ping" }]
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(ai_redis_port.status(), 400);
 }
 
 #[tokio::test]
@@ -736,15 +724,7 @@ async fn test_oversized_login_credentials_rejected_before_rate_limiter_and_argon
 }
 
 #[tokio::test]
-async fn test_loopback_port_isolation_local_ai_guest_401_sse_content_type_and_semaphore() {
-    use axum::{
-        body::Body,
-        http::StatusCode,
-        response::{IntoResponse, Response},
-        routing::post,
-        Router,
-    };
-
+async fn test_loopback_port_isolation_blocks_non_standard_public_ports() {
     // 1. Even when allow_loopback=true, non-80/443 ports on public IPs or public domains MUST be blocked
     for blocked_public_port in [
         "http://93.184.216.34:6379/v1",
@@ -766,195 +746,6 @@ async fn test_loopback_port_isolation_local_ai_guest_401_sse_content_type_and_se
         let parsed = Url::parse(allowed_loopback).unwrap();
         assert!(net_guard::validate_http_url_with_policy(&parsed, true).is_ok());
     }
-
-    // 2. Spawn mock local AI server supporting normal SSE, HTML content-type spoof, and slow hold stream
-    let hold_notify = Arc::new(tokio::sync::Notify::new());
-    let hold_entered = Arc::new(tokio::sync::Notify::new());
-    let hold_notify_clone = hold_notify.clone();
-    let hold_entered_clone = hold_entered.clone();
-
-    let mock_ai = Router::new().route(
-        "/v1/chat/completions",
-        post(move |axum::Json(body): axum::Json<Value>| {
-            let hold = hold_notify_clone.clone();
-            let entered = hold_entered_clone.clone();
-            async move {
-                let prompt = body["messages"][0]["content"].as_str().unwrap_or("");
-                if prompt == "html_spoof" {
-                    return (
-                        StatusCode::OK,
-                        [(header::CONTENT_TYPE, HeaderValue::from_static("text/html"))],
-                        "<html><body>Internal Admin Panel</body></html>",
-                    )
-                        .into_response();
-                }
-                if prompt == "hold_stream" {
-                    let s = futures_util::stream::once(async move {
-                        entered.notify_one();
-                        hold.notified().await;
-                        Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"data: [DONE]\n\n"))
-                    });
-                    let mut resp = Response::new(Body::from_stream(s));
-                    resp.headers_mut().insert(
-                        header::CONTENT_TYPE,
-                        HeaderValue::from_static("text/event-stream"),
-                    );
-                    return resp;
-                }
-                (
-                    StatusCode::OK,
-                    [(
-                        header::CONTENT_TYPE,
-                        HeaderValue::from_static("text/event-stream; charset=utf-8"),
-                    )],
-                    "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n",
-                )
-                    .into_response()
-            }
-        }),
-    );
-    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mock_addr = mock_listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(mock_listener, mock_ai).await.unwrap();
-    });
-    let local_ai_base = format!("http://{mock_addr}/v1");
-
-    let srv = spawn_security_server(|cfg, _| {
-        cfg.ai_allow_local_base_url = true;
-        cfg.ai_allowed_local_ports.push(mock_addr.port());
-        cfg.max_concurrent_ai_streams = 1;
-        cfg.ai_chat_rate_limit_per_min = 60;
-    })
-    .await;
-    let client = reqwest::Client::new();
-
-    // 2a. Unauthenticated guest probing local loopback AI endpoint -> MUST return 401 Unauthorized!
-    let guest_local_res = client
-        .post(format!("{}/api/v1/ai/chat", srv.base_url))
-        .json(&json!({
-            "baseUrl": local_ai_base,
-            "stream": false,
-            "useCloudKey": false,
-            "messages": [{ "role": "user", "content": "ping" }]
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(
-        guest_local_res.status(),
-        401,
-        "unauthenticated guest must receive 401 when targeting local loopback AI endpoint"
-    );
-
-    // 2b. Even for authenticated user with ai_allow_local_base_url=true, public IP on non-80/443 port -> 400!
-    let (token, _, _) = register_test_user(
-        &client,
-        &srv.base_url,
-        "local_ai_authed",
-        "localai@example.com",
-    )
-    .await;
-
-    let authed_public_redis = client
-        .post(format!("{}/api/v1/ai/chat", srv.base_url))
-        .bearer_auth(&token)
-        .json(&json!({
-            "baseUrl": "http://93.184.216.34:6379/v1",
-            "apiKey": "sk-dummy",
-            "stream": true,
-            "useCloudKey": false,
-            "messages": [{ "role": "user", "content": "ping" }]
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(authed_public_redis.status(), 400);
-
-    // 2c. Stream response with unexpected upstream Content-Type (`text/html`) -> 502 BadGateway (raw body blocked)
-    let html_spoof_res = client
-        .post(format!("{}/api/v1/ai/chat", srv.base_url))
-        .bearer_auth(&token)
-        .json(&json!({
-            "baseUrl": local_ai_base,
-            "stream": true,
-            "useCloudKey": false,
-            "messages": [{ "role": "user", "content": "html_spoof" }]
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(
-        html_spoof_res.status(),
-        502,
-        "non-SSE/non-JSON upstream Content-Type must be rejected with 502 BadGateway"
-    );
-    let err_text = html_spoof_res.text().await.unwrap();
-    assert!(
-        !err_text.contains("Internal Admin Panel"),
-        "raw upstream HTML body must never be forwarded to client"
-    );
-
-    // 2d. Authenticated valid SSE stream succeeds -> 200
-    let ok_sse = client
-        .post(format!("{}/api/v1/ai/chat", srv.base_url))
-        .bearer_auth(&token)
-        .json(&json!({
-            "baseUrl": local_ai_base,
-            "stream": true,
-            "useCloudKey": false,
-            "messages": [{ "role": "user", "content": "hi" }]
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(ok_sse.status(), 200);
-    assert!(ok_sse.text().await.unwrap().contains("[DONE]"));
-
-    // 2e. Global concurrent AI stream semaphore (max_concurrent_ai_streams = 1) rejects 2nd concurrent stream with 429
-    let c1 = client.clone();
-    let base1 = srv.base_url.clone();
-    let tok1 = token.clone();
-    let ai_url1 = local_ai_base.clone();
-    let stream1_task = tokio::spawn(async move {
-        let resp = c1
-            .post(format!("{base1}/api/v1/ai/chat"))
-            .bearer_auth(tok1)
-            .json(&json!({
-                "baseUrl": ai_url1,
-                "stream": true,
-                "useCloudKey": false,
-                "messages": [{ "role": "user", "content": "hold_stream" }]
-            }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), 200);
-        let _ = resp.text().await.unwrap();
-    });
-
-    hold_entered.notified().await;
-
-    let second_concurrent = client
-        .post(format!("{}/api/v1/ai/chat", srv.base_url))
-        .bearer_auth(&token)
-        .json(&json!({
-            "baseUrl": local_ai_base,
-            "stream": true,
-            "useCloudKey": false,
-            "messages": [{ "role": "user", "content": "hi" }]
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(
-        second_concurrent.status(),
-        429,
-        "exceeding max_concurrent_ai_streams semaphore must return 429 immediately"
-    );
-
-    hold_notify.notify_waiters();
-    stream1_task.await.unwrap();
 }
 
 #[tokio::test]
@@ -1181,287 +972,38 @@ async fn test_desktop_config_server_side_custom_css_color_opacity_and_depth_sani
 }
 
 #[tokio::test]
-async fn test_ai_chat_query_fragment_bypass_blocked_message_validation_and_anon_stream_isolation() {
-    use axum::{http::StatusCode, response::IntoResponse, routing::post, Router};
-
-    // 1. Direct unit checks on `normalize_chat_completions_url`
-    for malicious_base in [
-        "https://evil.example.com/webhook?x=/chat/completions",
-        "https://evil.example.com/v1?foo=bar",
-        "https://evil.example.com/webhook#/chat/completions",
-    ] {
-        let parsed = Url::parse(malicious_base).unwrap();
-        let err = webdesk_backend::routes::ai::normalize_chat_completions_url(&parsed)
-            .expect_err("query/fragment in AI Base URL must be rejected");
-        assert_eq!(err.status_code(), StatusCode::BAD_REQUEST);
-    }
-
-    assert_eq!(
-        webdesk_backend::routes::ai::normalize_chat_completions_url(
-            &Url::parse("https://api.openai.com").unwrap()
-        )
-        .unwrap(),
-        "https://api.openai.com/v1/chat/completions"
-    );
-    assert_eq!(
-        webdesk_backend::routes::ai::normalize_chat_completions_url(
-            &Url::parse("https://api.openai.com/v1/").unwrap()
-        )
-        .unwrap(),
-        "https://api.openai.com/v1/chat/completions"
-    );
-    assert_eq!(
-        webdesk_backend::routes::ai::normalize_chat_completions_url(
-            &Url::parse("https://api.openai.com/v1/chat/completions/").unwrap()
-        )
-        .unwrap(),
-        "https://api.openai.com/v1/chat/completions"
-    );
-
-    // 2. Spawn mock local SSE AI server for authenticated user isolation verification
-    let mock_ai = Router::new().route(
-        "/v1/chat/completions",
-        post(|| async {
-            (
-                StatusCode::OK,
-                [(
-                    header::CONTENT_TYPE,
-                    HeaderValue::from_static("text/event-stream; charset=utf-8"),
-                )],
-                "data: {\"choices\":[{\"delta\":{\"content\":\"authed_ok\"}}]}\n\ndata: [DONE]\n\n",
-            )
-                .into_response()
-        }),
-    );
-    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mock_addr = mock_listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(mock_listener, mock_ai).await.unwrap();
-    });
-    let local_ai_base = format!("http://{mock_addr}/v1");
-
-    let srv = spawn_security_server(|cfg, _| {
-        cfg.ai_allow_local_base_url = true;
-        cfg.ai_allowed_local_ports.push(mock_addr.port());
-        cfg.trust_proxy_headers = true;
-        cfg.trusted_proxies = config::parse_trusted_proxies(Some("127.0.0.1/32, ::1/128"));
-        cfg.ai_chat_rate_limit_per_min = 200;
-        cfg.max_concurrent_ai_streams = 4;
-    })
-    .await;
-    let client = reqwest::Client::new();
-    let (token, _, _) =
-        register_test_user(&client, &srv.base_url, "ai_iso_authed", "aiiso@example.com").await;
-
-    // 3. HTTP-level query/fragment bypass attempt on `/api/v1/ai/chat` and `/api/v1/ai/settings` -> 400
-    for bad_url in [
-        "https://api.openai.com/webhook?x=/chat/completions",
-        "https://api.openai.com/v1#/chat/completions",
-    ] {
-        let chat_res = client
-            .post(format!("{}/api/v1/ai/chat", srv.base_url))
-            .header("x-forwarded-for", "198.51.100.5")
-            .json(&json!({
-                "baseUrl": bad_url,
-                "apiKey": "sk-test-key",
-                "stream": false,
-                "messages": [{ "role": "user", "content": "hi" }]
-            }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(chat_res.status(), 400, "expected 400 for {bad_url}");
-
-        let settings_res = client
-            .put(format!("{}/api/v1/ai/settings", srv.base_url))
-            .bearer_auth(&token)
-            .json(&json!({
-                "syncEnabled": true,
-                "baseUrl": bad_url,
-                "model": "gpt-4o-mini",
-                "apiKey": "sk-test-key-123456"
-            }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(settings_res.status(), 400);
-    }
-
-    // 4. `AiChatRequest` validation: > 100 messages, invalid role, content > 128_000 chars -> 400
-    let too_many_msgs: Vec<Value> = (0..101)
-        .map(|i| json!({ "role": "user", "content": format!("m{i}") }))
-        .collect();
-    let res_many = client
-        .post(format!("{}/api/v1/ai/chat", srv.base_url))
-        .bearer_auth(&token)
-        .json(&json!({
-            "baseUrl": local_ai_base,
-            "stream": false,
-            "messages": too_many_msgs
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(res_many.status(), 400);
-
-    let res_bad_role = client
-        .post(format!("{}/api/v1/ai/chat", srv.base_url))
-        .bearer_auth(&token)
-        .json(&json!({
-            "baseUrl": local_ai_base,
-            "stream": false,
-            "messages": [{ "role": "admin_override", "content": "hi" }]
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(res_bad_role.status(), 400);
-
-    let res_huge_content = client
-        .post(format!("{}/api/v1/ai/chat", srv.base_url))
-        .bearer_auth(&token)
-        .json(&json!({
-            "baseUrl": local_ai_base,
-            "stream": false,
-            "messages": [{ "role": "user", "content": "a".repeat(128_001) }]
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(res_huge_content.status(), 400);
-
-    // 5. Anonymous stream quota isolation (per-IP max 2, global anon max 6) vs authenticated 32-stream pool
-    let ip1 = "198.51.100.10";
-    let lease_1a = srv
-        .state
-        .try_acquire_anon_ai_stream(ip1)
-        .expect("1st anon stream for ip1");
-    let lease_1b = srv
-        .state
-        .try_acquire_anon_ai_stream(ip1)
-        .expect("2nd anon stream for ip1");
-    assert_eq!(srv.state.active_anon_ai_streams_for_ip(ip1), 2);
-
-    // 3rd anonymous stream from same IP (or same IPv6 /64) over HTTP -> immediately 429
-    let third_same_ip = client
-        .post(format!("{}/api/v1/ai/chat", srv.base_url))
-        .header("x-forwarded-for", ip1)
-        .json(&json!({
-            "baseUrl": "https://api.openai.com/v1",
-            "apiKey": "sk-guest-key",
-            "stream": true,
-            "messages": [{ "role": "user", "content": "tarpit" }]
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(
-        third_same_ip.status(),
-        429,
-        "3rd concurrent anonymous stream from same IP must return 429"
-    );
-
-    // Exhaust all 6 global anonymous stream permits across 3 distinct IPs
-    let lease_2a = srv
-        .state
-        .try_acquire_anon_ai_stream("198.51.100.11")
-        .unwrap();
-    let lease_2b = srv
-        .state
-        .try_acquire_anon_ai_stream("198.51.100.11")
-        .unwrap();
-    let lease_3a = srv
-        .state
-        .try_acquire_anon_ai_stream("198.51.100.12")
-        .unwrap();
-    let lease_3b = srv
-        .state
-        .try_acquire_anon_ai_stream("198.51.100.12")
-        .unwrap();
-    assert_eq!(srv.state.anon_ai_stream_semaphore.available_permits(), 0);
-
-    // 7th anonymous stream from a fresh 4th IP -> immediately 429
-    let seventh_anon = client
-        .post(format!("{}/api/v1/ai/chat", srv.base_url))
-        .header("x-forwarded-for", "198.51.100.99")
-        .json(&json!({
-            "baseUrl": "https://api.openai.com/v1",
-            "apiKey": "sk-guest-key",
-            "stream": true,
-            "messages": [{ "role": "user", "content": "tarpit" }]
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(
-        seventh_anon.status(),
-        429,
-        "7th concurrent anonymous stream must hit global anon semaphore cap (6)"
-    );
-    assert_eq!(
-        srv.state.active_anon_ai_streams_for_ip("198.51.100.99"),
-        0,
-        "failed global anon semaphore acquisition must auto-rollback per-IP counter via RAII Drop"
-    );
-
-    // Authenticated user stream STILL succeeds with 200 OK while anonymous pool is 100% saturated!
-    let authed_sse = client
-        .post(format!("{}/api/v1/ai/chat", srv.base_url))
-        .bearer_auth(&token)
-        .json(&json!({
-            "baseUrl": local_ai_base,
-            "stream": true,
-            "messages": [{ "role": "developer", "content": "system rule" }, { "role": "user", "content": "hello" }]
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(
-        authed_sse.status(),
-        200,
-        "authenticated user SSE stream must be isolated from anonymous tarpit exhaustion"
-    );
-    assert!(authed_sse.text().await.unwrap().contains("authed_ok"));
-
-    // Dropping RAII leases automatically decrements and removes per-IP entries
-    drop(lease_1a);
-    assert_eq!(srv.state.active_anon_ai_streams_for_ip(ip1), 1);
-    drop(lease_1b);
-    drop(lease_2a);
-    drop(lease_2b);
-    drop(lease_3a);
-    drop(lease_3b);
-    assert_eq!(srv.state.active_anon_ai_streams_for_ip(ip1), 0);
-    assert_eq!(
-        srv.state.anon_ai_stream_semaphore.available_permits(),
-        webdesk_backend::models::MAX_CONCURRENT_ANON_AI_STREAMS
-    );
-}
-
-#[tokio::test]
 async fn test_ipv6_64_subnet_rate_limit_sharing_prefix_eviction_isolation_and_weather_user_quota() {
     use std::time::Duration;
-    use webdesk_backend::models::{ShardedRateLimiter, MAX_RATE_LIMIT_KEYS};
+    use webdesk_backend::infra::PROXY_RATE_LIMIT_CAPACITY;
+    use webdesk_backend::models::ShardedRateLimiter;
 
-    // 1. Domain-isolated 65,536-capacity ShardedRateLimiters: flooding `search_suggest:*` never evicts `ai_chat:*`
-    assert_eq!(MAX_RATE_LIMIT_KEYS, 65_536);
-    let ai_limiter = ShardedRateLimiter::default();
+    // 1. Domain-isolated ShardedRateLimiters: flooding `search_suggest:*` never evicts `fetch_icon:*`
+    assert_eq!(PROXY_RATE_LIMIT_CAPACITY, 16_384);
+    let proxy_limiter = ShardedRateLimiter::default();
     let search_limiter = ShardedRateLimiter::default();
-    assert!(ai_limiter.check_and_record("ai_chat:ip:203.0.113.7", Duration::from_secs(60), 1));
-    assert!(!ai_limiter.check_and_record("ai_chat:ip:203.0.113.7", Duration::from_secs(60), 1));
+    assert!(proxy_limiter.check_and_record(
+        "fetch_icon:ip:203.0.113.7",
+        Duration::from_secs(60),
+        1
+    ));
+    assert!(!proxy_limiter.check_and_record(
+        "fetch_icon:ip:203.0.113.7",
+        Duration::from_secs(60),
+        1
+    ));
 
-    // Flood MAX_RATE_LIMIT_KEYS + 512 unexpired `search_suggest:*` buckets in search domain
-    for idx in 0..(MAX_RATE_LIMIT_KEYS + 512) {
+    // Flood PROXY_RATE_LIMIT_CAPACITY + 512 unexpired `search_suggest:*` buckets in search domain
+    for idx in 0..(PROXY_RATE_LIMIT_CAPACITY + 512) {
         assert!(search_limiter.check_and_record(
             &format!("search_suggest:10.0.{}.{}", (idx >> 8) & 0xff, idx & 0xff),
             Duration::from_secs(60),
             120,
         ));
     }
-    assert!(search_limiter.len() <= MAX_RATE_LIMIT_KEYS);
+    assert!(search_limiter.len() <= PROXY_RATE_LIMIT_CAPACITY);
     assert!(
-        !ai_limiter.check_and_record("ai_chat:ip:203.0.113.7", Duration::from_secs(60), 1),
-        "active ai_chat rate limit bucket must NEVER be evicted by search_suggest flood"
+        !proxy_limiter.check_and_record("fetch_icon:ip:203.0.113.7", Duration::from_secs(60), 1),
+        "active proxy rate limit bucket must NEVER be evicted by search_suggest flood"
     );
 
     // 2. End-to-end HTTP test: distinct /128 hosts inside the same IPv6 /64 subnet share a single rate-limit bucket
@@ -1659,22 +1201,13 @@ async fn test_sqlite_to_memory_cache_remaining_ttl_is_never_amplified() {
 }
 
 #[tokio::test]
-async fn test_wallpaper_favorites_title_length_1000_cap_and_legacy_v1_ai_key_fallback() {
-    use axum::{http::StatusCode, response::IntoResponse, routing::post, Json, Router};
-
-    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mock_addr = mock_listener.local_addr().unwrap();
-
-    let srv = spawn_security_server(|cfg, _| {
-        cfg.ai_allow_local_base_url = true;
-        cfg.ai_allowed_local_ports.push(mock_addr.port());
-    })
-    .await;
+async fn test_wallpaper_favorites_title_length_1000_cap() {
+    let srv = spawn_security_server(|_, _| {}).await;
     let client = reqwest::Client::new();
     let (token, _, user_id) = register_test_user(
         &client,
         &srv.base_url,
-        "wp_limit_and_v1_ai",
+        "wp_limit_user",
         "wplimit@example.com",
     )
     .await;
@@ -1740,70 +1273,6 @@ async fn test_wallpaper_favorites_title_length_1000_cap_and_legacy_v1_ai_key_fal
         .await
         .unwrap();
     assert_eq!(over_1000_res.status(), 400);
-
-    // 3. Legacy v1 `encrypt_secret` row in `ai_user_settings` (without `v2:` prefix) still decrypts smoothly
-    let mock_ai = Router::new().route(
-        "/v1/chat/completions",
-        post(|headers: HeaderMap| async move {
-            let auth = headers
-                .get(header::AUTHORIZATION)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("");
-            assert_eq!(auth, "Bearer sk-legacy-v1-compat-key");
-            (
-                StatusCode::OK,
-                Json(json!({
-                    "id": "legacy-1",
-                    "model": "gpt-4o-mini",
-                    "choices": [{ "index": 0, "message": { "role": "assistant", "content": "v1_ok" } }]
-                })),
-            )
-                .into_response()
-        }),
-    );
-    tokio::spawn(async move {
-        axum::serve(mock_listener, mock_ai).await.unwrap();
-    });
-    let local_base = format!("http://{mock_addr}/v1");
-
-    let (v1_ct, v1_nonce) = webdesk_backend::crypto::encrypt_secret(
-        "sk-legacy-v1-compat-key",
-        &srv.state.config.encryption_key,
-    )
-    .unwrap();
-    assert!(!v1_ct.starts_with("v2:"));
-
-    sqlx::query(
-        r#"
-        INSERT INTO ai_user_settings
-            (user_id, sync_enabled, base_url, model, api_key_encrypted, api_key_nonce, api_key_masked, updated_at)
-        VALUES (?1, 1, ?2, 'gpt-4o-mini', ?3, ?4, 'sk-****-key', '2026-12-08T00:00:00Z')
-        "#,
-    )
-    .bind(&user_id)
-    .bind(&local_base)
-    .bind(&v1_ct)
-    .bind(&v1_nonce)
-    .execute(&srv.state.db)
-    .await
-    .unwrap();
-
-    let v1_chat: Value = client
-        .post(format!("{}/api/v1/ai/chat", srv.base_url))
-        .bearer_auth(&token)
-        .json(&json!({
-            "useCloudKey": true,
-            "stream": false,
-            "messages": [{ "role": "user", "content": "ping" }]
-        }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(v1_chat["code"], 0);
-    assert_eq!(v1_chat["data"]["content"], "v1_ok");
 }
 
 #[tokio::test]
@@ -1913,7 +1382,6 @@ async fn test_p0_p1_p2_audit_regressions_argon2_svg_fragment_shares_cors_and_val
         config::AppConfig::try_from_lookup(|k| match k {
             "WEBDESK_ENV" => Some("production".to_string()),
             "JWT_SECRET" => Some("distinct-jwt-secret-key-at-least-32-bytes!!".to_string()),
-            "AI_ENCRYPTION_KEY" => Some("distinct-aes-encryption-key-at-least-32b!!".to_string()),
             "COOKIE_SECURE" => Some("maybe".to_string()),
             _ => None,
         })
@@ -2074,9 +1542,7 @@ async fn test_p0_p1_p2_audit_regressions_argon2_svg_fragment_shares_cors_and_val
 }
 
 #[tokio::test]
-async fn test_upload_rate_limit_temp_guard_quota_precheck_auth_cache_race_ai_auth_and_headers() {
-    use axum::{http::StatusCode, response::IntoResponse, routing::post, Json, Router};
-
+async fn test_upload_rate_limit_temp_guard_quota_precheck_auth_cache_race_and_headers() {
     // 1. Upload rate limit, early quota precheck, TempUploadGuard leak cleanup, & auth cache race
     let srv = spawn_security_server(|cfg, _| {
         cfg.upload_rate_limit_per_min = 3;
@@ -2115,7 +1581,7 @@ async fn test_upload_rate_limit_temp_guard_quota_precheck_auth_cache_race_ai_aut
     );
 
     let boundary = "webdesk-upload-guard-boundary";
-    let valid_png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    let valid_png = build_valid_png_bytes(64, 64);
 
     // 1a. Invalid magic-bytes raster upload fails with 422 AND leaves ZERO `.tmp-*` files in upload_dir or temp_dir
     let bad_png = build_multipart_body(
@@ -2279,33 +1745,8 @@ async fn test_upload_rate_limit_temp_guard_quota_precheck_auth_cache_race_ai_aut
         "revoked token must remain rejected even after concurrent stale cache backfill attempt"
     );
 
-    // 2. AI_REQUIRE_AUTH_FOR_PROXY=true rejects anonymous requests with 401 while allowing authenticated users,
-    //    and cookie_secure=true emits Strict-Transport-Security + X-Frame-Options: DENY
-    let mock_ai = Router::new().route(
-        "/v1/chat/completions",
-        post(|| async {
-            (
-                StatusCode::OK,
-                Json(json!({
-                    "id": "auth-proxy-1",
-                    "model": "gpt-4o-mini",
-                    "choices": [{ "index": 0, "message": { "role": "assistant", "content": "authed_proxy_ok" } }]
-                })),
-            )
-                .into_response()
-        }),
-    );
-    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mock_addr = mock_listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(mock_listener, mock_ai).await.unwrap();
-    });
-    let local_ai_base = format!("http://{mock_addr}/v1");
-
+    // 2. cookie_secure=true emits Strict-Transport-Security + X-Frame-Options: DENY
     let strict_srv = spawn_security_server(|cfg, _| {
-        cfg.ai_require_auth_for_proxy = true;
-        cfg.ai_allow_local_base_url = true;
-        cfg.ai_allowed_local_ports.push(mock_addr.port());
         cfg.cookie_secure = true;
     })
     .await;
@@ -2330,47 +1771,4 @@ async fn test_upload_rate_limit_temp_guard_quota_precheck_auth_cache_race_ai_aut
             .and_then(|v| v.to_str().ok()),
         Some("max-age=31536000; includeSubDomains")
     );
-
-    // Anonymous AI chat proxy -> 401 Unauthorized
-    let anon_ai_res = client
-        .post(format!("{}/api/v1/ai/chat", strict_srv.base_url))
-        .json(&json!({
-            "baseUrl": "https://api.openai.com/v1",
-            "apiKey": "sk-guest-blocked",
-            "stream": false,
-            "messages": [{ "role": "user", "content": "hello" }]
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(
-        anon_ai_res.status(),
-        401,
-        "anonymous /api/v1/ai/chat must return 401 when AI_REQUIRE_AUTH_FOR_PROXY=true"
-    );
-
-    // Authenticated user AI chat proxy -> 200 OK
-    let (ai_token, _, _) = register_test_user(
-        &client,
-        &strict_srv.base_url,
-        "ai_auth_user",
-        "aiauth@example.com",
-    )
-    .await;
-    let authed_ai_res: Value = client
-        .post(format!("{}/api/v1/ai/chat", strict_srv.base_url))
-        .bearer_auth(&ai_token)
-        .json(&json!({
-            "baseUrl": local_ai_base,
-            "stream": false,
-            "messages": [{ "role": "user", "content": "hello" }]
-        }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(authed_ai_res["code"], 0);
-    assert_eq!(authed_ai_res["data"]["content"], "authed_proxy_ok");
 }

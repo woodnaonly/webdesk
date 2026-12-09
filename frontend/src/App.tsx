@@ -2,7 +2,6 @@ import type React from 'react';
 import { Suspense, useEffect } from 'react';
 import { AppErrorBoundary, ModalErrorBoundary, lazyWithRetry } from '@/components/ErrorBoundary';
 import { ClockWidget } from '@/components/desktop/ClockWidget';
-import { DesktopDndCoordinator } from '@/components/desktop/DesktopDndCoordinator';
 import { DesktopGrid } from '@/components/desktop/DesktopGrid';
 import { DockBar } from '@/components/desktop/DockBar';
 import { DomEffectsSync } from '@/components/desktop/DomEffectsSync';
@@ -19,6 +18,11 @@ import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
 import { consumePendingExtensionAdds } from '@/utils/extensionBridge';
 
+const DesktopDndCoordinator = lazyWithRetry(() =>
+  import('@/components/desktop/DesktopDndCoordinator').then((m) => ({
+    default: m.DesktopDndCoordinator,
+  })),
+);
 const PreviewBanner = lazyWithRetry(() =>
   import('@/components/desktop/PreviewBanner').then((m) => ({ default: m.PreviewBanner })),
 );
@@ -193,38 +197,56 @@ function AppContent() {
       {/* Top-Right Controls */}
       <TopBar />
 
-      {/* Unified Cross-Zone Drag-and-Drop Coordinator */}
-      <DesktopDndCoordinator>
-        {/* Main Desktop Stage */}
-        <main
-          className={
-            layoutMode === 'minimal'
-              ? 'flex h-full w-full flex-col items-center justify-center pb-[12vh] transition-all duration-300'
-              : 'flex h-full w-full flex-col items-center pt-10 transition-all duration-300 sm:pt-12'
+      {/* Unified Cross-Zone Drag-and-Drop Coordinator (skipped in minimal mode) */}
+      {layoutMode === 'minimal' ? (
+        <>
+          <main className="flex h-full w-full flex-col items-center justify-center pb-[12vh] transition-all duration-300">
+            <ClockWidget />
+            <SearchBar />
+          </main>
+          <DockBar />
+        </>
+      ) : (
+        <Suspense
+          fallback={
+            <>
+              <main className="flex h-full w-full flex-col items-center pt-10 transition-all duration-300 sm:pt-12">
+                <ClockWidget />
+                <SearchBar />
+                <DesktopGrid />
+              </main>
+              <PageDots />
+              <DockBar />
+            </>
           }
         >
-          <ClockWidget />
-          <SearchBar />
-          <DesktopGrid />
-        </main>
+          <DesktopDndCoordinator>
+            {/* Main Desktop Stage */}
+            <main className="flex h-full w-full flex-col items-center pt-10 transition-all duration-300 sm:pt-12">
+              <ClockWidget />
+              <SearchBar />
+              <DesktopGrid />
+            </main>
 
-        {/* Bottom Pagination Dots & Floating macOS Dock */}
-        <PageDots />
-        <DockBar />
+            {/* Bottom Pagination Dots & Floating macOS Dock */}
+            <PageDots />
+            <DockBar />
 
-        {/* Folder Overlay (lazy-mounted on demand only when openFolderId is active) */}
-        {openFolderId && (
-          <ModalErrorBoundary
-            modalKey={`folder:${openFolderId}`}
-            modalName="文件夹弹窗"
-            onClose={() => useModalStore.getState().closeFolder()}
-          >
-            <Suspense fallback={null}>
-              <FolderModal />
-            </Suspense>
-          </ModalErrorBoundary>
-        )}
-      </DesktopDndCoordinator>
+            {/* Folder Overlay (lazy-mounted on demand only when openFolderId is active) */}
+            {openFolderId && (
+              <ModalErrorBoundary
+                modalKey={`folder:${openFolderId}`}
+                modalName="文件夹弹窗"
+                onClose={() => useModalStore.getState().closeFolder()}
+              >
+                <Suspense fallback={null}>
+                  <FolderModal />
+                </Suspense>
+              </ModalErrorBoundary>
+            )}
+          </DesktopDndCoordinator>
+        </Suspense>
+      )}
 
       {/* Context Menu, Modals, Built-in Tools, Emergency Rescue Cabin & Toasts */}
       {hasContextMenu && (

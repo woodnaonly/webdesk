@@ -1,5 +1,5 @@
 import type React from 'react';
-import { useRef, useState } from 'react';
+import { useId, useRef, useState } from 'react';
 import { Camera, KeyRound, Loader2, LogOut, ShieldCheck } from 'lucide-react';
 import type { UserProfile } from '@/types';
 import { resolveAssetUrl } from '@/utils/extensionBridge';
@@ -44,6 +44,8 @@ export const ProfilePanel: React.FC<ProfilePanelProps> = ({
   const [uploadingAvatar, setUploadingAvatar] = useState(false);
   const [showPwdPanel, setShowPwdPanel] = useState(defaultShowPasswordPanel);
   const avatarInputRef = useRef<HTMLInputElement | null>(null);
+  const nicknameInputId = useId();
+  const emailInputId = useId();
 
   const safeAvatarUrl = user.avatar ? sanitizeHttpUrl(resolveAssetUrl(user.avatar), true) : '';
 
@@ -137,8 +139,14 @@ export const ProfilePanel: React.FC<ProfilePanelProps> = ({
       {/* Profile Edit Form */}
       <form onSubmit={(e) => void handleSaveProfile(e)} className="bg-mac p-4 space-y-3">
         <div className="space-y-1">
-          <label className="text-xs font-medium text-[var(--mac-text-primary)]">昵称</label>
+          <label
+            htmlFor={nicknameInputId}
+            className="text-xs font-medium text-[var(--mac-text-primary)]"
+          >
+            昵称
+          </label>
           <input
+            id={nicknameInputId}
             type="text"
             value={editNickname}
             onChange={(e) => setEditNickname(e.target.value)}
@@ -147,8 +155,14 @@ export const ProfilePanel: React.FC<ProfilePanelProps> = ({
           />
         </div>
         <div className="space-y-1">
-          <label className="text-xs font-medium text-[var(--mac-text-primary)]">电子邮箱</label>
+          <label
+            htmlFor={emailInputId}
+            className="text-xs font-medium text-[var(--mac-text-primary)]"
+          >
+            电子邮箱
+          </label>
           <input
+            id={emailInputId}
             type="email"
             value={editEmail}
             onChange={(e) => setEditEmail(e.target.value)}

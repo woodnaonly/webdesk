@@ -1,18 +1,9 @@
-use std::{
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
-    time::Duration,
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
 };
 
-use axum::{
-    body::Body,
-    http::{header, StatusCode},
-    response::{IntoResponse, Response},
-    routing::post,
-    Json, Router,
-};
+use axum::http::header;
 use reqwest::dns::Resolve;
 use serde_json::{json, Value};
 use url::Url;
@@ -25,14 +16,14 @@ use webdesk_backend::{
         validate_safe_wallpaper_value,
     },
     net_guard::{
-        build_ai_http_client, build_general_http_client, build_icon_http_client,
-        validate_http_url_with_policy, validate_public_http_url, SafeDnsResolver,
+        build_general_http_client, build_icon_http_client, validate_http_url_with_policy,
+        validate_public_http_url, SafeDnsResolver,
     },
-    routes::{ai::redact_ai_secrets, upload::validate_safe_svg},
+    routes::upload::validate_safe_svg,
 };
 
 mod common;
-use common::TestServer;
+use common::{build_valid_png_bytes, TestServer};
 
 async fn spawn_server_with(configure: impl FnOnce(&mut AppConfig)) -> TestServer {
     TestServer::spawn_with("webdesk-hardening", |cfg, _| configure(cfg)).await
@@ -257,9 +248,8 @@ async fn test_http_proxy_no_bypass_fqdn_trailing_dot_and_url_credentials_blocked
 
     let general = build_general_http_client();
     let icon = build_icon_http_client(3);
-    let ai = build_ai_http_client(false);
 
-    for client in [&general, &icon, &ai] {
+    for client in [&general, &icon] {
         let res = client.get("http://metadata.google.internal./").send().await;
         assert!(
             res.is_err(),
@@ -282,7 +272,6 @@ fn test_production_env_rejects_dev_mode_on_loopback_and_trust_proxy_requires_str
         "HOST" => Some("127.0.0.1".to_string()),
         "DEV_MODE" => Some("true".to_string()),
         "JWT_SECRET" => Some("distinct-jwt-secret-key-at-least-32-bytes!!".to_string()),
-        "AI_ENCRYPTION_KEY" => Some("distinct-aes-encryption-key-at-least-32b!!".to_string()),
         _ => None,
     });
     assert!(
@@ -305,160 +294,9 @@ fn test_production_env_rejects_dev_mode_on_loopback_and_trust_proxy_requires_str
         "HOST" => Some("127.0.0.1".to_string()),
         "TRUST_PROXY_HEADERS" => Some("true".to_string()),
         "JWT_SECRET" => Some("distinct-jwt-secret-key-at-least-32-bytes!!".to_string()),
-        "AI_ENCRYPTION_KEY" => Some("distinct-aes-encryption-key-at-least-32b!!".to_string()),
         _ => None,
     });
     assert!(proxy_strong_secrets.is_ok());
-}
-
-#[tokio::test]
-async fn test_ai_non_stream_concurrency_local_port_whitelist_secret_redaction_and_slow_error_timeout(
-) {
-    // 1. Secret redaction helper
-    let redacted = redact_ai_secrets(
-        "Upstream rejected Authorization: Bearer eyJhbGciOi.secret.tok with key sk-proj-abc123456789",
-    );
-    assert!(!redacted.contains("eyJhbGciOi"));
-    assert!(!redacted.contains("sk-proj-abc123456789"));
-    assert!(redacted.contains("Bearer [REDACTED]"));
-    assert!(redacted.contains("sk-[REDACTED]"));
-
-    // 2. Mock AI server with:
-    //    - `/slow-ok/v1/chat/completions`: sleeps 350ms then returns non-streaming JSON 200
-    //    - `/slow-err/v1/chat/completions`: returns HTTP 502 header immediately then hangs body stream
-    let mock_ai = Router::new()
-        .route(
-            "/slow-ok/v1/chat/completions",
-            post(|| async {
-                tokio::time::sleep(Duration::from_millis(350)).await;
-                (
-                    StatusCode::OK,
-                    Json(json!({
-                        "id": "chatcmpl-nonstream",
-                        "model": "gpt-4o-mini",
-                        "choices": [{ "index": 0, "message": { "role": "assistant", "content": "ok" } }]
-                    })),
-                )
-                    .into_response()
-            }),
-        )
-        .route(
-            "/slow-err/v1/chat/completions",
-            post(|| async {
-                let hanging_stream =
-                    futures_util::stream::pending::<Result<axum::body::Bytes, std::io::Error>>();
-                Response::builder()
-                    .status(StatusCode::BAD_GATEWAY)
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from_stream(hanging_stream))
-                    .unwrap()
-            }),
-        );
-
-    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mock_addr = mock_listener.local_addr().unwrap();
-    let blocked_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let blocked_port = blocked_listener.local_addr().unwrap().port();
-    drop(blocked_listener);
-    tokio::spawn(async move {
-        axum::serve(mock_listener, mock_ai).await.unwrap();
-    });
-
-    let srv = spawn_server_with(|cfg| {
-        cfg.ai_allow_local_base_url = true;
-        cfg.ai_allowed_local_ports = vec![11434, 1234, mock_addr.port()];
-        cfg.max_concurrent_ai_streams = 1;
-        cfg.ai_chat_rate_limit_per_min = 60;
-    })
-    .await;
-
-    let client = reqwest::Client::new();
-    let (token, _) = register_user(
-        &client,
-        &srv.base_url,
-        "ai_sem_user",
-        "aisem@example.com",
-        "Password123!",
-    )
-    .await;
-
-    // 2a. Local port NOT in AI_ALLOWED_LOCAL_PORTS is rejected with 400
-    let blocked_port_res = client
-        .post(format!("{}/api/v1/ai/chat", srv.base_url))
-        .bearer_auth(&token)
-        .json(&json!({
-            "baseUrl": format!("http://127.0.0.1:{blocked_port}/v1"),
-            "stream": false,
-            "messages": [{ "role": "user", "content": "hi" }]
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(blocked_port_res.status(), 400);
-
-    // 2b. Concurrent `stream: false` requests enforce `max_concurrent_ai_streams = 1`
-    let ok_url = format!("http://{mock_addr}/slow-ok/v1");
-    let req1 = {
-        let c = client.clone();
-        let base = srv.base_url.clone();
-        let tok = token.clone();
-        let u = ok_url.clone();
-        tokio::spawn(async move {
-            c.post(format!("{base}/api/v1/ai/chat"))
-                .bearer_auth(&tok)
-                .json(&json!({
-                    "baseUrl": u,
-                    "stream": false,
-                    "messages": [{ "role": "user", "content": "one" }]
-                }))
-                .send()
-                .await
-                .unwrap()
-                .status()
-                .as_u16()
-        })
-    };
-    tokio::time::sleep(Duration::from_millis(60)).await;
-    let status2 = client
-        .post(format!("{}/api/v1/ai/chat", srv.base_url))
-        .bearer_auth(&token)
-        .json(&json!({
-            "baseUrl": ok_url,
-            "stream": false,
-            "messages": [{ "role": "user", "content": "two" }]
-        }))
-        .send()
-        .await
-        .unwrap()
-        .status()
-        .as_u16();
-    let status1 = req1.await.unwrap();
-    assert_eq!(status1, 200);
-    assert_eq!(
-        status2, 429,
-        "second concurrent stream:false request must be rejected with 429"
-    );
-    assert_eq!(srv.state.ai_stream_semaphore.available_permits(), 1);
-
-    // 2c. Slow/hanging non-2xx upstream error body times out (~15s) and releases semaphore cleanly
-    let err_url = format!("http://{mock_addr}/slow-err/v1");
-    let slow_err_res = client
-        .post(format!("{}/api/v1/ai/chat", srv.base_url))
-        .bearer_auth(&token)
-        .json(&json!({
-            "baseUrl": err_url,
-            "stream": true,
-            "messages": [{ "role": "user", "content": "slow-error" }]
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(slow_err_res.status(), 502);
-    assert_eq!(
-        srv.state.ai_stream_semaphore.available_permits(),
-        1,
-        "semaphore permit must be released after non-2xx error body timeout"
-    );
 }
 
 #[test]
@@ -553,7 +391,7 @@ async fn test_allow_registration_max_users_and_self_service_delete_account() {
         )
         .as_bytes(),
     );
-    png_body.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    png_body.extend_from_slice(&build_valid_png_bytes(64, 64));
     png_body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
     let up: Value = client
         .post(format!("{}/api/v1/upload", capped_srv.base_url))

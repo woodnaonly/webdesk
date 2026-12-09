@@ -2,7 +2,7 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 
-use super::url::is_safe_custom_css_asset_url;
+use super::url::is_safe_custom_css_asset_url_for_origins;
 
 pub const MAX_CUSTOM_CSS_BYTES: usize = 64 * 1024;
 pub const MAX_CUSTOM_CSS_CHARS: usize = MAX_CUSTOM_CSS_BYTES;
@@ -307,6 +307,13 @@ fn css_valid_image_mime_regex() -> &'static Regex {
 
 /// Zero-trust server-side validator for `LayoutSettings.custom_css`, aligned with `frontend/src/utils/cssSafety.ts`.
 pub fn validate_safe_custom_css(raw_css: &str) -> Result<(), String> {
+    validate_safe_custom_css_with_origins(raw_css, &[])
+}
+
+pub fn validate_safe_custom_css_with_origins(
+    raw_css: &str,
+    allowed_origins: &[String],
+) -> Result<(), String> {
     if raw_css.len() > MAX_CUSTOM_CSS_BYTES {
         return Err(format!(
             "自定义 CSS 大小不能超过 {} 字节（64KB）",
@@ -364,7 +371,7 @@ pub fn validate_safe_custom_css(raw_css: &str) -> Result<(), String> {
         let close_idx = find_matching_closing_paren(&normalized, body_start)
             .ok_or_else(|| "自定义 CSS 包含未闭合的 url() 函数".to_string())?;
         let candidate = extract_css_url_argument(&normalized[body_start..close_idx])?;
-        if !is_safe_custom_css_asset_url(&candidate) {
+        if !is_safe_custom_css_asset_url_for_origins(&candidate, allowed_origins) {
             return Err(
                 "自定义 CSS url() 仅允许引用安全的 /uploads/、idb://、blob: 或光栅 data:image/ 资源，禁止外部链接或 /api/ 请求"
                     .to_string(),
@@ -390,14 +397,14 @@ pub fn validate_safe_custom_css(raw_css: &str) -> Result<(), String> {
         let body_start = mat.end();
         let close_idx = find_matching_closing_paren(&normalized, body_start)
             .ok_or_else(|| "自定义 CSS 包含未闭合的 image-set() 函数".to_string())?;
-        validate_image_set_body(&normalized[body_start..close_idx])?;
+        validate_image_set_body(&normalized[body_start..close_idx], allowed_origins)?;
         iset_cursor = close_idx + 1;
     }
 
     Ok(())
 }
 
-fn validate_image_set_body(body: &str) -> Result<(), String> {
+fn validate_image_set_body(body: &str, allowed_origins: &[String]) -> Result<(), String> {
     if body.trim().is_empty() {
         return Err("自定义 CSS image-set() 内容不能为空".to_string());
     }
@@ -442,7 +449,7 @@ fn validate_image_set_body(body: &str) -> Result<(), String> {
                     let arg_close = find_matching_closing_paren(body, arg_start)
                         .ok_or_else(|| "自定义 CSS image-set() 内 url() 未闭合".to_string())?;
                     let candidate = extract_css_url_argument(&body[arg_start..arg_close])?;
-                    if !is_safe_custom_css_asset_url(&candidate) {
+                    if !is_safe_custom_css_asset_url_for_origins(&candidate, allowed_origins) {
                         return Err(
                             "自定义 CSS image-set() 仅允许引用安全的本地或光栅图片资源".to_string()
                         );
@@ -473,7 +480,7 @@ fn validate_image_set_body(body: &str) -> Result<(), String> {
                 return Err("自定义 CSS image-set() 内字符串未闭合".to_string());
             }
             let candidate = unescape_normalized_css_quoted(&body[i + 1..end]);
-            if !is_safe_custom_css_asset_url(&candidate) {
+            if !is_safe_custom_css_asset_url_for_origins(&candidate, allowed_origins) {
                 return Err(
                     "自定义 CSS image-set() 仅允许引用安全的 /uploads/、idb://、blob: 或光栅 data:image/ 资源"
                         .to_string(),

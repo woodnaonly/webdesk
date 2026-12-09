@@ -5,7 +5,13 @@
   "type": "module",
   "description": "WebDesk Monorepo 跨端共享 API 响应信封契约、存储键名规范、小组件类型枚举与限流配额常量",
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./contracts": "./src/constants.ts",
+    "./url": "./src/urlSecurity.ts",
+    "./chrome": "./src/chromeApi.ts",
+    "./jwt": "./src/jwt.ts",
+    "./palette": "./src/palette.ts",
+    "./pending-queue": "./src/pendingQueue.ts"
   },
   "main": "./src/index.ts",
   "types": "./src/index.ts",
@@ -14,6 +20,7 @@
     "test": "node --experimental-strip-types --test \"tests/**/*.test.ts\""
   },
   "devDependencies": {
+    "@types/node": "catalog:",
     "typescript": "catalog:"
   }
 }

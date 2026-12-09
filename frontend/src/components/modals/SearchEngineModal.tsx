@@ -1,5 +1,5 @@
 import type React from 'react';
-import { useMemo, useState } from 'react';
+import { useId, useMemo, useState } from 'react';
 import { Search, Check, Plus, Trash2, Wand2, Loader2, AlertCircle } from 'lucide-react';
 import { directoryApi } from '@/api/endpoints';
 import { useDesktopStore } from '@/store/useDesktopStore';
@@ -25,6 +25,9 @@ export const SearchEngineModal: React.FC<SearchEngineModalProps> = ({ open, onCl
   const [icon, setIcon] = useState('');
   const [fetching, setFetching] = useState(false);
   const [notice, setNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const engineNameInputId = useId();
+  const engineUrlInputId = useId();
+  const engineIconInputId = useId();
 
   const enabledCount = useMemo(
     () => searchEngines.filter((e) => e.enabled).length,
@@ -239,10 +242,14 @@ export const SearchEngineModal: React.FC<SearchEngineModalProps> = ({ open, onCl
 
           <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
             <div className="sm:col-span-3 space-y-1">
-              <label className="text-[11px] font-medium text-[var(--mac-text-secondary)]">
+              <label
+                htmlFor={engineNameInputId}
+                className="text-[11px] font-medium text-[var(--mac-text-secondary)]"
+              >
                 网址名称 *
               </label>
               <input
+                id={engineNameInputId}
                 type="text"
                 value={name}
                 onChange={(e) => setName(e.target.value)}
@@ -252,10 +259,14 @@ export const SearchEngineModal: React.FC<SearchEngineModalProps> = ({ open, onCl
             </div>
 
             <div className="sm:col-span-5 space-y-1">
-              <label className="text-[11px] font-medium text-[var(--mac-text-secondary)]">
+              <label
+                htmlFor={engineUrlInputId}
+                className="text-[11px] font-medium text-[var(--mac-text-secondary)]"
+              >
                 搜索 URL（含 {'{query}'}）*
               </label>
               <input
+                id={engineUrlInputId}
                 type="text"
                 value={url}
                 onChange={(e) => setUrl(e.target.value)}
@@ -265,11 +276,15 @@ export const SearchEngineModal: React.FC<SearchEngineModalProps> = ({ open, onCl
             </div>
 
             <div className="sm:col-span-4 space-y-1">
-              <label className="text-[11px] font-medium text-[var(--mac-text-secondary)]">
+              <label
+                htmlFor={engineIconInputId}
+                className="text-[11px] font-medium text-[var(--mac-text-secondary)]"
+              >
                 网址图标（可选）
               </label>
               <div className="flex gap-1.5">
                 <input
+                  id={engineIconInputId}
                   type="url"
                   value={icon}
                   onChange={(e) => setIcon(e.target.value)}

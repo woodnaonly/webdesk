@@ -7,7 +7,6 @@ import type {
   UpdateProfileRequest,
   UserProfile,
 } from '../../types/index.ts';
-import type { BoundUserId } from '../../utils/accountStorage.ts';
 import { setAuthToken, syncExtensionMetadata } from '../../utils/extensionBridge.ts';
 import { broadcastAuthAccountChange } from '../desktop/cloudSyncEngine.ts';
 import { clearCloudDirtyFlag, useDesktopStore } from '../useDesktopStore.ts';
@@ -37,11 +36,6 @@ export interface AuthActionContext {
   }) => void;
   clearAuthRecoveryListeners: () => void;
   clearInitialHydrationTracking: () => void;
-  bindAiStoreAccountIfLoaded: (userId: BoundUserId | null) => void;
-  resetAiStoreOnLogoutAsync: (
-    outgoingUserId: BoundUserId | null,
-    options?: { purgeAccountData?: boolean },
-  ) => Promise<void>;
   syncDesktopAfterAuth: (
     user: UserProfile,
     setPendingMerge: (pending: PendingConfigMerge | null) => void,
@@ -59,7 +53,6 @@ export async function runLoginAction(
     ctx.clearAuthRecoveryListeners();
     setAuthToken(res.token);
     bumpApiSessionEpoch();
-    ctx.bindAiStoreAccountIfLoaded(res.user.id);
     ctx.setState({
       user: res.user,
       isAuthenticated: true,
@@ -93,7 +86,6 @@ export async function runRegisterAction(
     ctx.clearAuthRecoveryListeners();
     setAuthToken(res.token);
     bumpApiSessionEpoch();
-    ctx.bindAiStoreAccountIfLoaded(res.user.id);
     ctx.setState({
       user: res.user,
       isAuthenticated: true,
@@ -130,7 +122,6 @@ export async function runLogoutAction(ctx: AuthActionContext): Promise<void> {
   bumpApiSessionEpoch();
   clearCloudDirtyFlag(outgoingUserId);
   useDesktopStore.getState().resetAfterLogout();
-  await ctx.resetAiStoreOnLogoutAsync(outgoingUserId);
   broadcastAuthAccountChange(null);
   syncExtensionMetadata(useDesktopStore.getState().pages, null);
   ctx.setState({
@@ -157,7 +148,6 @@ export async function runDeleteAccountAction(
     bumpApiSessionEpoch();
     clearCloudDirtyFlag(outgoingUserId);
     useDesktopStore.getState().resetAfterLogout({ purgeAccountData: true });
-    await ctx.resetAiStoreOnLogoutAsync(outgoingUserId, { purgeAccountData: true });
     broadcastAuthAccountChange(null);
     syncExtensionMetadata(useDesktopStore.getState().pages, null);
     ctx.setState({

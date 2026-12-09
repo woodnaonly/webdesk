@@ -9,7 +9,7 @@ import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
 import type { DesktopItem } from '@/types';
 import { getEffectiveRowGap, parseItemSize } from '@/utils/layout';
-import { useActiveDrag, useDesktopGridDnd } from './DesktopDndCoordinator';
+import { useActiveDrag, useDesktopGridDnd } from './dnd/dndContexts';
 import { DesktopTile, isInteractiveKeyboardTarget } from './DesktopTile';
 
 interface SortableTileWrapperProps {

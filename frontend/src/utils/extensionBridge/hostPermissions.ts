@@ -26,14 +26,16 @@ export interface TemporaryHostPermissionResult<T> {
 }
 
 /**
- * Pure read-only check for optional host permissions (`chrome.permissions.contains`).
+ * Pure read-only check for host permissions (`chrome.permissions.contains`).
  * Safe to call inside `useEffect` without consuming or requiring a user gesture.
+ * Always verifies actual runtime permission even for `DEFAULT_PERMITTED_HOSTS`
+ * because Firefox MV3 treats manifest `host_permissions` as user-revocable.
  */
 export function hasExtensionHostPermission(serverUrl: string): Promise<boolean> {
   if (!isChromeExtension()) return Promise.resolve(true);
   const resolved = resolveHostPermissionTarget(serverUrl);
   if (!resolved.ok) return Promise.resolve(false);
-  if (resolved.builtinAllowed || !resolved.pattern) return Promise.resolve(true);
+  if (!resolved.pattern) return Promise.resolve(true);
 
   const api = getChromeApi();
   if (!api?.permissions?.contains) {
@@ -45,8 +47,10 @@ export function hasExtensionHostPermission(serverUrl: string): Promise<boolean> 
 }
 
 /**
- * Request an optional host permission directly inside a click/submit handler,
+ * Request a host permission directly inside a click/submit handler,
  * returning structured guidance (e.g. clear Chinese guidance when an IPv6 literal like `[::1]` is entered).
+ * Always invokes `permissions.request` when a valid origin pattern resolves (including the official
+ * default domain, since Firefox MV3 requires explicit user consent if host_permissions are ungranted).
  * IMPORTANT: Executes zero preceding `await` before `chrome.permissions.request(...)`
  * so the browser's Transient User Activation is strictly preserved.
  */
@@ -61,7 +65,7 @@ export function requestServerHostPermission(
       error: resolved.error || '服务器地址格式无效，无法申请扩展域名访问权限',
     });
   }
-  if (resolved.builtinAllowed || !resolved.pattern) {
+  if (!resolved.pattern) {
     return Promise.resolve({ granted: true });
   }
 
@@ -160,7 +164,7 @@ export async function runWithTemporaryHostPermission<T>(
     };
   }
 
-  if (resolved.builtinAllowed || !resolved.pattern) {
+  if (!resolved.pattern) {
     const result = await task();
     return { granted: true, result, temporaryGrantRevoked: false };
   }

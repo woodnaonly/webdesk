@@ -14,9 +14,8 @@ use regex::Regex;
 use serde_json::Value;
 use webdesk_backend::{
     config::{
-        default_trusted_proxies, AppConfig, DEFAULT_AI_CHAT_RATE_LIMIT_PER_MIN,
-        DEFAULT_DIRECTORY_PROXY_RATE_LIMIT_PER_MIN, DEFAULT_EXTENSION_ID,
-        DEFAULT_MAX_UPLOAD_QUOTA_MB,
+        default_trusted_proxies, AppConfig, DEFAULT_DIRECTORY_PROXY_RATE_LIMIT_PER_MIN,
+        DEFAULT_EXTENSION_ID, DEFAULT_MAX_UPLOAD_QUOTA_MB,
     },
     error::AppError,
     middleware::{auth::AUTH_COOKIE_NAME, request_id::REQUEST_ID_HEADER},
@@ -379,7 +378,6 @@ fn shared_enumerations_match_rust_validators_widget_registry_and_presets_json() 
             "notes",
             "pomodoro",
             "translate",
-            "ai",
             "clock",
             "countdown",
             "hotlist",
@@ -397,7 +395,6 @@ fn shared_enumerations_match_rust_validators_widget_registry_and_presets_json() 
             "guide",
             "json-tool",
             "qrcode-tool",
-            "ai-chat",
             "translate-tool",
         ]
     );
@@ -692,17 +689,13 @@ fn shared_quota_limits_and_rate_limit_defaults_match_rust_backend() {
         "QUOTA_LIMITS.MAX_AUTO_BACKUPS drifted from Rust MAX_AUTO_BACKUPS_PER_USER"
     );
 
-    // Behavioral parity for MIN_PROD_JWT_SECRET_BYTES & MIN_PROD_ENCRYPTION_KEY_BYTES
+    // Behavioral parity for MIN_PROD_JWT_SECRET_BYTES
     let min_jwt_len = *quotas
         .get("MIN_PROD_JWT_SECRET_BYTES")
         .expect("missing MIN_PROD_JWT_SECRET_BYTES") as usize;
-    let min_enc_len = *quotas
-        .get("MIN_PROD_ENCRYPTION_KEY_BYTES")
-        .expect("missing MIN_PROD_ENCRYPTION_KEY_BYTES") as usize;
 
     let mut prod_cfg = AppConfig {
         jwt_secret: "J".repeat(min_jwt_len - 1),
-        encryption_key: "E".repeat(min_enc_len),
         ..AppConfig::default()
     };
     assert!(
@@ -711,16 +704,9 @@ fn shared_quota_limits_and_rate_limit_defaults_match_rust_backend() {
     );
 
     prod_cfg.jwt_secret = "J".repeat(min_jwt_len);
-    prod_cfg.encryption_key = "E".repeat(min_enc_len - 1);
-    assert!(
-        prod_cfg.validate_security(true).is_err(),
-        "AI_ENCRYPTION_KEY shorter than MIN_PROD_ENCRYPTION_KEY_BYTES ({min_enc_len}) must fail production validation"
-    );
-
-    prod_cfg.encryption_key = "E".repeat(min_enc_len);
     assert!(
         prod_cfg.validate_security(true).is_ok(),
-        "distinct secrets meeting MIN_PROD_JWT_SECRET_BYTES ({min_jwt_len}) and MIN_PROD_ENCRYPTION_KEY_BYTES ({min_enc_len}) must pass"
+        "JWT_SECRET meeting MIN_PROD_JWT_SECRET_BYTES ({min_jwt_len}) must pass"
     );
 
     // =========================================================================
@@ -728,11 +714,6 @@ fn shared_quota_limits_and_rate_limit_defaults_match_rust_backend() {
     // =========================================================================
     let rates = parse_ts_uint_object(&shared_ts, "RATE_LIMIT_DEFAULTS");
 
-    assert_eq!(
-        rates.get("AI_CHAT_PER_MIN").copied(),
-        Some(DEFAULT_AI_CHAT_RATE_LIMIT_PER_MIN as u64),
-        "RATE_LIMIT_DEFAULTS.AI_CHAT_PER_MIN drifted from Rust DEFAULT_AI_CHAT_RATE_LIMIT_PER_MIN"
-    );
     assert_eq!(
         rates.get("DIRECTORY_PROXY_PER_MIN").copied(),
         Some(DEFAULT_DIRECTORY_PROXY_RATE_LIMIT_PER_MIN as u64),

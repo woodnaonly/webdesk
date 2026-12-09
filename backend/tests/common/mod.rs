@@ -123,6 +123,16 @@ impl Drop for TestServer {
     }
 }
 
+pub fn build_valid_png_bytes(width: u32, height: u32) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(24);
+    bytes.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    bytes.extend_from_slice(&13u32.to_be_bytes());
+    bytes.extend_from_slice(b"IHDR");
+    bytes.extend_from_slice(&width.to_be_bytes());
+    bytes.extend_from_slice(&height.to_be_bytes());
+    bytes
+}
+
 pub fn build_multipart_body(
     boundary: &str,
     purpose: Option<&str>,

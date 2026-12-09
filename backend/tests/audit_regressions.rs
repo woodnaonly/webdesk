@@ -1,18 +1,11 @@
 //! Comprehensive P0 / P1 / P2 backend audit regression tests.
 
 use std::{
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc, Mutex,
-    },
+    sync::Arc,
     time::{Duration, SystemTime},
 };
 
-use axum::{
-    http::{header, HeaderMap, StatusCode},
-    routing::post,
-    Json, Router,
-};
+use axum::http::{header, StatusCode};
 use serde_json::{json, Value};
 use tokio::sync::Barrier;
 use uuid::Uuid;
@@ -23,7 +16,6 @@ use webdesk_backend::{
     models::{validate_safe_custom_css, AuthRateLimiter, DesktopConfig, ShardedRateLimiter},
     ops,
     routes::{
-        ai::redact_ai_secrets_with_key,
         share::sanitize_shared_config,
         upload::{validate_raster_dimensions, validate_safe_svg},
     },
@@ -220,31 +212,6 @@ async fn p0_auth_concurrent_login_burst_prevents_toctou_and_sets_retry_after_and
         "PUT /user/profile must enforce write_rate_limiter"
     );
 
-    // Verify write_rate_limiter on PUT /ai/settings
-    let mut hit_ai_settings_429 = false;
-    for _ in 0..65 {
-        let resp = client
-            .put(format!("{}/api/v1/ai/settings", srv.base_url))
-            .bearer_auth(&token)
-            .json(&json!({
-                "syncEnabled": false,
-                "baseUrl": "https://api.openai.com/v1",
-                "model": "gpt-4o-mini"
-            }))
-            .send()
-            .await
-            .unwrap();
-        if resp.status() == StatusCode::TOO_MANY_REQUESTS {
-            hit_ai_settings_429 = true;
-            break;
-        }
-        assert_eq!(resp.status(), StatusCode::OK);
-    }
-    assert!(
-        hit_ai_settings_429,
-        "PUT /ai/settings must enforce write_rate_limiter"
-    );
-
     // Verify write_rate_limiter on POST /wallpapers/favorites
     let mut hit_wp_fav_429 = false;
     for _ in 0..65 {
@@ -342,15 +309,9 @@ fn p0_app_config_debug_redacts_secrets_and_supports_docker_secret_files_and_rota
     let dir = std::env::temp_dir().join(format!("webdesk-secrets-test-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let jwt_file = dir.join("jwt_secret");
-    let enc_file = dir.join("ai_enc_key");
     std::fs::write(
         &jwt_file,
         "super-secret-jwt-file-value-at-least-32-bytes!\n",
-    )
-    .unwrap();
-    std::fs::write(
-        &enc_file,
-        "super-secret-aes-file-value-at-least-32-bytes!\n",
     )
     .unwrap();
 
@@ -360,13 +321,8 @@ fn p0_app_config_debug_redacts_secrets_and_supports_docker_secret_files_and_rota
         "JWT_SECRET_PREVIOUS" => {
             Some("previous-jwt-secret-key-for-smooth-rotation-32b!".to_string())
         }
-        "AI_ENCRYPTION_KEY_FILE" => Some(enc_file.to_string_lossy().to_string()),
-        "AI_ENCRYPTION_KEY_PREVIOUS" => {
-            Some("previous-aes-encryption-key-for-smooth-rotation!".to_string())
-        }
-        "AI_ALLOWED_LOCAL_HOSTS" => Some("host.docker.internal, 192.168.1.50".to_string()),
         "DAILY_HOT_API_URL" => Some("http://dailyhot:6688".to_string()),
-        "METRICS_TOKEN" => Some("super-secret-metrics-bearer-token".to_string()),
+        "METRICS_TOKEN" => Some("super-secret-metrics-bearer-token-32b!".to_string()),
         "LOG_FORMAT" => Some("json".to_string()),
         _ => None,
     })
@@ -375,14 +331,6 @@ fn p0_app_config_debug_redacts_secrets_and_supports_docker_secret_files_and_rota
     assert_eq!(
         cfg.jwt_secret,
         "super-secret-jwt-file-value-at-least-32-bytes!"
-    );
-    assert_eq!(
-        cfg.encryption_key,
-        "super-secret-aes-file-value-at-least-32-bytes!"
-    );
-    assert_eq!(
-        cfg.ai_allowed_local_hosts,
-        vec!["host.docker.internal", "192.168.1.50"]
     );
     assert_eq!(
         cfg.daily_hot_api_url.as_deref(),
@@ -395,8 +343,6 @@ fn p0_app_config_debug_redacts_secrets_and_supports_docker_secret_files_and_rota
     assert!(debug_str.contains("[REDACTED]"));
     assert!(!debug_str.contains("super-secret-jwt-file-value"));
     assert!(!debug_str.contains("previous-jwt-secret-key"));
-    assert!(!debug_str.contains("super-secret-aes-file-value"));
-    assert!(!debug_str.contains("previous-aes-encryption-key"));
     assert!(!debug_str.contains("super-secret-metrics-bearer-token"));
 
     // Verify JWT rotation fallback works cleanly
@@ -415,24 +361,6 @@ fn p0_app_config_debug_redacts_secrets_and_supports_docker_secret_files_and_rota
     )
     .expect("JWT signed with previous secret must verify during rotation");
     assert_eq!(verified.sub, "user-1");
-
-    // Verify AES-GCM rotation fallback flags `needs_reencrypt = true`
-    let (old_ct, old_nonce) = crypto::encrypt_secret_with_aad(
-        "sk-rotation-test-key",
-        cfg.encryption_key_previous.as_deref().unwrap(),
-        b"user-1",
-    )
-    .unwrap();
-    let (plain, needs_reencrypt) = crypto::decrypt_secret_with_aad_fallback_zeroizing(
-        &old_ct,
-        &old_nonce,
-        &cfg.encryption_key,
-        cfg.encryption_key_previous.as_deref(),
-        b"user-1",
-    )
-    .expect("ciphertext from previous key must decrypt");
-    assert_eq!(plain.as_str(), "sk-rotation-test-key");
-    assert!(needs_reencrypt);
 
     // Invalid DAILY_HOT_API_URL targeting cloud metadata MUST fail startup!
     let bad_hot = AppConfig::try_from_lookup(|k| match k {
@@ -552,147 +480,34 @@ async fn p0_spa_fallback_returns_json_404_for_unknown_api_and_sets_security_and_
 }
 
 #[tokio::test]
-async fn p0_p1_ai_proxy_enforces_https_for_public_and_preserves_json_content_type_on_stream() {
-    // Spawn a local mock OpenAI-compatible server that returns application/json even when stream=true
-    let mock_hits = Arc::new(AtomicUsize::new(0));
-    let mock_hits_ref = Arc::clone(&mock_hits);
-    let mock_app = Router::new().route(
-        "/v1/chat/completions",
-        post(move || {
-            let hits = Arc::clone(&mock_hits_ref);
-            async move {
-                hits.fetch_add(1, Ordering::SeqCst);
-                Json(json!({
-                    "id": "chatcmpl-json-fallback",
-                    "model": "mock-model",
-                    "choices": [{
-                        "message": { "role": "assistant", "content": "hello from json" }
-                    }]
-                }))
-            }
-        }),
-    );
-    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mock_port = mock_listener.local_addr().unwrap().port();
-    tokio::spawn(async move {
-        axum::serve(mock_listener, mock_app).await.unwrap();
-    });
-
-    let mut cfg = AppConfig {
-        ai_allow_local_base_url: true,
-        ai_allowed_local_hosts: vec!["host.docker.internal".to_string()],
+async fn p1_share_require_auth_gates_anonymous_share_creation() {
+    let cfg = AppConfig {
+        share_require_auth: true,
         ..AppConfig::default()
     };
-    cfg.ai_allowed_local_ports.push(mock_port);
-
     let srv = AuditTestServer::spawn(cfg).await;
     let client = reqwest::Client::new();
-    let (token, _) = register_user(&client, &srv.base_url, "ai_https_user").await;
+    let default_cfg = webdesk_backend::models::default_desktop_config("__nonexistent__");
 
-    // 1. Public plaintext HTTP AI baseUrl MUST be rejected (400) on BOTH /ai/settings and /ai/chat
-    let settings_http = client
-        .put(format!("{}/api/v1/ai/settings", srv.base_url))
-        .bearer_auth(&token)
-        .json(&json!({
-            "syncEnabled": true,
-            "baseUrl": "http://api.openai.com/v1",
-            "model": "gpt-4o-mini",
-            "apiKey": "sk-test-123456"
-        }))
+    // Anonymous create share rejected with 401 when SHARE_REQUIRE_AUTH=true
+    let anon_res = client
+        .post(format!("{}/api/v1/share", srv.base_url))
+        .json(&json!({ "config": default_cfg, "ttl": "24h" }))
         .send()
         .await
         .unwrap();
-    assert_eq!(settings_http.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(anon_res.status(), StatusCode::UNAUTHORIZED);
 
-    let chat_http = client
-        .post(format!("{}/api/v1/ai/chat", srv.base_url))
+    // Authenticated user succeeds cleanly
+    let (token, _) = register_user(&client, &srv.base_url, "share_auth_user").await;
+    let authed_res = client
+        .post(format!("{}/api/v1/share", srv.base_url))
         .bearer_auth(&token)
-        .json(&json!({
-            "baseUrl": "http://api.openai.com/v1",
-            "apiKey": "sk-test-123456",
-            "model": "gpt-4o-mini",
-            "messages": [{"role": "user", "content": "hi"}],
-            "stream": false
-        }))
+        .json(&json!({ "config": default_cfg, "ttl": "24h" }))
         .send()
         .await
         .unwrap();
-    assert_eq!(chat_http.status(), StatusCode::BAD_REQUEST);
-
-    // 2. Oversized apiKey (> 1024 bytes) MUST be rejected (400)
-    let oversized_key_res = client
-        .post(format!("{}/api/v1/ai/chat", srv.base_url))
-        .bearer_auth(&token)
-        .json(&json!({
-            "baseUrl": format!("http://127.0.0.1:{mock_port}/v1"),
-            "apiKey": "k".repeat(1025),
-            "model": "mock-model",
-            "messages": [{"role": "user", "content": "hi"}],
-            "stream": false
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(oversized_key_res.status(), StatusCode::BAD_REQUEST);
-
-    // 3. Deeply nested tool_calls (> 8 levels) MUST be rejected (400)
-    let mut deep = json!("leaf");
-    for _ in 0..10 {
-        deep = json!({ "nested": deep });
-    }
-    let deep_tc_res = client
-        .post(format!("{}/api/v1/ai/chat", srv.base_url))
-        .bearer_auth(&token)
-        .json(&json!({
-            "baseUrl": format!("http://127.0.0.1:{mock_port}/v1"),
-            "model": "mock-model",
-            "messages": [{"role": "assistant", "content": null, "tool_calls": [deep]}],
-            "stream": false
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(deep_tc_res.status(), StatusCode::BAD_REQUEST);
-
-    // 4. Local loopback HTTP allowed when AI_ALLOW_LOCAL_BASE_URL=true + allowlisted port,
-    //    AND when upstream returns application/json on stream=true, Content-Type stays application/json!
-    let stream_json_res = client
-        .post(format!("{}/api/v1/ai/chat", srv.base_url))
-        .bearer_auth(&token)
-        .json(&json!({
-            "baseUrl": format!("http://127.0.0.1:{mock_port}/v1"),
-            "model": "mock-model",
-            "messages": [{"role": "user", "content": "hi"}],
-            "stream": true
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(stream_json_res.status(), StatusCode::OK);
-    let ct = stream_json_res
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    assert!(
-        ct.contains("application/json"),
-        "expected preserved application/json Content-Type, got {ct}"
-    );
-    assert_eq!(mock_hits.load(Ordering::SeqCst), 1);
-
-    // 5. Allowlisted AI_ALLOWED_LOCAL_HOSTS (`host.docker.internal`) passes static settings validation
-    let docker_host_settings = client
-        .put(format!("{}/api/v1/ai/settings", srv.base_url))
-        .bearer_auth(&token)
-        .json(&json!({
-            "syncEnabled": false,
-            "baseUrl": format!("http://host.docker.internal:{mock_port}/v1"),
-            "model": "llama3"
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(docker_host_settings.status(), StatusCode::OK);
+    assert_eq!(authed_res.status(), StatusCode::OK);
 }
 
 #[tokio::test]
@@ -844,9 +659,11 @@ async fn p2_metrics_endpoint_is_disabled_by_default_and_token_gated_when_configu
         .unwrap();
     assert_eq!(res_404.status(), StatusCode::NOT_FOUND);
 
-    // 2. Enabled with METRICS_TOKEN -> 401 without/wrong token, 200 Prometheus text with valid token
+    // 2. Enabled with METRICS_TOKEN -> 401 without/wrong token, 200 Prometheus text with valid token,
+    //    and 429 after repeated failed auth attempts from the same IP.
+    let strong_token = "prom-secret-token-2026-at-least-32-bytes!";
     let cfg_enabled = AppConfig {
-        metrics_token: Some("prom-secret-token-2026".to_string()),
+        metrics_token: Some(strong_token.to_string()),
         ..AppConfig::default()
     };
     let srv_enabled = AuditTestServer::spawn(cfg_enabled).await;
@@ -860,7 +677,7 @@ async fn p2_metrics_endpoint_is_disabled_by_default_and_token_gated_when_configu
 
     let res_ok = client
         .get(format!("{}/metrics", srv_enabled.base_url))
-        .bearer_auth("prom-secret-token-2026")
+        .bearer_auth(strong_token)
         .send()
         .await
         .unwrap();
@@ -869,7 +686,27 @@ async fn p2_metrics_endpoint_is_disabled_by_default_and_token_gated_when_configu
     assert!(body.contains("webdesk_http_requests_total"));
     assert!(body.contains("webdesk_cache_l1_entries"));
     assert!(body.contains("webdesk_sqlite_pool_connections"));
-    assert!(body.contains("webdesk_ai_streams_active"));
+    assert!(!body.contains("webdesk_ai_"));
+
+    // Repeated invalid tokens trigger 429 Too Many Requests on /metrics
+    let mut hit_metrics_429 = false;
+    for _ in 0..12 {
+        let bad = client
+            .get(format!("{}/metrics", srv_enabled.base_url))
+            .bearer_auth("wrong-token")
+            .send()
+            .await
+            .unwrap();
+        if bad.status() == StatusCode::TOO_MANY_REQUESTS {
+            hit_metrics_429 = true;
+            break;
+        }
+        assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
+    }
+    assert!(
+        hit_metrics_429,
+        "repeated failed /metrics auth attempts must trigger 429 rate limiting"
+    );
 }
 
 #[tokio::test]
@@ -891,15 +728,8 @@ async fn p2_ops_cli_helpers_init_env_backup_and_reset_password_work() {
         .lines()
         .find(|l| l.starts_with("JWT_SECRET="))
         .expect("JWT_SECRET line");
-    let ai_line = env_content
-        .lines()
-        .find(|l| l.starts_with("AI_ENCRYPTION_KEY="))
-        .expect("AI_ENCRYPTION_KEY line");
     let jwt_val = jwt_line.strip_prefix("JWT_SECRET=").unwrap();
-    let ai_val = ai_line.strip_prefix("AI_ENCRYPTION_KEY=").unwrap();
     assert_eq!(jwt_val.len(), 64);
-    assert_eq!(ai_val.len(), 64);
-    assert_ne!(jwt_val, ai_val);
 
     // 2. --backup & --reset-password on a file-backed SQLite DB
     let db_path = dir.join("ops.db");
@@ -994,7 +824,7 @@ async fn p0_sharded_rate_limiter_repeated_rollbacks_do_not_evict_active_buckets(
         );
     }
 
-    // Verify AuthRateLimiter::total_keys_len counts all 4 internal limiters
+    // Verify AuthRateLimiter::total_keys_len counts all internal limiters (including cross-IP global account)
     let auth_rl = AuthRateLimiter::default();
     assert_eq!(auth_rl.total_keys_len(), 0);
     auth_rl.record_login_ip_and_account_failure("198.51.100.1", "alice");
@@ -1002,8 +832,8 @@ async fn p0_sharded_rate_limiter_repeated_rollbacks_do_not_evict_active_buckets(
     assert!(auth_rl.check_and_record_register("reg:198.51.100.1".to_string()));
     assert_eq!(
         auth_rl.total_keys_len(),
-        5,
-        "total_keys_len must count ip + acct + pw_ip + pw_user + register keys"
+        6,
+        "total_keys_len must count ip + acct + global_acct + pw_ip + pw_user + register keys"
     );
 }
 
@@ -1167,66 +997,85 @@ async fn p1_svg_use_billion_laughs_cycles_and_raster_dimension_bombs_rejected() 
         .unwrap();
     assert_eq!(png_res.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
-    // 5. Verify exact active api_key redaction (non-sk- key format)
-    let raw_err = "upstream rejected token AIzaSySecretKey99887766 in header";
-    let redacted = redact_ai_secrets_with_key(raw_err, "AIzaSySecretKey99887766");
-    assert!(!redacted.contains("AIzaSySecretKey99887766"));
-    assert!(redacted.contains("[REDACTED]"));
+    // 5. >64KB EXIF JPEG pixel bomb uploaded over HTTP MUST be rejected with 422 via staged file seek
+    let mut big_exif_bomb = Vec::new();
+    big_exif_bomb.extend_from_slice(&[0xFF, 0xD8]);
+    for _ in 0..2 {
+        big_exif_bomb.extend_from_slice(&[0xFF, 0xE1]);
+        big_exif_bomb.extend_from_slice(&40_000u16.to_be_bytes());
+        big_exif_bomb.resize(big_exif_bomb.len() + 39_998, 0x45);
+    }
+    big_exif_bomb.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x0B, 0x08]);
+    big_exif_bomb.extend_from_slice(&20_000u16.to_be_bytes());
+    big_exif_bomb.extend_from_slice(&20_000u16.to_be_bytes());
+    big_exif_bomb.extend_from_slice(&[1, 1, 0x11, 0, 0xFF, 0xD9]);
+    let jpeg_bomb_body = build_multipart_body(
+        boundary,
+        Some("wallpaper"),
+        "exif-bomb.jpg",
+        "image/jpeg",
+        &big_exif_bomb,
+    );
+    let jpeg_bomb_res = client
+        .post(format!("{}/api/v1/upload", srv.base_url))
+        .bearer_auth(&token)
+        .header(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(jpeg_bomb_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        jpeg_bomb_res.status(),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        ">64KB EXIF JPEG pixel bomb must be rejected with 422"
+    );
+
+    // 6. Truncated 8-byte PNG without IHDR MUST fail closed with 422
+    let truncated_png_body = build_multipart_body(
+        boundary,
+        Some("wallpaper"),
+        "truncated.png",
+        "image/png",
+        &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A],
+    );
+    let truncated_res = client
+        .post(format!("{}/api/v1/upload", srv.base_url))
+        .bearer_auth(&token)
+        .header(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(truncated_png_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(truncated_res.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
     srv.shutdown().await;
 }
 
 #[tokio::test]
-async fn p2_key_rotation_end_to_end_http_jwt_and_ai_secret_transparent_upgrade() {
+async fn p2_key_rotation_end_to_end_http_jwt_fallback() {
     let dir = std::env::temp_dir().join(format!("webdesk-key-rotation-{}", Uuid::new_v4()));
     let upload_dir = dir.join("uploads");
     std::fs::create_dir_all(&upload_dir).unwrap();
     let db_path = dir.join("rotation.db");
     let db_url = format!("sqlite:{}?mode=rwc", db_path.display());
 
-    // Local mock OpenAI server capturing the Authorization header sent by the backend
-    let seen_auth = Arc::new(Mutex::new(Option::<String>::None));
-    let seen_auth_ref = Arc::clone(&seen_auth);
-    let mock_app = Router::new().route(
-        "/v1/chat/completions",
-        post(move |headers: HeaderMap| {
-            let slot = Arc::clone(&seen_auth_ref);
-            async move {
-                let auth = headers
-                    .get(header::AUTHORIZATION)
-                    .and_then(|v| v.to_str().ok())
-                    .map(ToString::to_string);
-                *slot.lock().unwrap() = auth;
-                Json(json!({
-                    "model": "mock-rot",
-                    "choices": [{ "message": { "role": "assistant", "content": "rotated-ok" } }]
-                }))
-            }
-        }),
-    );
-    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mock_port = mock_listener.local_addr().unwrap().port();
-    let mock_handle = tokio::spawn(async move {
-        let _ = axum::serve(mock_listener, mock_app).await;
-    });
-
     let old_jwt_secret = "old-jwt-secret-rotation-key-2026-aaaaaaaaaaaaaaaa";
     let new_jwt_secret = "new-jwt-secret-rotation-key-2026-bbbbbbbbbbbbbbbb";
-    let old_enc_key = "old-enc-secret-rotation-key-2026-cccccccccccccccc";
-    let new_enc_key = "new-enc-secret-rotation-key-2026-dddddddddddddddd";
-    let user_api_key = "gsk_rotation_live_secret_key_99887766";
 
-    // Phase 1: Run server with OLD keys, register user, and store encrypted cloud AI key
-    let mut cfg1 = AppConfig {
+    // Phase 1: Run server with OLD JWT secret and register user
+    let cfg1 = AppConfig {
         database_url: db_url.clone(),
         upload_dir: upload_dir.to_string_lossy().to_string(),
         frontend_dist_dir: dir.join("__no_dist__").to_string_lossy().to_string(),
         jwt_secret: old_jwt_secret.to_string(),
-        encryption_key: old_enc_key.to_string(),
-        ai_allow_local_base_url: true,
         ..AppConfig::default()
     };
-    cfg1.ai_allowed_local_ports.push(mock_port);
     let state1 = init_app_state(cfg1).await.expect("init phase 1 state");
     let app1 = build_router(Arc::clone(&state1));
     let l1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1240,7 +1089,7 @@ async fn p2_key_rotation_end_to_end_http_jwt_and_ai_secret_transparent_upgrade()
     });
 
     let client = reqwest::Client::new();
-    let (old_token, _, user_id) = common::register_user(
+    let (old_token, _, _) = common::register_user(
         &client,
         &format!("http://{addr1}"),
         "rot_user",
@@ -1248,44 +1097,18 @@ async fn p2_key_rotation_end_to_end_http_jwt_and_ai_secret_transparent_upgrade()
     )
     .await;
 
-    let put_ai = client
-        .put(format!("http://{addr1}/api/v1/ai/settings"))
-        .bearer_auth(&old_token)
-        .json(&json!({
-            "syncEnabled": true,
-            "baseUrl": format!("http://127.0.0.1:{mock_port}/v1"),
-            "model": "mock-rot",
-            "apiKey": user_api_key
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(put_ai.status(), StatusCode::OK);
-
-    let (old_ct, old_nonce): (String, String) = sqlx::query_as(
-        "SELECT api_key_encrypted, api_key_nonce FROM ai_user_settings WHERE user_id = ?1",
-    )
-    .bind(&user_id)
-    .fetch_one(&state1.read_db)
-    .await
-    .unwrap();
-
     h1.abort();
     state1.shutdown().await;
 
-    // Phase 2: Restart against the SAME SQLite DB with NEW primary keys + OLD previous keys
-    let mut cfg2 = AppConfig {
+    // Phase 2: Restart against the SAME SQLite DB with NEW primary JWT key + OLD previous key
+    let cfg2 = AppConfig {
         database_url: db_url.clone(),
         upload_dir: upload_dir.to_string_lossy().to_string(),
         frontend_dist_dir: dir.join("__no_dist__").to_string_lossy().to_string(),
         jwt_secret: new_jwt_secret.to_string(),
         jwt_secret_previous: Some(old_jwt_secret.to_string()),
-        encryption_key: new_enc_key.to_string(),
-        encryption_key_previous: Some(old_enc_key.to_string()),
-        ai_allow_local_base_url: true,
         ..AppConfig::default()
     };
-    cfg2.ai_allowed_local_ports.push(mock_port);
     let state2 = init_app_state(cfg2).await.expect("init phase 2 state");
     let app2 = build_router(Arc::clone(&state2));
     let l2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1298,7 +1121,7 @@ async fn p2_key_rotation_end_to_end_http_jwt_and_ai_secret_transparent_upgrade()
         .await;
     });
 
-    // 2a. Old JWT still passes HTTP authentication seamlessly via JWT_SECRET_PREVIOUS
+    // Old JWT still passes HTTP authentication seamlessly via JWT_SECRET_PREVIOUS
     let me_res = client
         .get(format!("http://{addr2}/api/v1/user/me"))
         .bearer_auth(&old_token)
@@ -1307,53 +1130,7 @@ async fn p2_key_rotation_end_to_end_http_jwt_and_ai_secret_transparent_upgrade()
         .unwrap();
     assert_eq!(me_res.status(), StatusCode::OK);
 
-    // 2b. Cloud AI chat decrypts old ciphertext via AI_ENCRYPTION_KEY_PREVIOUS & transparently re-encrypts
-    let chat_res = client
-        .post(format!("http://{addr2}/api/v1/ai/chat"))
-        .bearer_auth(&old_token)
-        .json(&json!({
-            "useCloudKey": true,
-            "messages": [{"role": "user", "content": "ping"}],
-            "stream": false
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(chat_res.status(), StatusCode::OK);
-    let chat_body: Value = chat_res.json().await.unwrap();
-    assert_eq!(chat_body["data"]["content"], "rotated-ok");
-    assert_eq!(
-        seen_auth.lock().unwrap().as_deref(),
-        Some(format!("Bearer {user_api_key}").as_str())
-    );
-
-    // 2c. Stored ciphertext was transparently upgraded to new encryption_key (decryptable without previous key)
-    let (new_ct, new_nonce): (String, String) = sqlx::query_as(
-        "SELECT api_key_encrypted, api_key_nonce FROM ai_user_settings WHERE user_id = ?1",
-    )
-    .bind(&user_id)
-    .fetch_one(&state2.read_db)
-    .await
-    .unwrap();
-    assert_ne!(new_ct, old_ct, "ciphertext should be upgraded to new key");
-    assert_ne!(
-        new_nonce, old_nonce,
-        "nonce should be regenerated on upgrade"
-    );
-
-    let (decrypted_new, needs_reencrypt) = crypto::decrypt_secret_with_aad_fallback_zeroizing(
-        &new_ct,
-        &new_nonce,
-        new_enc_key,
-        None,
-        user_id.as_bytes(),
-    )
-    .expect("upgraded ciphertext must decrypt with new key alone");
-    assert_eq!(decrypted_new.as_str(), user_api_key);
-    assert!(!needs_reencrypt);
-
     h2.abort();
-    mock_handle.abort();
     state2.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }

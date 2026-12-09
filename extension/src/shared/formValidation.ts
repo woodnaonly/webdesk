@@ -1,14 +1,8 @@
 /**
- * Pure, zero-DOM form validation helpers for Extension OptionsApp & PopupApp.
+ * Pure, zero-DOM form validation helpers for Extension PopupApp.
  * Extracted for direct unit testing without mounting React components.
  */
-import {
-  DEFAULT_OFFICIAL_SERVER_URL,
-  type ItemSize,
-  normalizeServerBaseUrl,
-  type ServerUrlValidationResult,
-  validateServerUrlInput,
-} from '@webdesk/shared';
+import type { ItemSize } from '@webdesk/shared';
 import {
   deriveFaviconFromUrl,
   extractWebHostname,
@@ -17,30 +11,6 @@ import {
   validateAndNormalizeWebUrl,
   validateCustomFaviconUrl,
 } from './urlUtils.ts';
-
-/**
- * Validate the server URL input entered in `OptionsApp`.
- * - Empty/whitespace input falls back to `DEFAULT_OFFICIAL_SERVER_URL`.
- * - Non-empty invalid inputs (e.g. `ftp://bad`, missing `http(s)://`, IPv6 literal)
- *   immediately fail with a clear error instead of silently falling back.
- */
-export function validateOptionsServerUrlInput(rawInput: string): ServerUrlValidationResult {
-  return validateServerUrlInput(rawInput, {
-    emptyFallbackUrl: DEFAULT_OFFICIAL_SERVER_URL,
-    checkExtensionHostPermission: true,
-  });
-}
-
-/**
- * Determine whether the OptionsApp server input differs from the currently persisted server URL.
- * Non-empty invalid inputs are always treated as dirty so the user knows the field is unsaved.
- */
-export function isOptionsServerInputDirty(serverInput: string, savedServerUrl: string): boolean {
-  const validated = validateOptionsServerUrlInput(serverInput);
-  if (!validated.ok) return true;
-  const savedNormalized = normalizeServerBaseUrl(savedServerUrl) || DEFAULT_OFFICIAL_SERVER_URL;
-  return validated.url !== savedNormalized;
-}
 
 export type PopupTargetType = 'page' | 'folder' | 'dock';
 export type PopupSelectableSize = Extract<ItemSize, '1x1' | '2x1' | '2x2'>;

@@ -1,14 +1,26 @@
 use std::{
     collections::{hash_map::RandomState, HashMap, HashSet, VecDeque},
     hash::BuildHasher,
-    sync::Mutex as StdMutex,
+    sync::{Arc, Mutex as StdMutex},
     time::{Duration, Instant},
 };
 
 pub const MAX_RATE_LIMIT_KEYS: usize = 65_536;
+pub const AUTH_RATE_LIMIT_CAPACITY: usize = 16_384;
+pub const PROXY_RATE_LIMIT_CAPACITY: usize = 16_384;
+pub const SEARCH_RATE_LIMIT_CAPACITY: usize = 16_384;
+pub const WIDGET_RATE_LIMIT_CAPACITY: usize = 16_384;
+pub const SHARE_RATE_LIMIT_CAPACITY: usize = 16_384;
+pub const UPLOAD_RATE_LIMIT_CAPACITY: usize = 4_096;
+pub const WRITE_RATE_LIMIT_CAPACITY: usize = 4_096;
+pub const METRICS_RATE_LIMIT_CAPACITY: usize = 4_096;
+
 const LOGIN_WINDOW: Duration = Duration::from_secs(300);
 pub const MAX_LOGIN_FAILURES_PER_WINDOW: usize = 10;
 pub const MAX_LOGIN_IP_FAILURES_PER_WINDOW: usize = 25;
+/// Cross-IP account-level failure ceiling within `LOGIN_WINDOW` to thwart distributed proxy-pool
+/// brute-force attacks while minimizing false-positive lockouts on legitimate users.
+pub const MAX_LOGIN_GLOBAL_ACCOUNT_FAILURES_PER_WINDOW: usize = 30;
 pub const MAX_PASSWORD_FAILURES_PER_WINDOW: usize = 10;
 const REGISTER_WINDOW: Duration = Duration::from_secs(60);
 pub const MAX_REGISTERS_PER_WINDOW: usize = 15;
@@ -42,16 +54,16 @@ impl RateLimitBucket {
 
 #[derive(Debug, Default)]
 struct RateLimitShard {
-    buckets: HashMap<String, RateLimitBucket>,
-    order: VecDeque<String>,
+    buckets: HashMap<Arc<str>, RateLimitBucket>,
+    order: VecDeque<Arc<str>>,
 }
 
 impl RateLimitShard {
     fn compact_order(&mut self) {
-        let mut seen = HashSet::with_capacity(self.buckets.len());
+        let mut seen: HashSet<Arc<str>> = HashSet::with_capacity(self.buckets.len());
         let buckets = &self.buckets;
         self.order
-            .retain(|k| buckets.contains_key(k) && seen.insert(k.clone()));
+            .retain(|k| buckets.contains_key(k.as_ref()) && seen.insert(Arc::clone(k)));
     }
 
     fn compact_order_if_needed(&mut self) {
@@ -63,12 +75,34 @@ impl RateLimitShard {
 
     fn remove_bucket(&mut self, key: &str) {
         if self.buckets.remove(key).is_some() {
-            if self.order.back().is_some_and(|k| k == key) {
+            if self.order.back().is_some_and(|k| k.as_ref() == key) {
                 self.order.pop_back();
             } else {
                 self.compact_order_if_needed();
             }
         }
+    }
+
+    fn get_or_insert_bucket(
+        &mut self,
+        key: &str,
+        window: Duration,
+        max_keys: usize,
+        now: Instant,
+    ) -> &mut RateLimitBucket {
+        if !self.buckets.contains_key(key) {
+            self.evict_for_capacity(max_keys, now);
+            let shared_key: Arc<str> = Arc::from(key);
+            self.order.push_back(Arc::clone(&shared_key));
+            self.buckets.insert(
+                shared_key,
+                RateLimitBucket {
+                    window,
+                    timestamps: Vec::new(),
+                },
+            );
+        }
+        self.buckets.get_mut(key).expect("bucket just ensured")
     }
 
     fn evict_for_capacity(&mut self, max_keys: usize, now: Instant) {
@@ -85,7 +119,7 @@ impl RateLimitShard {
         // Bounded O(1) incremental sweep: inspect up to SHARD_EVICT_SCAN_BUDGET live buckets
         // (skipping stale ghost entries without burning the live scan budget), purging
         // expired entries and tracking the earliest-expiring active candidate.
-        let mut earliest_active: Option<(String, Instant)> = None;
+        let mut earliest_active: Option<(Arc<str>, Instant)> = None;
         let mut live_scanned = 0usize;
         let max_pops = self.order.len();
 
@@ -96,20 +130,20 @@ impl RateLimitShard {
             let Some(candidate_key) = self.order.pop_front() else {
                 break;
             };
-            match self.buckets.get(&candidate_key) {
+            match self.buckets.get(candidate_key.as_ref()) {
                 None => {
                     // Already removed; discard stale queue entry without consuming live scan budget.
                 }
                 Some(bucket) if bucket.is_expired_at(now) => {
                     live_scanned += 1;
-                    self.buckets.remove(&candidate_key);
+                    self.buckets.remove(candidate_key.as_ref());
                 }
                 Some(bucket) => {
                     live_scanned += 1;
                     let exp = bucket.expires_at(now);
                     match &earliest_active {
                         Some((_, best_exp)) if exp >= *best_exp => {}
-                        _ => earliest_active = Some((candidate_key.clone(), exp)),
+                        _ => earliest_active = Some((Arc::clone(&candidate_key), exp)),
                     }
                     self.order.push_back(candidate_key);
                 }
@@ -118,9 +152,9 @@ impl RateLimitShard {
 
         if self.buckets.len() >= max_keys {
             if let Some((evict_key, _)) = earliest_active {
-                self.remove_bucket(&evict_key);
+                self.remove_bucket(evict_key.as_ref());
             } else if let Some(any_key) = self.buckets.keys().next().cloned() {
-                self.remove_bucket(&any_key);
+                self.remove_bucket(any_key.as_ref());
             }
         }
 
@@ -139,7 +173,8 @@ impl RateLimitShard {
     }
 }
 
-/// High-concurrency sharded sliding-window rate limiter with process-random hashing (`RandomState`).
+/// High-concurrency sharded sliding-window rate limiter with process-random hashing (`RandomState`)
+/// and shared `Arc<str>` keys (single heap allocation shared across bucket map & eviction queue).
 /// Partitions keys across independent shards with bounded O(1) capacity eviction per shard,
 /// eliminating cross-domain lock contention, hash-flooding shard pinning, and full-map O(N) stalls.
 #[derive(Debug)]
@@ -151,7 +186,7 @@ pub struct ShardedRateLimiter {
 
 impl Default for ShardedRateLimiter {
     fn default() -> Self {
-        Self::new(DEFAULT_RATE_LIMIT_SHARDS, MAX_RATE_LIMIT_KEYS)
+        Self::new(DEFAULT_RATE_LIMIT_SHARDS, PROXY_RATE_LIMIT_CAPACITY)
     }
 }
 
@@ -204,18 +239,7 @@ impl ShardedRateLimiter {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
 
-        if !shard.buckets.contains_key(key) {
-            shard.evict_for_capacity(self.max_keys_per_shard, now);
-            shard.order.push_back(key.to_string());
-        }
-
-        let bucket = shard
-            .buckets
-            .entry(key.to_string())
-            .or_insert_with(|| RateLimitBucket {
-                window,
-                timestamps: Vec::new(),
-            });
+        let bucket = shard.get_or_insert_bucket(key, window, self.max_keys_per_shard, now);
         bucket
             .timestamps
             .retain(|&t| now.saturating_duration_since(t) < window);
@@ -240,19 +264,7 @@ impl ShardedRateLimiter {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
 
-        if !shard.buckets.contains_key(key) {
-            shard.evict_for_capacity(self.max_keys_per_shard, now);
-            shard.order.push_back(key.to_string());
-        }
-
-        let bucket = shard
-            .buckets
-            .entry(key.to_string())
-            .or_insert_with(|| RateLimitBucket {
-                window,
-                timestamps: Vec::new(),
-            });
-
+        let bucket = shard.get_or_insert_bucket(key, window, self.max_keys_per_shard, now);
         bucket
             .timestamps
             .retain(|&t| now.saturating_duration_since(t) < window);
@@ -329,6 +341,10 @@ impl ShardedRateLimiter {
         self.shards.len()
     }
 
+    pub fn max_capacity(&self) -> usize {
+        self.max_keys_per_shard.saturating_mul(self.shards.len())
+    }
+
     /// Total length of internal eviction-order queues across all shards (for diagnostics & tests).
     pub fn order_queue_len(&self) -> usize {
         self.shards
@@ -340,16 +356,20 @@ impl ShardedRateLimiter {
 
 /// RAII guard for a pre-reserved login attempt slot (eliminates concurrent Argon2id brute-force TOCTOU).
 ///
-/// - Call [`Self::commit_failure`] on invalid credentials so the reserved IP + account slots remain recorded.
-/// - Call [`Self::commit_success`] on valid credentials to roll back the IP slot and clear per-account failures.
+/// - Call [`Self::commit_failure`] on invalid credentials so the reserved IP, `(IP, account)`,
+///   and cross-IP global-account slots remain recorded.
+/// - Call [`Self::commit_success`] on valid credentials to roll back the IP & global-account slots
+///   and clear per-`(IP, account)` failures.
 /// - If dropped without committing (e.g. DB error, Argon2 semaphore timeout, or task cancellation),
-///   both reserved slots are rolled back automatically.
+///   all reserved slots are rolled back automatically.
 pub struct LoginAttemptGuard<'a> {
     limiter: &'a AuthRateLimiter,
     client_ip: String,
     acct_key: String,
+    global_acct_key: String,
     ip_token: Instant,
     acct_token: Instant,
+    global_acct_token: Instant,
     committed: bool,
 }
 
@@ -359,12 +379,15 @@ impl<'a> LoginAttemptGuard<'a> {
         self.committed = true;
     }
 
-    /// Roll back the pre-reserved IP slot and clear per-(IP, account) failure history on success.
+    /// Roll back the pre-reserved IP & global-account slots and clear per-`(IP, account)` failure history on success.
     pub fn commit_success(mut self) {
         self.committed = true;
         self.limiter
             .login_ip_failures
             .rollback_slot(&self.client_ip, self.ip_token);
+        self.limiter
+            .login_global_account_failures
+            .rollback_slot(&self.global_acct_key, self.global_acct_token);
         self.limiter.login_failures.remove(&self.acct_key);
     }
 }
@@ -378,6 +401,9 @@ impl Drop for LoginAttemptGuard<'_> {
             self.limiter
                 .login_failures
                 .rollback_slot(&self.acct_key, self.acct_token);
+            self.limiter
+                .login_global_account_failures
+                .rollback_slot(&self.global_acct_key, self.global_acct_token);
         }
     }
 }
@@ -422,17 +448,22 @@ impl Drop for PasswordAttemptGuard<'_> {
 }
 
 /// Sharded, low-contention authentication rate limiter built directly on [`ShardedRateLimiter`].
+/// Enforces three login failure dimensions:
+/// 1. per-IP (`MAX_LOGIN_IP_FAILURES_PER_WINDOW = 25`),
+/// 2. per-`(IP, account)` (`MAX_LOGIN_FAILURES_PER_WINDOW = 10`),
+/// 3. cross-IP account-only (`MAX_LOGIN_GLOBAL_ACCOUNT_FAILURES_PER_WINDOW = 30`) against proxy-pool attacks.
 #[derive(Debug)]
 pub struct AuthRateLimiter {
     login_ip_failures: ShardedRateLimiter,
     login_failures: ShardedRateLimiter,
+    login_global_account_failures: ShardedRateLimiter,
     password_failures: ShardedRateLimiter,
     register_attempts: ShardedRateLimiter,
 }
 
 impl Default for AuthRateLimiter {
     fn default() -> Self {
-        Self::new(DEFAULT_AUTH_RATE_LIMIT_SHARDS, MAX_RATE_LIMIT_KEYS)
+        Self::new(DEFAULT_AUTH_RATE_LIMIT_SHARDS, AUTH_RATE_LIMIT_CAPACITY)
     }
 }
 
@@ -441,6 +472,7 @@ impl AuthRateLimiter {
         Self {
             login_ip_failures: ShardedRateLimiter::new(shard_count, total_capacity),
             login_failures: ShardedRateLimiter::new(shard_count, total_capacity),
+            login_global_account_failures: ShardedRateLimiter::new(shard_count, total_capacity),
             password_failures: ShardedRateLimiter::new(shard_count, total_capacity),
             register_attempts: ShardedRateLimiter::new(shard_count, total_capacity),
         }
@@ -450,8 +482,12 @@ impl AuthRateLimiter {
         format!("login:{client_ip}:{}", account.trim().to_ascii_lowercase())
     }
 
-    /// Atomically pre-reserve both IP and (IP, account) attempt slots BEFORE Argon2id runs,
-    /// defeating concurrent TOCTOU brute-force bursts.
+    fn login_global_account_key(account: &str) -> String {
+        format!("login_acct:{}", account.trim().to_ascii_lowercase())
+    }
+
+    /// Atomically pre-reserve IP, `(IP, account)`, and cross-IP global-account attempt slots
+    /// BEFORE Argon2id runs, defeating both concurrent TOCTOU bursts and distributed proxy-pool brute-force.
     pub fn try_reserve_login_attempt(
         &self,
         client_ip: &str,
@@ -471,13 +507,25 @@ impl AuthRateLimiter {
             self.login_ip_failures.rollback_slot(client_ip, ip_token);
             return None;
         };
+        let global_acct_key = Self::login_global_account_key(account);
+        let Some(global_acct_token) = self.login_global_account_failures.try_reserve_slot(
+            &global_acct_key,
+            LOGIN_WINDOW,
+            MAX_LOGIN_GLOBAL_ACCOUNT_FAILURES_PER_WINDOW,
+        ) else {
+            self.login_failures.rollback_slot(&acct_key, acct_token);
+            self.login_ip_failures.rollback_slot(client_ip, ip_token);
+            return None;
+        };
 
         Some(LoginAttemptGuard {
             limiter: self,
             client_ip: client_ip.to_string(),
             acct_key,
+            global_acct_key,
             ip_token,
             acct_token,
+            global_acct_token,
             committed: false,
         })
     }
@@ -514,8 +562,7 @@ impl AuthRateLimiter {
         })
     }
 
-    /// Dual-dimension login check: enforces both per-IP failure budget (prevents random-account
-    /// cache eviction bypass) and per-(IP, account) failure budget.
+    /// Tri-dimension login check: enforces per-IP, per-`(IP, account)`, and cross-IP global-account budgets.
     pub fn check_login_ip_and_account(&self, client_ip: &str, account: &str) -> bool {
         let ip_ok = self.login_ip_failures.check_allowed(
             client_ip,
@@ -528,13 +575,22 @@ impl AuthRateLimiter {
             LOGIN_WINDOW,
             MAX_LOGIN_FAILURES_PER_WINDOW,
         );
-        ip_ok && acct_ok
+        let global_acct_key = Self::login_global_account_key(account);
+        let global_ok = self.login_global_account_failures.check_allowed(
+            &global_acct_key,
+            LOGIN_WINDOW,
+            MAX_LOGIN_GLOBAL_ACCOUNT_FAILURES_PER_WINDOW,
+        );
+        ip_ok && acct_ok && global_ok
     }
 
     pub fn record_login_ip_and_account_failure(&self, client_ip: &str, account: &str) {
         self.login_ip_failures.record_event(client_ip, LOGIN_WINDOW);
         let acct_key = Self::login_account_key(client_ip, account);
         self.login_failures.record_event(&acct_key, LOGIN_WINDOW);
+        let global_acct_key = Self::login_global_account_key(account);
+        self.login_global_account_failures
+            .record_event(&global_acct_key, LOGIN_WINDOW);
     }
 
     /// Clear per-(IP, account) failures on successful login without resetting per-IP failure budget.
@@ -591,6 +647,7 @@ impl AuthRateLimiter {
     pub fn prune_expired(&self) {
         self.login_ip_failures.prune_expired();
         self.login_failures.prune_expired();
+        self.login_global_account_failures.prune_expired();
         self.password_failures.prune_expired();
         self.register_attempts.prune_expired();
     }
@@ -608,6 +665,7 @@ impl AuthRateLimiter {
     pub fn total_keys_len(&self) -> usize {
         self.login_ip_failures.len()
             + self.login_failures.len()
+            + self.login_global_account_failures.len()
             + self.password_failures.len()
             + self.register_attempts.len()
     }
@@ -724,5 +782,33 @@ mod tests {
             .expect("bob allowed on same IP");
         ok_guard.commit_success();
         assert!(!limiter.has_login_failure_entry(ip, "bob"));
+    }
+
+    #[test]
+    fn test_cross_ip_global_account_limit_blocks_distributed_proxy_pool_attack() {
+        let limiter = AuthRateLimiter::default();
+        let victim = "victim_account";
+
+        // 30 distinct IPs each fail once against `victim_account`
+        for idx in 0..MAX_LOGIN_GLOBAL_ACCOUNT_FAILURES_PER_WINDOW {
+            let ip = format!("203.0.113.{}", idx + 1);
+            let guard = limiter
+                .try_reserve_login_attempt(&ip, victim)
+                .expect("within cross-IP global account threshold");
+            guard.commit_failure();
+        }
+
+        // 31st distinct IP targeting the same victim MUST be blocked by cross-IP account cap
+        assert!(
+            limiter
+                .try_reserve_login_attempt("198.51.100.200", victim)
+                .is_none(),
+            "distributed brute force across rotating IPs must hit global account cap"
+        );
+        // Unrelated account on that 31st IP is still unaffected
+        let other = limiter
+            .try_reserve_login_attempt("198.51.100.200", "unrelated_user")
+            .expect("unrelated account unaffected");
+        other.commit_success();
     }
 }

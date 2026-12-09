@@ -17,6 +17,7 @@ const QUOTE_MEM_CACHE_TTL_SECS: i64 = 2 * 60;
 const QUOTE_TIMEOUT_SECS: u64 = 3;
 const QUOTE_RATE_LIMIT_PER_MIN: usize = 60;
 const QUOTE_FORCE_REFRESH_RATE_LIMIT_PER_MIN: usize = 8;
+const QUOTE_UPSTREAM_SERVICE: &str = "quote:hitokoto";
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct QuoteQuery {
@@ -423,29 +424,52 @@ pub(crate) async fn get_daily_quote(
     let tiered = TieredCache::memory_only(&state);
     let quote = tiered
         .get_or_load_mem(&cache_key, force_refresh, || async {
+            if state.upstream_breaker.is_open(QUOTE_UPSTREAM_SERVICE) {
+                return None;
+            }
             let url = match hitokoto_cat {
                 Some(c) => format!("https://v1.hitokoto.cn/?c={c}&encode=json"),
                 None => "https://v1.hitokoto.cn/?encode=json".to_string(),
             };
 
-            let resp = state
+            let resp = match state
                 .http_client
                 .get(&url)
                 .timeout(Duration::from_secs(QUOTE_TIMEOUT_SECS))
                 .send()
                 .await
-                .ok()?;
-            if !resp.status().is_success() {
-                return None;
-            }
-            let body = read_json_capped::<Value>(resp, DEFAULT_UPSTREAM_MAX_BYTES)
-                .await
-                .ok()?;
-            let text = body
+            {
+                Ok(r) if r.status().is_success() => r,
+                _ => {
+                    state
+                        .upstream_breaker
+                        .record_default_failure(QUOTE_UPSTREAM_SERVICE);
+                    return None;
+                }
+            };
+            let body = match read_json_capped::<Value>(resp, DEFAULT_UPSTREAM_MAX_BYTES).await {
+                Ok(v) => v,
+                Err(_) => {
+                    state
+                        .upstream_breaker
+                        .record_default_failure(QUOTE_UPSTREAM_SERVICE);
+                    return None;
+                }
+            };
+            let Some(text) = body
                 .get("hitokoto")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
-                .filter(|s| !s.is_empty())?;
+                .filter(|s| !s.is_empty())
+            else {
+                state
+                    .upstream_breaker
+                    .record_default_failure(QUOTE_UPSTREAM_SERVICE);
+                return None;
+            };
+            state
+                .upstream_breaker
+                .record_success(QUOTE_UPSTREAM_SERVICE);
 
             let from = body
                 .get("from")

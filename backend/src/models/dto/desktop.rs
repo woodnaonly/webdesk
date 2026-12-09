@@ -351,6 +351,12 @@ impl DesktopConfig {
     pub fn validate(&self) -> Result<(), String> {
         crate::models::validators::validate_desktop_config(self)
     }
+
+    /// Validate incoming user config fields while permitting production same-origin `blob:https://...`
+    /// URLs matching configured trusted `allowed_origins`.
+    pub fn validate_with_origins(&self, allowed_origins: &[String]) -> Result<(), String> {
+        crate::models::validators::validate_desktop_config_with_origins(self, allowed_origins)
+    }
 }
 
 pub(crate) fn default_active_engine_id() -> String {

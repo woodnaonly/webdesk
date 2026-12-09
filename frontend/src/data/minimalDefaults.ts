@@ -138,15 +138,6 @@ export const MINIMAL_DEFAULT_SEARCH_ENGINES: SearchEngine[] = [
 
 export const MINIMAL_DEFAULT_DOCK: DockItem[] = [
   {
-    id: 'dock-ai-assistant',
-    type: 'tool',
-    name: 'AI助手',
-    icon: '',
-    iconText: 'AI',
-    bgColor: '#4F46E5',
-    action: 'ai-chat',
-  },
-  {
     id: 'dock-settings',
     type: 'system',
     name: '设置',

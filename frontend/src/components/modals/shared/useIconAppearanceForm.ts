@@ -1,6 +1,6 @@
 import { useCallback, useState } from 'react';
 import { directoryApi } from '@/api/endpoints';
-import { CUSTOM_ICON_BG_SWATCHES } from '@/data/defaultPresets';
+import { CUSTOM_ICON_BG_SWATCHES } from '@/data/constants';
 import { useIconFileUpload, type IconUploadMessageOverrides } from '@/hooks/useIconFileUpload';
 import { useIdbAssetUrl } from '@/hooks/useIdbAssetUrl';
 import type { ItemSize } from '@/types';

@@ -1,377 +1,59 @@
 use std::{
-    cmp::Reverse,
-    collections::{BinaryHeap, HashMap},
+    collections::HashMap,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex as StdMutex, Weak,
+        Arc,
     },
     time::{Duration, Instant},
 };
 
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use chrono::{Duration as ChronoDuration, Utc};
 use sqlx::SqlitePool;
-use tokio::sync::{watch, Mutex, OwnedSemaphorePermit, RwLock, Semaphore};
+use tokio::sync::{watch, Mutex, RwLock, Semaphore};
 
-use crate::{config::AppConfig, db, infra::rate_limit, net_guard, seed};
+use crate::{
+    config::AppConfig,
+    db,
+    infra::{memory_cache::exceeds_json_byte_limit, rate_limit},
+    net_guard, seed,
+};
 
-pub use crate::infra::rate_limit::{
-    AuthRateLimiter, ShardedRateLimiter, DEFAULT_AUTH_RATE_LIMIT_SHARDS, DEFAULT_RATE_LIMIT_SHARDS,
-    MAX_LOGIN_FAILURES_PER_WINDOW, MAX_LOGIN_IP_FAILURES_PER_WINDOW,
-    MAX_PASSWORD_FAILURES_PER_WINDOW, MAX_RATE_LIMIT_KEYS, MAX_SHARES_PER_WINDOW, SHARE_WINDOW,
+pub use crate::infra::{
+    circuit_breaker::{
+        UpstreamCircuitBreaker, MAX_UPSTREAM_BREAKER_ENTRIES, UPSTREAM_BREAKER_COOLDOWN,
+        UPSTREAM_BREAKER_FAILURE_THRESHOLD,
+    },
+    maintenance::{spawn_cache_cleanup_task, CACHE_CLEANUP_INTERVAL_SECS},
+    memory_cache::{
+        BoundedMemoryCache, MemoryCacheEntry, MAX_MEMORY_CACHE_ENTRIES,
+        MAX_MEMORY_CACHE_ENTRY_BYTES, MAX_MEMORY_CACHE_TOTAL_BYTES, MAX_MEMORY_CACHE_TTL_SECS,
+    },
+    metrics::AppMetrics,
+    rate_limit::{
+        AuthRateLimiter, ShardedRateLimiter, AUTH_RATE_LIMIT_CAPACITY,
+        DEFAULT_AUTH_RATE_LIMIT_SHARDS, DEFAULT_RATE_LIMIT_SHARDS, MAX_LOGIN_FAILURES_PER_WINDOW,
+        MAX_LOGIN_GLOBAL_ACCOUNT_FAILURES_PER_WINDOW, MAX_LOGIN_IP_FAILURES_PER_WINDOW,
+        MAX_PASSWORD_FAILURES_PER_WINDOW, MAX_RATE_LIMIT_KEYS, MAX_SHARES_PER_WINDOW,
+        METRICS_RATE_LIMIT_CAPACITY, PROXY_RATE_LIMIT_CAPACITY, SEARCH_RATE_LIMIT_CAPACITY,
+        SHARE_RATE_LIMIT_CAPACITY, SHARE_WINDOW, UPLOAD_RATE_LIMIT_CAPACITY,
+        WIDGET_RATE_LIMIT_CAPACITY, WRITE_RATE_LIMIT_CAPACITY,
+    },
 };
 
 use super::presets::PresetsFile;
 
-pub const MAX_MEMORY_CACHE_ENTRIES: usize = 2048;
-pub const MAX_MEMORY_CACHE_ENTRY_BYTES: usize = 256 * 1024; // 256 KB per-entry L1 cap
-pub const MAX_MEMORY_CACHE_TOTAL_BYTES: usize = 32 * 1024 * 1024; // 32 MB total L1 RAM byte budget
-pub const MAX_MEMORY_CACHE_TTL_SECS: i64 = 900; // 15-minute max TTL in memory cache (longer TTLs persist in SQLite)
-pub const CACHE_CLEANUP_INTERVAL_SECS: u64 = 10 * 60; // Purge expired SQLite cache every 10 minutes
 pub const MAX_AUTH_USER_CACHE_ENTRIES: usize = 2048;
 pub const AUTH_USER_CACHE_TTL: Duration = Duration::from_secs(45);
-pub const MAX_CONCURRENT_ANON_AI_STREAMS: usize = 6;
-pub const MAX_CONCURRENT_ANON_AI_STREAMS_PER_IP: usize = 2;
 pub const MAX_CONCURRENT_DIRECTORY_PROBES: usize = 16;
-pub const UPSTREAM_BREAKER_FAILURE_THRESHOLD: u32 = 2;
-pub const UPSTREAM_BREAKER_COOLDOWN: Duration = Duration::from_secs(30);
 pub const ARGON2_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const MAX_SINGLEFLIGHT_LOCKS: usize = 4096;
 pub const HEALTH_PROBE_CACHE_TTL: Duration = Duration::from_secs(10);
 pub const SHUTDOWN_CLEANUP_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
-const MEMORY_CACHE_ENTRY_OVERHEAD_BYTES: usize = 128;
-
-/// Lightweight zero-dependency atomic metrics counters for optional Prometheus `/metrics` export.
-#[derive(Debug, Default)]
-pub struct AppMetrics {
-    pub http_requests_total: AtomicU64,
-    pub http_requests_2xx: AtomicU64,
-    pub http_requests_3xx: AtomicU64,
-    pub http_requests_4xx: AtomicU64,
-    pub http_requests_5xx: AtomicU64,
-    pub http_rate_limited_total: AtomicU64,
-    pub cache_l1_hits: AtomicU64,
-    pub cache_l1_misses: AtomicU64,
-    pub cache_l2_hits: AtomicU64,
-    pub cache_l2_misses: AtomicU64,
-    pub ai_streams_started: AtomicU64,
-    pub ai_stream_errors: AtomicU64,
-}
-
-impl AppMetrics {
-    pub fn record_http_status(&self, status_code: u16) {
-        self.http_requests_total.fetch_add(1, Ordering::Relaxed);
-        match status_code {
-            200..=299 => {
-                self.http_requests_2xx.fetch_add(1, Ordering::Relaxed);
-            }
-            300..=399 => {
-                self.http_requests_3xx.fetch_add(1, Ordering::Relaxed);
-            }
-            400..=499 => {
-                self.http_requests_4xx.fetch_add(1, Ordering::Relaxed);
-                if status_code == 429 {
-                    self.http_rate_limited_total.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-            500..=599 => {
-                self.http_requests_5xx.fetch_add(1, Ordering::Relaxed);
-            }
-            _ => {}
-        }
-    }
-}
 
 const SINGLEFLIGHT_CLEANUP_THRESHOLD: usize = 256;
 // Kept in sync with `infra::rate_limit::MAX_REGISTERS_PER_WINDOW` (checked by contract_parity.rs).
 const MAX_REGISTERS_PER_WINDOW: usize = 15;
 const _: () = assert!(MAX_REGISTERS_PER_WINDOW == rate_limit::MAX_REGISTERS_PER_WINDOW);
-
-/// Iteratively estimate the serialized JSON byte footprint of a `serde_json::Value`,
-/// short-circuiting as soon as the accumulator exceeds `limit`.
-fn exceeds_json_byte_limit(root: &serde_json::Value, limit: usize) -> bool {
-    let mut total = 0usize;
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        let delta = match node {
-            serde_json::Value::Null => 4,
-            serde_json::Value::Bool(b) => {
-                if *b {
-                    4
-                } else {
-                    5
-                }
-            }
-            serde_json::Value::Number(_) => 16,
-            serde_json::Value::String(s) => s.len().saturating_add(2),
-            serde_json::Value::Array(items) => {
-                for item in items {
-                    stack.push(item);
-                }
-                items.len().saturating_add(2)
-            }
-            serde_json::Value::Object(map) => {
-                let mut key_bytes = 2usize;
-                for (k, v) in map {
-                    key_bytes = key_bytes.saturating_add(k.len().saturating_add(4));
-                    stack.push(v);
-                }
-                key_bytes
-            }
-        };
-        total = total.saturating_add(delta);
-        if total > limit {
-            return true;
-        }
-    }
-    false
-}
-
-/// RAII guard that automatically decrements and cleans up per-IP active anonymous AI stream count on drop.
-#[derive(Debug)]
-pub struct AnonAiIpStreamGuard {
-    map: Arc<std::sync::Mutex<HashMap<String, usize>>>,
-    ip_key: String,
-}
-
-impl Drop for AnonAiIpStreamGuard {
-    fn drop(&mut self) {
-        let mut guard = self.map.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(count) = guard.get_mut(&self.ip_key) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                guard.remove(&self.ip_key);
-            }
-        }
-    }
-}
-
-#[derive(Debug)]
-pub enum AiStreamLease {
-    Authenticated(OwnedSemaphorePermit),
-    Anonymous {
-        _global_permit: OwnedSemaphorePermit,
-        _ip_guard: AnonAiIpStreamGuard,
-    },
-}
-
-#[derive(Debug)]
-pub struct MemoryCacheEntry {
-    pub value_json: Arc<str>,
-    pub expires_at: DateTime<Utc>,
-    pub estimated_bytes: usize,
-    pub last_access_seq: AtomicU64,
-}
-
-impl Clone for MemoryCacheEntry {
-    fn clone(&self) -> Self {
-        Self {
-            value_json: Arc::clone(&self.value_json),
-            expires_at: self.expires_at,
-            estimated_bytes: self.estimated_bytes,
-            last_access_seq: AtomicU64::new(self.last_access_seq.load(Ordering::Relaxed)),
-        }
-    }
-}
-
-/// Byte- and count-bounded L1 memory cache storing compact serialized JSON (`Arc<str>`)
-/// with exact O(log N) lazy min-heap LRU eviction so reads only need a shared `RwLock::read`
-/// and writes never perform full-map O(N) scans under the global write lock.
-#[derive(Debug, Default)]
-pub struct BoundedMemoryCache {
-    entries: HashMap<String, MemoryCacheEntry>,
-    lru_heap: BinaryHeap<Reverse<(u64, String)>>,
-    total_bytes: usize,
-}
-
-impl BoundedMemoryCache {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    pub fn total_bytes(&self) -> usize {
-        self.total_bytes
-    }
-
-    pub fn get(&self, key: &str) -> Option<&MemoryCacheEntry> {
-        self.entries.get(key)
-    }
-
-    fn rebuild_heap(&mut self) {
-        self.lru_heap.clear();
-        for (k, entry) in &self.entries {
-            let seq = entry.last_access_seq.load(Ordering::Relaxed);
-            self.lru_heap.push(Reverse((seq, k.clone())));
-        }
-    }
-
-    fn compact_heap_if_needed(&mut self) {
-        let threshold = self.entries.len().saturating_mul(2).max(64);
-        if self.lru_heap.len() > threshold {
-            self.rebuild_heap();
-        }
-    }
-
-    fn remove_key(&mut self, key: &str) -> bool {
-        if let Some(removed) = self.entries.remove(key) {
-            self.total_bytes = self.total_bytes.saturating_sub(removed.estimated_bytes);
-            true
-        } else {
-            false
-        }
-    }
-
-    fn evict_one(&mut self, now: DateTime<Utc>) -> bool {
-        while let Some(Reverse((recorded_seq, candidate_key))) = self.lru_heap.pop() {
-            let Some(entry) = self.entries.get(&candidate_key) else {
-                continue;
-            };
-            if entry.expires_at <= now {
-                self.remove_key(&candidate_key);
-                return true;
-            }
-            let current_seq = entry.last_access_seq.load(Ordering::Relaxed);
-            if current_seq > recorded_seq {
-                // Accessed more recently since heap insertion; re-insert with latest seq.
-                self.lru_heap.push(Reverse((current_seq, candidate_key)));
-                continue;
-            }
-            // Exact global minimum `last_access_seq` -> evict.
-            self.remove_key(&candidate_key);
-            return true;
-        }
-        // Fallback if heap was unexpectedly empty while entries remain
-        if let Some(any_key) = self.entries.keys().next().cloned() {
-            return self.remove_key(&any_key);
-        }
-        false
-    }
-
-    pub fn prune_expired(&mut self, now: DateTime<Utc>) {
-        let before = self.entries.len();
-        self.entries.retain(|_, entry| entry.expires_at > now);
-        if self.entries.len() != before {
-            self.total_bytes = self
-                .entries
-                .values()
-                .fold(0usize, |acc, e| acc.saturating_add(e.estimated_bytes));
-            self.rebuild_heap();
-        }
-    }
-
-    fn insert(
-        &mut self,
-        key: String,
-        value_json: Arc<str>,
-        expires_at: DateTime<Utc>,
-        seq: u64,
-        now: DateTime<Utc>,
-    ) {
-        let estimated_bytes = key
-            .len()
-            .saturating_add(value_json.len())
-            .saturating_add(MEMORY_CACHE_ENTRY_OVERHEAD_BYTES);
-
-        if estimated_bytes > MAX_MEMORY_CACHE_TOTAL_BYTES {
-            return;
-        }
-
-        // Remove existing version of the same key first so total_bytes stays exact.
-        self.remove_key(&key);
-
-        while !self.entries.is_empty()
-            && (self.entries.len() >= MAX_MEMORY_CACHE_ENTRIES
-                || self.total_bytes.saturating_add(estimated_bytes) > MAX_MEMORY_CACHE_TOTAL_BYTES)
-        {
-            if !self.evict_one(now) {
-                break;
-            }
-        }
-
-        self.total_bytes = self.total_bytes.saturating_add(estimated_bytes);
-        self.lru_heap.push(Reverse((seq, key.clone())));
-        self.entries.insert(
-            key,
-            MemoryCacheEntry {
-                value_json,
-                expires_at,
-                estimated_bytes,
-                last_access_seq: AtomicU64::new(seq),
-            },
-        );
-        self.compact_heap_if_needed();
-    }
-}
-
-/// Lightweight per-upstream short-lived circuit breaker / negative failure cache
-/// to avoid repeatedly blocking for 5~10s when an external third-party API is unreachable.
-#[derive(Debug, Default)]
-pub struct UpstreamCircuitBreaker {
-    states: StdMutex<HashMap<String, UpstreamCircuitState>>,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct UpstreamCircuitState {
-    consecutive_failures: u32,
-    open_until: Option<Instant>,
-}
-
-impl UpstreamCircuitBreaker {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn is_open(&self, service: &str) -> bool {
-        let now = Instant::now();
-        let mut guard = self.states.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(state) = guard.get_mut(service) else {
-            return false;
-        };
-        match state.open_until {
-            Some(until) if until > now => true,
-            Some(_) => {
-                // Cooldown elapsed: allow a half-open probe and clear open marker
-                state.open_until = None;
-                false
-            }
-            None => false,
-        }
-    }
-
-    pub fn record_success(&self, service: &str) {
-        let mut guard = self.states.lock().unwrap_or_else(|e| e.into_inner());
-        guard.remove(service);
-    }
-
-    pub fn record_failure(&self, service: &str, threshold: u32, cooldown: Duration) {
-        let mut guard = self.states.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = guard
-            .entry(service.to_string())
-            .or_insert(UpstreamCircuitState {
-                consecutive_failures: 0,
-                open_until: None,
-            });
-        entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
-        if entry.consecutive_failures >= threshold.max(1) {
-            entry.open_until = Some(Instant::now() + cooldown);
-        }
-    }
-
-    pub fn record_default_failure(&self, service: &str) {
-        self.record_failure(
-            service,
-            UPSTREAM_BREAKER_FAILURE_THRESHOLD,
-            UPSTREAM_BREAKER_COOLDOWN,
-        );
-    }
-}
 
 #[derive(Debug, Clone)]
 pub struct AuthUserCacheEntry {
@@ -399,14 +81,9 @@ pub struct AppState {
     pub presets: Arc<PresetsFile>,
     pub http_client: reqwest::Client,
     pub icon_http_client: reqwest::Client,
-    pub ai_http_client: reqwest::Client,
-    pub ai_local_http_client: reqwest::Client,
     pub daily_hot_http_client: reqwest::Client,
     pub argon2_semaphore: Arc<Semaphore>,
-    pub ai_stream_semaphore: Arc<Semaphore>,
-    pub anon_ai_stream_semaphore: Arc<Semaphore>,
     pub directory_probe_semaphore: Arc<Semaphore>,
-    anon_ai_ip_streams: Arc<std::sync::Mutex<HashMap<String, usize>>>,
     pub memory_cache: RwLock<BoundedMemoryCache>,
     pub auth_user_cache: RwLock<HashMap<String, AuthUserCacheEntry>>,
     pub upstream_breaker: UpstreamCircuitBreaker,
@@ -417,9 +94,9 @@ pub struct AppState {
     pub proxy_rate_limiter: ShardedRateLimiter,
     pub search_rate_limiter: ShardedRateLimiter,
     pub widget_rate_limiter: ShardedRateLimiter,
-    pub ai_rate_limiter: ShardedRateLimiter,
     pub upload_rate_limiter: ShardedRateLimiter,
     pub write_rate_limiter: ShardedRateLimiter,
+    pub metrics_rate_limiter: ShardedRateLimiter,
     pub metrics: Arc<AppMetrics>,
     pub started_at: Instant,
     health_probe_cache: Mutex<Option<(Instant, bool)>>,
@@ -448,14 +125,8 @@ impl AppState {
     ) -> Self {
         let http_client = net_guard::build_general_http_client();
         let icon_http_client = net_guard::build_icon_http_client(5);
-        let ai_http_client = net_guard::build_ai_http_client(false);
-        let ai_local_http_client =
-            net_guard::build_ai_local_http_client(config.ai_allowed_local_hosts.clone());
         let daily_hot_http_client = net_guard::build_daily_hot_http_client();
         let argon2_semaphore = Arc::new(Semaphore::new(config.argon2_max_concurrency.max(1)));
-        let ai_stream_semaphore = Arc::new(Semaphore::new(config.max_concurrent_ai_streams.max(1)));
-        let anon_ai_stream_semaphore =
-            Arc::new(Semaphore::new(MAX_CONCURRENT_ANON_AI_STREAMS.max(1)));
         let directory_probe_semaphore =
             Arc::new(Semaphore::new(MAX_CONCURRENT_DIRECTORY_PROBES.max(1)));
         let (shutdown_tx, _) = watch::channel(false);
@@ -467,27 +138,46 @@ impl AppState {
             presets,
             http_client,
             icon_http_client,
-            ai_http_client,
-            ai_local_http_client,
             daily_hot_http_client,
             argon2_semaphore,
-            ai_stream_semaphore,
-            anon_ai_stream_semaphore,
             directory_probe_semaphore,
-            anon_ai_ip_streams: Arc::new(std::sync::Mutex::new(HashMap::new())),
             memory_cache: RwLock::new(BoundedMemoryCache::new()),
             auth_user_cache: RwLock::new(HashMap::new()),
             upstream_breaker: UpstreamCircuitBreaker::new(),
             singleflight_locks: std::sync::Mutex::new(HashMap::new()),
             cache_access_seq: AtomicU64::new(1),
-            auth_rate_limiter: AuthRateLimiter::default(),
-            share_rate_limiter: ShardedRateLimiter::default(),
-            proxy_rate_limiter: ShardedRateLimiter::default(),
-            search_rate_limiter: ShardedRateLimiter::default(),
-            widget_rate_limiter: ShardedRateLimiter::default(),
-            ai_rate_limiter: ShardedRateLimiter::default(),
-            upload_rate_limiter: ShardedRateLimiter::default(),
-            write_rate_limiter: ShardedRateLimiter::default(),
+            auth_rate_limiter: AuthRateLimiter::new(
+                DEFAULT_AUTH_RATE_LIMIT_SHARDS,
+                AUTH_RATE_LIMIT_CAPACITY,
+            ),
+            share_rate_limiter: ShardedRateLimiter::new(
+                DEFAULT_RATE_LIMIT_SHARDS,
+                SHARE_RATE_LIMIT_CAPACITY,
+            ),
+            proxy_rate_limiter: ShardedRateLimiter::new(
+                DEFAULT_RATE_LIMIT_SHARDS,
+                PROXY_RATE_LIMIT_CAPACITY,
+            ),
+            search_rate_limiter: ShardedRateLimiter::new(
+                DEFAULT_RATE_LIMIT_SHARDS,
+                SEARCH_RATE_LIMIT_CAPACITY,
+            ),
+            widget_rate_limiter: ShardedRateLimiter::new(
+                DEFAULT_RATE_LIMIT_SHARDS,
+                WIDGET_RATE_LIMIT_CAPACITY,
+            ),
+            upload_rate_limiter: ShardedRateLimiter::new(
+                DEFAULT_AUTH_RATE_LIMIT_SHARDS,
+                UPLOAD_RATE_LIMIT_CAPACITY,
+            ),
+            write_rate_limiter: ShardedRateLimiter::new(
+                DEFAULT_AUTH_RATE_LIMIT_SHARDS,
+                WRITE_RATE_LIMIT_CAPACITY,
+            ),
+            metrics_rate_limiter: ShardedRateLimiter::new(
+                DEFAULT_AUTH_RATE_LIMIT_SHARDS,
+                METRICS_RATE_LIMIT_CAPACITY,
+            ),
             metrics: Arc::new(AppMetrics::default()),
             started_at: Instant::now(),
             health_probe_cache: Mutex::new(None),
@@ -718,9 +408,9 @@ impl AppState {
         self.proxy_rate_limiter.prune_expired();
         self.search_rate_limiter.prune_expired();
         self.widget_rate_limiter.prune_expired();
-        self.ai_rate_limiter.prune_expired();
         self.upload_rate_limiter.prune_expired();
         self.write_rate_limiter.prune_expired();
+        self.metrics_rate_limiter.prune_expired();
     }
 
     /// Acquire a per-key async Mutex for coalescing concurrent upstream cache-miss requests (Singleflight).
@@ -752,53 +442,6 @@ impl AppState {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         map.retain(|_, lock| Arc::strong_count(lock) > 1);
-    }
-
-    pub fn try_acquire_authed_ai_stream(&self) -> Option<AiStreamLease> {
-        Arc::clone(&self.ai_stream_semaphore)
-            .try_acquire_owned()
-            .ok()
-            .map(AiStreamLease::Authenticated)
-    }
-
-    /// Acquire an isolated anonymous AI concurrency lease:
-    /// enforces both `MAX_CONCURRENT_ANON_AI_STREAMS_PER_IP` (2 per normalized IP)
-    /// and `MAX_CONCURRENT_ANON_AI_STREAMS` (6 total anonymous requests),
-    /// leaving authenticated users' `ai_stream_semaphore` completely untouched.
-    pub fn try_acquire_anon_ai_stream(&self, norm_ip: &str) -> Option<AiStreamLease> {
-        let ip_guard = {
-            let mut map = self
-                .anon_ai_ip_streams
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let active = map.get(norm_ip).copied().unwrap_or(0);
-            if active >= MAX_CONCURRENT_ANON_AI_STREAMS_PER_IP {
-                return None;
-            }
-            *map.entry(norm_ip.to_string()).or_insert(0) = active + 1;
-            AnonAiIpStreamGuard {
-                map: Arc::clone(&self.anon_ai_ip_streams),
-                ip_key: norm_ip.to_string(),
-            }
-        };
-
-        let global_permit = Arc::clone(&self.anon_ai_stream_semaphore)
-            .try_acquire_owned()
-            .ok()?;
-
-        Some(AiStreamLease::Anonymous {
-            _global_permit: global_permit,
-            _ip_guard: ip_guard,
-        })
-    }
-
-    pub fn active_anon_ai_streams_for_ip(&self, norm_ip: &str) -> usize {
-        self.anon_ai_ip_streams
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(norm_ip)
-            .copied()
-            .unwrap_or(0)
     }
 
     /// Zero-copy read of compact serialized JSON from L1 memory cache.
@@ -853,87 +496,6 @@ impl AppState {
         };
         self.mem_cache_set_raw(key, raw_json, ttl_secs).await;
     }
-}
-
-/// Spawn a background periodic task that purges expired rows from SQLite `cache_entries` & `shares`.
-/// Exits immediately when `shutdown_rx` signals `true` or when `AppState` is dropped.
-pub fn spawn_cache_cleanup_task(
-    weak_state: Weak<AppState>,
-    mut shutdown_rx: watch::Receiver<bool>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(Duration::from_secs(CACHE_CLEANUP_INTERVAL_SECS));
-        // First tick fires immediately; skip since init_app_state already ran an initial purge
-        ticker.tick().await;
-
-        loop {
-            if *shutdown_rx.borrow() {
-                break;
-            }
-            tokio::select! {
-                biased;
-                changed = shutdown_rx.changed() => {
-                    if changed.is_err() || *shutdown_rx.borrow() {
-                        break;
-                    }
-                    continue;
-                }
-                _ = ticker.tick() => {}
-            }
-
-            if *shutdown_rx.borrow() {
-                break;
-            }
-            let Some(state) = weak_state.upgrade() else {
-                break;
-            };
-            if state.db.is_closed() {
-                break;
-            }
-            state.prune_idle_singleflight_locks();
-            state.prune_expired_auth_cache().await;
-            state.prune_expired_memory_cache().await;
-            state.prune_expired_rate_limiters().await;
-            match db::purge_expired_cache(&state.db).await {
-                Ok(removed) if removed > 0 => {
-                    tracing::debug!(removed, "Purged expired SQLite cache_entries");
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    tracing::warn!(error = %err, "Failed to purge expired SQLite cache_entries");
-                }
-            }
-            match db::purge_expired_shares(&state.db).await {
-                Ok(removed) if removed > 0 => {
-                    tracing::debug!(removed, "Purged expired SQLite shares");
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    tracing::warn!(error = %err, "Failed to purge expired SQLite shares");
-                }
-            }
-            match db::cleanup_orphan_uploads(
-                &state.db,
-                std::path::Path::new(&state.config.upload_dir),
-            )
-            .await
-            {
-                Ok(reclaimed) if reclaimed > 0 => {
-                    tracing::info!(reclaimed, "Reclaimed orphaned upload records and files");
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    tracing::warn!(error = %err, "Failed to cleanup orphaned upload files");
-                }
-            }
-            if let Err(err) = db::wal_checkpoint_passive(&state.db).await {
-                tracing::debug!(error = %err, "Periodic PRAGMA wal_checkpoint(PASSIVE) failed");
-            }
-            if let Err(err) = db::optimize_db(&state.db).await {
-                tracing::debug!(error = %err, "Periodic PRAGMA optimize failed");
-            }
-        }
-    })
 }
 
 #[cfg(test)]

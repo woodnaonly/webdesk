@@ -30,6 +30,7 @@ import {
   getAuthStorageMode,
   getAuthToken,
   getServerBaseUrl,
+  hasExtensionHostPermission,
   hydrateExtensionStorage,
   isDefaultPermittedServer,
   isNonLoopbackHttpServerUrl,
@@ -876,13 +877,38 @@ describe('Extension MV3 Core Reliability, Security Filtering & Protocol Parity',
       assert.equal(isIpv6LiteralHost('127.0.0.1'), false);
       assert.equal(isIpv6LiteralHost('localhost:3000'), false);
 
-      // Official cloud server -> resident builtinAllowed
+      // Official cloud server -> resident builtinAllowed (never revocable),
+      // yet still checks/requests actual runtime permission for Firefox MV3 compatibility
       assert.equal(isDefaultPermittedServer(DEFAULT_OFFICIAL_SERVER_URL), true);
       assert.deepEqual(resolveHostPermissionTarget(DEFAULT_OFFICIAL_SERVER_URL), {
         ok: true,
         builtinAllowed: true,
         pattern: 'https://webdesk.dyos.top/*',
       });
+
+      const chromePerms = (
+        globalRecord.chrome as {
+          permissions: {
+            contains: (req: { origins?: string[] }, cb?: (ok: boolean) => void) => Promise<boolean>;
+            request: (req: { origins?: string[] }, cb?: (ok: boolean) => void) => Promise<boolean>;
+          };
+        }
+      ).permissions;
+      const origContains = chromePerms.contains;
+      const containsCalls: string[][] = [];
+      chromePerms.contains = (req, cb) => {
+        containsCalls.push(req.origins ?? []);
+        cb?.(false);
+        return Promise.resolve(false);
+      };
+      assert.equal(await hasExtensionHostPermission(DEFAULT_OFFICIAL_SERVER_URL), false);
+      assert.deepEqual(containsCalls, [['https://webdesk.dyos.top/*']]);
+      chromePerms.contains = origContains;
+
+      const officialGrant = await requestServerHostPermission(DEFAULT_OFFICIAL_SERVER_URL);
+      assert.equal(officialGrant.granted, true);
+      assert.deepEqual(mock.requestedOrigins, [['https://webdesk.dyos.top/*']]);
+      mock.requestedOrigins.length = 0;
 
       // Localhost & 127.0.0.1 -> now on-demand optional_host_permissions (NOT resident!)
       assert.equal(isDefaultPermittedServer('http://localhost:3000'), false);
@@ -964,13 +990,18 @@ describe('Extension MV3 Core Reliability, Security Filtering & Protocol Parity',
       }
     });
 
-    it('revokes remote session on old server, clears local credentials via shared helper, and removes old optional_host_permissions on server switch', async () => {
-      installMockWindow();
-      const mock = installMockChrome();
+    it('revokes remote session on old server, clears local credentials & privacy caches via shared helper, and removes old optional_host_permissions on server switch', async () => {
+      const { localStorage } = installMockWindow();
+      const mock = installMockChrome({ enableSessionStorage: true });
 
       const oldCustomServer = 'https://old-desk.example.com:8443';
       setServerBaseUrl(oldCustomServer);
+      await setAuthStorageMode('session');
       setAuthToken('old-jwt-token-123');
+      localStorage.setItem(WEB_STORAGE_KEYS.BOUND_USER_ID, 'u1');
+      localStorage.setItem(`${WEB_STORAGE_KEYS.USER_CONFIG_PREFIX}u1`, '{"pages":["private"]}');
+      localStorage.setItem(`${WEB_STORAGE_KEYS.CLOUD_DIRTY_USER_PREFIX}u1`, '1');
+      localStorage.setItem(WEB_STORAGE_KEYS.GUEST_CONFIG, '{"pages":["guest"]}');
       mock.localStore.set(EXTENSION_STORAGE_KEYS.META, {
         pages: [{ id: 'p1', name: '工作台', folders: [] }],
         user: { id: 'u1', username: 'alice', nickname: 'Alice', avatar: null },
@@ -999,6 +1030,12 @@ describe('Extension MV3 Core Reliability, Security Filtering & Protocol Parity',
       assert.equal(getServerBaseUrl(), DEFAULT_OFFICIAL_SERVER_URL);
       assert.equal(getAuthToken(), null);
       assert.equal(mock.localStore.has(EXTENSION_STORAGE_KEYS.AUTH_TOKEN), false);
+      assert.equal(mock.sessionStore.has(EXTENSION_STORAGE_KEYS.AUTH_TOKEN), false);
+      // Session-mode switch clears BOUND_USER_ID and all SESSION_PRIVACY_PREFIXES while keeping guest config
+      assert.equal(localStorage.getItem(WEB_STORAGE_KEYS.BOUND_USER_ID), null);
+      assert.equal(localStorage.getItem(`${WEB_STORAGE_KEYS.USER_CONFIG_PREFIX}u1`), null);
+      assert.equal(localStorage.getItem(`${WEB_STORAGE_KEYS.CLOUD_DIRTY_USER_PREFIX}u1`), null);
+      assert.equal(localStorage.getItem(WEB_STORAGE_KEYS.GUEST_CONFIG), '{"pages":["guest"]}');
       assert.deepEqual(logoutCalls, [
         {
           url: 'https://old-desk.example.com:8443/api/v1/auth/logout',
@@ -1008,6 +1045,9 @@ describe('Extension MV3 Core Reliability, Security Filtering & Protocol Parity',
       assert.deepEqual(mock.removedOrigins, [['https://old-desk.example.com/*']]);
       assert.equal(switched.clearedMeta?.user, null);
       assert.equal(switched.clearedMeta?.pages.length, 1);
+
+      // Restore local mode for subsequent tests
+      await setAuthStorageMode('local');
 
       // Shared clearExtensionStoredMetadataUser also clears user while preserving pages
       mock.localStore.set(EXTENSION_STORAGE_KEYS.META, {
@@ -1668,7 +1708,7 @@ describe('Extension MV3 Core Reliability, Security Filtering & Protocol Parity',
         return ls;
       };
 
-      // Session mode without session token -> clears bound user id AND all user-scoped config/AI caches
+      // Session mode without session token -> clears bound user id AND all user-scoped privacy caches
       const lsSessionExpired = await runWithLocalStorage(
         {
           [EXTENSION_STORAGE_KEYS.AUTH_STORAGE_MODE]: 'session',
@@ -1678,18 +1718,16 @@ describe('Extension MV3 Core Reliability, Security Filtering & Protocol Parity',
         {
           [WEB_STORAGE_KEYS.BOUND_USER_ID]: 'u42',
           [`${WEB_STORAGE_KEYS.USER_CONFIG_PREFIX}u42`]: '{"pages":[]}',
-          [`${WEB_STORAGE_KEYS.AI_SESSIONS_USER_PREFIX}u42`]: '[{"id":"s1"}]',
-          [`${WEB_STORAGE_KEYS.AI_CONFIG_USER_PREFIX}u42`]: '{"apiKey":"sk-secret"}',
+          [`${WEB_STORAGE_KEYS.CLOUD_DIRTY_USER_PREFIX}u42`]: '1',
           [WEB_STORAGE_KEYS.GUEST_CONFIG]: '{"pages":["guest"]}',
         },
       );
       assert.equal(lsSessionExpired.getItem(WEB_STORAGE_KEYS.BOUND_USER_ID), null);
       assert.equal(lsSessionExpired.getItem(`${WEB_STORAGE_KEYS.USER_CONFIG_PREFIX}u42`), null);
       assert.equal(
-        lsSessionExpired.getItem(`${WEB_STORAGE_KEYS.AI_SESSIONS_USER_PREFIX}u42`),
+        lsSessionExpired.getItem(`${WEB_STORAGE_KEYS.CLOUD_DIRTY_USER_PREFIX}u42`),
         null,
       );
-      assert.equal(lsSessionExpired.getItem(`${WEB_STORAGE_KEYS.AI_CONFIG_USER_PREFIX}u42`), null);
       assert.equal(lsSessionExpired.getItem(WEB_STORAGE_KEYS.GUEST_CONFIG), '{"pages":["guest"]}');
 
       // Local mode without local token -> clears bound user id while preserving guest config
@@ -1723,13 +1761,11 @@ describe('Extension MV3 Core Reliability, Security Filtering & Protocol Parity',
       const { localStorage } = installMockWindow();
       localStorage.setItem(WEB_STORAGE_KEYS.BOUND_USER_ID, 'u99');
       localStorage.setItem(`${WEB_STORAGE_KEYS.USER_CONFIG_PREFIX}u99`, '{"pages":[]}');
-      localStorage.setItem(`${WEB_STORAGE_KEYS.AI_SESSIONS_USER_PREFIX}u99`, '[]');
-      localStorage.setItem(`${WEB_STORAGE_KEYS.AI_CONFIG_USER_PREFIX}u99`, '{}');
+      localStorage.setItem(`${WEB_STORAGE_KEYS.CLOUD_DIRTY_USER_PREFIX}u99`, '1');
       clearLocalAccountPrivacyCaches({ clearUserScopedCaches: true });
       assert.equal(localStorage.getItem(WEB_STORAGE_KEYS.BOUND_USER_ID), null);
       assert.equal(localStorage.getItem(`${WEB_STORAGE_KEYS.USER_CONFIG_PREFIX}u99`), null);
-      assert.equal(localStorage.getItem(`${WEB_STORAGE_KEYS.AI_SESSIONS_USER_PREFIX}u99`), null);
-      assert.equal(localStorage.getItem(`${WEB_STORAGE_KEYS.AI_CONFIG_USER_PREFIX}u99`), null);
+      assert.equal(localStorage.getItem(`${WEB_STORAGE_KEYS.CLOUD_DIRTY_USER_PREFIX}u99`), null);
     });
 
     it('awaits async onAdd and onBeforeCommit before deleting pending keys, preserves remaining badge count, and prevents cross-tab META user clobbering', async () => {
@@ -1836,7 +1872,7 @@ describe('Extension MV3 Core Reliability, Security Filtering & Protocol Parity',
       const { localStorage } = installMockWindow();
       localStorage.setItem(WEB_STORAGE_KEYS.BOUND_USER_ID, 'u77');
       localStorage.setItem(`${WEB_STORAGE_KEYS.USER_CONFIG_PREFIX}u77`, '{"pages":["mine"]}');
-      localStorage.setItem(`${WEB_STORAGE_KEYS.AI_SESSIONS_USER_PREFIX}u77`, '[{"id":"s1"}]');
+      localStorage.setItem(`${WEB_STORAGE_KEYS.CLOUD_DIRTY_USER_PREFIX}u77`, '1');
 
       let sessionRuntimeErr: { message: string } | undefined = { message: 'session transient I/O' };
       globalRecord.chrome = {
@@ -1875,10 +1911,7 @@ describe('Extension MV3 Core Reliability, Security Filtering & Protocol Parity',
         localStorage.getItem(`${WEB_STORAGE_KEYS.USER_CONFIG_PREFIX}u77`),
         '{"pages":["mine"]}',
       );
-      assert.equal(
-        localStorage.getItem(`${WEB_STORAGE_KEYS.AI_SESSIONS_USER_PREFIX}u77`),
-        '[{"id":"s1"}]',
-      );
+      assert.equal(localStorage.getItem(`${WEB_STORAGE_KEYS.CLOUD_DIRTY_USER_PREFIX}u77`), '1');
 
       // Now hydrateExtensionStorage() retries chrome.storage.session and recovers the live session token
       const mock = installMockChrome({ enableSessionStorage: true });
@@ -2050,7 +2083,7 @@ describe('Extension MV3 Core Reliability, Security Filtering & Protocol Parity',
       // 2. setAuthStorageMode('session') purges stale other-account caches and emits onAuthStorageModeChange
       localStorage.setItem(WEB_STORAGE_KEYS.BOUND_USER_ID, 'u-old');
       localStorage.setItem(`${WEB_STORAGE_KEYS.USER_CONFIG_PREFIX}u-old`, '{"pages":["old"]}');
-      localStorage.setItem(`${WEB_STORAGE_KEYS.AI_CONFIG_USER_PREFIX}u-old`, '{"key":"secret"}');
+      localStorage.setItem(`${WEB_STORAGE_KEYS.CLOUD_DIRTY_USER_PREFIX}u-old`, '1');
 
       const observedModes: string[] = [];
       const unsubMode = onAuthStorageModeChange((m) => observedModes.push(m));
@@ -2060,7 +2093,7 @@ describe('Extension MV3 Core Reliability, Security Filtering & Protocol Parity',
       assert.deepEqual(observedModes, ['session']);
       assert.equal(localStorage.getItem(WEB_STORAGE_KEYS.BOUND_USER_ID), null);
       assert.equal(localStorage.getItem(`${WEB_STORAGE_KEYS.USER_CONFIG_PREFIX}u-old`), null);
-      assert.equal(localStorage.getItem(`${WEB_STORAGE_KEYS.AI_CONFIG_USER_PREFIX}u-old`), null);
+      assert.equal(localStorage.getItem(`${WEB_STORAGE_KEYS.CLOUD_DIRTY_USER_PREFIX}u-old`), null);
 
       // 3. setServerBaseUrl invalidates Popup health cache key in chrome.storage.session
       mock.sessionStore.set(POPUP_HEALTH_CACHE_STORAGE_KEY, {

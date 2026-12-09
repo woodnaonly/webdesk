@@ -5,7 +5,8 @@ set -eu
 # 0. 当首参数以 '-' 开头时自动补全执行 `/app/webdesk-backend "$@"`；
 #    对于 `--init-env` / `--help` / `--version` / `--healthcheck` 等无需访问 `/app/data` 的离线 CLI 子命令，
 #    跳过 `/app/data` 初始化与权限检查并直接执行；其中 root 执行 `--init-env` 时自动对齐输出目录属主 UID:GID
-#    （避免 `0600` 的 `.env` 归属 root:root 导致非 root 宿主机用户无权读取）；
+#    （避免 `0600` 的 `.env` 归属 root:root 导致非 root 宿主机用户无权读取），
+#    root 执行 `--healthcheck` 时同样通过 `setpriv` 降权至 `webdesk (1000:1000)`；
 # 1. 根据 UPLOAD_DIR（默认 /app/data/uploads）与 DATABASE_URL 动态推导数据目录、SQLite DB 文件前缀
 #    以及同级上传暂存目录 .<basename>_tmp（例如 /app/data/.uploads_tmp）；
 # 2. 当以默认 root (UID 0) 启动时，兼容 cap_drop: ALL + cap_add: [CHOWN, SETUID, SETGID]（无 DAC_OVERRIDE），
@@ -62,7 +63,13 @@ case "${1:-}" in
         fi
         exec "$@"
         ;;
-      --help|-h|--version|-V|--healthcheck)
+      --healthcheck)
+        if [ "$(id -u)" = "0" ]; then
+          exec setpriv --reuid=webdesk --regid=webdesk --init-groups --inh-caps=-all -- "$@"
+        fi
+        exec "$@"
+        ;;
+      --help|-h|--version|-V)
         exec "$@"
         ;;
     esac
@@ -90,6 +97,11 @@ derive_db_path() {
       printf '%s' ""
       return 0
       ;;
+  esac
+  # 剥离 SQLite URI 风格的 file: 前缀（例如 sqlite:file:/app/data/webdesk.db?mode=rwc）
+  case "$_raw" in
+    file://*) _raw="${_raw#file://}" ;;
+    file:*)   _raw="${_raw#file:}" ;;
   esac
   # 剥离 ?mode=rwc 等查询串
   _raw="${_raw%%\?*}"
@@ -170,8 +182,7 @@ fix_tree_ownership_root() {
       exit 1
     fi
 
-    _non_webdesk="$(setpriv --reuid=webdesk --regid=webdesk --init-groups --inh-caps=-all -- find "$_dir" \( ! -uid 1000 -o ! -gid 1000 \) -print -quit 2>/dev/null || echo '__FIND_FAILED__')"
-    if [ "$_non_webdesk" = "__FIND_FAILED__" ]; then
+    if ! _non_webdesk="$(setpriv --reuid=webdesk --regid=webdesk --init-groups --inh-caps=-all -- find "$_dir" \( ! -uid 1000 -o ! -gid 1000 \) -print -quit 2>/dev/null)"; then
       echo "[docker-entrypoint] ERROR: webdesk (1000:1000) 无法完整遍历${_label} ${_dir} 子目录，存在不可访问的受限子目录。" >&2
       print_permission_remediation
       exit 1
@@ -223,7 +234,7 @@ if [ "$(id -u)" = "0" ]; then
   fix_tree_ownership_root "$UPLOAD_TMP_DIR" "上传暂存目录"
 
   if [ -n "$DB_FILE_PATH" ]; then
-    for db_file in "${DB_FILE_PATH}"*; do
+    for db_file in "$DB_FILE_PATH" "${DB_FILE_PATH}-wal" "${DB_FILE_PATH}-shm" "${DB_FILE_PATH}-journal"; do
       if [ -e "$db_file" ] && [ ! -L "$db_file" ]; then
         DB_OWNER="$(stat -c '%u:%g' "$db_file" 2>/dev/null || echo 'unknown')"
         if [ "$DB_OWNER" != "1000:1000" ]; then
@@ -256,7 +267,7 @@ ensure_dir_nonroot "$UPLOAD_DIR_EFF" "上传目录"
 ensure_dir_nonroot "$UPLOAD_TMP_DIR" "上传暂存目录"
 
 if [ -n "$DB_FILE_PATH" ]; then
-  for db_file in "${DB_FILE_PATH}"*; do
+  for db_file in "$DB_FILE_PATH" "${DB_FILE_PATH}-wal" "${DB_FILE_PATH}-shm" "${DB_FILE_PATH}-journal"; do
     if [ -e "$db_file" ] && [ ! -L "$db_file" ]; then
       if ! test -r "$db_file" -a -w "$db_file"; then
         echo "[docker-entrypoint] ERROR: 当前非 root 用户 ($(id -u):$(id -g)) 对 SQLite 文件 ${db_file} 缺少读写权限。" >&2
