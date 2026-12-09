@@ -1,6 +1,4 @@
 use std::{
-    net::SocketAddr,
-    path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -22,12 +20,9 @@ use webdesk_backend::{
     build_router,
     config::AppConfig,
     db, init_app_state,
-    models::{
-        validators::{
-            is_safe_relative_asset_path, validate_safe_icon_value, validate_safe_link_or_font_url,
-            validate_safe_wallpaper_value,
-        },
-        AppState,
+    models::validators::{
+        is_safe_relative_asset_path, validate_safe_icon_value, validate_safe_link_or_font_url,
+        validate_safe_wallpaper_value,
     },
     net_guard::{
         build_ai_http_client, build_general_http_client, build_icon_http_client,
@@ -36,52 +31,11 @@ use webdesk_backend::{
     routes::{ai::redact_ai_secrets, upload::validate_safe_svg},
 };
 
-struct HardeningServer {
-    base_url: String,
-    state: Arc<AppState>,
-    upload_dir: PathBuf,
-}
+mod common;
+use common::TestServer;
 
-impl Drop for HardeningServer {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.upload_dir);
-        let _ = std::fs::remove_dir_all(db::upload_temp_dir(&self.upload_dir));
-    }
-}
-
-async fn spawn_server_with(configure: impl FnOnce(&mut AppConfig)) -> HardeningServer {
-    let upload_dir =
-        std::env::temp_dir().join(format!("webdesk-hardening-{}", uuid::Uuid::new_v4()));
-    let mut cfg = AppConfig {
-        database_url: "sqlite::memory:".to_string(),
-        upload_dir: upload_dir.to_string_lossy().to_string(),
-        frontend_dist_dir: "__nonexistent_dist__".to_string(),
-        ..AppConfig::default()
-    };
-    configure(&mut cfg);
-
-    let state = init_app_state(cfg).await.expect("init hardening state");
-    let app = build_router(state.clone());
-
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind random port");
-    let addr = listener.local_addr().expect("local addr");
-
-    tokio::spawn(async move {
-        axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await
-        .expect("serve hardening test app");
-    });
-
-    HardeningServer {
-        base_url: format!("http://{addr}"),
-        state,
-        upload_dir,
-    }
+async fn spawn_server_with(configure: impl FnOnce(&mut AppConfig)) -> TestServer {
+    TestServer::spawn_with("webdesk-hardening", |cfg, _| configure(cfg)).await
 }
 
 async fn register_user(

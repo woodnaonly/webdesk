@@ -1,5 +1,5 @@
 use std::{
-    collections::{hash_map::RandomState, HashMap, VecDeque},
+    collections::{hash_map::RandomState, HashMap, HashSet, VecDeque},
     hash::BuildHasher,
     sync::Mutex as StdMutex,
     time::{Duration, Instant},
@@ -47,28 +47,65 @@ struct RateLimitShard {
 }
 
 impl RateLimitShard {
+    fn compact_order(&mut self) {
+        let mut seen = HashSet::with_capacity(self.buckets.len());
+        let buckets = &self.buckets;
+        self.order
+            .retain(|k| buckets.contains_key(k) && seen.insert(k.clone()));
+    }
+
+    fn compact_order_if_needed(&mut self) {
+        let threshold = self.buckets.len().saturating_mul(2).max(32);
+        if self.order.len() > threshold {
+            self.compact_order();
+        }
+    }
+
+    fn remove_bucket(&mut self, key: &str) {
+        if self.buckets.remove(key).is_some() {
+            if self.order.back().is_some_and(|k| k == key) {
+                self.order.pop_back();
+            } else {
+                self.compact_order_if_needed();
+            }
+        }
+    }
+
     fn evict_for_capacity(&mut self, max_keys: usize, now: Instant) {
         if self.buckets.len() < max_keys {
             return;
         }
 
-        // Bounded O(1) incremental sweep: inspect up to SHARD_EVICT_SCAN_BUDGET queued keys,
-        // purging expired/stale entries and tracking the earliest-expiring active candidate.
-        let mut earliest_active: Option<(String, Instant)> = None;
-        let scan_limit = self.order.len().min(SHARD_EVICT_SCAN_BUDGET);
+        // Compact ghost entries first if the queue has accumulated excessive stale keys
+        // so bounded eviction budget is never wasted on already-removed keys.
+        if self.order.len() > self.buckets.len().saturating_mul(2) {
+            self.compact_order();
+        }
 
-        for _ in 0..scan_limit {
+        // Bounded O(1) incremental sweep: inspect up to SHARD_EVICT_SCAN_BUDGET live buckets
+        // (skipping stale ghost entries without burning the live scan budget), purging
+        // expired entries and tracking the earliest-expiring active candidate.
+        let mut earliest_active: Option<(String, Instant)> = None;
+        let mut live_scanned = 0usize;
+        let max_pops = self.order.len();
+
+        for _ in 0..max_pops {
+            if live_scanned >= SHARD_EVICT_SCAN_BUDGET {
+                break;
+            }
             let Some(candidate_key) = self.order.pop_front() else {
                 break;
             };
             match self.buckets.get(&candidate_key) {
                 None => {
-                    // Already removed; discard stale queue entry.
+                    // Already removed; discard stale queue entry without consuming live scan budget.
                 }
                 Some(bucket) if bucket.is_expired_at(now) => {
+                    live_scanned += 1;
                     self.buckets.remove(&candidate_key);
                 }
                 Some(bucket) => {
+                    live_scanned += 1;
                     let exp = bucket.expires_at(now);
                     match &earliest_active {
                         Some((_, best_exp)) if exp >= *best_exp => {}
@@ -81,11 +118,13 @@ impl RateLimitShard {
 
         if self.buckets.len() >= max_keys {
             if let Some((evict_key, _)) = earliest_active {
-                self.buckets.remove(&evict_key);
+                self.remove_bucket(&evict_key);
             } else if let Some(any_key) = self.buckets.keys().next().cloned() {
-                self.buckets.remove(&any_key);
+                self.remove_bucket(&any_key);
             }
         }
+
+        self.compact_order_if_needed();
     }
 
     fn prune_expired_at(&mut self, now: Instant) {
@@ -96,8 +135,7 @@ impl RateLimitShard {
                 .retain(|&t| now.saturating_duration_since(t) < entry_window);
             !bucket.timestamps.is_empty()
         });
-        let buckets = &self.buckets;
-        self.order.retain(|k| buckets.contains_key(k));
+        self.compact_order();
     }
 }
 
@@ -153,7 +191,7 @@ impl ShardedRateLimiter {
                 return false;
             }
             if bucket.timestamps.is_empty() {
-                shard.buckets.remove(key);
+                shard.remove_bucket(key);
             }
         }
         true
@@ -244,7 +282,7 @@ impl ShardedRateLimiter {
             false
         };
         if should_remove {
-            shard.buckets.remove(key);
+            shard.remove_bucket(key);
         }
     }
 
@@ -257,7 +295,7 @@ impl ShardedRateLimiter {
         let mut shard = self.shards[shard_idx]
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        shard.buckets.remove(key);
+        shard.remove_bucket(key);
     }
 
     pub fn contains_key(&self, key: &str) -> bool {
@@ -289,6 +327,14 @@ impl ShardedRateLimiter {
 
     pub fn shard_count(&self) -> usize {
         self.shards.len()
+    }
+
+    /// Total length of internal eviction-order queues across all shards (for diagnostics & tests).
+    pub fn order_queue_len(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).order.len())
+            .sum()
     }
 }
 
@@ -556,6 +602,14 @@ impl AuthRateLimiter {
 
     pub fn login_failure_keys_len(&self) -> usize {
         self.login_failures.len()
+    }
+
+    /// Total active tracked keys across all authentication rate-limit buckets.
+    pub fn total_keys_len(&self) -> usize {
+        self.login_ip_failures.len()
+            + self.login_failures.len()
+            + self.password_failures.len()
+            + self.register_attempts.len()
     }
 }
 

@@ -31,6 +31,10 @@ pub const MAX_SVG_UPLOAD_BYTES: usize = 256 * 1024; // 256 KB file size cap for 
 pub const UPLOAD_BODY_LIMIT_BYTES: usize = 12 * 1024 * 1024; // 12 MB multipart body cap
 const MAX_PURPOSE_FIELD_BYTES: usize = 64;
 const UPLOAD_DELETE_RATE_LIMIT_PER_MIN: usize = 60;
+const RASTER_HEADER_INSPECT_BYTES: usize = 64 * 1024;
+pub const MAX_RASTER_IMAGE_DIMENSION: u32 = 16_384;
+pub const MAX_RASTER_IMAGE_PIXELS: u64 = 64_000_000;
+const MAX_ICO_FRAME_COUNT: u16 = 64;
 
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
@@ -132,6 +136,166 @@ fn validate_magic_bytes(ext: &str, bytes: &[u8]) -> AppResult<()> {
         ));
     }
 
+    Ok(())
+}
+
+fn check_dimension_bounds(width: u32, height: u32) -> AppResult<()> {
+    if width == 0 || height == 0 {
+        return Err(AppError::UnprocessableEntity(
+            "图片尺寸元数据无效（宽或高为 0）".to_string(),
+        ));
+    }
+    let pixels = (width as u64).saturating_mul(height as u64);
+    if width > MAX_RASTER_IMAGE_DIMENSION
+        || height > MAX_RASTER_IMAGE_DIMENSION
+        || pixels > MAX_RASTER_IMAGE_PIXELS
+    {
+        return Err(AppError::UnprocessableEntity(format!(
+            "图片分辨率超出安全上限（最大单边 {MAX_RASTER_IMAGE_DIMENSION}px、最大总像素 {MAX_RASTER_IMAGE_PIXELS}）"
+        )));
+    }
+    Ok(())
+}
+
+fn parse_png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 24 || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    Some((width, height))
+}
+
+fn parse_gif_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 10 {
+        return None;
+    }
+    let width = u16::from_le_bytes([bytes[6], bytes[7]]) as u32;
+    let height = u16::from_le_bytes([bytes[8], bytes[9]]) as u32;
+    if width == 0 && height == 0 && bytes[6..].iter().all(|&b| b == 0) {
+        return None;
+    }
+    Some((width, height))
+}
+
+fn parse_webp_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 20 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+        return None;
+    }
+    let chunk = &bytes[12..16];
+    if chunk == b"VP8X" && bytes.len() >= 30 {
+        let w = 1 + ((bytes[24] as u32) | ((bytes[25] as u32) << 8) | ((bytes[26] as u32) << 16));
+        let h = 1 + ((bytes[27] as u32) | ((bytes[28] as u32) << 8) | ((bytes[29] as u32) << 16));
+        return Some((w, h));
+    }
+    if chunk == b"VP8L" && bytes.len() >= 25 && bytes[20] == 0x2F {
+        let b0 = bytes[21] as u32;
+        let b1 = bytes[22] as u32;
+        let b2 = bytes[23] as u32;
+        let b3 = bytes[24] as u32;
+        let w = 1 + (b0 | ((b1 & 0x3F) << 8));
+        let h = 1 + ((b1 >> 6) | (b2 << 2) | ((b3 & 0x0F) << 10));
+        return Some((w, h));
+    }
+    if chunk == b"VP8 "
+        && bytes.len() >= 30
+        && bytes[23] == 0x9D
+        && bytes[24] == 0x01
+        && bytes[25] == 0x2A
+    {
+        let w = (u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3FFF) as u32;
+        let h = (u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3FFF) as u32;
+        return Some((w, h));
+    }
+    None
+}
+
+fn parse_jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return None;
+    }
+    let mut i = 2usize;
+    while i + 1 < bytes.len() {
+        while i < bytes.len() && bytes[i] != 0xFF {
+            i += 1;
+        }
+        while i < bytes.len() && bytes[i] == 0xFF {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let marker = bytes[i];
+        i += 1;
+        // Standalone markers without length payload
+        if marker == 0xD8 || marker == 0xD9 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            continue;
+        }
+        // Start of Scan: image entropy data begins, no SOF header follows
+        if marker == 0xDA {
+            break;
+        }
+        if i + 1 >= bytes.len() {
+            break;
+        }
+        let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+        if seg_len < 2 || i + seg_len > bytes.len() {
+            break;
+        }
+        let is_sof = matches!(
+            marker,
+            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+        );
+        if is_sof && seg_len >= 7 && i + 7 <= bytes.len() {
+            let height = u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]) as u32;
+            let width = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
+            return Some((width, height));
+        }
+        i += seg_len;
+    }
+    None
+}
+
+/// Inspect raster image header dimensions to reject pixel-flood / decompression-bomb uploads.
+pub fn validate_raster_dimensions(ext: &str, header_bytes: &[u8]) -> AppResult<()> {
+    match ext {
+        "png" => {
+            if let Some((w, h)) = parse_png_dimensions(header_bytes) {
+                check_dimension_bounds(w, h)?;
+            }
+        }
+        "gif" => {
+            if let Some((w, h)) = parse_gif_dimensions(header_bytes) {
+                check_dimension_bounds(w, h)?;
+            }
+        }
+        "webp" => {
+            if let Some((w, h)) = parse_webp_dimensions(header_bytes) {
+                check_dimension_bounds(w, h)?;
+            }
+        }
+        "jpg" => {
+            if let Some((w, h)) = parse_jpeg_dimensions(header_bytes) {
+                check_dimension_bounds(w, h)?;
+            }
+        }
+        "ico" => {
+            if header_bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+                if let Some((w, h)) = parse_png_dimensions(header_bytes) {
+                    check_dimension_bounds(w, h)?;
+                }
+            } else if header_bytes.len() >= 6 && header_bytes.starts_with(&[0x00, 0x00, 0x01, 0x00])
+            {
+                let frame_count = u16::from_le_bytes([header_bytes[4], header_bytes[5]]);
+                if frame_count > MAX_ICO_FRAME_COUNT {
+                    return Err(AppError::UnprocessableEntity(format!(
+                        "ICO 图标帧数量超出安全上限（最多 {MAX_ICO_FRAME_COUNT} 帧）"
+                    )));
+                }
+            }
+        }
+        _ => {}
+    }
     Ok(())
 }
 
@@ -355,51 +519,160 @@ enum StagedUpload {
     },
 }
 
-async fn upload_image(
-    State(state): State<Arc<AppState>>,
-    auth: AuthUser,
-    AppMultipart(mut multipart): AppMultipart,
-) -> AppResult<Json<ApiResponse<UploadResponse>>> {
-    // 1. Per-user sliding-window upload rate limit (e.g. 20 req/min)
-    if !state.upload_rate_limiter.check_and_record(
-        &format!("upload:user:{}", auth.user_id),
-        Duration::from_secs(60),
-        state.config.upload_rate_limit_per_min,
-    ) {
-        tracing::warn!(
-            event = "upload.rate_limited",
-            user_id = %auth.user_id,
-            username = %auth.username,
-            limit_per_min = state.config.upload_rate_limit_per_min,
-            "Upload rate limit exceeded (429)"
-        );
-        return Err(AppError::TooManyRequests(
-            "上传请求过于频繁，请稍后再试".to_string(),
-        ));
+struct ParsedUploadForm {
+    purpose: String,
+    original_name: String,
+    ext: &'static str,
+    mime_type: &'static str,
+    staged: StagedUpload,
+}
+
+async fn stage_svg_field(
+    field: &mut axum::extract::multipart::Field<'_>,
+    initial_used_bytes: i64,
+    quota_bytes: i64,
+    max_upload_quota_mb: u64,
+) -> AppResult<StagedUpload> {
+    let mut buf = Vec::new();
+    while let Some(chunk) = field.chunk().await.map_err(|e| {
+        let msg = e.to_string();
+        if msg.to_ascii_lowercase().contains("length limit")
+            || msg.to_ascii_lowercase().contains("too large")
+        {
+            AppError::PayloadTooLarge("SVG 图标文件大小不能超过 256KB".to_string())
+        } else {
+            AppError::BadRequest(format!("读取上传文件失败: {e}"))
+        }
+    })? {
+        if buf.len().saturating_add(chunk.len()) > MAX_SVG_UPLOAD_BYTES {
+            return Err(AppError::PayloadTooLarge(
+                "SVG 图标文件大小不能超过 256KB".to_string(),
+            ));
+        }
+        if initial_used_bytes.saturating_add(buf.len().saturating_add(chunk.len()) as i64)
+            > quota_bytes
+        {
+            return Err(AppError::PayloadTooLarge(format!(
+                "上传存储配额已满（上限 {max_upload_quota_mb}MB），请删除旧上传文件后再试"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(StagedUpload::InMemory(buf))
+}
+
+async fn stage_raster_field(
+    field: &mut axum::extract::multipart::Field<'_>,
+    ext: &'static str,
+    temp_dir: &Path,
+    initial_used_bytes: i64,
+    quota_bytes: i64,
+    max_upload_quota_mb: u64,
+) -> AppResult<StagedUpload> {
+    // Fail-fast: validate raster magic bytes on the first chunk (<= 16 bytes)
+    // BEFORE creating or writing any temp file to disk.
+    let tmp_path = temp_dir.join(format!(".tmp-{}.{}", Uuid::new_v4(), ext));
+    // Declare RAII guard BEFORE opening file handle so on early return/cancel/drop
+    // the file handle closes first (required on Windows) and the guard unlinks the file.
+    let tmp_guard = TempUploadGuard::new(tmp_path.clone());
+
+    let mut total_size = 0usize;
+    let mut header = Vec::with_capacity(1024);
+    let mut pending_prefix = Vec::with_capacity(16);
+    let mut magic_validated = false;
+    {
+        let mut tmp_file: Option<fs::File> = None;
+
+        while let Some(chunk) = field.chunk().await.map_err(|e| {
+            let msg = e.to_string();
+            if msg.to_ascii_lowercase().contains("length limit")
+                || msg.to_ascii_lowercase().contains("too large")
+            {
+                AppError::PayloadTooLarge("上传文件大小不能超过 10MB".to_string())
+            } else {
+                AppError::BadRequest(format!("读取上传文件失败: {e}"))
+            }
+        })? {
+            let next_size = total_size.saturating_add(chunk.len());
+            if next_size > MAX_UPLOAD_BYTES {
+                return Err(AppError::PayloadTooLarge(
+                    "上传文件大小不能超过 10MB".to_string(),
+                ));
+            }
+            if initial_used_bytes.saturating_add(next_size as i64) > quota_bytes {
+                return Err(AppError::PayloadTooLarge(format!(
+                    "上传存储配额已满（上限 {max_upload_quota_mb}MB），请删除旧上传文件后再试"
+                )));
+            }
+            if header.len() < RASTER_HEADER_INSPECT_BYTES {
+                let take = (RASTER_HEADER_INSPECT_BYTES - header.len()).min(chunk.len());
+                header.extend_from_slice(&chunk[..take]);
+            }
+            if !magic_validated {
+                pending_prefix.extend_from_slice(&chunk);
+                if check_raster_magic_prefix(ext, &pending_prefix)? {
+                    magic_validated = true;
+                    fs::create_dir_all(temp_dir).await.map_err(|e| {
+                        AppError::Internal(format!("create temp upload dir failed: {e}"))
+                    })?;
+                    let mut file = fs::File::create(&tmp_path).await.map_err(|e| {
+                        AppError::Internal(format!("create temp upload file failed: {e}"))
+                    })?;
+                    file.write_all(&pending_prefix).await.map_err(|e| {
+                        AppError::Internal(format!("write temp upload file failed: {e}"))
+                    })?;
+                    pending_prefix.clear();
+                    tmp_file = Some(file);
+                } else if pending_prefix.len() >= 16 {
+                    validate_magic_bytes(ext, &pending_prefix)?;
+                }
+            } else if let Some(ref mut file) = tmp_file {
+                file.write_all(&chunk).await.map_err(|e| {
+                    AppError::Internal(format!("write temp upload file failed: {e}"))
+                })?;
+            }
+            total_size = next_size;
+        }
+
+        if let Some(ref mut file) = tmp_file {
+            file.flush()
+                .await
+                .map_err(|e| AppError::Internal(format!("flush temp upload file failed: {e}")))?;
+        } else if !pending_prefix.is_empty() {
+            validate_magic_bytes(ext, &pending_prefix)?;
+            fs::create_dir_all(temp_dir)
+                .await
+                .map_err(|e| AppError::Internal(format!("create temp upload dir failed: {e}")))?;
+            let mut file = fs::File::create(&tmp_path)
+                .await
+                .map_err(|e| AppError::Internal(format!("create temp upload file failed: {e}")))?;
+            file.write_all(&pending_prefix)
+                .await
+                .map_err(|e| AppError::Internal(format!("write temp upload file failed: {e}")))?;
+            file.flush()
+                .await
+                .map_err(|e| AppError::Internal(format!("flush temp upload file failed: {e}")))?;
+        }
     }
 
-    // 2. Fast quota precheck on read_db BEFORE reading multipart body or creating any temp file
-    let quota_bytes = (state.config.max_upload_quota_mb as i64).saturating_mul(1024 * 1024);
-    let initial_used_bytes: i64 =
-        sqlx::query_scalar("SELECT COALESCE(SUM(size_bytes), 0) FROM uploads WHERE user_id = ?1")
-            .bind(&auth.user_id)
-            .fetch_one(&state.read_db)
-            .await?;
+    Ok(StagedUpload::TempFile {
+        guard: tmp_guard,
+        size: total_size,
+        header,
+    })
+}
 
-    if initial_used_bytes >= quota_bytes {
-        return Err(AppError::PayloadTooLarge(format!(
-            "上传存储配额已满（上限 {}MB），请删除旧上传文件后再试",
-            state.config.max_upload_quota_mb
-        )));
-    }
-
+async fn parse_upload_multipart(
+    mut multipart: axum::extract::Multipart,
+    temp_dir: &Path,
+    initial_used_bytes: i64,
+    quota_bytes: i64,
+    max_upload_quota_mb: u64,
+) -> AppResult<ParsedUploadForm> {
     let mut explicit_purpose: Option<String> = None;
     let mut staged: Option<StagedUpload> = None;
     let mut original_name = "upload".to_string();
     let mut resolved_type: Option<(&'static str, &'static str)> = None;
-
-    let upload_dir = Path::new(&state.config.upload_dir);
-    let temp_dir = db::upload_temp_dir(upload_dir);
 
     while let Some(mut field) = multipart
         .next_field()
@@ -460,138 +733,26 @@ async fn upload_image(
                 }
 
                 resolved_type = Some(img_type);
-                if img_type.0 == "svg" {
-                    let mut buf = Vec::new();
-                    while let Some(chunk) = field.chunk().await.map_err(|e| {
-                        let msg = e.to_string();
-                        if msg.to_ascii_lowercase().contains("length limit")
-                            || msg.to_ascii_lowercase().contains("too large")
-                        {
-                            AppError::PayloadTooLarge("SVG 图标文件大小不能超过 256KB".to_string())
-                        } else {
-                            AppError::BadRequest(format!("读取上传文件失败: {e}"))
-                        }
-                    })? {
-                        if buf.len().saturating_add(chunk.len()) > MAX_SVG_UPLOAD_BYTES {
-                            return Err(AppError::PayloadTooLarge(
-                                "SVG 图标文件大小不能超过 256KB".to_string(),
-                            ));
-                        }
-                        if initial_used_bytes
-                            .saturating_add(buf.len().saturating_add(chunk.len()) as i64)
-                            > quota_bytes
-                        {
-                            return Err(AppError::PayloadTooLarge(format!(
-                                "上传存储配额已满（上限 {}MB），请删除旧上传文件后再试",
-                                state.config.max_upload_quota_mb
-                            )));
-                        }
-                        buf.extend_from_slice(&chunk);
-                    }
-                    staged = Some(StagedUpload::InMemory(buf));
+                let next_staged = if img_type.0 == "svg" {
+                    stage_svg_field(
+                        &mut field,
+                        initial_used_bytes,
+                        quota_bytes,
+                        max_upload_quota_mb,
+                    )
+                    .await?
                 } else {
-                    // Fail-fast: validate raster magic bytes on the first chunk (<= 16 bytes)
-                    // BEFORE creating or writing any temp file to disk.
-                    let tmp_path = temp_dir.join(format!(".tmp-{}.{}", Uuid::new_v4(), img_type.0));
-                    // Declare RAII guard BEFORE opening file handle so on early return/cancel/drop
-                    // the file handle closes first (required on Windows) and the guard unlinks the file.
-                    let tmp_guard = TempUploadGuard::new(tmp_path.clone());
-
-                    let mut total_size = 0usize;
-                    let mut header = Vec::with_capacity(16);
-                    let mut pending_prefix = Vec::with_capacity(16);
-                    let mut magic_validated = false;
-                    {
-                        let mut tmp_file: Option<fs::File> = None;
-
-                        while let Some(chunk) = field.chunk().await.map_err(|e| {
-                            let msg = e.to_string();
-                            if msg.to_ascii_lowercase().contains("length limit")
-                                || msg.to_ascii_lowercase().contains("too large")
-                            {
-                                AppError::PayloadTooLarge("上传文件大小不能超过 10MB".to_string())
-                            } else {
-                                AppError::BadRequest(format!("读取上传文件失败: {e}"))
-                            }
-                        })? {
-                            let next_size = total_size.saturating_add(chunk.len());
-                            if next_size > MAX_UPLOAD_BYTES {
-                                return Err(AppError::PayloadTooLarge(
-                                    "上传文件大小不能超过 10MB".to_string(),
-                                ));
-                            }
-                            if initial_used_bytes.saturating_add(next_size as i64) > quota_bytes {
-                                return Err(AppError::PayloadTooLarge(format!(
-                                    "上传存储配额已满（上限 {}MB），请删除旧上传文件后再试",
-                                    state.config.max_upload_quota_mb
-                                )));
-                            }
-                            if header.len() < 16 {
-                                let take = (16 - header.len()).min(chunk.len());
-                                header.extend_from_slice(&chunk[..take]);
-                            }
-                            if !magic_validated {
-                                pending_prefix.extend_from_slice(&chunk);
-                                if check_raster_magic_prefix(img_type.0, &pending_prefix)? {
-                                    magic_validated = true;
-                                    fs::create_dir_all(&temp_dir).await.map_err(|e| {
-                                        AppError::Internal(format!(
-                                            "create temp upload dir failed: {e}"
-                                        ))
-                                    })?;
-                                    let mut file =
-                                        fs::File::create(&tmp_path).await.map_err(|e| {
-                                            AppError::Internal(format!(
-                                                "create temp upload file failed: {e}"
-                                            ))
-                                        })?;
-                                    file.write_all(&pending_prefix).await.map_err(|e| {
-                                        AppError::Internal(format!(
-                                            "write temp upload file failed: {e}"
-                                        ))
-                                    })?;
-                                    pending_prefix.clear();
-                                    tmp_file = Some(file);
-                                } else if pending_prefix.len() >= 16 {
-                                    validate_magic_bytes(img_type.0, &pending_prefix)?;
-                                }
-                            } else if let Some(ref mut file) = tmp_file {
-                                file.write_all(&chunk).await.map_err(|e| {
-                                    AppError::Internal(format!(
-                                        "write temp upload file failed: {e}"
-                                    ))
-                                })?;
-                            }
-                            total_size = next_size;
-                        }
-
-                        if let Some(ref mut file) = tmp_file {
-                            file.flush().await.map_err(|e| {
-                                AppError::Internal(format!("flush temp upload file failed: {e}"))
-                            })?;
-                        } else if !pending_prefix.is_empty() {
-                            validate_magic_bytes(img_type.0, &pending_prefix)?;
-                            fs::create_dir_all(&temp_dir).await.map_err(|e| {
-                                AppError::Internal(format!("create temp upload dir failed: {e}"))
-                            })?;
-                            let mut file = fs::File::create(&tmp_path).await.map_err(|e| {
-                                AppError::Internal(format!("create temp upload file failed: {e}"))
-                            })?;
-                            file.write_all(&pending_prefix).await.map_err(|e| {
-                                AppError::Internal(format!("write temp upload file failed: {e}"))
-                            })?;
-                            file.flush().await.map_err(|e| {
-                                AppError::Internal(format!("flush temp upload file failed: {e}"))
-                            })?;
-                        }
-                    }
-
-                    staged = Some(StagedUpload::TempFile {
-                        guard: tmp_guard,
-                        size: total_size,
-                        header,
-                    });
-                }
+                    stage_raster_field(
+                        &mut field,
+                        img_type.0,
+                        temp_dir,
+                        initial_used_bytes,
+                        quota_bytes,
+                        max_upload_quota_mb,
+                    )
+                    .await?
+                };
+                staged = Some(next_staged);
             }
             _ => {}
         }
@@ -601,12 +762,199 @@ async fn upload_image(
     let Some(staged_upload) = staged else {
         return Err(AppError::BadRequest("缺少上传文件字段 file".to_string()));
     };
-
     let Some((ext, mime_type)) = resolved_type else {
         return Err(AppError::UnprocessableEntity(
             "无法识别上传文件的图片类型".to_string(),
         ));
     };
+
+    Ok(ParsedUploadForm {
+        purpose,
+        original_name,
+        ext,
+        mime_type,
+        staged: staged_upload,
+    })
+}
+
+async fn persist_staged_upload_atomically(
+    staged_upload: StagedUpload,
+    temp_dir: &Path,
+    file_path: &Path,
+    ext: &str,
+) -> AppResult<()> {
+    match staged_upload {
+        StagedUpload::InMemory(bytes) => {
+            fs::create_dir_all(temp_dir)
+                .await
+                .map_err(|e| AppError::Internal(format!("create temp upload dir failed: {e}")))?;
+            let tmp_path = temp_dir.join(format!(".tmp-{}.{ext}", Uuid::new_v4()));
+            let tmp_guard = TempUploadGuard::new(tmp_path.clone());
+            {
+                let mut file = fs::File::create(&tmp_path).await.map_err(|e| {
+                    AppError::Internal(format!("create staged svg file failed: {e}"))
+                })?;
+                file.write_all(&bytes).await.map_err(|e| {
+                    AppError::Internal(format!("write staged svg file failed: {e}"))
+                })?;
+                file.flush().await.map_err(|e| {
+                    AppError::Internal(format!("flush staged svg file failed: {e}"))
+                })?;
+            }
+            tmp_guard
+                .persist(file_path)
+                .await
+                .map_err(|e| AppError::Internal(format!("finalize uploaded svg failed: {e}")))?;
+        }
+        StagedUpload::TempFile { guard, .. } => {
+            guard
+                .persist(file_path)
+                .await
+                .map_err(|e| AppError::Internal(format!("finalize uploaded file failed: {e}")))?;
+        }
+    }
+    Ok(())
+}
+
+/// Two-phase decoupled upload commit:
+/// Phase 1: short `BEGIN IMMEDIATE` transaction checks quota and inserts the metadata row, then commits immediately
+///          so disk I/O never holds the global SQLite write lock.
+/// Phase 2: atomically persist the staged file into `upload_dir` outside the transaction; if disk persist fails,
+///          compensate by deleting the DB row so quota and storage stay strictly consistent.
+#[allow(clippy::too_many_arguments)]
+async fn commit_upload_two_phase(
+    state: &AppState,
+    user_id: &str,
+    id: &str,
+    purpose: &str,
+    filename: &str,
+    original_name: &str,
+    mime_type: &str,
+    ext: &str,
+    size_bytes: i64,
+    quota_bytes: i64,
+    staged_upload: StagedUpload,
+    temp_dir: &Path,
+    file_path: &Path,
+) -> AppResult<()> {
+    let created_at = db::format_utc_rfc3339(Utc::now());
+
+    // Phase 1: short exclusive write transaction for TOCTOU-safe quota check + metadata reservation
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    let used_bytes: i64 =
+        sqlx::query_scalar("SELECT COALESCE(SUM(size_bytes), 0) FROM uploads WHERE user_id = ?1")
+            .bind(user_id)
+            .fetch_one(&mut *tx)
+            .await?;
+
+    if used_bytes.saturating_add(size_bytes) > quota_bytes {
+        let _ = tx.rollback().await;
+        return Err(AppError::PayloadTooLarge(format!(
+            "上传存储配额已满（上限 {}MB），请删除旧上传文件后再试",
+            state.config.max_upload_quota_mb
+        )));
+    }
+
+    sqlx::query(
+        r#"
+        INSERT INTO uploads (id, user_id, purpose, filename, original_name, mime_type, size_bytes, created_at)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+        "#,
+    )
+    .bind(id)
+    .bind(user_id)
+    .bind(purpose)
+    .bind(filename)
+    .bind(original_name)
+    .bind(mime_type)
+    .bind(size_bytes)
+    .bind(&created_at)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+
+    // Phase 2: atomic disk persistence OUTSIDE SQLite write lock; compensate DB row on failure
+    if let Err(persist_err) =
+        persist_staged_upload_atomically(staged_upload, temp_dir, file_path, ext).await
+    {
+        let _ = fs::remove_file(file_path).await;
+        if let Err(comp_err) = sqlx::query("DELETE FROM uploads WHERE id = ?1 AND user_id = ?2")
+            .bind(id)
+            .bind(user_id)
+            .execute(&state.db)
+            .await
+        {
+            tracing::warn!(
+                error = %comp_err,
+                upload_id = %id,
+                user_id = %user_id,
+                "Failed to compensate DB upload record after disk persist error"
+            );
+        }
+        return Err(persist_err);
+    }
+
+    Ok(())
+}
+
+async fn upload_image(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    AppMultipart(multipart): AppMultipart,
+) -> AppResult<Json<ApiResponse<UploadResponse>>> {
+    // 1. Per-user sliding-window upload rate limit (e.g. 20 req/min)
+    if !state.upload_rate_limiter.check_and_record(
+        &format!("upload:user:{}", auth.user_id),
+        Duration::from_secs(60),
+        state.config.upload_rate_limit_per_min,
+    ) {
+        tracing::warn!(
+            event = "upload.rate_limited",
+            user_id = %auth.user_id,
+            username = %auth.username,
+            limit_per_min = state.config.upload_rate_limit_per_min,
+            "Upload rate limit exceeded (429)"
+        );
+        return Err(AppError::TooManyRequests(
+            "上传请求过于频繁，请稍后再试".to_string(),
+        ));
+    }
+
+    // 2. Fast quota precheck on read_db BEFORE reading multipart body or creating any temp file
+    let quota_bytes = (state.config.max_upload_quota_mb as i64).saturating_mul(1024 * 1024);
+    let initial_used_bytes: i64 =
+        sqlx::query_scalar("SELECT COALESCE(SUM(size_bytes), 0) FROM uploads WHERE user_id = ?1")
+            .bind(&auth.user_id)
+            .fetch_one(&state.read_db)
+            .await?;
+
+    if initial_used_bytes >= quota_bytes {
+        return Err(AppError::PayloadTooLarge(format!(
+            "上传存储配额已满（上限 {}MB），请删除旧上传文件后再试",
+            state.config.max_upload_quota_mb
+        )));
+    }
+
+    let upload_dir = Path::new(&state.config.upload_dir);
+    let temp_dir = db::upload_temp_dir(upload_dir);
+
+    let parsed = parse_upload_multipart(
+        multipart,
+        &temp_dir,
+        initial_used_bytes,
+        quota_bytes,
+        state.config.max_upload_quota_mb,
+    )
+    .await?;
+
+    let ParsedUploadForm {
+        purpose,
+        original_name,
+        ext,
+        mime_type,
+        staged: staged_upload,
+    } = parsed;
 
     let file_len = match &staged_upload {
         StagedUpload::InMemory(b) => b.len(),
@@ -631,7 +979,10 @@ async fn upload_image(
 
     match &staged_upload {
         StagedUpload::InMemory(bytes) => validate_magic_bytes(ext, bytes)?,
-        StagedUpload::TempFile { header, .. } => validate_magic_bytes(ext, header)?,
+        StagedUpload::TempFile { header, .. } => {
+            validate_magic_bytes(ext, header)?;
+            validate_raster_dimensions(ext, header)?;
+        }
     }
 
     let size_bytes = file_len as i64;
@@ -657,64 +1008,22 @@ async fn upload_image(
         .map_err(|e| AppError::Internal(format!("create upload dir failed: {e}")))?;
 
     let file_path = upload_dir.join(&filename);
-    let created_at = db::format_utc_rfc3339(Utc::now());
-
-    // Exclusive SQLite write transaction (`BEGIN IMMEDIATE`) eliminates concurrent upload TOCTOU quota bypass!
-    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
-    let used_bytes: i64 =
-        sqlx::query_scalar("SELECT COALESCE(SUM(size_bytes), 0) FROM uploads WHERE user_id = ?1")
-            .bind(&auth.user_id)
-            .fetch_one(&mut *tx)
-            .await?;
-
-    if used_bytes.saturating_add(size_bytes) > quota_bytes {
-        let _ = tx.rollback().await;
-        return Err(AppError::PayloadTooLarge(format!(
-            "上传存储配额已满（上限 {}MB），请删除旧上传文件后再试",
-            state.config.max_upload_quota_mb
-        )));
-    }
-
-    sqlx::query(
-        r#"
-        INSERT INTO uploads (id, user_id, purpose, filename, original_name, mime_type, size_bytes, created_at)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-        "#,
+    commit_upload_two_phase(
+        &state,
+        &auth.user_id,
+        &id,
+        &purpose,
+        &filename,
+        &original_name,
+        mime_type,
+        ext,
+        size_bytes,
+        quota_bytes,
+        staged_upload,
+        &temp_dir,
+        &file_path,
     )
-    .bind(&id)
-    .bind(&auth.user_id)
-    .bind(&purpose)
-    .bind(&filename)
-    .bind(&original_name)
-    .bind(mime_type)
-    .bind(size_bytes)
-    .bind(&created_at)
-    .execute(&mut *tx)
     .await?;
-
-    // Persist file into final `upload_dir` ONLY after quota check + INSERT succeed and BEFORE commit.
-    // `final_file_guard` guarantees cleanup if persist or commit fails.
-    let mut final_file_guard = TempUploadGuard::new(file_path.clone());
-    match staged_upload {
-        StagedUpload::InMemory(bytes) => {
-            fs::write(&file_path, &bytes)
-                .await
-                .map_err(|e| AppError::Internal(format!("save uploaded file failed: {e}")))?;
-        }
-        StagedUpload::TempFile { guard, .. } => {
-            guard
-                .persist(&file_path)
-                .await
-                .map_err(|e| AppError::Internal(format!("finalize uploaded file failed: {e}")))?;
-        }
-    }
-
-    if let Err(err) = tx.commit().await {
-        let _ = fs::remove_file(&file_path).await;
-        final_file_guard.disarm();
-        return Err(AppError::Database(err));
-    }
-    final_file_guard.disarm();
 
     Ok(ApiResponse::ok(UploadResponse {
         id,

@@ -15,6 +15,8 @@ use crate::{
 
 pub(crate) const MAX_AI_CHAT_MESSAGES: usize = 100;
 pub(crate) const MAX_AI_MESSAGE_CONTENT_CHARS: usize = 128_000;
+pub(crate) const MAX_AI_MESSAGE_NAME_CHARS: usize = 128;
+pub(crate) const MAX_AI_MESSAGE_NAME_BYTES: usize = 256;
 pub(crate) const MAX_AI_API_KEY_BYTES: usize = 1024;
 const MAX_AI_NESTED_JSON_DEPTH: usize = 8;
 const MAX_AI_CONTENT_ARRAY_BYTES: usize = 512 * 1024;
@@ -237,6 +239,20 @@ pub(crate) fn validate_ai_chat_messages(messages: &[AiMessage]) -> AppResult<()>
                 "消息 tool_calls",
             )?;
         }
+        if let Some(ref name) = msg.name {
+            if name.len() > MAX_AI_MESSAGE_NAME_BYTES
+                || name.chars().count() > MAX_AI_MESSAGE_NAME_CHARS
+            {
+                return Err(AppError::BadRequest(format!(
+                    "消息 name 长度不能超过 {MAX_AI_MESSAGE_NAME_CHARS} 个字符"
+                )));
+            }
+            if name.chars().any(|c| c.is_control()) {
+                return Err(AppError::BadRequest(
+                    "消息 name 不能包含非法控制字符".to_string(),
+                ));
+            }
+        }
         if let Some(ref tool_call_id) = msg.tool_call_id {
             if tool_call_id.len() > 256 {
                 return Err(AppError::BadRequest(
@@ -351,7 +367,19 @@ pub fn redact_ai_secrets(input: &str) -> String {
     step2.into_owned()
 }
 
-pub(crate) fn extract_upstream_error_message(raw: &str) -> String {
+/// Redact the exact active request `api_key` (when `len >= 6`, covering non-`sk-` provider keys
+/// such as `AIza...`, `gsk_...`, or custom tokens) first, then apply generic pattern redaction.
+pub fn redact_ai_secrets_with_key(input: &str, api_key: &str) -> String {
+    let trimmed = api_key.trim();
+    if trimmed.len() >= 6 && input.contains(trimmed) {
+        let masked = input.replace(trimmed, "[REDACTED]");
+        redact_ai_secrets(&masked)
+    } else {
+        redact_ai_secrets(input)
+    }
+}
+
+pub(crate) fn extract_upstream_error_message(raw: &str, api_key: &str) -> String {
     let extracted = if let Ok(val) = serde_json::from_str::<Value>(raw) {
         if let Some(msg) = val
             .get("error")
@@ -371,6 +399,9 @@ pub(crate) fn extract_upstream_error_message(raw: &str) -> String {
     if extracted.is_empty() {
         "上游服务未返回详细错误信息".to_string()
     } else {
-        redact_ai_secrets(&extracted).chars().take(300).collect()
+        redact_ai_secrets_with_key(&extracted, api_key)
+            .chars()
+            .take(300)
+            .collect()
     }
 }

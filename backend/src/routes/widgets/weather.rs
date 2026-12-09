@@ -140,13 +140,13 @@ async fn search_city_candidates(state: &AppState, raw_query: &str) -> Vec<Weathe
             if should_query_with_shi {
                 let with_shi = format!("{base}市");
                 let (res_base, res_shi) = tokio::join!(
-                    fetch_open_meteo_geocoding(&state.http_client, &base),
-                    fetch_open_meteo_geocoding(&state.http_client, &with_shi),
+                    fetch_open_meteo_geocoding(state, &base),
+                    fetch_open_meteo_geocoding(state, &with_shi),
                 );
                 scored.extend(res_base);
                 scored.extend(res_shi);
             } else {
-                let res = fetch_open_meteo_geocoding(&state.http_client, &base).await;
+                let res = fetch_open_meteo_geocoding(state, &base).await;
                 scored.extend(res);
             }
 
@@ -215,7 +215,7 @@ async fn resolve_weather_location(
             // Never persist caller-supplied `requested_city` into the shared coords cache;
             // always resolve authoritative geocode / nearest-builtin city metadata and apply
             // `apply_requested_city_override` only to the outgoing response.
-            let (name, country) = reverse_geocode_coords(&state.http_client, r_lat, r_lon).await;
+            let (name, country) = reverse_geocode_coords(state, r_lat, r_lon).await;
             Ok((name, country, r_lat, r_lon))
         }
         None => {
@@ -355,8 +355,7 @@ pub(crate) async fn get_weather(
                 let (city, country, lat, lon) =
                     resolve_weather_location(&state, coords_pair, requested_city.as_deref())
                         .await?;
-                let live =
-                    fetch_open_meteo_forecast(&state.http_client, &city, &country, lat, lon).await;
+                let live = fetch_open_meteo_forecast(&state, &city, &country, lat, lon).await;
                 resolved_location = Some((city, country, lat, lon));
                 Ok::<_, AppError>(
                     live.map(|resp| (resp, WEATHER_CACHE_TTL_SECS, WEATHER_CACHE_TTL_SECS)),

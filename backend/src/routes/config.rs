@@ -160,15 +160,16 @@ async fn prune_old_backups_tx(
     .execute(&mut **tx)
     .await?;
 
-    // 2. Prune excess auto & pre-restore backups independently
+    // 2. Prune excess auto & pre-restore/pre-reset backups independently using `source IN (...)`
+    //    so SQLite can utilize `idx_config_backups_user_source_created(user_id, source, created_at DESC)`.
     sqlx::query(
         r#"
         DELETE FROM config_backups
         WHERE user_id = ?1
-          AND source != 'manual'
+          AND source IN ('auto', 'pre-restore', 'pre-reset')
           AND id NOT IN (
               SELECT id FROM config_backups
-              WHERE user_id = ?1 AND source != 'manual'
+              WHERE user_id = ?1 AND source IN ('auto', 'pre-restore', 'pre-reset')
               ORDER BY created_at DESC, rowid DESC
               LIMIT ?2
           )
@@ -516,6 +517,9 @@ async fn restore_backup(
     Path(backup_id): Path<String>,
 ) -> AppResult<Json<ApiResponse<ResetConfigResponse>>> {
     enforce_backup_write_rate_limit(&state, &auth.user_id)?;
+
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+
     let target: Option<ConfigBackupRow> = sqlx::query_as(
         r#"
         SELECT id, user_id, note, source, config_json, size_bytes, created_at
@@ -526,7 +530,7 @@ async fn restore_backup(
     )
     .bind(&backup_id)
     .bind(&auth.user_id)
-    .fetch_optional(&state.read_db)
+    .fetch_optional(&mut *tx)
     .await?;
 
     let target = target.ok_or_else(|| AppError::NotFound("备份不存在".to_string()))?;
@@ -537,8 +541,6 @@ async fn restore_backup(
     restored_config
         .validate()
         .map_err(|msg| AppError::UnprocessableEntity(format!("备份配置安全校验失败: {msg}")))?;
-
-    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
 
     // Save pre-restore safety snapshot if user already has a cloud config
     let current_json: Option<String> =

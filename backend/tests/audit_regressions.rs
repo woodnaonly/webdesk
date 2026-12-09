@@ -1,106 +1,51 @@
 //! Comprehensive P0 / P1 / P2 backend audit regression tests.
 
 use std::{
-    path::PathBuf,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc,
+        Arc, Mutex,
     },
+    time::{Duration, SystemTime},
 };
 
 use axum::{
-    http::{header, StatusCode},
+    http::{header, HeaderMap, StatusCode},
     routing::post,
     Json, Router,
 };
 use serde_json::{json, Value};
+use tokio::sync::Barrier;
 use uuid::Uuid;
 use webdesk_backend::{
     build_router,
     config::AppConfig,
     crypto, db, healthcheck_probe_url, init_app_state,
-    models::{validate_safe_custom_css, AppState, DesktopConfig},
+    models::{validate_safe_custom_css, AuthRateLimiter, DesktopConfig, ShardedRateLimiter},
     ops,
-    routes::{share::sanitize_shared_config, upload::validate_safe_svg},
+    routes::{
+        ai::redact_ai_secrets_with_key,
+        share::sanitize_shared_config,
+        upload::{validate_raster_dimensions, validate_safe_svg},
+    },
 };
 
-struct AuditTestServer {
-    base_url: String,
-    state: Arc<AppState>,
-    temp_root: PathBuf,
-}
+mod common;
+use common::{build_multipart_body, TestServer};
 
-impl AuditTestServer {
-    async fn spawn(mut cfg: AppConfig) -> Self {
-        let temp_root = std::env::temp_dir().join(format!("webdesk-audit-test-{}", Uuid::new_v4()));
-        let upload_dir = temp_root.join("uploads");
-        std::fs::create_dir_all(&upload_dir).unwrap();
-
-        cfg.database_url = "sqlite::memory:".to_string();
-        cfg.upload_dir = upload_dir.to_string_lossy().to_string();
-        if cfg.frontend_dist_dir.is_empty() {
-            cfg.frontend_dist_dir = temp_root
-                .join("__nonexistent_dist__")
-                .to_string_lossy()
-                .to_string();
-        }
-
-        let state = init_app_state(cfg).await.expect("init audit test state");
-        let app = build_router(Arc::clone(&state));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind random test port");
-        let addr = listener.local_addr().unwrap();
-
-        tokio::spawn(async move {
-            axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-            )
-            .await
-            .expect("serve audit test app");
-        });
-
-        Self {
-            base_url: format!("http://{addr}"),
-            state,
-            temp_root,
-        }
-    }
-}
-
-impl Drop for AuditTestServer {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.temp_root);
-    }
-}
+type AuditTestServer = TestServer;
 
 async fn register_user(
     client: &reqwest::Client,
     base_url: &str,
     username: &str,
 ) -> (String, String) {
-    let res = client
-        .post(format!("{base_url}/api/v1/auth/register"))
-        .json(&json!({
-            "username": username,
-            "email": format!("{username}@example.com"),
-            "password": "Password123!",
-            "nickname": username
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(res.status(), 200);
-    let cookie = res
-        .headers()
-        .get(header::SET_COOKIE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|raw| raw.split(';').next())
-        .unwrap_or("")
-        .to_string();
-    let body: Value = res.json().await.unwrap();
-    let token = body["data"]["token"].as_str().unwrap().to_string();
+    let (token, cookie, _) = common::register_user(
+        client,
+        base_url,
+        username,
+        &format!("{username}@example.com"),
+    )
+    .await;
     (token, cookie)
 }
 
@@ -932,13 +877,29 @@ async fn p2_ops_cli_helpers_init_env_backup_and_reset_password_work() {
     let dir = std::env::temp_dir().join(format!("webdesk-ops-cli-test-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
 
-    // 1. --init-env generates distinct strong secrets and refuses overwrite without --force
+    // 1. --init-env generates distinct strong secrets from root .env.example and refuses overwrite without --force
     let env_path = dir.join(".env.generated");
     ops::run_init_env_cli(&env_path, false).expect("init-env should succeed");
     assert!(ops::run_init_env_cli(&env_path, false).is_err());
     let env_content = std::fs::read_to_string(&env_path).unwrap();
-    assert!(env_content.contains("JWT_SECRET="));
-    assert!(env_content.contains("AI_ENCRYPTION_KEY="));
+    assert!(env_content.contains("CORS_ORIGINS=http://localhost:3000,http://127.0.0.1:3000"));
+    assert!(
+        !env_content.contains("localhost:5173"),
+        "--init-env must stay aligned with root .env.example and not emit stale 5173 origins"
+    );
+    let jwt_line = env_content
+        .lines()
+        .find(|l| l.starts_with("JWT_SECRET="))
+        .expect("JWT_SECRET line");
+    let ai_line = env_content
+        .lines()
+        .find(|l| l.starts_with("AI_ENCRYPTION_KEY="))
+        .expect("AI_ENCRYPTION_KEY line");
+    let jwt_val = jwt_line.strip_prefix("JWT_SECRET=").unwrap();
+    let ai_val = ai_line.strip_prefix("AI_ENCRYPTION_KEY=").unwrap();
+    assert_eq!(jwt_val.len(), 64);
+    assert_eq!(ai_val.len(), 64);
+    assert_ne!(jwt_val, ai_val);
 
     // 2. --backup & --reset-password on a file-backed SQLite DB
     let db_path = dir.join("ops.db");
@@ -986,4 +947,497 @@ async fn p2_ops_cli_helpers_init_env_backup_and_reset_password_work() {
     assert!(std::fs::metadata(&backup_path).unwrap().len() > 0);
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn p0_sharded_rate_limiter_repeated_rollbacks_do_not_evict_active_buckets() {
+    // Single shard with capacity=4 makes eviction behavior 100% deterministic
+    let limiter = ShardedRateLimiter::new(1, 4);
+
+    // Insert 3 long-lived active buckets (300s window)
+    for key in ["active:1", "active:2", "active:3"] {
+        assert!(limiter.check_and_record(key, Duration::from_secs(300), 1));
+        assert!(!limiter.check_and_record(key, Duration::from_secs(300), 1));
+    }
+
+    // Repeatedly reserve and roll back 300 distinct ephemeral keys (simulating successful logins)
+    for i in 0..300 {
+        let k = format!("ephemeral:{i}");
+        let tok = limiter
+            .try_reserve_slot(&k, Duration::from_secs(300), 5)
+            .expect("ephemeral slot reserved");
+        limiter.rollback_slot(&k, tok);
+    }
+
+    assert!(
+        limiter.order_queue_len() <= 64,
+        "order queue must stay compacted after repeated rollbacks (got {})",
+        limiter.order_queue_len()
+    );
+
+    // Fill the 4th slot with a short-lived bucket (15ms), wait for it to expire, then insert a new key
+    assert!(limiter.check_and_record("short:expiring", Duration::from_millis(15), 1));
+    assert_eq!(limiter.len(), 4);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    assert!(limiter.check_and_record("fresh:entry", Duration::from_secs(300), 1));
+
+    // All 3 long-lived active buckets MUST still be intact (not randomly evicted due to ghost keys!)
+    for key in ["active:1", "active:2", "active:3"] {
+        assert!(
+            limiter.contains_key(key),
+            "active bucket {key} must survive capacity eviction after rollbacks"
+        );
+        assert!(
+            !limiter.check_and_record(key, Duration::from_secs(300), 1),
+            "active bucket {key} must preserve its recorded timestamps"
+        );
+    }
+
+    // Verify AuthRateLimiter::total_keys_len counts all 4 internal limiters
+    let auth_rl = AuthRateLimiter::default();
+    assert_eq!(auth_rl.total_keys_len(), 0);
+    auth_rl.record_login_ip_and_account_failure("198.51.100.1", "alice");
+    auth_rl.record_password_change_failure("u1", "198.51.100.1");
+    assert!(auth_rl.check_and_record_register("reg:198.51.100.1".to_string()));
+    assert_eq!(
+        auth_rl.total_keys_len(),
+        5,
+        "total_keys_len must count ip + acct + pw_ip + pw_user + register keys"
+    );
+}
+
+#[tokio::test]
+async fn p0_upload_dir_physical_orphan_reconciliation_cleans_stale_unreferenced_files() {
+    let dir = std::env::temp_dir().join(format!("webdesk-orphan-reconcile-{}", Uuid::new_v4()));
+    let upload_dir = dir.join("uploads");
+    std::fs::create_dir_all(&upload_dir).unwrap();
+
+    let pool = db::init_db("sqlite::memory:").await.unwrap();
+    let now = db::utc_now_rfc3339();
+    let two_hours_ago = SystemTime::now() - Duration::from_secs(7200);
+
+    // 1. Referenced file in DB (even if >1h old) -> MUST be kept
+    let referenced_name = "referenced-old.png";
+    let referenced_path = upload_dir.join(referenced_name);
+    {
+        let f = std::fs::File::create(&referenced_path).unwrap();
+        f.set_modified(two_hours_ago).unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO uploads (id, user_id, purpose, filename, original_name, mime_type, size_bytes, created_at) VALUES ('up-ref', NULL, 'wallpaper', ?1, 'a.png', 'image/png', 16, ?2)",
+    )
+    .bind(referenced_name)
+    .bind(&now)
+    .execute(&pool)
+    .await
+    .unwrap();
+    // Attach to a real user so the DB-orphan pass doesn't remove it
+    sqlx::query(
+        "INSERT INTO users (id, username, email, password_hash, nickname, avatar, token_version, created_at, updated_at) VALUES ('u-ref', 'ref_user', NULL, 'hash', 'Ref', NULL, 0, ?1, ?1)",
+    )
+    .bind(&now)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE uploads SET user_id = 'u-ref' WHERE id = 'up-ref'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // 2. Unreferenced recent file (< 1h old) -> MUST be kept (protects in-flight uploads)
+    let fresh_orphan_path = upload_dir.join("fresh-unreferenced.png");
+    std::fs::write(&fresh_orphan_path, b"fresh").unwrap();
+
+    // 3. Unreferenced stale file (> 1h old) -> MUST be deleted by reconciliation
+    let stale_orphan_path = upload_dir.join("stale-physical-orphan.png");
+    {
+        let f = std::fs::File::create(&stale_orphan_path).unwrap();
+        f.set_modified(two_hours_ago).unwrap();
+    }
+
+    let reclaimed = db::cleanup_orphan_uploads(&pool, &upload_dir)
+        .await
+        .expect("cleanup_orphan_uploads");
+    assert_eq!(
+        reclaimed, 1,
+        "exactly 1 stale physical orphan should be removed"
+    );
+    assert!(referenced_path.exists(), "DB-referenced file must be kept");
+    assert!(
+        fresh_orphan_path.exists(),
+        "unreferenced file newer than 1h must be kept"
+    );
+    assert!(
+        !stale_orphan_path.exists(),
+        "stale physical orphan older than 1h must be removed"
+    );
+
+    pool.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn p1_svg_use_billion_laughs_cycles_and_raster_dimension_bombs_rejected() {
+    // 1. SVG <use> Billion Laughs exponential amplification bomb -> rejected
+    let billion_laughs_svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+        <defs>
+            <circle id="leaf" cx="12" cy="12" r="1"/>
+            <g id="g1"><use href="#leaf"/><use href="#leaf"/><use href="#leaf"/><use href="#leaf"/><use href="#leaf"/><use href="#leaf"/></g>
+            <g id="g2"><use href="#g1"/><use href="#g1"/><use href="#g1"/><use href="#g1"/><use href="#g1"/><use href="#g1"/></g>
+            <g id="g3"><use href="#g2"/><use href="#g2"/><use href="#g2"/><use href="#g2"/><use href="#g2"/><use href="#g2"/></g>
+            <g id="g4"><use href="#g3"/><use href="#g3"/><use href="#g3"/><use href="#g3"/><use href="#g3"/><use href="#g3"/></g>
+        </defs>
+        <use href="#g4"/>
+    </svg>"##;
+    assert!(
+        validate_safe_svg(billion_laughs_svg.as_bytes()).is_err(),
+        "SVG <use> exponential expansion bomb must be rejected"
+    );
+
+    // 2. Cyclic <use> reference -> rejected
+    let cyclic_svg = r##"<svg xmlns="http://www.w3.org/2000/svg">
+        <defs>
+            <g id="a"><use href="#b"/></g>
+            <g id="b"><use href="#a"/></g>
+        </defs>
+        <use href="#a"/>
+    </svg>"##;
+    assert!(
+        validate_safe_svg(cyclic_svg.as_bytes()).is_err(),
+        "cyclic SVG <use> must be rejected"
+    );
+
+    // 3. Raster PNG decompression bomb (20000x20000 IHDR) -> rejected
+    let mut bomb_png = Vec::new();
+    bomb_png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    bomb_png.extend_from_slice(&13u32.to_be_bytes());
+    bomb_png.extend_from_slice(b"IHDR");
+    bomb_png.extend_from_slice(&20_000u32.to_be_bytes());
+    bomb_png.extend_from_slice(&20_000u32.to_be_bytes());
+    bomb_png.extend_from_slice(&[8, 6, 0, 0, 0]);
+    assert!(
+        validate_raster_dimensions("png", &bomb_png).is_err(),
+        "20000x20000 PNG decompression bomb must be rejected"
+    );
+
+    // 4. Verify HTTP /api/v1/upload returns 422 for both bombs
+    let srv = TestServer::spawn_default().await;
+    let client = reqwest::Client::new();
+    let (token, _) = register_user(&client, &srv.base_url, "bomb_tester").await;
+    let boundary = "webdesk-bomb-boundary";
+
+    let svg_body = build_multipart_body(
+        boundary,
+        Some("icon"),
+        "bomb.svg",
+        "image/svg+xml",
+        billion_laughs_svg.as_bytes(),
+    );
+    let svg_res = client
+        .post(format!("{}/api/v1/upload", srv.base_url))
+        .bearer_auth(&token)
+        .header(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(svg_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(svg_res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    let png_body = build_multipart_body(
+        boundary,
+        Some("wallpaper"),
+        "bomb.png",
+        "image/png",
+        &bomb_png,
+    );
+    let png_res = client
+        .post(format!("{}/api/v1/upload", srv.base_url))
+        .bearer_auth(&token)
+        .header(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(png_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(png_res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 5. Verify exact active api_key redaction (non-sk- key format)
+    let raw_err = "upstream rejected token AIzaSySecretKey99887766 in header";
+    let redacted = redact_ai_secrets_with_key(raw_err, "AIzaSySecretKey99887766");
+    assert!(!redacted.contains("AIzaSySecretKey99887766"));
+    assert!(redacted.contains("[REDACTED]"));
+
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn p2_key_rotation_end_to_end_http_jwt_and_ai_secret_transparent_upgrade() {
+    let dir = std::env::temp_dir().join(format!("webdesk-key-rotation-{}", Uuid::new_v4()));
+    let upload_dir = dir.join("uploads");
+    std::fs::create_dir_all(&upload_dir).unwrap();
+    let db_path = dir.join("rotation.db");
+    let db_url = format!("sqlite:{}?mode=rwc", db_path.display());
+
+    // Local mock OpenAI server capturing the Authorization header sent by the backend
+    let seen_auth = Arc::new(Mutex::new(Option::<String>::None));
+    let seen_auth_ref = Arc::clone(&seen_auth);
+    let mock_app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |headers: HeaderMap| {
+            let slot = Arc::clone(&seen_auth_ref);
+            async move {
+                let auth = headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToString::to_string);
+                *slot.lock().unwrap() = auth;
+                Json(json!({
+                    "model": "mock-rot",
+                    "choices": [{ "message": { "role": "assistant", "content": "rotated-ok" } }]
+                }))
+            }
+        }),
+    );
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_port = mock_listener.local_addr().unwrap().port();
+    let mock_handle = tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_app).await;
+    });
+
+    let old_jwt_secret = "old-jwt-secret-rotation-key-2026-aaaaaaaaaaaaaaaa";
+    let new_jwt_secret = "new-jwt-secret-rotation-key-2026-bbbbbbbbbbbbbbbb";
+    let old_enc_key = "old-enc-secret-rotation-key-2026-cccccccccccccccc";
+    let new_enc_key = "new-enc-secret-rotation-key-2026-dddddddddddddddd";
+    let user_api_key = "gsk_rotation_live_secret_key_99887766";
+
+    // Phase 1: Run server with OLD keys, register user, and store encrypted cloud AI key
+    let mut cfg1 = AppConfig {
+        database_url: db_url.clone(),
+        upload_dir: upload_dir.to_string_lossy().to_string(),
+        frontend_dist_dir: dir.join("__no_dist__").to_string_lossy().to_string(),
+        jwt_secret: old_jwt_secret.to_string(),
+        encryption_key: old_enc_key.to_string(),
+        ai_allow_local_base_url: true,
+        ..AppConfig::default()
+    };
+    cfg1.ai_allowed_local_ports.push(mock_port);
+    let state1 = init_app_state(cfg1).await.expect("init phase 1 state");
+    let app1 = build_router(Arc::clone(&state1));
+    let l1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr1 = l1.local_addr().unwrap();
+    let h1 = tokio::spawn(async move {
+        let _ = axum::serve(
+            l1,
+            app1.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await;
+    });
+
+    let client = reqwest::Client::new();
+    let (old_token, _, user_id) = common::register_user(
+        &client,
+        &format!("http://{addr1}"),
+        "rot_user",
+        "rot@example.com",
+    )
+    .await;
+
+    let put_ai = client
+        .put(format!("http://{addr1}/api/v1/ai/settings"))
+        .bearer_auth(&old_token)
+        .json(&json!({
+            "syncEnabled": true,
+            "baseUrl": format!("http://127.0.0.1:{mock_port}/v1"),
+            "model": "mock-rot",
+            "apiKey": user_api_key
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_ai.status(), StatusCode::OK);
+
+    let (old_ct, old_nonce): (String, String) = sqlx::query_as(
+        "SELECT api_key_encrypted, api_key_nonce FROM ai_user_settings WHERE user_id = ?1",
+    )
+    .bind(&user_id)
+    .fetch_one(&state1.read_db)
+    .await
+    .unwrap();
+
+    h1.abort();
+    state1.shutdown().await;
+
+    // Phase 2: Restart against the SAME SQLite DB with NEW primary keys + OLD previous keys
+    let mut cfg2 = AppConfig {
+        database_url: db_url.clone(),
+        upload_dir: upload_dir.to_string_lossy().to_string(),
+        frontend_dist_dir: dir.join("__no_dist__").to_string_lossy().to_string(),
+        jwt_secret: new_jwt_secret.to_string(),
+        jwt_secret_previous: Some(old_jwt_secret.to_string()),
+        encryption_key: new_enc_key.to_string(),
+        encryption_key_previous: Some(old_enc_key.to_string()),
+        ai_allow_local_base_url: true,
+        ..AppConfig::default()
+    };
+    cfg2.ai_allowed_local_ports.push(mock_port);
+    let state2 = init_app_state(cfg2).await.expect("init phase 2 state");
+    let app2 = build_router(Arc::clone(&state2));
+    let l2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = l2.local_addr().unwrap();
+    let h2 = tokio::spawn(async move {
+        let _ = axum::serve(
+            l2,
+            app2.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await;
+    });
+
+    // 2a. Old JWT still passes HTTP authentication seamlessly via JWT_SECRET_PREVIOUS
+    let me_res = client
+        .get(format!("http://{addr2}/api/v1/user/me"))
+        .bearer_auth(&old_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(me_res.status(), StatusCode::OK);
+
+    // 2b. Cloud AI chat decrypts old ciphertext via AI_ENCRYPTION_KEY_PREVIOUS & transparently re-encrypts
+    let chat_res = client
+        .post(format!("http://{addr2}/api/v1/ai/chat"))
+        .bearer_auth(&old_token)
+        .json(&json!({
+            "useCloudKey": true,
+            "messages": [{"role": "user", "content": "ping"}],
+            "stream": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(chat_res.status(), StatusCode::OK);
+    let chat_body: Value = chat_res.json().await.unwrap();
+    assert_eq!(chat_body["data"]["content"], "rotated-ok");
+    assert_eq!(
+        seen_auth.lock().unwrap().as_deref(),
+        Some(format!("Bearer {user_api_key}").as_str())
+    );
+
+    // 2c. Stored ciphertext was transparently upgraded to new encryption_key (decryptable without previous key)
+    let (new_ct, new_nonce): (String, String) = sqlx::query_as(
+        "SELECT api_key_encrypted, api_key_nonce FROM ai_user_settings WHERE user_id = ?1",
+    )
+    .bind(&user_id)
+    .fetch_one(&state2.read_db)
+    .await
+    .unwrap();
+    assert_ne!(new_ct, old_ct, "ciphertext should be upgraded to new key");
+    assert_ne!(
+        new_nonce, old_nonce,
+        "nonce should be regenerated on upgrade"
+    );
+
+    let (decrypted_new, needs_reencrypt) = crypto::decrypt_secret_with_aad_fallback_zeroizing(
+        &new_ct,
+        &new_nonce,
+        new_enc_key,
+        None,
+        user_id.as_bytes(),
+    )
+    .expect("upgraded ciphertext must decrypt with new key alone");
+    assert_eq!(decrypted_new.as_str(), user_api_key);
+    assert!(!needs_reencrypt);
+
+    h2.abort();
+    mock_handle.abort();
+    state2.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn p2_concurrent_put_config_expected_version_race_allows_exactly_one_winner() {
+    let srv = TestServer::spawn_default().await;
+    let client = reqwest::Client::new();
+    let (token, _) = register_user(&client, &srv.base_url, "cfg_race_user").await;
+
+    let base_cfg = webdesk_backend::models::default_desktop_config("__nonexistent__");
+    let init_res: Value = client
+        .put(format!("{}/api/v1/config", srv.base_url))
+        .bearer_auth(&token)
+        .json(&json!({ "config": base_cfg, "expectedVersion": 0 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(init_res["code"], 0);
+    assert_eq!(init_res["data"]["version"], 1);
+
+    let concurrency = 8usize;
+    let barrier = Arc::new(Barrier::new(concurrency));
+    let mut handles = Vec::with_capacity(concurrency);
+
+    for idx in 0..concurrency {
+        let cli = client.clone();
+        let url = format!("{}/api/v1/config", srv.base_url);
+        let tok = token.clone();
+        let bar = Arc::clone(&barrier);
+        let mut cfg_copy = base_cfg.clone();
+        cfg_copy.pages[0].name = format!("RacePage-{idx}");
+
+        handles.push(tokio::spawn(async move {
+            bar.wait().await;
+            let resp = cli
+                .put(&url)
+                .bearer_auth(&tok)
+                .json(&json!({ "config": cfg_copy, "expectedVersion": 1 }))
+                .send()
+                .await
+                .unwrap();
+            let status = resp.status();
+            let body: Value = resp.json().await.unwrap();
+            (status, body)
+        }));
+    }
+
+    let mut winners = 0usize;
+    let mut conflicts = 0usize;
+    for h in handles {
+        let (status, body) = h.await.unwrap();
+        match status {
+            StatusCode::OK => {
+                assert_eq!(body["data"]["version"], 2);
+                winners += 1;
+            }
+            StatusCode::CONFLICT => {
+                conflicts += 1;
+            }
+            other => panic!("unexpected status in concurrent PUT /config race: {other} ({body})"),
+        }
+    }
+
+    assert_eq!(winners, 1, "exactly 1 concurrent PUT /config must win");
+    assert_eq!(
+        conflicts,
+        concurrency - 1,
+        "all other concurrent PUT /config requests must get 409 Conflict"
+    );
+
+    let final_cfg: Value = client
+        .get(format!("{}/api/v1/config", srv.base_url))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(final_cfg["data"]["version"], 2);
+
+    srv.shutdown().await;
 }

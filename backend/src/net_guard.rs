@@ -2,14 +2,22 @@ use std::{
     error::Error as StdError,
     fmt,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use tokio::sync::Semaphore;
 use url::Url;
 
 use crate::error::{AppError, AppResult};
+
+const MAX_CONCURRENT_DNS_LOOKUPS: usize = 32;
+
+fn dns_lookup_semaphore() -> &'static Arc<Semaphore> {
+    static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    SEM.get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_DNS_LOOKUPS)))
+}
 
 /// Default byte cap (512 KB) for external upstream API responses.
 pub const DEFAULT_UPSTREAM_MAX_BYTES: usize = 512 * 1024;
@@ -225,6 +233,22 @@ impl Resolve for SafeDnsResolver {
                     // Admin-configured container/LAN services may use Docker DNS names (e.g. `dailyhot`, `host.docker.internal`).
                 }
             }
+
+            let _dns_permit = tokio::time::timeout(
+                Duration::from_secs(3),
+                Arc::clone(dns_lookup_semaphore()).acquire_owned(),
+            )
+            .await
+            .map_err(|_| {
+                Box::new(SafeDnsError::LookupFailed(format!(
+                    "DNS concurrency budget exhausted for {host}"
+                ))) as Box<dyn StdError + Send + Sync>
+            })?
+            .map_err(|_| {
+                Box::new(SafeDnsError::LookupFailed(format!(
+                    "DNS semaphore closed for {host}"
+                ))) as Box<dyn StdError + Send + Sync>
+            })?;
 
             let lookup = tokio::time::timeout(
                 Duration::from_secs(5),
@@ -445,7 +469,7 @@ fn validate_http_url_internal(
 
     if host_lower.ends_with(".local")
         || host_lower.ends_with(".internal")
-        || host_lower == "metadata.google.internal"
+        || is_metadata_hostname(&host_lower)
     {
         return Err(AppError::BadRequest("禁止访问内网或本地地址".to_string()));
     }

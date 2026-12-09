@@ -50,13 +50,13 @@ impl<'a> TieredCache<'a> {
         }
     }
 
-    /// Read from L1 memory cache only (zero-copy Arc borrow into serde Deserializer).
+    /// Read from L1 memory cache only (zero-copy Arc<str> borrow into serde_json).
     pub async fn get_mem<T>(&self, key: &str) -> Option<T>
     where
         T: DeserializeOwned,
     {
-        if let Some(val) = self.state.mem_cache_get(key).await {
-            if let Ok(parsed) = T::deserialize(val.as_ref()) {
+        if let Some(raw) = self.state.mem_cache_get_raw(key).await {
+            if let Ok(parsed) = serde_json::from_str::<T>(raw.as_ref()) {
                 self.state
                     .metrics
                     .cache_l1_hits
@@ -71,20 +71,20 @@ impl<'a> TieredCache<'a> {
         None
     }
 
-    /// Write a value into L1 memory cache only.
+    /// Write a value into L1 memory cache only (compact serialized JSON).
     pub async fn set_mem<T>(&self, key: &str, value: &T, mem_ttl_secs: i64)
     where
         T: Serialize,
     {
-        if let Ok(val) = serde_json::to_value(value) {
+        if let Ok(raw) = serde_json::to_string(value) {
             self.state
-                .mem_cache_set(key.to_string(), val, mem_ttl_secs)
+                .mem_cache_set_raw(key.to_string(), raw, mem_ttl_secs)
                 .await;
         }
     }
 
     /// Read from L1 memory cache, falling back to L2 SQLite (`read_db`) when enabled
-    /// and backfilling L1 directly from the parsed JSON value (avoiding re-serialization).
+    /// and backfilling L1 directly with the compact raw JSON string (avoiding re-serialization).
     pub async fn get<T>(&self, key: &str) -> Option<T>
     where
         T: DeserializeOwned + Serialize,
@@ -98,19 +98,16 @@ impl<'a> TieredCache<'a> {
         }
 
         if let Some((raw, remaining_ttl)) = db::cache_get_with_ttl(&self.state.read_db, key).await {
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
-                if let Ok(parsed) = T::deserialize(&val) {
-                    self.state
-                        .metrics
-                        .cache_l2_hits
-                        .fetch_add(1, Ordering::Relaxed);
-                    let mem_ttl =
-                        (remaining_ttl.min(MAX_MEMORY_CACHE_TTL_SECS as u64) as i64).max(1);
-                    self.state
-                        .mem_cache_set(key.to_string(), val, mem_ttl)
-                        .await;
-                    return Some(parsed);
-                }
+            if let Ok(parsed) = serde_json::from_str::<T>(&raw) {
+                self.state
+                    .metrics
+                    .cache_l2_hits
+                    .fetch_add(1, Ordering::Relaxed);
+                let mem_ttl = (remaining_ttl.min(MAX_MEMORY_CACHE_TTL_SECS as u64) as i64).max(1);
+                self.state
+                    .mem_cache_set_raw(key.to_string(), raw, mem_ttl)
+                    .await;
+                return Some(parsed);
             }
         }
 
@@ -136,21 +133,19 @@ impl<'a> TieredCache<'a> {
     }
 
     /// Write a value into L2 SQLite (when enabled, with `db_ttl_secs`) and L1 memory (with `mem_ttl_secs`),
-    /// converting `T` into `serde_json::Value` once to avoid double struct serialization.
+    /// serializing `T` into compact JSON once for both tiers.
     pub async fn set<T>(&self, key: &str, value: &T, db_ttl_secs: i64, mem_ttl_secs: i64)
     where
         T: Serialize,
     {
-        let Ok(val) = serde_json::to_value(value) else {
+        let Ok(raw) = serde_json::to_string(value) else {
             return;
         };
         if self.mode == CacheTierMode::MemoryAndSqlite {
-            if let Ok(raw) = serde_json::to_string(&val) {
-                let _ = db::cache_set(&self.state.db, key, &raw, db_ttl_secs).await;
-            }
+            let _ = db::cache_set(&self.state.db, key, &raw, db_ttl_secs).await;
         }
         self.state
-            .mem_cache_set(key.to_string(), val, mem_ttl_secs)
+            .mem_cache_set_raw(key.to_string(), raw, mem_ttl_secs)
             .await;
     }
 

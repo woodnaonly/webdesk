@@ -4,6 +4,8 @@ use chrono::{Duration as ChronoDuration, Utc};
 use serde_json::Value;
 
 use crate::{
+    db,
+    models::AppState,
     net_guard::{read_json_capped, DEFAULT_UPSTREAM_MAX_BYTES},
     utils::encode_uri_component,
 };
@@ -18,30 +20,51 @@ use super::{
 
 const WEATHER_TIMEOUT_SECS: u64 = 6;
 const REVERSE_GEO_TIMEOUT_SECS: u64 = 3;
+const WEATHER_GEOCODING_SERVICE: &str = "weather:open_meteo_geocoding";
+const WEATHER_REVERSE_GEO_SERVICE: &str = "weather:reverse_geo";
+const WEATHER_FORECAST_SERVICE: &str = "weather:open_meteo_forecast";
 
 pub(super) async fn fetch_open_meteo_geocoding(
-    client: &reqwest::Client,
+    state: &AppState,
     term: &str,
 ) -> Vec<(i64, WeatherCityCandidate)> {
+    if state.upstream_breaker.is_open(WEATHER_GEOCODING_SERVICE) {
+        return Vec::new();
+    }
+
     let url = format!(
         "https://geocoding-api.open-meteo.com/v1/search?name={}&count=10&language=zh&format=json",
         encode_uri_component(term)
     );
 
-    let resp = match client
+    let resp = match state
+        .http_client
         .get(&url)
         .timeout(Duration::from_secs(WEATHER_TIMEOUT_SECS))
         .send()
         .await
     {
         Ok(r) if r.status().is_success() => r,
-        _ => return Vec::new(),
+        _ => {
+            state
+                .upstream_breaker
+                .record_default_failure(WEATHER_GEOCODING_SERVICE);
+            return Vec::new();
+        }
     };
 
     let body: Value = match read_json_capped(resp, DEFAULT_UPSTREAM_MAX_BYTES).await {
         Ok(v) => v,
-        Err(_) => return Vec::new(),
+        Err(_) => {
+            state
+                .upstream_breaker
+                .record_default_failure(WEATHER_GEOCODING_SERVICE);
+            return Vec::new();
+        }
     };
+    state
+        .upstream_breaker
+        .record_success(WEATHER_GEOCODING_SERVICE);
 
     let Some(results) = body.get("results").and_then(|v| v.as_array()) else {
         return Vec::new();
@@ -119,49 +142,65 @@ pub(super) async fn fetch_open_meteo_geocoding(
 }
 
 pub(super) async fn reverse_geocode_coords(
-    client: &reqwest::Client,
+    state: &AppState,
     lat: f64,
     lon: f64,
 ) -> (String, String) {
-    let url = format!(
-        "https://api.bigdatacloud.net/data/reverse-geocode-client?latitude={lat:.2}&longitude={lon:.2}&localityLanguage=zh"
-    );
-    if let Ok(resp) = client
-        .get(&url)
-        .timeout(Duration::from_secs(REVERSE_GEO_TIMEOUT_SECS))
-        .send()
-        .await
-    {
-        if resp.status().is_success() {
-            if let Ok(body) = read_json_capped::<Value>(resp, DEFAULT_UPSTREAM_MAX_BYTES).await {
-                let raw_city = body
-                    .get("city")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| {
-                        body.get("locality")
-                            .and_then(|v| v.as_str())
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                    })
-                    .or_else(|| {
-                        body.get("principalSubdivision")
-                            .and_then(|v| v.as_str())
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                    });
-
-                if let Some(city_name) = raw_city {
-                    let country = body
-                        .get("countryName")
+    if !state.upstream_breaker.is_open(WEATHER_REVERSE_GEO_SERVICE) {
+        let url = format!(
+            "https://api.bigdatacloud.net/data/reverse-geocode-client?latitude={lat:.2}&longitude={lon:.2}&localityLanguage=zh"
+        );
+        match state
+            .http_client
+            .get(&url)
+            .timeout(Duration::from_secs(REVERSE_GEO_TIMEOUT_SECS))
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                if let Ok(body) = read_json_capped::<Value>(resp, DEFAULT_UPSTREAM_MAX_BYTES).await
+                {
+                    state
+                        .upstream_breaker
+                        .record_success(WEATHER_REVERSE_GEO_SERVICE);
+                    let raw_city = body
+                        .get("city")
                         .and_then(|v| v.as_str())
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                        .unwrap_or("中国")
-                        .replace("中华人民共和国", "中国");
-                    return (clean_display_city_name(city_name), country);
+                        .or_else(|| {
+                            body.get("locality")
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        })
+                        .or_else(|| {
+                            body.get("principalSubdivision")
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        });
+
+                    if let Some(city_name) = raw_city {
+                        let country = body
+                            .get("countryName")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("中国")
+                            .replace("中华人民共和国", "中国");
+                        return (clean_display_city_name(city_name), country);
+                    }
+                } else {
+                    state
+                        .upstream_breaker
+                        .record_default_failure(WEATHER_REVERSE_GEO_SERVICE);
                 }
+            }
+            _ => {
+                state
+                    .upstream_breaker
+                    .record_default_failure(WEATHER_REVERSE_GEO_SERVICE);
             }
         }
     }
@@ -174,29 +213,48 @@ pub(super) async fn reverse_geocode_coords(
 }
 
 pub(super) async fn fetch_open_meteo_forecast(
-    client: &reqwest::Client,
+    state: &AppState,
     city: &str,
     country: &str,
     lat: f64,
     lon: f64,
 ) -> Option<WeatherResponse> {
+    if state.upstream_breaker.is_open(WEATHER_FORECAST_SERVICE) {
+        return None;
+    }
+
     let url = format!(
         "https://api.open-meteo.com/v1/forecast?latitude={lat:.2}&longitude={lon:.2}&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m&daily=temperature_2m_max,temperature_2m_min,weather_code,sunrise,sunset&timezone=auto&forecast_days=5"
     );
 
-    let resp = client
+    let resp = match state
+        .http_client
         .get(&url)
         .timeout(Duration::from_secs(WEATHER_TIMEOUT_SECS))
         .send()
         .await
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
+    {
+        Ok(r) if r.status().is_success() => r,
+        _ => {
+            state
+                .upstream_breaker
+                .record_default_failure(WEATHER_FORECAST_SERVICE);
+            return None;
+        }
+    };
 
-    let body: Value = read_json_capped(resp, DEFAULT_UPSTREAM_MAX_BYTES)
-        .await
-        .ok()?;
+    let body: Value = match read_json_capped(resp, DEFAULT_UPSTREAM_MAX_BYTES).await {
+        Ok(v) => v,
+        Err(_) => {
+            state
+                .upstream_breaker
+                .record_default_failure(WEATHER_FORECAST_SERVICE);
+            return None;
+        }
+    };
+    state
+        .upstream_breaker
+        .record_success(WEATHER_FORECAST_SERVICE);
     let current = body.get("current")?;
 
     let temperature = current.get("temperature_2m")?.as_f64()?;
@@ -276,7 +334,7 @@ pub(super) async fn fetch_open_meteo_forecast(
         condition_text: condition_text.to_string(),
         icon: icon.to_string(),
         daily: daily_items,
-        updated_at: Utc::now().to_rfc3339(),
+        updated_at: db::utc_now_rfc3339(),
         is_fallback: false,
     })
 }
@@ -328,7 +386,7 @@ pub(crate) fn build_fallback_weather(
         condition_text: "晴间多云".to_string(),
         icon: "partly-cloudy".to_string(),
         daily,
-        updated_at: Utc::now().to_rfc3339(),
+        updated_at: db::utc_now_rfc3339(),
         is_fallback: true,
     }
 }

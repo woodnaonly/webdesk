@@ -1,4 +1,4 @@
-use std::{path::PathBuf, sync::Arc};
+use std::sync::Arc;
 
 use axum::{
     http::{header, HeaderMap, HeaderValue, StatusCode},
@@ -7,119 +7,21 @@ use axum::{
     Json, Router,
 };
 use serde_json::{json, Value};
-use webdesk_backend::{build_router, config::AppConfig, crypto, models::AppState, seed};
+use webdesk_backend::{build_router, config::AppConfig, crypto, seed};
 
-struct TestServer {
-    base_url: String,
-    state: Arc<AppState>,
-    upload_dir: PathBuf,
-}
-
-impl Drop for TestServer {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.upload_dir);
-        let _ = std::fs::remove_dir_all(webdesk_backend::db::upload_temp_dir(&self.upload_dir));
-    }
-}
+mod common;
+use common::{build_multipart_body, register_user, TestServer};
 
 async fn spawn_test_server() -> TestServer {
     spawn_test_server_with_ai_ports(&[]).await
 }
 
 async fn spawn_test_server_with_ai_ports(extra_ai_ports: &[u16]) -> TestServer {
-    let upload_dir =
-        std::env::temp_dir().join(format!("webdesk-api-tests-{}", uuid::Uuid::new_v4()));
-
-    let mut cfg = AppConfig {
-        database_url: "sqlite::memory:".to_string(),
-        upload_dir: upload_dir.to_string_lossy().to_string(),
-        frontend_dist_dir: "__nonexistent_dist__".to_string(),
-        ai_allow_local_base_url: true,
-        ..AppConfig::default()
-    };
-    cfg.ai_allowed_local_ports.extend_from_slice(extra_ai_ports);
-
-    let state = webdesk_backend::init_app_state(cfg)
-        .await
-        .expect("init app state with seeding");
-
-    let app = build_router(state.clone());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind random port");
-    let addr = listener.local_addr().expect("local addr");
-
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.expect("serve test app");
-    });
-
-    TestServer {
-        base_url: format!("http://{addr}"),
-        state,
-        upload_dir,
-    }
-}
-
-fn build_multipart_body(
-    boundary: &str,
-    purpose: Option<&str>,
-    filename: &str,
-    mime: &str,
-    bytes: &[u8],
-) -> Vec<u8> {
-    let mut body = Vec::new();
-    if let Some(p) = purpose {
-        body.extend_from_slice(
-            format!(
-                "--{boundary}\r\nContent-Disposition: form-data; name=\"purpose\"\r\n\r\n{p}\r\n"
-            )
-            .as_bytes(),
-        );
-    }
-    body.extend_from_slice(
-        format!(
-            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: {mime}\r\n\r\n"
-        )
-        .as_bytes(),
-    );
-    body.extend_from_slice(bytes);
-    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-    body
-}
-
-async fn register_user(
-    client: &reqwest::Client,
-    base: &str,
-    username: &str,
-    email: &str,
-) -> (String, String, String) {
-    let res = client
-        .post(format!("{base}/api/v1/auth/register"))
-        .json(&json!({
-            "username": username,
-            "email": email,
-            "password": "Password123!",
-            "nickname": format!("Nick-{username}")
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(res.status(), 200);
-
-    let set_cookie = res
-        .headers()
-        .get(header::SET_COOKIE)
-        .expect("Set-Cookie header")
-        .to_str()
-        .unwrap()
-        .to_string();
-    let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
-    let body: Value = res.json().await.unwrap();
-    assert_eq!(body["code"], 0);
-
-    let token = body["data"]["token"].as_str().unwrap().to_string();
-    let user_id = body["data"]["user"]["id"].as_str().unwrap().to_string();
-    (token, cookie_pair, user_id)
+    TestServer::spawn_with("webdesk-api-tests", |cfg, _| {
+        cfg.ai_allow_local_base_url = true;
+        cfg.ai_allowed_local_ports.extend_from_slice(extra_ai_ports);
+    })
+    .await
 }
 
 #[tokio::test]

@@ -5,133 +5,18 @@ use serde_json::{json, Value};
 use tokio::sync::Barrier;
 use url::Url;
 use webdesk_backend::{
-    build_router,
     config::{self, AppConfig},
-    init_app_state,
-    models::AppState,
     net_guard, utils,
 };
 
-struct SecurityTestServer {
-    base_url: String,
-    state: Arc<AppState>,
-    temp_dir: PathBuf,
-}
+mod common;
+use common::{build_multipart_body, register_user as register_test_user, TestServer};
 
-impl Drop for SecurityTestServer {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.temp_dir);
-    }
-}
-
-async fn spawn_security_server<F>(configure: F) -> SecurityTestServer
+async fn spawn_security_server<F>(configure: F) -> TestServer
 where
     F: FnOnce(&mut AppConfig, &PathBuf),
 {
-    let temp_dir =
-        std::env::temp_dir().join(format!("webdesk-sec-regressions-{}", uuid::Uuid::new_v4()));
-    let upload_dir = temp_dir.join("uploads");
-    std::fs::create_dir_all(&upload_dir).expect("create temp upload dir");
-
-    let mut cfg = AppConfig {
-        database_url: "sqlite::memory:".to_string(),
-        upload_dir: upload_dir.to_string_lossy().to_string(),
-        frontend_dist_dir: "__nonexistent_dist__".to_string(),
-        ..AppConfig::default()
-    };
-    configure(&mut cfg, &temp_dir);
-
-    let state = init_app_state(cfg).await.expect("init security test state");
-    let app = build_router(state.clone());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind test listener");
-    let addr = listener.local_addr().expect("local addr");
-
-    tokio::spawn(async move {
-        axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await
-        .expect("serve security test app");
-    });
-
-    SecurityTestServer {
-        base_url: format!("http://{addr}"),
-        state,
-        temp_dir,
-    }
-}
-
-fn build_multipart_body(
-    boundary: &str,
-    purpose: Option<&str>,
-    filename: &str,
-    mime: &str,
-    bytes: &[u8],
-) -> Vec<u8> {
-    let mut body = Vec::new();
-    if let Some(p) = purpose {
-        body.extend_from_slice(
-            format!(
-                "--{boundary}\r\nContent-Disposition: form-data; name=\"purpose\"\r\n\r\n{p}\r\n"
-            )
-            .as_bytes(),
-        );
-    }
-    body.extend_from_slice(
-        format!(
-            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: {mime}\r\n\r\n"
-        )
-        .as_bytes(),
-    );
-    body.extend_from_slice(bytes);
-    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-    body
-}
-
-async fn register_test_user(
-    client: &reqwest::Client,
-    base_url: &str,
-    username: &str,
-    email: &str,
-) -> (String, String, String) {
-    let res = client
-        .post(format!("{base_url}/api/v1/auth/register"))
-        .json(&json!({
-            "username": username,
-            "email": email,
-            "password": "Password123!",
-            "nickname": format!("Nick-{username}")
-        }))
-        .send()
-        .await
-        .expect("register request");
-    assert_eq!(res.status(), 200);
-
-    let set_cookie = res
-        .headers()
-        .get(header::SET_COOKIE)
-        .expect("Set-Cookie header")
-        .to_str()
-        .expect("cookie utf8")
-        .to_string();
-    let cookie_pair = set_cookie
-        .split(';')
-        .next()
-        .expect("cookie pair")
-        .to_string();
-    let body: Value = res.json().await.expect("register json");
-    let token = body["data"]["token"]
-        .as_str()
-        .expect("jwt token")
-        .to_string();
-    let user_id = body["data"]["user"]["id"]
-        .as_str()
-        .expect("user id")
-        .to_string();
-    (token, cookie_pair, user_id)
+    TestServer::spawn_with("webdesk-sec-regressions", configure).await
 }
 
 #[tokio::test]

@@ -324,6 +324,35 @@ fn check_directory_proxy_rate_limit(
     Ok(())
 }
 
+fn redact_url_for_log(url: &Url) -> String {
+    format!(
+        "{}://{}{}",
+        url.scheme(),
+        host_with_optional_port(url),
+        url.path()
+    )
+}
+
+async fn acquire_directory_probe_permit(
+    state: &AppState,
+    action: &str,
+) -> AppResult<tokio::sync::OwnedSemaphorePermit> {
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        Arc::clone(&state.directory_probe_semaphore).acquire_owned(),
+    )
+    .await
+    .map_err(|_| {
+        tracing::warn!(
+            event = "directory.proxy.concurrency_limited",
+            action = %action,
+            "Directory outbound probe concurrency limit exhausted (429)"
+        );
+        AppError::too_many_requests_with_retry_after("站点探测并发请求过多，请稍后再试", 5)
+    })?
+    .map_err(|_| AppError::Internal("directory probe semaphore closed".to_string()))
+}
+
 async fn fetch_icon(
     State(state): State<Arc<AppState>>,
     client_ip: ClientIp,
@@ -354,11 +383,13 @@ async fn fetch_icon(
         .to_ascii_lowercase();
 
     let normalized_url = parsed.to_string();
+    let safe_log_url = redact_url_for_log(&parsed);
     let cache_key = fetch_icon_cache_key(&normalized_url);
 
     let tiered = TieredCache::new(&state);
     let result = tiered
         .try_get_or_load_with(&cache_key, CacheLookupOptions::default(), || async {
+            let _probe_permit = acquire_directory_probe_permit(&state, "fetch_icon").await?;
             let origin = format!("{}://{}", parsed.scheme(), host_with_optional_port(&parsed));
             let fallback_color = color_for_domain(&host);
             let domain_label = domain_display_title(&host);
@@ -425,7 +456,7 @@ async fn fetch_icon(
                     if let Some(ssrf_or_dns_err) = net_guard::classify_ssrf_or_dns_error(&err) {
                         return Err(ssrf_or_dns_err);
                     }
-                    tracing::debug!(url = %normalized_url, error = %err, "fetch-icon HTTP request fell back to default icon");
+                    tracing::debug!(url = %safe_log_url, error = %err, "fetch-icon HTTP request fell back to default icon");
                 }
             }
 
@@ -438,7 +469,9 @@ async fn fetch_icon(
             Ok::<_, AppError>(Some((result, ttl, ttl.min(600))))
         })
         .await?
-        .expect("fetch_icon loader always produces a response on Ok");
+        .ok_or_else(|| {
+            AppError::Internal("fetch_icon cache loader returned empty response".to_string())
+        })?;
 
     Ok(ApiResponse::ok(result))
 }
@@ -493,7 +526,8 @@ async fn check_embed(
 
     let tiered = TieredCache::new(&state);
     let result = tiered
-        .get_or_load(&cache_key, || async {
+        .try_get_or_load_with(&cache_key, CacheLookupOptions::default(), || async {
+            let _probe_permit = acquire_directory_probe_permit(&state, "check_embed").await?;
             // Step 1: Send HEAD request via SSRF-guarded `icon_http_client` to inspect headers without body transfer.
             // Step 2: If server rejects HEAD (e.g. 405 / 501 / 403 without framing headers), send GET and drop body immediately.
             let head_attempt = state.icon_http_client.head(parsed.clone()).send().await;
@@ -570,10 +604,12 @@ async fn check_embed(
                 }
             };
 
-            Some((result, ttl, ttl))
+            Ok::<_, AppError>(Some((result, ttl, ttl)))
         })
-        .await
-        .expect("check_embed loader always produces a response");
+        .await?
+        .ok_or_else(|| {
+            AppError::Internal("check_embed cache loader returned empty response".to_string())
+        })?;
 
     Ok(ApiResponse::ok(result))
 }

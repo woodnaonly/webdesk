@@ -1,4 +1,7 @@
-use std::sync::OnceLock;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::OnceLock,
+};
 
 use regex::Regex;
 
@@ -6,6 +9,10 @@ use crate::{
     error::{AppError, AppResult},
     models::validators::css::normalize_css_for_security_scan,
 };
+
+const MAX_SVG_USE_ELEMENTS: usize = 64;
+const MAX_SVG_USE_DEPTH: usize = 4;
+const MAX_SVG_USE_EXPANSION_NODES: usize = 256;
 
 fn is_allowed_svg_tag(local_name: &str) -> bool {
     matches!(
@@ -220,13 +227,16 @@ pub fn validate_safe_svg(bytes: &[u8]) -> AppResult<()> {
     let b = trimmed.as_bytes();
     let len = b.len();
     let mut i = 0usize;
-    let mut stack: Vec<String> = Vec::new();
+    let mut stack: Vec<(String, Option<String>)> = Vec::new();
     let mut saw_root_svg = false;
     let mut in_style_element = false;
     let mut style_buffer = String::new();
     const MAX_SVG_DEPTH: usize = 64;
     const MAX_SVG_ELEMENTS: usize = 4096;
     let mut element_count = 0usize;
+    let mut use_element_count = 0usize;
+    let mut use_refs_by_id: HashMap<String, Vec<String>> = HashMap::new();
+    let mut root_use_targets: Vec<String> = Vec::new();
 
     while i < len {
         if b[i] != b'<' {
@@ -306,7 +316,7 @@ pub fn validate_safe_svg(bytes: &[u8]) -> AppResult<()> {
             }
             i += 1;
 
-            let Some(expected) = stack.pop() else {
+            let Some((expected, _)) = stack.pop() else {
                 return Err(AppError::UnprocessableEntity(
                     "SVG 文件包含多余的闭合标签".to_string(),
                 ));
@@ -361,6 +371,16 @@ pub fn validate_safe_svg(bytes: &[u8]) -> AppResult<()> {
             ));
         }
 
+        let is_use_tag = tag_local.eq_ignore_ascii_case("use");
+        if is_use_tag {
+            use_element_count += 1;
+            if use_element_count > MAX_SVG_USE_ELEMENTS {
+                return Err(AppError::UnprocessableEntity(format!(
+                    "SVG 文件 <use> 元素数量超出安全上限（最多 {MAX_SVG_USE_ELEMENTS} 个）"
+                )));
+            }
+        }
+
         if stack.is_empty() {
             if saw_root_svg || !tag_local.eq_ignore_ascii_case("svg") {
                 return Err(AppError::UnprocessableEntity(
@@ -372,6 +392,8 @@ pub fn validate_safe_svg(bytes: &[u8]) -> AppResult<()> {
 
         // Parse attributes strictly (no whitespace required between closing quote and next attribute!)
         let mut self_closing = false;
+        let mut current_id: Option<String> = None;
+        let mut current_use_targets: Vec<String> = Vec::new();
         loop {
             while i < len && b[i].is_ascii_whitespace() {
                 i += 1;
@@ -470,6 +492,7 @@ pub fn validate_safe_svg(bytes: &[u8]) -> AppResult<()> {
             if attr_local_lower == "href" || attr_local_lower == "src" {
                 let pass1 = decode_xml_entities_for_scan(raw_val);
                 let pass2 = decode_xml_entities_for_scan(&pass1);
+                let mut parsed_fragment: Option<String> = None;
                 for candidate in [raw_val, &pass1, &pass2] {
                     let cleaned: String = candidate
                         .chars()
@@ -480,8 +503,21 @@ pub fn validate_safe_svg(bytes: &[u8]) -> AppResult<()> {
                             "SVG 文件的 href/src 属性仅允许引用内部 #id 片段".to_string(),
                         ));
                     }
+                    parsed_fragment = Some(cleaned[1..].to_string());
+                }
+                if is_use_tag {
+                    if let Some(target_id) = parsed_fragment {
+                        current_use_targets.push(target_id);
+                    }
                 }
                 continue;
+            }
+
+            if attr_prefix.is_none() && attr_local_lower == "id" {
+                let decoded_id = decode_xml_entities_for_scan(raw_val).trim().to_string();
+                if !decoded_id.is_empty() {
+                    current_id = Some(decoded_id);
+                }
             }
 
             // 4. Strictly validate `style` attributes with CSS comment/escape normalization
@@ -502,6 +538,26 @@ pub fn validate_safe_svg(bytes: &[u8]) -> AppResult<()> {
             }
         }
 
+        if is_use_tag && !current_use_targets.is_empty() {
+            for target_id in &current_use_targets {
+                root_use_targets.push(target_id.clone());
+                if let Some(ref own_id) = current_id {
+                    use_refs_by_id
+                        .entry(own_id.clone())
+                        .or_default()
+                        .push(target_id.clone());
+                }
+                for (_, ancestor_id) in &stack {
+                    if let Some(aid) = ancestor_id {
+                        use_refs_by_id
+                            .entry(aid.clone())
+                            .or_default()
+                            .push(target_id.clone());
+                    }
+                }
+            }
+        }
+
         if !self_closing {
             if stack.len() >= MAX_SVG_DEPTH {
                 return Err(AppError::UnprocessableEntity(
@@ -512,7 +568,7 @@ pub fn validate_safe_svg(bytes: &[u8]) -> AppResult<()> {
                 style_buffer.clear();
                 in_style_element = true;
             }
-            stack.push(tag_qname.to_string());
+            stack.push((tag_qname.to_string(), current_id));
         }
     }
 
@@ -520,6 +576,74 @@ pub fn validate_safe_svg(bytes: &[u8]) -> AppResult<()> {
         return Err(AppError::UnprocessableEntity(
             "SVG 文件缺少合法的 <svg> 根节点结构".to_string(),
         ));
+    }
+
+    validate_svg_use_graph(&use_refs_by_id, &root_use_targets)?;
+
+    Ok(())
+}
+
+/// Detect circular `<use>` references, excessive `<use>` nesting depth, and exponential
+/// Billion-Laughs-style `<use>` expansion bombs before accepting an uploaded SVG icon.
+fn validate_svg_use_graph(
+    use_refs_by_id: &HashMap<String, Vec<String>>,
+    root_use_targets: &[String],
+) -> AppResult<()> {
+    fn dfs<'a>(
+        node: &'a str,
+        depth: usize,
+        graph: &'a HashMap<String, Vec<String>>,
+        visiting: &mut HashSet<&'a str>,
+        expansions: &mut usize,
+    ) -> AppResult<()> {
+        *expansions += 1;
+        if *expansions > MAX_SVG_USE_EXPANSION_NODES {
+            return Err(AppError::UnprocessableEntity(
+                "SVG 文件 <use> 嵌套展开规模超出安全上限".to_string(),
+            ));
+        }
+        if depth > MAX_SVG_USE_DEPTH {
+            return Err(AppError::UnprocessableEntity(format!(
+                "SVG 文件 <use> 嵌套引用深度超过安全上限（最多 {MAX_SVG_USE_DEPTH} 层）"
+            )));
+        }
+        if !visiting.insert(node) {
+            return Err(AppError::UnprocessableEntity(
+                "SVG 文件包含循环 <use> 引用".to_string(),
+            ));
+        }
+        if let Some(children) = graph.get(node) {
+            for child in children {
+                dfs(child.as_str(), depth + 1, graph, visiting, expansions)?;
+            }
+        }
+        visiting.remove(node);
+        Ok(())
+    }
+
+    let mut total_expansions = 0usize;
+    let mut visiting = HashSet::new();
+    for target in root_use_targets {
+        dfs(
+            target.as_str(),
+            1,
+            use_refs_by_id,
+            &mut visiting,
+            &mut total_expansions,
+        )?;
+    }
+
+    // Also inspect any disconnected cycle inside `<defs>` even without an active top-level `<use>`.
+    for start_id in use_refs_by_id.keys() {
+        let mut local_expansions = 0usize;
+        let mut local_visiting = HashSet::new();
+        dfs(
+            start_id.as_str(),
+            0,
+            use_refs_by_id,
+            &mut local_visiting,
+            &mut local_expansions,
+        )?;
     }
 
     Ok(())

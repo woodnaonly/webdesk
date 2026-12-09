@@ -56,7 +56,7 @@ pub async fn hash_password_with_semaphore(
 ) -> AppResult<String> {
     let permit = tokio::time::timeout(timeout, semaphore.acquire_owned())
         .await
-        .map_err(|_| AppError::TooManyRequests("认证服务繁忙，请稍后再试".to_string()))?
+        .map_err(|_| AppError::too_many_requests_with_retry_after("认证服务繁忙，请稍后再试", 5))?
         .map_err(|_| AppError::Internal("argon2 semaphore closed".to_string()))?;
 
     tokio::task::spawn_blocking(move || {
@@ -96,7 +96,7 @@ pub async fn verify_password_with_semaphore(
 ) -> AppResult<bool> {
     let permit = tokio::time::timeout(timeout, semaphore.acquire_owned())
         .await
-        .map_err(|_| AppError::TooManyRequests("认证服务繁忙，请稍后再试".to_string()))?
+        .map_err(|_| AppError::too_many_requests_with_retry_after("认证服务繁忙，请稍后再试", 5))?
         .map_err(|_| AppError::Internal("argon2 semaphore closed".to_string()))?;
 
     tokio::task::spawn_blocking(move || {

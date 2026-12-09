@@ -38,6 +38,12 @@ pub enum AppError {
     #[error("{0}")]
     TooManyRequests(String),
 
+    #[error("{message}")]
+    TooManyRequestsWithRetryAfter {
+        message: String,
+        retry_after_secs: u64,
+    },
+
     #[error("{0}")]
     BadGateway(String),
 
@@ -72,6 +78,23 @@ fn is_sqlite_transient_busy(err: &sqlx::Error) -> bool {
 }
 
 impl AppError {
+    pub fn too_many_requests_with_retry_after(
+        message: impl Into<String>,
+        retry_after_secs: u64,
+    ) -> Self {
+        Self::TooManyRequestsWithRetryAfter {
+            message: message.into(),
+            retry_after_secs: retry_after_secs.max(1),
+        }
+    }
+
+    pub fn is_too_many_requests(&self) -> bool {
+        matches!(
+            self,
+            AppError::TooManyRequests(_) | AppError::TooManyRequestsWithRetryAfter { .. }
+        )
+    }
+
     pub fn status_code(&self) -> StatusCode {
         match self {
             AppError::BadRequest(_) => StatusCode::BAD_REQUEST,
@@ -81,7 +104,9 @@ impl AppError {
             AppError::Conflict(_) => StatusCode::CONFLICT,
             AppError::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             AppError::UnprocessableEntity(_) => StatusCode::UNPROCESSABLE_ENTITY,
-            AppError::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
+            AppError::TooManyRequests(_) | AppError::TooManyRequestsWithRetryAfter { .. } => {
+                StatusCode::TOO_MANY_REQUESTS
+            }
             AppError::BadGateway(_) => StatusCode::BAD_GATEWAY,
             AppError::Database(err) if is_sqlite_transient_busy(err) => {
                 StatusCode::SERVICE_UNAVAILABLE
@@ -116,9 +141,12 @@ impl AppError {
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         let status = self.status_code();
-        let retry_after = match status {
-            StatusCode::TOO_MANY_REQUESTS => Some(HeaderValue::from_static("60")),
-            StatusCode::SERVICE_UNAVAILABLE => Some(HeaderValue::from_static("5")),
+        let retry_after = match &self {
+            AppError::TooManyRequestsWithRetryAfter {
+                retry_after_secs, ..
+            } => HeaderValue::from_str(&retry_after_secs.max(&1).to_string()).ok(),
+            AppError::TooManyRequests(_) => Some(HeaderValue::from_static("60")),
+            _ if status == StatusCode::SERVICE_UNAVAILABLE => Some(HeaderValue::from_static("5")),
             _ => None,
         };
         let body = ApiErrorBody {

@@ -267,7 +267,7 @@ async fn register(
     if let Err(err) = insert_res {
         let _ = tx.rollback().await;
         if let sqlx::Error::Database(ref db_err) = err {
-            if db_err.message().contains("UNIQUE") {
+            if db_err.is_unique_violation() {
                 return Err(AppError::Conflict("用户名或邮箱已被注册".to_string()));
             }
         }
@@ -363,7 +363,7 @@ async fn login(
         Some(u) => u,
         None => {
             // Equalize Argon2id timing side-channel when account does not exist
-            if let Err(err @ AppError::TooManyRequests(_)) = crypto::verify_password_with_semaphore(
+            if let Err(err) = crypto::verify_password_with_semaphore(
                 req.password,
                 dummy_argon2_hash(),
                 Arc::clone(&state.argon2_semaphore),
@@ -371,8 +371,10 @@ async fn login(
             )
             .await
             {
-                // Transient Argon2 semaphore saturation: drop `attempt_guard` to roll back reservation.
-                return Err(err);
+                if err.is_too_many_requests() {
+                    // Transient Argon2 semaphore saturation: drop `attempt_guard` to roll back reservation.
+                    return Err(err);
+                }
             }
             attempt_guard.commit_failure();
             tracing::warn!(
@@ -584,6 +586,17 @@ async fn delete_me(
 
     let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
 
+    let current_ver: Option<i64> =
+        sqlx::query_scalar("SELECT token_version FROM users WHERE id = ?1 LIMIT 1")
+            .bind(&user.id)
+            .fetch_optional(&mut *tx)
+            .await?;
+
+    if current_ver != Some(user.token_version) {
+        let _ = tx.rollback().await;
+        return Err(AppError::Unauthorized("用户不存在或登录已过期".to_string()));
+    }
+
     let owned_uploads: Vec<(String, String)> =
         sqlx::query_as("SELECT id, filename FROM uploads WHERE user_id = ?1")
             .bind(&user.id)
@@ -596,16 +609,18 @@ async fn delete_me(
         .execute(&mut *tx)
         .await?;
 
-    let deleted_res = sqlx::query("DELETE FROM users WHERE id = ?1")
+    let deleted_res = sqlx::query("DELETE FROM users WHERE id = ?1 AND token_version = ?2")
         .bind(&user.id)
+        .bind(user.token_version)
         .execute(&mut *tx)
         .await?;
 
-    tx.commit().await?;
-
     if deleted_res.rows_affected() == 0 {
+        let _ = tx.rollback().await;
         return Err(AppError::Unauthorized("用户不存在或登录已过期".to_string()));
     }
+
+    tx.commit().await?;
 
     state
         .auth_rate_limiter
@@ -770,7 +785,7 @@ async fn update_profile(
 
     if let Err(err) = update_res {
         if let sqlx::Error::Database(ref db_err) = err {
-            if db_err.message().contains("UNIQUE") {
+            if db_err.is_unique_violation() {
                 return Err(AppError::Conflict("该邮箱已被其他账号使用".to_string()));
             }
         }
@@ -855,15 +870,20 @@ async fn update_password(
     .await?;
     let now = db::utc_now_rfc3339();
 
-    let new_token_version: i64 = sqlx::query_scalar(
-        "UPDATE users SET password_hash = ?1, token_version = token_version + 1, updated_at = ?2 WHERE id = ?3 RETURNING token_version",
+    let Some(new_token_version): Option<i64> = sqlx::query_scalar(
+        "UPDATE users SET password_hash = ?1, token_version = token_version + 1, updated_at = ?2 WHERE id = ?3 AND token_version = ?4 RETURNING token_version",
     )
     .bind(&new_hash)
     .bind(&now)
     .bind(&user.id)
+    .bind(user.token_version)
     .fetch_optional(&state.db)
     .await?
-    .unwrap_or(user.token_version.saturating_add(1));
+    else {
+        return Err(AppError::Unauthorized(
+            "会话已失效，请重新登录后再修改密码".to_string(),
+        ));
+    };
 
     state
         .auth_rate_limiter

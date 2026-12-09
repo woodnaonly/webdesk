@@ -51,13 +51,17 @@ fn write_sqlite_options(database_url: &str) -> Result<SqliteConnectOptions, sqlx
 fn read_sqlite_options(database_url: &str) -> Result<SqliteConnectOptions, sqlx::Error> {
     // Read-only connections skip write-side PRAGMAs (`journal_mode`, `synchronous`) to avoid
     // read-only lock contention or errors when opening connections against WAL databases.
+    // Cap per-reader cache to 4MB (8 readers * 4MB = 32MB max) to stay comfortably within container RAM limits.
     Ok(SqliteConnectOptions::from_str(database_url)?
         .create_if_missing(false)
         .read_only(true)
         .busy_timeout(Duration::from_secs(5))
         .pragma("temp_store", "MEMORY")
-        .pragma("cache_size", "-16000"))
+        .pragma("cache_size", "-4000"))
 }
+
+/// Default connection-pool acquire timeout for SQLite pools (avoids 30s default stall).
+pub const SQLITE_POOL_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Initialize separate SQLite single-writer (`max=1`) and read-only (`max=8`) connection pools for file-backed DBs
 /// (reusing a single connection pool for `:memory:` SQLite databases with `idle_timeout` / `max_lifetime` disabled).
@@ -66,7 +70,9 @@ pub async fn init_db_pools(database_url: &str) -> Result<(SqlitePool, SqlitePool
 
     let is_memory = database_url.contains(":memory:");
     let write_options = write_sqlite_options(database_url)?;
-    let mut write_pool_opts = SqlitePoolOptions::new().max_connections(1);
+    let mut write_pool_opts = SqlitePoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(SQLITE_POOL_ACQUIRE_TIMEOUT);
     if is_memory {
         write_pool_opts = write_pool_opts.idle_timeout(None).max_lifetime(None);
     }
@@ -81,6 +87,7 @@ pub async fn init_db_pools(database_url: &str) -> Result<(SqlitePool, SqlitePool
     let read_options = read_sqlite_options(database_url)?;
     let read_pool = SqlitePoolOptions::new()
         .max_connections(8)
+        .acquire_timeout(SQLITE_POOL_ACQUIRE_TIMEOUT)
         .connect_with(read_options)
         .await?;
 
@@ -94,6 +101,29 @@ pub async fn optimize_db(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     }
     sqlx::query("PRAGMA optimize").execute(pool).await?;
     Ok(())
+}
+
+/// Run non-blocking `PRAGMA wal_checkpoint(PASSIVE)` to bound WAL file growth without stalling readers/writers.
+pub async fn wal_checkpoint_passive(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    if pool.is_closed() {
+        return Ok(());
+    }
+    sqlx::query("PRAGMA wal_checkpoint(PASSIVE)")
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Real SQLite write-lock probe (`BEGIN IMMEDIATE; ROLLBACK`) verifying the DB is writable
+/// without generating WAL write frames or mutating application tables.
+pub async fn probe_db_writable(pool: &SqlitePool) -> bool {
+    if pool.is_closed() {
+        return false;
+    }
+    match pool.begin_with("BEGIN IMMEDIATE").await {
+        Ok(tx) => tx.rollback().await.is_ok(),
+        Err(_) => false,
+    }
 }
 
 /// Initialize the SQLite connection pool, ensure parent directory exists,
@@ -535,8 +565,123 @@ pub async fn cleanup_stale_tmp_files(dir: &Path, max_age: Duration) -> u64 {
     removed
 }
 
+/// Reconcile physical files inside `upload_dir` whose modification time is older than `max_age`
+/// against `uploads.filename` in SQLite, removing unreferenced physical orphan files safely.
+pub async fn cleanup_unreferenced_upload_files(
+    pool: &SqlitePool,
+    upload_dir: &Path,
+    max_age: Duration,
+) -> Result<u64, sqlx::Error> {
+    let mut entries = match tokio::fs::read_dir(upload_dir).await {
+        Ok(entries) => entries,
+        Err(err) => {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(
+                    error = %err,
+                    dir = %upload_dir.display(),
+                    "Failed to scan upload_dir for physical orphan reconciliation"
+                );
+            }
+            return Ok(0);
+        }
+    };
+
+    let now = SystemTime::now();
+    let mut candidates: Vec<(String, PathBuf)> = Vec::new();
+
+    loop {
+        let entry = match entries.next_entry().await {
+            Ok(Some(e)) => e,
+            Ok(None) => break,
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    dir = %upload_dir.display(),
+                    "Failed to read upload_dir entry during physical orphan reconciliation"
+                );
+                break;
+            }
+        };
+
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            continue;
+        };
+        // Dot-prefixed staging/probe files are handled by `cleanup_stale_tmp_files`
+        if name_str.starts_with('.') {
+            continue;
+        }
+
+        let meta = match entry.metadata().await {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if !meta.is_file() {
+            continue;
+        }
+
+        let is_old_enough = if max_age.is_zero() {
+            true
+        } else {
+            meta.modified()
+                .ok()
+                .and_then(|m| now.duration_since(m).ok())
+                .is_some_and(|age| age >= max_age)
+        };
+        if !is_old_enough {
+            continue;
+        }
+
+        candidates.push((name_str.to_string(), entry.path()));
+    }
+
+    if candidates.is_empty() {
+        return Ok(0);
+    }
+
+    let mut removed = 0u64;
+    for chunk in candidates.chunks(100) {
+        let mut qb: sqlx::QueryBuilder<Sqlite> =
+            sqlx::QueryBuilder::new("SELECT filename FROM uploads WHERE filename IN (");
+        let mut separated = qb.separated(", ");
+        for (name, _) in chunk {
+            separated.push_bind(name);
+        }
+        separated.push_unseparated(")");
+
+        let existing_names: HashSet<String> = qb
+            .build_query_scalar::<String>()
+            .fetch_all(pool)
+            .await?
+            .into_iter()
+            .collect();
+
+        for (name, path) in chunk {
+            if existing_names.contains(name) {
+                continue;
+            }
+            match tokio::fs::remove_file(path).await {
+                Ok(()) => {
+                    removed = removed.saturating_add(1);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        path = %path.display(),
+                        "Failed to remove unreferenced physical orphan upload file"
+                    );
+                }
+            }
+        }
+    }
+
+    Ok(removed)
+}
+
 /// Reclaim orphaned `uploads` rows (`user_id IS NULL`, e.g. after user deletion)
-/// along with their physical files on disk, and remove stale `.tmp-*` staging files (> 1h).
+/// along with their physical files on disk, remove stale `.tmp-*` staging files (> 1h),
+/// and reconcile physical files in `upload_dir` (> 1h old) that have no matching `uploads.filename` row.
 pub async fn cleanup_orphan_uploads(
     pool: &SqlitePool,
     upload_dir: &Path,
@@ -588,6 +733,11 @@ pub async fn cleanup_orphan_uploads(
         reclaimed.saturating_add(cleanup_stale_tmp_files(&tmp_dir, ORPHAN_TMP_MAX_AGE).await);
     reclaimed =
         reclaimed.saturating_add(cleanup_stale_tmp_files(upload_dir, ORPHAN_TMP_MAX_AGE).await);
+
+    // Reconcile physical files older than 1h in `upload_dir` missing from `uploads.filename`
+    let unreferenced =
+        cleanup_unreferenced_upload_files(pool, upload_dir, ORPHAN_TMP_MAX_AGE).await?;
+    reclaimed = reclaimed.saturating_add(unreferenced);
 
     Ok(reclaimed)
 }

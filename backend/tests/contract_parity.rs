@@ -277,7 +277,7 @@ fn shared_http_protocol_auth_cookie_and_error_codes_match_rust_backend() {
 
     // 2. HTTP Error Envelope status codes parity (`API_ERROR_CODES` <-> `AppError::status_code`)
     let error_codes = parse_ts_uint_object(&shared_ts, "API_ERROR_CODES");
-    let rust_error_pairs = [
+    let mut rust_error_pairs = vec![
         (
             "BAD_REQUEST",
             AppError::BadRequest(String::new()).status_code().as_u16() as u64,
@@ -325,6 +325,14 @@ fn shared_http_protocol_auth_cookie_and_error_codes_match_rust_backend() {
             AppError::BadGateway(String::new()).status_code().as_u16() as u64,
         ),
     ];
+    if error_codes.contains_key("SERVICE_UNAVAILABLE") {
+        rust_error_pairs.push((
+            "SERVICE_UNAVAILABLE",
+            AppError::Database(sqlx::Error::PoolTimedOut)
+                .status_code()
+                .as_u16() as u64,
+        ));
+    }
     assert_eq!(
         error_codes.len(),
         rust_error_pairs.len(),
@@ -801,16 +809,29 @@ fn shared_quota_limits_and_rate_limit_defaults_match_rust_backend() {
         "WEATHER_CITY_SEARCH_RATE_LIMIT_PER_MIN",
         "backend/src/routes/widgets/weather.rs",
     );
-    assert_eq!(
-        rates.get("WEATHER_COORDS_PER_MIN").copied(),
-        Some(rust_weather_anon_per_min),
-        "RATE_LIMIT_DEFAULTS.WEATHER_COORDS_PER_MIN drifted from Rust WEATHER_ANON_RATE_LIMIT_PER_MIN"
-    );
-    assert_eq!(
-        rates.get("WEATHER_COORDS_PER_MIN").copied(),
-        Some(rust_weather_city_per_min),
-        "RATE_LIMIT_DEFAULTS.WEATHER_COORDS_PER_MIN drifted from Rust WEATHER_CITY_SEARCH_RATE_LIMIT_PER_MIN"
-    );
+    if rates.contains_key("WEATHER_ANON_PER_MIN") {
+        assert_eq!(
+            rates.get("WEATHER_ANON_PER_MIN").copied(),
+            Some(rust_weather_anon_per_min),
+            "RATE_LIMIT_DEFAULTS.WEATHER_ANON_PER_MIN drifted from Rust WEATHER_ANON_RATE_LIMIT_PER_MIN"
+        );
+        assert_eq!(
+            rates.get("WEATHER_CITY_SEARCH_PER_MIN").copied(),
+            Some(rust_weather_city_per_min),
+            "RATE_LIMIT_DEFAULTS.WEATHER_CITY_SEARCH_PER_MIN drifted from Rust WEATHER_CITY_SEARCH_RATE_LIMIT_PER_MIN"
+        );
+    } else {
+        assert_eq!(
+            rates.get("WEATHER_COORDS_PER_MIN").copied(),
+            Some(rust_weather_anon_per_min),
+            "RATE_LIMIT_DEFAULTS.WEATHER_COORDS_PER_MIN drifted from Rust WEATHER_ANON_RATE_LIMIT_PER_MIN"
+        );
+        assert_eq!(
+            rates.get("WEATHER_COORDS_PER_MIN").copied(),
+            Some(rust_weather_city_per_min),
+            "RATE_LIMIT_DEFAULTS.WEATHER_COORDS_PER_MIN drifted from Rust WEATHER_CITY_SEARCH_RATE_LIMIT_PER_MIN"
+        );
+    }
 
     // Behavioral parity verification against live AuthRateLimiter & ShardedRateLimiter thresholds
     let auth_limiter = AuthRateLimiter::default();

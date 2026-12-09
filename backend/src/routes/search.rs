@@ -117,7 +117,7 @@ async fn search_suggest(
     let tiered = TieredCache::memory_only(&state);
     let resp = tiered
         .get_or_load_mem(&cache_key, false, || async {
-            let suggestions = fetch_suggestions(&state.http_client, &engine, &query).await;
+            let suggestions = fetch_suggestions(&state, &engine, &query).await;
             if suggestions.is_empty() {
                 return None;
             }
@@ -140,49 +140,75 @@ async fn search_suggest(
     Ok(ApiResponse::ok(resp))
 }
 
-async fn fetch_suggestions(client: &reqwest::Client, engine: &str, query: &str) -> Vec<String> {
-    let encoded = encode_uri_component(query);
-    let url = match engine {
-        "bing" => format!("https://api.bing.com/osjson.aspx?query={encoded}"),
-        "google" => {
-            format!("https://suggestqueries.google.com/complete/search?client=firefox&q={encoded}")
-        }
-        _ => format!("https://suggestion.baidu.com/su?wd={encoded}&action=opensearch"),
-    };
+async fn fetch_suggestions_from_service(
+    state: &AppState,
+    service_key: &str,
+    url: &str,
+) -> Option<Vec<String>> {
+    if state.upstream_breaker.is_open(service_key) {
+        return None;
+    }
 
-    let resp = match client
-        .get(&url)
+    let resp = match state
+        .http_client
+        .get(url)
         .timeout(Duration::from_secs(SUGGEST_TIMEOUT_SECS))
         .send()
         .await
     {
         Ok(r) if r.status().is_success() => r,
         _ => {
-            // If google fails, try bing as silent fallback
-            if engine == "google" {
-                let fallback_url = format!("https://api.bing.com/osjson.aspx?query={encoded}");
-                match client
-                    .get(&fallback_url)
-                    .timeout(Duration::from_secs(SUGGEST_TIMEOUT_SECS))
-                    .send()
-                    .await
-                {
-                    Ok(r) if r.status().is_success() => r,
-                    _ => return Vec::new(),
-                }
-            } else {
-                return Vec::new();
-            }
+            state.upstream_breaker.record_default_failure(service_key);
+            return None;
         }
     };
 
     let bytes = match read_bytes_capped(resp, DEFAULT_UPSTREAM_MAX_BYTES).await {
         Ok(b) => b,
-        Err(_) => return Vec::new(),
+        Err(_) => {
+            state.upstream_breaker.record_default_failure(service_key);
+            return None;
+        }
     };
 
+    state.upstream_breaker.record_success(service_key);
     let text = String::from_utf8_lossy(&bytes);
-    parse_opensearch_suggestions(&text)
+    Some(parse_opensearch_suggestions(&text))
+}
+
+async fn fetch_suggestions(state: &AppState, engine: &str, query: &str) -> Vec<String> {
+    let encoded = encode_uri_component(query);
+    let (primary_service, primary_url) = match engine {
+        "bing" => (
+            "search_suggest:bing",
+            format!("https://api.bing.com/osjson.aspx?query={encoded}"),
+        ),
+        "google" => (
+            "search_suggest:google",
+            format!("https://suggestqueries.google.com/complete/search?client=firefox&q={encoded}"),
+        ),
+        _ => (
+            "search_suggest:baidu",
+            format!("https://suggestion.baidu.com/su?wd={encoded}&action=opensearch"),
+        ),
+    };
+
+    if let Some(items) = fetch_suggestions_from_service(state, primary_service, &primary_url).await
+    {
+        return items;
+    }
+
+    // If google fails or is circuit-open, try bing as silent fallback
+    if engine == "google" {
+        let fallback_url = format!("https://api.bing.com/osjson.aspx?query={encoded}");
+        if let Some(items) =
+            fetch_suggestions_from_service(state, "search_suggest:bing", &fallback_url).await
+        {
+            return items;
+        }
+    }
+
+    Vec::new()
 }
 
 fn parse_opensearch_suggestions(raw: &str) -> Vec<String> {
@@ -327,16 +353,16 @@ async fn translate_text(
     let resp = tiered
         .get_or_load_mem(&cache_key, false, || async {
             let attempt = if provider == "mymemory" {
-                match translate_via_mymemory(&state.http_client, &text, &inferred_from, &to).await {
+                match translate_via_mymemory(&state, &text, &inferred_from, &to).await {
                     Some(res) => Some(("mymemory".to_string(), res.0, res.1)),
-                    None => translate_via_google(&state.http_client, &text, &from, &to)
+                    None => translate_via_google(&state, &text, &from, &to)
                         .await
                         .map(|r| ("google".to_string(), r.0, r.1)),
                 }
             } else {
-                match translate_via_google(&state.http_client, &text, &from, &to).await {
+                match translate_via_google(&state, &text, &from, &to).await {
                     Some(res) => Some(("google".to_string(), res.0, res.1)),
-                    None => translate_via_mymemory(&state.http_client, &text, &inferred_from, &to)
+                    None => translate_via_mymemory(&state, &text, &inferred_from, &to)
                         .await
                         .map(|r| ("mymemory".to_string(), r.0, r.1)),
                 }
@@ -370,12 +396,19 @@ async fn translate_text(
     Ok(ApiResponse::ok(resp))
 }
 
+const TRANSLATE_GOOGLE_SERVICE: &str = "translate:google";
+const TRANSLATE_MYMEMORY_SERVICE: &str = "translate:mymemory";
+
 async fn translate_via_google(
-    client: &reqwest::Client,
+    state: &AppState,
     text: &str,
     from: &str,
     to: &str,
 ) -> Option<(String, String)> {
+    if state.upstream_breaker.is_open(TRANSLATE_GOOGLE_SERVICE) {
+        return None;
+    }
+
     let encoded = encode_uri_component(text);
     let url = format!(
         "https://translate.googleapis.com/translate_a/single?client=gtx&sl={}&tl={}&dt=t&q={}",
@@ -384,19 +417,34 @@ async fn translate_via_google(
         encoded
     );
 
-    let resp = client
+    let resp = match state
+        .http_client
         .get(&url)
         .timeout(Duration::from_secs(TRANSLATE_TIMEOUT_SECS))
         .send()
         .await
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
+    {
+        Ok(r) if r.status().is_success() => r,
+        _ => {
+            state
+                .upstream_breaker
+                .record_default_failure(TRANSLATE_GOOGLE_SERVICE);
+            return None;
+        }
+    };
 
-    let body: Value = read_json_capped(resp, DEFAULT_UPSTREAM_MAX_BYTES)
-        .await
-        .ok()?;
+    let body: Value = match read_json_capped(resp, DEFAULT_UPSTREAM_MAX_BYTES).await {
+        Ok(v) => v,
+        Err(_) => {
+            state
+                .upstream_breaker
+                .record_default_failure(TRANSLATE_GOOGLE_SERVICE);
+            return None;
+        }
+    };
+    state
+        .upstream_breaker
+        .record_success(TRANSLATE_GOOGLE_SERVICE);
     let segments = body.as_array()?.first()?.as_array()?;
     let mut translated = String::new();
     for seg in segments {
@@ -423,7 +471,7 @@ async fn translate_via_google(
 }
 
 async fn translate_via_mymemory(
-    client: &reqwest::Client,
+    state: &AppState,
     text: &str,
     from: &str,
     to: &str,
@@ -434,6 +482,10 @@ async fn translate_via_mymemory(
         return Some((text.to_string(), mm_from.to_string()));
     }
 
+    if state.upstream_breaker.is_open(TRANSLATE_MYMEMORY_SERVICE) {
+        return None;
+    }
+
     let url = format!(
         "https://api.mymemory.translated.net/get?q={}&langpair={}|{}",
         encode_uri_component(text),
@@ -441,19 +493,34 @@ async fn translate_via_mymemory(
         encode_uri_component(mm_to)
     );
 
-    let resp = client
+    let resp = match state
+        .http_client
         .get(&url)
         .timeout(Duration::from_secs(TRANSLATE_TIMEOUT_SECS))
         .send()
         .await
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
+    {
+        Ok(r) if r.status().is_success() => r,
+        _ => {
+            state
+                .upstream_breaker
+                .record_default_failure(TRANSLATE_MYMEMORY_SERVICE);
+            return None;
+        }
+    };
 
-    let body: Value = read_json_capped(resp, DEFAULT_UPSTREAM_MAX_BYTES)
-        .await
-        .ok()?;
+    let body: Value = match read_json_capped(resp, DEFAULT_UPSTREAM_MAX_BYTES).await {
+        Ok(v) => v,
+        Err(_) => {
+            state
+                .upstream_breaker
+                .record_default_failure(TRANSLATE_MYMEMORY_SERVICE);
+            return None;
+        }
+    };
+    state
+        .upstream_breaker
+        .record_success(TRANSLATE_MYMEMORY_SERVICE);
     let status = body
         .get("responseStatus")
         .and_then(|v| v.as_i64())

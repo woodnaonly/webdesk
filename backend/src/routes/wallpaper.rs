@@ -13,7 +13,7 @@ use uuid::Uuid;
 use crate::{
     db,
     error::{AppError, AppJson, AppQuery, AppResult},
-    infra::TieredCache,
+    infra::{tiered_cache::CacheLookupOptions, TieredCache},
     middleware::auth::AuthUser,
     models::{
         validate_safe_wallpaper_value, ApiResponse, AppState, DeleteIdResponse, WallpaperFavorite,
@@ -177,17 +177,35 @@ async fn get_wallpapers(
     ))
 }
 
+const BING_UPSTREAM_SERVICE: &str = "bing_wallpaper";
+
 async fn fetch_bing_wallpapers_with_fallback(state: &AppState) -> AppResult<Vec<WallpaperItem>> {
     let tiered = TieredCache::new(state);
     if let Some(items) = tiered
-        .get_or_load(BING_CACHE_KEY, || async {
-            let items = fetch_bing_upstream(&state.http_client).await?;
-            if items.is_empty() {
-                None
-            } else {
-                Some((items, BING_CACHE_TTL_SECS, BING_CACHE_TTL_SECS))
-            }
-        })
+        .get_or_load_with(
+            BING_CACHE_KEY,
+            CacheLookupOptions {
+                force_refresh: false,
+                stale_if_error: true,
+            },
+            || async {
+                if state.upstream_breaker.is_open(BING_UPSTREAM_SERVICE) {
+                    return None;
+                }
+                match fetch_bing_upstream(&state.http_client).await {
+                    Some(items) if !items.is_empty() => {
+                        state.upstream_breaker.record_success(BING_UPSTREAM_SERVICE);
+                        Some((items, BING_CACHE_TTL_SECS, BING_CACHE_TTL_SECS))
+                    }
+                    _ => {
+                        state
+                            .upstream_breaker
+                            .record_default_failure(BING_UPSTREAM_SERVICE);
+                        None
+                    }
+                }
+            },
+        )
         .await
     {
         if !items.is_empty() {

@@ -2,22 +2,26 @@ use std::{
     fmt,
     io::{self, BufRead, Write},
     path::Path,
+    sync::{Arc, Mutex},
 };
 
 use rand::{rngs::OsRng, RngCore};
 use serde_json::{Map, Value};
 use tracing::{
     field::{Field, Visit},
-    Event, Subscriber,
+    span, Event, Subscriber,
 };
 use tracing_subscriber::{
     layer::{Context, SubscriberExt},
+    registry::LookupSpan,
     util::SubscriberInitExt,
     Layer,
 };
 use zeroize::Zeroizing;
 
 use crate::{crypto, db};
+
+const ENV_EXAMPLE_TEMPLATE: &str = include_str!("../../.env.example");
 
 struct JsonFieldVisitor {
     message: Option<String>,
@@ -76,35 +80,160 @@ impl Visit for JsonFieldVisitor {
     }
 }
 
-/// Zero-dependency single-line JSON tracing layer for `LOG_FORMAT=json`.
+#[derive(Debug, Default)]
+struct JsonSpanFields(Map<String, Value>);
+
+fn record_span_attributes<S>(attrs: &span::Attributes<'_>, id: &span::Id, ctx: &Context<'_, S>)
+where
+    S: Subscriber + for<'a> LookupSpan<'a>,
+{
+    if let Some(span) = ctx.span(id) {
+        let mut visitor = JsonFieldVisitor::new();
+        attrs.record(&mut visitor);
+        let mut fields = visitor.fields;
+        if let Some(msg) = visitor.message {
+            fields.insert("message".to_string(), Value::String(msg));
+        }
+        span.extensions_mut().insert(JsonSpanFields(fields));
+    }
+}
+
+fn record_span_values<S>(id: &span::Id, values: &span::Record<'_>, ctx: &Context<'_, S>)
+where
+    S: Subscriber + for<'a> LookupSpan<'a>,
+{
+    if let Some(span) = ctx.span(id) {
+        let mut visitor = JsonFieldVisitor::new();
+        values.record(&mut visitor);
+        let mut extensions = span.extensions_mut();
+        let entry = extensions.get_mut::<JsonSpanFields>();
+        if let Some(existing) = entry {
+            for (k, v) in visitor.fields {
+                existing.0.insert(k, v);
+            }
+            if let Some(msg) = visitor.message {
+                existing.0.insert("message".to_string(), Value::String(msg));
+            }
+        } else {
+            let mut fields = visitor.fields;
+            if let Some(msg) = visitor.message {
+                fields.insert("message".to_string(), Value::String(msg));
+            }
+            extensions.insert(JsonSpanFields(fields));
+        }
+    }
+}
+
+fn format_event_json<S>(event: &Event<'_>, ctx: &Context<'_, S>) -> Option<String>
+where
+    S: Subscriber + for<'a> LookupSpan<'a>,
+{
+    let meta = event.metadata();
+    let mut visitor = JsonFieldVisitor::new();
+    event.record(&mut visitor);
+
+    let mut obj = Map::new();
+    obj.insert(
+        "timestamp".to_string(),
+        Value::String(db::utc_now_rfc3339()),
+    );
+    obj.insert("level".to_string(), Value::String(meta.level().to_string()));
+    obj.insert(
+        "target".to_string(),
+        Value::String(meta.target().to_string()),
+    );
+    if let Some(msg) = visitor.message {
+        obj.insert("message".to_string(), Value::String(msg));
+    }
+    if !visitor.fields.is_empty() {
+        obj.insert("fields".to_string(), Value::Object(visitor.fields));
+    }
+
+    if let Some(scope) = ctx.event_scope(event) {
+        let mut spans = Vec::new();
+        let mut request_id: Option<Value> = None;
+
+        for span in scope.from_root() {
+            let mut span_obj = Map::new();
+            span_obj.insert("name".to_string(), Value::String(span.name().to_string()));
+            if let Some(fields) = span.extensions().get::<JsonSpanFields>() {
+                for (k, v) in &fields.0 {
+                    if k == "request_id" {
+                        request_id = Some(v.clone());
+                    }
+                    span_obj.insert(k.clone(), v.clone());
+                }
+            }
+            spans.push(Value::Object(span_obj));
+        }
+
+        if let Some(current_span) = spans.last().cloned() {
+            obj.insert("span".to_string(), current_span);
+        }
+        if !spans.is_empty() {
+            obj.insert("spans".to_string(), Value::Array(spans));
+        }
+        if let Some(rid) = request_id {
+            obj.insert("request_id".to_string(), rid);
+        }
+    }
+
+    serde_json::to_string(&Value::Object(obj)).ok()
+}
+
+/// Zero-dependency single-line JSON tracing layer for `LOG_FORMAT=json` with full span context
+/// (`request_id`, `method`, `path`, and nested span fields via `on_new_span` + `event_scope`).
 pub struct JsonLogLayer;
 
-impl<S: Subscriber> Layer<S> for JsonLogLayer {
-    fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
-        let meta = event.metadata();
-        let mut visitor = JsonFieldVisitor::new();
-        event.record(&mut visitor);
+impl<S> Layer<S> for JsonLogLayer
+where
+    S: Subscriber + for<'a> LookupSpan<'a>,
+{
+    fn on_new_span(&self, attrs: &span::Attributes<'_>, id: &span::Id, ctx: Context<'_, S>) {
+        record_span_attributes(attrs, id, &ctx);
+    }
 
-        let mut obj = Map::new();
-        obj.insert(
-            "timestamp".to_string(),
-            Value::String(db::utc_now_rfc3339()),
-        );
-        obj.insert("level".to_string(), Value::String(meta.level().to_string()));
-        obj.insert(
-            "target".to_string(),
-            Value::String(meta.target().to_string()),
-        );
-        if let Some(msg) = visitor.message {
-            obj.insert("message".to_string(), Value::String(msg));
-        }
-        if !visitor.fields.is_empty() {
-            obj.insert("fields".to_string(), Value::Object(visitor.fields));
-        }
+    fn on_record(&self, id: &span::Id, values: &span::Record<'_>, ctx: Context<'_, S>) {
+        record_span_values(id, values, &ctx);
+    }
 
-        if let Ok(line) = serde_json::to_string(&Value::Object(obj)) {
+    fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
+        if let Some(line) = format_event_json(event, &ctx) {
             let mut stderr = io::stderr().lock();
             let _ = writeln!(stderr, "{line}");
+        }
+    }
+}
+
+/// JSON tracing layer that writes single-line JSON records into an arbitrary shared buffer
+/// (primarily used for integration/regression testing of `LOG_FORMAT=json` span propagation).
+#[derive(Clone)]
+pub struct JsonLogBufferLayer {
+    buffer: Arc<Mutex<Vec<u8>>>,
+}
+
+impl JsonLogBufferLayer {
+    pub fn new(buffer: Arc<Mutex<Vec<u8>>>) -> Self {
+        Self { buffer }
+    }
+}
+
+impl<S> Layer<S> for JsonLogBufferLayer
+where
+    S: Subscriber + for<'a> LookupSpan<'a>,
+{
+    fn on_new_span(&self, attrs: &span::Attributes<'_>, id: &span::Id, ctx: Context<'_, S>) {
+        record_span_attributes(attrs, id, &ctx);
+    }
+
+    fn on_record(&self, id: &span::Id, values: &span::Record<'_>, ctx: Context<'_, S>) {
+        record_span_values(id, values, &ctx);
+    }
+
+    fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
+        if let Some(line) = format_event_json(event, &ctx) {
+            let mut guard = self.buffer.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = writeln!(guard, "{line}");
         }
     }
 }
@@ -251,8 +380,40 @@ pub async fn run_backup_cli(database_url: &str, output_path: &Path) -> Result<()
     Ok(())
 }
 
+/// Render `.env` content from the single-source-of-truth root `.env.example` template,
+/// injecting freshly generated cryptographic `JWT_SECRET` and `AI_ENCRYPTION_KEY`.
+pub fn render_init_env_template(jwt_secret: &str, ai_encryption_key: &str) -> String {
+    let mut injected_jwt = false;
+    let mut injected_ai = false;
+    let mut lines = Vec::new();
+
+    for raw_line in ENV_EXAMPLE_TEMPLATE.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if !injected_jwt && line.starts_with("JWT_SECRET=") {
+            lines.push(format!("JWT_SECRET={jwt_secret}"));
+            injected_jwt = true;
+        } else if !injected_ai && line.starts_with("AI_ENCRYPTION_KEY=") {
+            lines.push(format!("AI_ENCRYPTION_KEY={ai_encryption_key}"));
+            injected_ai = true;
+        } else {
+            lines.push(line.to_string());
+        }
+    }
+
+    if !injected_jwt {
+        lines.push(format!("JWT_SECRET={jwt_secret}"));
+    }
+    if !injected_ai {
+        lines.push(format!("AI_ENCRYPTION_KEY={ai_encryption_key}"));
+    }
+
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
 /// CLI `--init-env [<path>] [--force]`:
-/// generates a `.env` file populated with cryptographically strong distinct random secrets.
+/// generates a `.env` file from root `.env.example` populated with cryptographically strong distinct random secrets.
 pub fn run_init_env_cli(output_path: &Path, force: bool) -> Result<(), String> {
     if output_path.as_os_str().is_empty() {
         return Err("输出 .env 路径不能为空".to_string());
@@ -272,29 +433,7 @@ pub fn run_init_env_cli(output_path: &Path, force: bool) -> Result<(), String> {
 
     let jwt_secret = generate_random_hex_secret(32);
     let ai_encryption_key = generate_random_hex_secret(32);
-
-    let content = format!(
-        concat!(
-            "# Generated by webdesk-backend --init-env\n",
-            "HOST=127.0.0.1\n",
-            "PORT=3000\n",
-            "WEBDESK_ENV=production\n",
-            "DEV_MODE=false\n",
-            "DATABASE_URL=sqlite:data/webdesk.db?mode=rwc\n",
-            "UPLOAD_DIR=data/uploads\n",
-            "JWT_SECRET={jwt_secret}\n",
-            "JWT_EXPIRES_DAYS=7\n",
-            "AI_ENCRYPTION_KEY={ai_encryption_key}\n",
-            "COOKIE_SECURE=true\n",
-            "CORS_ORIGINS=http://localhost:5173,http://127.0.0.1:5173\n",
-            "ALLOW_REGISTRATION=true\n",
-            "AI_ALLOW_LOCAL_BASE_URL=false\n",
-            "AI_REQUIRE_AUTH_FOR_PROXY=true\n",
-            "LOG_FORMAT=text\n"
-        ),
-        jwt_secret = jwt_secret,
-        ai_encryption_key = ai_encryption_key,
-    );
+    let content = render_init_env_template(&jwt_secret, &ai_encryption_key);
 
     let mut file = if force {
         std::fs::OpenOptions::new()

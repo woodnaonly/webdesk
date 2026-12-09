@@ -7,6 +7,7 @@ use axum::{
     routing::get,
     Json, Router,
 };
+use sha2::{Digest, Sha256};
 
 use crate::{
     db,
@@ -31,13 +32,7 @@ async fn health(State(state): State<Arc<AppState>>) -> (StatusCode, Json<ApiResp
             .await
             .is_ok();
 
-    let db_writable = read_ok
-        && !state.db.is_closed()
-        && sqlx::query_scalar::<_, i32>("PRAGMA query_only")
-            .fetch_one(&state.db)
-            .await
-            .map(|v| v == 0)
-            .unwrap_or(false);
+    let db_writable = read_ok && state.cached_db_writable().await;
 
     let upload_dir_writable = state.cached_upload_dir_writable().await;
     let healthy = db_writable && upload_dir_writable;
@@ -64,12 +59,12 @@ async fn health(State(state): State<Arc<AppState>>) -> (StatusCode, Json<ApiResp
     }
 }
 
+/// Fixed-length SHA-256 constant-time comparison (eliminates length timing side channels).
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
+    let hash_a = Sha256::digest(a);
+    let hash_b = Sha256::digest(b);
     let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
+    for (&x, &y) in hash_a.iter().zip(hash_b.iter()) {
         diff |= x ^ y;
     }
     diff == 0
@@ -109,14 +104,17 @@ pub async fn metrics_handler(State(state): State<Arc<AppState>>, headers: Header
     }
 
     let m = &state.metrics;
-    let l1_entries = state.memory_cache.read().await.len();
+    let (l1_entries, l1_bytes) = {
+        let guard = state.memory_cache.read().await;
+        (guard.len(), guard.total_bytes())
+    };
     let authed_ai_active = state
         .config
         .max_concurrent_ai_streams
         .saturating_sub(state.ai_stream_semaphore.available_permits());
     let anon_ai_active = MAX_CONCURRENT_ANON_AI_STREAMS
         .saturating_sub(state.anon_ai_stream_semaphore.available_permits());
-    let rate_limit_keys = state.auth_rate_limiter.login_failure_keys_len()
+    let rate_limit_keys = state.auth_rate_limiter.total_keys_len()
         + state.share_rate_limiter.len()
         + state.proxy_rate_limiter.len()
         + state.search_rate_limiter.len()
@@ -158,6 +156,9 @@ pub async fn metrics_handler(State(state): State<Arc<AppState>>, headers: Header
             "# HELP webdesk_cache_l1_entries Current number of L1 memory cache entries.\n",
             "# TYPE webdesk_cache_l1_entries gauge\n",
             "webdesk_cache_l1_entries {l1_entries}\n",
+            "# HELP webdesk_cache_l1_bytes Current estimated byte footprint of L1 memory cache.\n",
+            "# TYPE webdesk_cache_l1_bytes gauge\n",
+            "webdesk_cache_l1_bytes {l1_bytes}\n",
             "# HELP webdesk_sqlite_pool_connections SQLite pool connection counts.\n",
             "# TYPE webdesk_sqlite_pool_connections gauge\n",
             "webdesk_sqlite_pool_connections{{pool=\"write\",state=\"size\"}} {db_w_size}\n",
@@ -190,6 +191,7 @@ pub async fn metrics_handler(State(state): State<Arc<AppState>>, headers: Header
         l2_hits = m.cache_l2_hits.load(Ordering::Relaxed),
         l2_misses = m.cache_l2_misses.load(Ordering::Relaxed),
         l1_entries = l1_entries,
+        l1_bytes = l1_bytes,
         db_w_size = state.db.size(),
         db_w_idle = state.db.num_idle(),
         db_r_size = state.read_db.size(),
