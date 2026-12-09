@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { afterEach, describe, it } from 'node:test';
 import {
   ACTION_FEEDBACK_BADGE_STALE_MS,
+  API_ERROR_CODES,
   API_SUCCESS_CODE,
   BACKUP_SOURCES,
   DEFAULT_OFFICIAL_SERVER_URL,
@@ -10,6 +11,7 @@ import {
   ICON_FALLBACK_COLORS,
   PENDING_BADGE_BG_COLOR,
   QUOTA_LIMITS,
+  RATE_LIMIT_DEFAULTS,
   buildPendingBookmarkKey,
   callChromeCallbackOrPromise,
   callChromeSafe,
@@ -44,6 +46,7 @@ import {
   recordActionFeedbackBadgeTimestamp,
   resolveHostPermissionTarget,
   sanitizeBookmarkFaviconUrl,
+  sanitizeHttpUrl,
   sanitizeIconCandidateUrl,
   syncActionBadgeForCount,
   validateAndNormalizeWebUrl,
@@ -776,5 +779,26 @@ describe('@webdesk/shared P3: lock ordering, dedup counting, getByPrefix fallbac
     assert.equal(expiredHeal, true);
     assert.equal(badge.text, '1');
     assert.equal(await getActionFeedbackBadgeTimestamp(), null);
+  });
+
+  it('exposes synced API_ERROR_CODES, EXTENSION_STORAGE_KEYS, RATE_LIMIT_DEFAULTS, and zero-DOM sanitizeHttpUrl', () => {
+    assert.equal(API_ERROR_CODES.SERVICE_UNAVAILABLE, 503);
+    assert.equal(EXTENSION_STORAGE_KEYS.POPUP_HEALTH_CACHE, 'webdesk_popup_health_cache_v1');
+    assert.equal(EXTENSION_STORAGE_KEYS.CONTEXT_MENU_SIGNATURE, 'webdesk_ctx_menu_sig_v1');
+    assert.equal(RATE_LIMIT_DEFAULTS.UPLOAD_PER_MIN, 20);
+    assert.equal(RATE_LIMIT_DEFAULTS.CONFIG_WRITE_PER_MIN, 60);
+    assert.equal(RATE_LIMIT_DEFAULTS.BACKUP_WRITE_PER_MIN, 60);
+    assert.equal(RATE_LIMIT_DEFAULTS.WEATHER_ANON_PER_MIN, 60);
+    assert.equal(RATE_LIMIT_DEFAULTS.WEATHER_USER_PER_MIN, 120);
+    assert.equal(RATE_LIMIT_DEFAULTS.WEATHER_CITY_SEARCH_PER_MIN, 60);
+    assert.equal(RATE_LIMIT_DEFAULTS.WEATHER_FORCE_REFRESH_PER_MIN, 8);
+
+    assert.equal(sanitizeHttpUrl('https://webdesk.dyos.top/path'), 'https://webdesk.dyos.top/path');
+    assert.equal(sanitizeHttpUrl('/uploads/a.png', false), '');
+    assert.equal(sanitizeHttpUrl('/uploads/a.png', true), '/uploads/a.png');
+    assert.equal(sanitizeHttpUrl('/uploads/../secret.png', true), '');
+    assert.equal(sanitizeHttpUrl('idb://wp-abc123', true), 'idb://wp-abc123');
+    assert.equal(sanitizeHttpUrl('data:image/svg+xml;base64,PHN2Zz4=', true), '');
+    assert.equal(sanitizeHttpUrl('javascript:alert(1)', true), '');
   });
 });

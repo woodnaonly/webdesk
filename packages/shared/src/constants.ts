@@ -27,6 +27,7 @@ export const API_ERROR_CODES = {
   TOO_MANY_REQUESTS: 429,
   INTERNAL_SERVER_ERROR: 500,
   BAD_GATEWAY: 502,
+  SERVICE_UNAVAILABLE: 503,
 } as const;
 
 export type ApiErrorCode = (typeof API_ERROR_CODES)[keyof typeof API_ERROR_CODES];
@@ -90,6 +91,8 @@ export const EXTENSION_STORAGE_KEYS = {
   PENDING_ADDS: 'webdesk_pending_adds',
   PENDING_ADD_PREFIX: 'webdesk_pending_add:',
   FEEDBACK_BADGE_TS: 'webdesk_feedback_badge_ts',
+  POPUP_HEALTH_CACHE: 'webdesk_popup_health_cache_v1',
+  CONTEXT_MENU_SIGNATURE: 'webdesk_ctx_menu_sig_v1',
 } as const;
 
 export type ExtensionAuthStorageMode = 'local' | 'session';
@@ -257,6 +260,9 @@ export const DEFAULT_TRUSTED_PROXIES = ['127.0.0.1/32', '::1/128'] as const;
 export const RATE_LIMIT_DEFAULTS = {
   AI_CHAT_PER_MIN: 30,
   DIRECTORY_PROXY_PER_MIN: 60,
+  UPLOAD_PER_MIN: 20,
+  CONFIG_WRITE_PER_MIN: 60,
+  BACKUP_WRITE_PER_MIN: 60,
   AUTH_REGISTER_PER_MIN: 15,
   AUTH_LOGIN_ACCOUNT_FAILURES_5M: 10,
   AUTH_LOGIN_IP_FAILURES_5M: 25,
@@ -264,7 +270,10 @@ export const RATE_LIMIT_DEFAULTS = {
   SHARE_READ_PER_MIN: 30,
   SEARCH_TRANSLATE_PER_MIN: 60,
   SEARCH_SUGGEST_PER_MIN: 120,
-  WEATHER_COORDS_PER_MIN: 60,
+  WEATHER_ANON_PER_MIN: 60,
+  WEATHER_USER_PER_MIN: 120,
+  WEATHER_CITY_SEARCH_PER_MIN: 60,
+  WEATHER_FORCE_REFRESH_PER_MIN: 8,
 } as const;
 
 export const QUOTA_LIMITS = {

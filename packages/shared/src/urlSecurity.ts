@@ -328,41 +328,43 @@ export function deriveFaviconFromUrl(rawInput: string): string {
 }
 
 /**
- * Zero-DOM sanitizer for bookmark/tab icon URLs (aligned with `sanitizeHttpUrl(raw, true)` + `<= 4096` cap).
- * - Blocks `data:image/svg+xml`, `data:text/html`, `javascript:`, `chrome://`, `/api/...`, and any string `> maxLength` chars.
- * - Allows `http(s)://`, `/uploads/...` (no traversal `..`, `%2e`, or `\\`), `idb://...`, and raster `data:image/(png|jpeg|jpg|gif|webp|ico);base64,...` within `maxLength` chars.
+ * Zero-DOM URL sanitizer shared across Web frontend and MV3 Extension contexts.
+ * - Trims leading/trailing whitespace and rejects ASCII control characters.
+ * - When `allowRelativeOrDataImage` is true, permits:
+ *   1. `/uploads/...` relative paths (excluding `//`, `..`, `%2e`, and `\\`);
+ *   2. Internal IndexedDB asset handles (`idb://wp-...` / `idb://icon-...`);
+ *   3. Safe raster `data:image/(png|jpeg|jpg|gif|webp|ico|x-icon|vnd.microsoft.icon);base64,...`
+ *      URIs (explicitly excluding `data:image/svg+xml` and `data:text/html`).
+ * - Otherwise strictly requires `http:` or `https:` validated via WHATWG `new URL()`.
+ * - Returns `''` for any unsafe or malformed input (e.g. `javascript:`, `vbscript:`, `chrome://`, `/api/...`).
  */
-export function sanitizeIconCandidateUrl(
-  rawIcon: string | undefined | null,
-  maxLength: number = MAX_FAVICON_URL_LENGTH,
+export function sanitizeHttpUrl(
+  rawUrl: string | undefined | null,
+  allowRelativeOrDataImage = false,
 ): string {
-  if (typeof rawIcon !== 'string') return '';
-  const trimmed = rawIcon.trim();
+  if (typeof rawUrl !== 'string') return '';
+  const trimmed = rawUrl.trim();
   if (!trimmed || CONTROL_CHARS_RE.test(trimmed)) return '';
 
-  if (/^data:/i.test(trimmed)) {
-    if (!/^data:image\//i.test(trimmed)) return '';
-    const compact = trimmed.replace(/\s+/g, '');
-    if (compact.length > maxLength) return '';
-    return SAFE_DATA_IMAGE_RE.test(compact) ? compact : '';
-  }
+  if (allowRelativeOrDataImage) {
+    if (
+      trimmed.startsWith('/uploads/') &&
+      !trimmed.startsWith('//') &&
+      !trimmed.includes('..') &&
+      !trimmed.includes('\\') &&
+      !ENCODED_DOT_RE.test(trimmed)
+    ) {
+      return trimmed;
+    }
 
-  if (trimmed.length > maxLength) {
-    return '';
-  }
+    if (IDB_ASSET_URL_RE.test(trimmed)) {
+      return trimmed;
+    }
 
-  if (
-    trimmed.startsWith('/uploads/') &&
-    !trimmed.startsWith('//') &&
-    !trimmed.includes('..') &&
-    !trimmed.includes('\\') &&
-    !ENCODED_DOT_RE.test(trimmed)
-  ) {
-    return trimmed;
-  }
-
-  if (IDB_ASSET_URL_RE.test(trimmed)) {
-    return trimmed;
+    if (/^data:image\//i.test(trimmed)) {
+      const compactDataUrl = trimmed.replace(/\s+/g, '');
+      return SAFE_DATA_IMAGE_RE.test(compactDataUrl) ? compactDataUrl : '';
+    }
   }
 
   const parsed = parseWhatwgUrl(trimmed);
@@ -370,6 +372,22 @@ export function sanitizeIconCandidateUrl(
     return trimmed;
   }
   return '';
+}
+
+/**
+ * Zero-DOM sanitizer for bookmark/tab icon URLs (delegates to `sanitizeHttpUrl(raw, true)` with a `<= maxLength` cap).
+ * - Blocks `data:image/svg+xml`, `data:text/html`, `javascript:`, `chrome://`, `/api/...`, and any string `> maxLength` chars.
+ * - Allows `http(s)://`, `/uploads/...` (no traversal `..`, `%2e`, or `\\`), `idb://...`, and raster `data:image/(png|jpeg|jpg|gif|webp|ico);base64,...` within `maxLength` chars.
+ */
+export function sanitizeIconCandidateUrl(
+  rawIcon: string | undefined | null,
+  maxLength: number = MAX_FAVICON_URL_LENGTH,
+): string {
+  const safe = sanitizeHttpUrl(rawIcon, true);
+  if (!safe || safe.length > maxLength) {
+    return '';
+  }
+  return safe;
 }
 
 /**

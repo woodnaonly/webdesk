@@ -109,13 +109,49 @@ function walkFilesByExt(dirPath, ext, out = []) {
   return out;
 }
 
+function extractQuotedStrings(block) {
+  const items = [];
+  const itemRegex = /['"]([^'"]+)['"]/g;
+  let m = itemRegex.exec(block);
+  while (m) {
+    items.push(m[1]);
+    m = itemRegex.exec(block);
+  }
+  return items;
+}
+
+function normalizeSetValues(items, { caseInsensitive = false } = {}) {
+  const normalized = items.map((item) => (caseInsensitive ? item.toUpperCase() : item));
+  return [...new Set(normalized)].sort();
+}
+
+function valuesEqual(a, b) {
+  if (Array.isArray(a) && Array.isArray(b)) {
+    return a.length === b.length && a.every((val, idx) => val === b[idx]);
+  }
+  return a === b;
+}
+
 function extractTsConstant(tsFiles, spec, baseDir) {
   const matches = [];
   for (const filePath of tsFiles) {
     const text = fs.readFileSync(filePath, 'utf8');
-    const match = text.match(spec.tsRegex);
-    if (match && match[1] !== undefined) {
-      const value = spec.kind === 'number' ? evalSafeIntExpr(match[1]) : match[1];
+    let value;
+    if (typeof spec.tsExtract === 'function') {
+      value = spec.tsExtract(text);
+    } else {
+      const match = text.match(spec.tsRegex);
+      if (match && match[1] !== undefined) {
+        if (spec.kind === 'number') {
+          value = evalSafeIntExpr(match[1]);
+        } else if (spec.kind === 'set') {
+          value = normalizeSetValues(extractQuotedStrings(match[1]), spec.setOptions);
+        } else {
+          value = match[1];
+        }
+      }
+    }
+    if (value !== undefined && value !== null) {
       matches.push({
         file: path.relative(baseDir, filePath).split(path.sep).join('/'),
         value,
@@ -129,9 +165,9 @@ function extractTsConstant(tsFiles, spec, baseDir) {
   }
   const first = matches[0];
   for (let i = 1; i < matches.length; i += 1) {
-    if (matches[i].value !== first.value) {
+    if (!valuesEqual(matches[i].value, first.value)) {
       throw new Error(
-        `Inconsistent TypeScript definitions for "${spec.name}": ${first.file} (${first.value}) !== ${matches[i].file} (${matches[i].value})`,
+        `Inconsistent TypeScript definitions for "${spec.name}": ${first.file} (${JSON.stringify(first.value)}) !== ${matches[i].file} (${JSON.stringify(matches[i].value)})`,
       );
     }
   }
@@ -142,9 +178,22 @@ function extractRustConstant(rustFiles, spec, baseDir) {
   const matches = [];
   for (const filePath of rustFiles) {
     const text = fs.readFileSync(filePath, 'utf8');
-    const m = text.match(spec.rustRegex);
-    if (m && m[1] !== undefined) {
-      const value = spec.kind === 'number' ? evalSafeIntExpr(m[1]) : m[1];
+    let value;
+    if (typeof spec.rustExtract === 'function') {
+      value = spec.rustExtract(text);
+    } else {
+      const m = text.match(spec.rustRegex);
+      if (m && m[1] !== undefined) {
+        if (spec.kind === 'number') {
+          value = evalSafeIntExpr(m[1]);
+        } else if (spec.kind === 'set') {
+          value = normalizeSetValues(extractQuotedStrings(m[1]), spec.setOptions);
+        } else {
+          value = m[1];
+        }
+      }
+    }
+    if (value !== undefined && value !== null) {
       matches.push({
         file: path.relative(baseDir, filePath).split(path.sep).join('/'),
         value,
@@ -159,9 +208,9 @@ function extractRustConstant(rustFiles, spec, baseDir) {
   // Ensure multiple Rust definitions (if any) agree with each other
   const first = matches[0];
   for (let i = 1; i < matches.length; i += 1) {
-    if (matches[i].value !== first.value) {
+    if (!valuesEqual(matches[i].value, first.value)) {
       throw new Error(
-        `Inconsistent Rust definitions for "${spec.name}": ${first.file} (${first.value}) !== ${matches[i].file} (${matches[i].value})`,
+        `Inconsistent Rust definitions for "${spec.name}": ${first.file} (${JSON.stringify(first.value)}) !== ${matches[i].file} (${JSON.stringify(matches[i].value)})`,
       );
     }
   }
@@ -320,6 +369,170 @@ export const SHARED_CONSTANT_SPECS = [
     rustNames: ['SUGGEST_RATE_LIMIT_PER_MIN'],
     rustRegex: /\bconst\s+SUGGEST_RATE_LIMIT_PER_MIN\s*:\s*[A-Za-z0-9_]+\s*=\s*([^;]+);/,
   },
+  {
+    name: 'UPLOAD_PER_MIN',
+    kind: 'number',
+    tsRegex: /\bUPLOAD_PER_MIN\s*:\s*([^,\n}]+)/,
+    rustNames: ['DEFAULT_UPLOAD_RATE_LIMIT_PER_MIN'],
+    rustRegex: /\bconst\s+DEFAULT_UPLOAD_RATE_LIMIT_PER_MIN\s*:\s*[A-Za-z0-9_]+\s*=\s*([^;]+);/,
+  },
+  {
+    name: 'CONFIG_WRITE_PER_MIN',
+    kind: 'number',
+    tsRegex: /\bCONFIG_WRITE_PER_MIN\s*:\s*([^,\n}]+)/,
+    rustNames: ['CONFIG_WRITE_RATE_LIMIT_PER_MIN'],
+    rustRegex: /\bconst\s+CONFIG_WRITE_RATE_LIMIT_PER_MIN\s*:\s*[A-Za-z0-9_]+\s*=\s*([^;]+);/,
+  },
+  {
+    name: 'BACKUP_WRITE_PER_MIN',
+    kind: 'number',
+    tsRegex: /\bBACKUP_WRITE_PER_MIN\s*:\s*([^,\n}]+)/,
+    rustNames: ['BACKUP_WRITE_RATE_LIMIT_PER_MIN'],
+    rustRegex: /\bconst\s+BACKUP_WRITE_RATE_LIMIT_PER_MIN\s*:\s*[A-Za-z0-9_]+\s*=\s*([^;]+);/,
+  },
+  {
+    name: 'WEATHER_ANON_PER_MIN',
+    kind: 'number',
+    tsRegex: /\bWEATHER_ANON_PER_MIN\s*:\s*([^,\n}]+)/,
+    rustNames: ['WEATHER_ANON_RATE_LIMIT_PER_MIN'],
+    rustRegex: /\bconst\s+WEATHER_ANON_RATE_LIMIT_PER_MIN\s*:\s*[A-Za-z0-9_]+\s*=\s*([^;]+);/,
+  },
+  {
+    name: 'WEATHER_USER_PER_MIN',
+    kind: 'number',
+    tsRegex: /\bWEATHER_USER_PER_MIN\s*:\s*([^,\n}]+)/,
+    rustNames: ['WEATHER_USER_RATE_LIMIT_PER_MIN'],
+    rustRegex: /\bconst\s+WEATHER_USER_RATE_LIMIT_PER_MIN\s*:\s*[A-Za-z0-9_]+\s*=\s*([^;]+);/,
+  },
+  {
+    name: 'WEATHER_CITY_SEARCH_PER_MIN',
+    kind: 'number',
+    tsRegex: /\bWEATHER_CITY_SEARCH_PER_MIN\s*:\s*([^,\n}]+)/,
+    rustNames: ['WEATHER_CITY_SEARCH_RATE_LIMIT_PER_MIN'],
+    rustRegex:
+      /\bconst\s+WEATHER_CITY_SEARCH_RATE_LIMIT_PER_MIN\s*:\s*[A-Za-z0-9_]+\s*=\s*([^;]+);/,
+  },
+  {
+    name: 'WEATHER_FORCE_REFRESH_PER_MIN',
+    kind: 'number',
+    tsRegex: /\bWEATHER_FORCE_REFRESH_PER_MIN\s*:\s*([^,\n}]+)/,
+    rustNames: ['WEATHER_FORCE_REFRESH_RATE_LIMIT_PER_MIN'],
+    rustRegex:
+      /\bconst\s+WEATHER_FORCE_REFRESH_RATE_LIMIT_PER_MIN\s*:\s*[A-Za-z0-9_]+\s*=\s*([^;]+);/,
+  },
+  // Error Status Codes & Domain Enumerations
+  {
+    name: 'API_ERROR_CODES',
+    kind: 'set',
+    rustNames: ['AppError::status_code'],
+    tsExtract(text) {
+      const m = text.match(/\bexport\s+const\s+API_ERROR_CODES\s*=\s*\{([\s\S]*?)\}\s*as\s+const/);
+      if (!m) return null;
+      const names = [];
+      const entryRe = /^\s*([A-Z0-9_]+)\s*:\s*(\d+)\s*,?/gm;
+      let entry = entryRe.exec(m[1]);
+      while (entry) {
+        names.push(entry[1]);
+        entry = entryRe.exec(m[1]);
+      }
+      return names.length > 0 ? normalizeSetValues(names) : null;
+    },
+    rustExtract(text) {
+      const fnMatch = text.match(
+        /pub\s+fn\s+status_code\s*\(&self\)\s*->\s*StatusCode\s*\{([\s\S]*?)\n\s{4}\}/,
+      );
+      if (!fnMatch) return null;
+      const names = [];
+      const statusRe = /\bStatusCode::([A-Z0-9_]+)\b/g;
+      let s = statusRe.exec(fnMatch[1]);
+      while (s) {
+        names.push(s[1]);
+        s = statusRe.exec(fnMatch[1]);
+      }
+      return names.length > 0 ? normalizeSetValues(names) : null;
+    },
+  },
+  {
+    name: 'API_ERROR_CODES.SERVICE_UNAVAILABLE',
+    kind: 'number',
+    tsRegex: /\bSERVICE_UNAVAILABLE\s*:\s*([^,\n}]+)/,
+    rustNames: ['StatusCode::SERVICE_UNAVAILABLE'],
+    rustExtract(text) {
+      const fnMatch = text.match(
+        /pub\s+fn\s+status_code\s*\(&self\)\s*->\s*StatusCode\s*\{([\s\S]*?)\n\s{4}\}/,
+      );
+      if (!fnMatch) return null;
+      return /\bStatusCode::SERVICE_UNAVAILABLE\b/.test(fnMatch[1]) ? 503 : null;
+    },
+  },
+  {
+    name: 'WIDGET_TYPES',
+    kind: 'set',
+    tsRegex: /\bexport\s+const\s+WIDGET_TYPES\s*=\s*\[([\s\S]*?)\]\s*as\s+const/,
+    rustNames: ['validate_desktop_item_tree(widget_type)'],
+    rustRegex: /\bmatches!\s*\(\s*wt_trimmed\s*,([\s\S]*?)\)/,
+  },
+  {
+    name: 'ITEM_TYPES',
+    kind: 'set',
+    tsRegex: /\bexport\s+const\s+ITEM_TYPES\s*=\s*\[([\s\S]*?)\]\s*as\s+const/,
+    rustNames: ['validate_desktop_item_tree(item_type)'],
+    rustRegex: /\bmatches!\s*\(\s*item\.item_type\.as_str\(\)\s*,([\s\S]*?)\)/,
+  },
+  {
+    name: 'ITEM_SIZES',
+    kind: 'set',
+    tsRegex: /\bexport\s+const\s+ITEM_SIZES\s*=\s*\[([\s\S]*?)\]\s*as\s+const/,
+    rustNames: ['validate_desktop_item_tree(size)'],
+    rustRegex: /\bmatches!\s*\(\s*item\.size\.as_str\(\)\s*,([\s\S]*?)\)/,
+  },
+  {
+    name: 'HOTLIST_SOURCES',
+    kind: 'set',
+    tsRegex: /\bexport\s+const\s+HOTLIST_SOURCES\s*=\s*\[([\s\S]*?)\]\s*as\s+const/,
+    rustNames: ['resolve_hot_source'],
+    rustExtract(text) {
+      const fnMatch = text.match(
+        /pub\s+fn\s+resolve_hot_source[\s\S]*?match\s+normalized\.as_str\(\)\s*\{([\s\S]*?)\n\s{4}\}/,
+      );
+      if (!fnMatch) return null;
+      const items = [];
+      const armRe = /^\s*"([a-z0-9_-]+)"\s*=>/gm;
+      let m = armRe.exec(fnMatch[1]);
+      while (m) {
+        items.push(m[1]);
+        m = armRe.exec(fnMatch[1]);
+      }
+      return items.length > 0 ? normalizeSetValues(items) : null;
+    },
+  },
+  {
+    name: 'SHARE_TTLS',
+    kind: 'set',
+    tsRegex: /\bexport\s+const\s+SHARE_TTLS\s*=\s*\[([\s\S]*?)\]\s*as\s+const/,
+    rustNames: ['parse_share_ttl'],
+    rustExtract(text) {
+      const fnMatch = text.match(/pub\s+fn\s+parse_share_ttl[\s\S]*?\{([\s\S]*?)\n\}/);
+      if (!fnMatch) return null;
+      const items = [];
+      const armRe = /\bSome\("([^"]+)"\)/g;
+      let m = armRe.exec(fnMatch[1]);
+      while (m) {
+        items.push(m[1]);
+        m = armRe.exec(fnMatch[1]);
+      }
+      return items.length > 0 ? normalizeSetValues(items) : null;
+    },
+  },
+  {
+    name: 'DIRECTORY_FALLBACK_COLORS',
+    kind: 'set',
+    setOptions: { caseInsensitive: true },
+    tsRegex:
+      /\bexport\s+const\s+DIRECTORY_FALLBACK_COLORS(?:\s*:\s*[^=]+)?\s*=\s*\[([\s\S]*?)\]\s*;/,
+    rustNames: ['FALLBACK_COLORS'],
+    rustRegex: /\bconst\s+FALLBACK_COLORS\s*:\s*&\[&str\]\s*=\s*&\[([\s\S]*?)\]\s*;/,
+  },
 ];
 
 export function verifySharedConstants(baseDir = rootDir, specs = SHARED_CONSTANT_SPECS) {
@@ -345,7 +558,7 @@ export function verifySharedConstants(baseDir = rootDir, specs = SHARED_CONSTANT
     try {
       const tsMatch = extractTsConstant(tsFiles, spec, baseDir);
       const rustMatch = extractRustConstant(rustFiles, spec, baseDir);
-      if (tsMatch.value !== rustMatch.value) {
+      if (!valuesEqual(tsMatch.value, rustMatch.value)) {
         errors.push(
           `Constant drift for "${spec.name}": ${tsMatch.file} (${JSON.stringify(tsMatch.value)}) !== ${rustMatch.file} (${JSON.stringify(rustMatch.value)})`,
         );
@@ -402,17 +615,19 @@ function extractConstObjectStrings(source, objName) {
 }
 
 /**
- * Verifies that storage keys hardcoded in `extension/public/preload.js` (plain IIFE without imports)
- * remain strictly synchronized with `WEB_STORAGE_KEYS` and `EXTENSION_STORAGE_KEYS` in `packages/shared/src/`.
+ * Verifies that preload storage keys stay strictly synchronized with `WEB_STORAGE_KEYS` and
+ * `EXTENSION_STORAGE_KEYS` in `packages/shared/src/`:
+ * - When TypeScript preload sources exist under `extension/src/preload/`, verifies that they
+ *   import `EXTENSION_STORAGE_KEYS`, `WEB_STORAGE_KEYS`, and `normalizeServerBaseUrl` directly
+ *   from `@webdesk/shared` and reference every required boot/privacy key without hardcoding.
+ * - Otherwise falls back to checking legacy plain-JS `extension/public/preload.js` literals.
  */
 export function verifyPreloadStorageKeys(baseDir = rootDir) {
   const sharedSrcDir = path.join(baseDir, 'packages', 'shared', 'src');
-  const preloadPath = path.join(baseDir, 'extension', 'public', 'preload.js');
+  const tsPreloadDir = path.join(baseDir, 'extension', 'src', 'preload');
+  const legacyPreloadPath = path.join(baseDir, 'extension', 'public', 'preload.js');
   const errors = [];
 
-  if (!fs.existsSync(preloadPath)) {
-    return { ok: false, errors: [`Missing preload script: ${preloadPath}`], checked: 0 };
-  }
   const tsFiles = walkFilesByExt(sharedSrcDir, '.ts');
   let webKeys = null;
   let extKeys = null;
@@ -432,7 +647,57 @@ export function verifyPreloadStorageKeys(baseDir = rootDir) {
     };
   }
 
-  const preloadText = fs.readFileSync(preloadPath, 'utf8');
+  const tsPreloadFiles = walkFilesByExt(tsPreloadDir, '.ts');
+  if (tsPreloadFiles.length > 0) {
+    const combinedPreloadTs = tsPreloadFiles
+      .map((filePath) => fs.readFileSync(filePath, 'utf8'))
+      .join('\n');
+
+    const requiredSharedImports = [
+      'EXTENSION_STORAGE_KEYS',
+      'WEB_STORAGE_KEYS',
+      'normalizeServerBaseUrl',
+    ];
+    for (const symbol of requiredSharedImports) {
+      const importRe = new RegExp(
+        `import\\s*\\{[\\s\\S]*?\\b${symbol}\\b[\\s\\S]*?\\}\\s*from\\s*['"]@webdesk/shared['"]`,
+      );
+      if (!importRe.test(combinedPreloadTs)) {
+        errors.push(
+          `extension/src/preload/: expected "${symbol}" to be imported directly from "@webdesk/shared"`,
+        );
+      }
+    }
+
+    const requiredKeyRefs = [
+      'EXTENSION_STORAGE_KEYS.SERVER_URL',
+      'EXTENSION_STORAGE_KEYS.AUTH_TOKEN',
+      'EXTENSION_STORAGE_KEYS.AUTH_STORAGE_MODE',
+      'WEB_STORAGE_KEYS.BOUND_USER_ID',
+      'WEB_STORAGE_KEYS.USER_CONFIG_PREFIX',
+      'WEB_STORAGE_KEYS.AI_SESSIONS_USER_PREFIX',
+      'WEB_STORAGE_KEYS.AI_CONFIG_USER_PREFIX',
+    ];
+    for (const ref of requiredKeyRefs) {
+      if (!combinedPreloadTs.includes(ref)) {
+        errors.push(`extension/src/preload/: missing canonical shared key reference "${ref}"`);
+      }
+    }
+
+    if (fs.existsSync(legacyPreloadPath)) {
+      errors.push(
+        `Legacy extension/public/preload.js must be removed once TypeScript preload exists under extension/src/preload/`,
+      );
+    }
+
+    return { ok: errors.length === 0, errors, checked: 4 };
+  }
+
+  if (!fs.existsSync(legacyPreloadPath)) {
+    return { ok: false, errors: [`Missing preload script: ${legacyPreloadPath}`], checked: 0 };
+  }
+
+  const preloadText = fs.readFileSync(legacyPreloadPath, 'utf8');
   const localKeys = extractStringArrayLiteral(preloadText, 'PRELOAD_LOCAL_KEYS');
   const sessionKeys = extractStringArrayLiteral(preloadText, 'PRELOAD_SESSION_KEYS');
   const boundUserIdKey = extractStringVarLiteral(preloadText, 'BOUND_USER_ID_KEY');

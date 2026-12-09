@@ -84,6 +84,7 @@ export {
   isNonLoopbackHttpUrl,
   normalizeServerBaseUrl,
   sanitizeBookmarkFaviconUrl,
+  sanitizeHttpUrl,
   sanitizeIconCandidateUrl,
   validateAndNormalizeWebUrl,
 } from './urlSecurity.ts';

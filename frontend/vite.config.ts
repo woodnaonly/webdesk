@@ -19,17 +19,17 @@ export default defineConfig({
       output: {
         manualChunks(id) {
           const normalized = id.replace(/\\/g, '/');
+
           if (normalized.endsWith('/docs/presets.json')) {
             return 'presets-data';
           }
+
           if (normalized.includes('/node_modules/')) {
-            if (
-              normalized.includes('/node_modules/react/') ||
-              normalized.includes('/node_modules/react-dom/') ||
-              normalized.includes('/node_modules/scheduler/') ||
-              normalized.includes('/node_modules/zustand/')
-            ) {
+            if (/\/node_modules\/(react|react-dom|scheduler)\//.test(normalized)) {
               return 'vendor-react';
+            }
+            if (normalized.includes('/node_modules/zustand/')) {
+              return 'vendor-zustand';
             }
             if (normalized.includes('/node_modules/lucide-react/')) {
               return 'vendor-icons';
@@ -37,13 +37,11 @@ export default defineConfig({
             if (normalized.includes('/node_modules/@dnd-kit/')) {
               return 'vendor-dnd';
             }
-            if (
-              normalized.includes('/node_modules/qrcode/') ||
-              normalized.includes('/node_modules/dijkstrajs/')
-            ) {
+            if (/\/node_modules\/(qrcode|dijkstrajs|encode-utf8|pngjs)\//.test(normalized)) {
               return 'vendor-qrcode';
             }
           }
+
           return undefined;
         },
       },

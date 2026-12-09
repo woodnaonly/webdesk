@@ -26,6 +26,33 @@
   --ext-select-bg: rgba(15, 23, 42, 0.65);
   --ext-option-bg: #111827;
   --ext-scrollbar-thumb: rgba(148, 163, 184, 0.35);
+  --ext-surface-inset: rgba(15, 23, 42, 0.5);
+  --ext-bar-bg: rgba(255, 255, 255, 0.03);
+  --ext-footer-bg: rgba(0, 0, 0, 0.14);
+  --ext-code-bg: rgba(0, 0, 0, 0.3);
+  --ext-code-inline-bg: rgba(255, 255, 255, 0.1);
+  --ext-toggle-bg: rgba(255, 255, 255, 0.16);
+  --ext-swatch-offset: #0f172a;
+  --ext-accent-sky: #7dd3fc;
+  --ext-accent-sky-hover: #bae6fd;
+  --ext-accent-blue: #93c5fd;
+  --ext-accent-emerald: #6ee7b7;
+  --ext-accent-amber: #fde68a;
+  --ext-accent-amber-strong: #fcd34d;
+  --ext-accent-rose: #fecdd3;
+  --ext-accent-violet: #ddd6fe;
+  --ext-badge-sky-bg: rgba(14, 165, 233, 0.16);
+  --ext-badge-sky-border: rgba(56, 189, 248, 0.34);
+  --ext-badge-blue-bg: rgba(59, 130, 246, 0.2);
+  --ext-badge-blue-border: rgba(96, 165, 250, 0.35);
+  --ext-badge-emerald-bg: rgba(16, 185, 129, 0.16);
+  --ext-badge-emerald-border: rgba(52, 211, 153, 0.34);
+  --ext-badge-amber-bg: rgba(245, 158, 11, 0.16);
+  --ext-badge-amber-border: rgba(251, 191, 36, 0.38);
+  --ext-badge-rose-bg: rgba(244, 63, 94, 0.16);
+  --ext-badge-rose-border: rgba(251, 113, 133, 0.36);
+  --ext-badge-violet-bg: rgba(139, 92, 246, 0.2);
+  --ext-badge-violet-border: rgba(167, 139, 250, 0.35);
   --ext-popup-bg:
     radial-gradient(circle at 12% 8%, rgba(56, 189, 248, 0.28), transparent 46%),
     radial-gradient(circle at 92% 92%, rgba(139, 92, 246, 0.32), transparent 52%),
@@ -59,6 +86,33 @@
     --ext-select-bg: rgba(255, 255, 255, 0.92);
     --ext-option-bg: #ffffff;
     --ext-scrollbar-thumb: rgba(100, 116, 139, 0.4);
+    --ext-surface-inset: rgba(15, 23, 42, 0.06);
+    --ext-bar-bg: rgba(15, 23, 42, 0.03);
+    --ext-footer-bg: rgba(15, 23, 42, 0.04);
+    --ext-code-bg: rgba(15, 23, 42, 0.06);
+    --ext-code-inline-bg: rgba(15, 23, 42, 0.08);
+    --ext-toggle-bg: rgba(15, 23, 42, 0.18);
+    --ext-swatch-offset: #f8fafc;
+    --ext-accent-sky: #0369a1;
+    --ext-accent-sky-hover: #075985;
+    --ext-accent-blue: #1d4ed8;
+    --ext-accent-emerald: #047857;
+    --ext-accent-amber: #92400e;
+    --ext-accent-amber-strong: #b45309;
+    --ext-accent-rose: #be123c;
+    --ext-accent-violet: #6d28d9;
+    --ext-badge-sky-bg: rgba(14, 165, 233, 0.12);
+    --ext-badge-sky-border: rgba(2, 132, 199, 0.28);
+    --ext-badge-blue-bg: rgba(59, 130, 246, 0.12);
+    --ext-badge-blue-border: rgba(37, 99, 235, 0.28);
+    --ext-badge-emerald-bg: rgba(16, 185, 129, 0.12);
+    --ext-badge-emerald-border: rgba(5, 150, 105, 0.3);
+    --ext-badge-amber-bg: rgba(245, 158, 11, 0.14);
+    --ext-badge-amber-border: rgba(217, 119, 6, 0.35);
+    --ext-badge-rose-bg: rgba(244, 63, 94, 0.11);
+    --ext-badge-rose-border: rgba(225, 29, 72, 0.3);
+    --ext-badge-violet-bg: rgba(139, 92, 246, 0.12);
+    --ext-badge-violet-border: rgba(124, 58, 237, 0.28);
     --ext-popup-bg:
       radial-gradient(circle at 12% 8%, rgba(56, 189, 248, 0.22), transparent 46%),
       radial-gradient(circle at 92% 92%, rgba(139, 92, 246, 0.18), transparent 52%),
@@ -134,6 +188,156 @@
   backdrop-filter: blur(14px);
   -webkit-backdrop-filter: blur(14px);
   border: 1px solid var(--ext-border-subtle);
+}
+
+.ext-surface-inset {
+  background: var(--ext-surface-inset);
+  border: 1px solid var(--ext-border-subtle);
+}
+
+.ext-header-bar {
+  background: var(--ext-bar-bg);
+}
+
+.ext-footer-bar {
+  background: var(--ext-footer-bg);
+}
+
+.ext-code-pill {
+  background: var(--ext-code-bg);
+  border: 1px solid var(--ext-border-subtle);
+  color: var(--ext-accent-sky);
+}
+
+.ext-code-inline {
+  background: var(--ext-code-inline-bg);
+  color: var(--ext-text-primary);
+}
+
+.ext-latency-pill {
+  background: var(--ext-code-bg);
+  color: var(--ext-text-primary);
+}
+
+.ext-toggle-track {
+  background: var(--ext-toggle-bg);
+  border: 1px solid var(--ext-border);
+}
+
+.ext-link-accent {
+  color: var(--ext-accent-sky);
+}
+
+.ext-link-accent:hover {
+  color: var(--ext-accent-sky-hover);
+}
+
+.ext-text-sky {
+  color: var(--ext-accent-sky);
+}
+
+.ext-text-blue {
+  color: var(--ext-accent-blue);
+}
+
+.ext-text-emerald {
+  color: var(--ext-accent-emerald);
+}
+
+.ext-text-amber {
+  color: var(--ext-accent-amber);
+}
+
+.ext-text-rose {
+  color: var(--ext-accent-rose);
+}
+
+.ext-text-violet {
+  color: var(--ext-accent-violet);
+}
+
+.ext-badge-neutral {
+  background: var(--ext-subtle-bg);
+  border: 1px solid var(--ext-border-subtle);
+  color: var(--ext-text-secondary);
+}
+
+.ext-badge-sky {
+  background: var(--ext-badge-sky-bg);
+  border: 1px solid var(--ext-badge-sky-border);
+  color: var(--ext-accent-sky);
+}
+
+.ext-badge-blue {
+  background: var(--ext-badge-blue-bg);
+  border: 1px solid var(--ext-badge-blue-border);
+  color: var(--ext-accent-blue);
+}
+
+.ext-badge-emerald {
+  background: var(--ext-badge-emerald-bg);
+  border: 1px solid var(--ext-badge-emerald-border);
+  color: var(--ext-accent-emerald);
+}
+
+.ext-badge-amber {
+  background: var(--ext-badge-amber-bg);
+  border: 1px solid var(--ext-badge-amber-border);
+  color: var(--ext-accent-amber);
+}
+
+.ext-badge-rose {
+  background: var(--ext-badge-rose-bg);
+  border: 1px solid var(--ext-badge-rose-border);
+  color: var(--ext-accent-rose);
+}
+
+.ext-badge-violet {
+  background: var(--ext-badge-violet-bg);
+  border: 1px solid var(--ext-badge-violet-border);
+  color: var(--ext-accent-violet);
+}
+
+.ext-btn-danger {
+  background: var(--ext-badge-rose-bg);
+  border: 1px solid var(--ext-badge-rose-border);
+  color: var(--ext-accent-rose);
+}
+
+.ext-btn-danger:hover {
+  filter: brightness(1.08);
+}
+
+.ext-seg-btn {
+  color: var(--ext-text-secondary);
+}
+
+.ext-seg-btn:hover {
+  color: var(--ext-text-primary);
+  background: var(--ext-subtle-bg-hover);
+}
+
+.ext-size-pill {
+  background: var(--ext-subtle-bg);
+  border: 1px solid var(--ext-border-subtle);
+  color: var(--ext-text-secondary);
+}
+
+.ext-size-pill:hover {
+  background: var(--ext-subtle-bg-hover);
+  color: var(--ext-text-primary);
+}
+
+.ext-size-pill-active {
+  background: var(--ext-badge-blue-bg);
+  border: 1px solid var(--ext-badge-blue-border);
+  color: var(--ext-accent-blue);
+}
+
+.ext-swatch-active {
+  box-shadow:
+    0 0 0 2px var(--ext-swatch-offset),
+    0 0 0 4px var(--ext-text-primary);
 }
 
 .ext-input {

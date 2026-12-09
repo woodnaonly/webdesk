@@ -52,6 +52,7 @@ import {
   syncExtensionMetadata,
 } from '../../frontend/src/utils/extensionBridge/index.ts';
 import { openExtensionOptionsUrl } from '../../frontend/src/utils/extensionOptionalApis.ts';
+import { installWebDeskPreload } from '../src/preload/core.ts';
 import {
   buildContextMenuDefinitions,
   CONTEXT_MENU_SIGNATURE_SESSION_KEY,
@@ -67,6 +68,7 @@ import {
   hasActiveWebDeskNewTab,
   healStaleActionFeedbackBadge,
   inspectAuthTokenState,
+  isMatchingNewTabUrl,
   isTransientFeedbackBadgeText,
   MENU_ID_ADD_LINK,
   MENU_ID_ADD_LINK_DOCK,
@@ -80,6 +82,7 @@ import {
   POPUP_HEALTH_FAILED_CACHE_TTL_MS,
   parseContextMenuClickTarget,
   recordActionFeedbackBadgeTimestamp,
+  resolveExtensionOriginInfo,
   setCachedPopupServerHealth,
   setPersistedContextMenuSignature,
   syncPendingQueueActionBadge,
@@ -1374,9 +1377,10 @@ describe('Extension MV3 Core Reliability, Security Filtering & Protocol Parity',
     });
   });
 
-  describe('7. normalizeServerBaseUrl parity, preload.js normalization & session-only auth mode', () => {
+  describe('7. normalizeServerBaseUrl parity, TypeScript preload normalization & session-only auth mode', () => {
     const currentDir = path.dirname(fileURLToPath(import.meta.url));
-    const preloadScriptPath = path.resolve(currentDir, '../public/preload.js');
+    const preloadCorePath = path.resolve(currentDir, '../src/preload/core.ts');
+    const distPreloadPath = path.resolve(currentDir, '../dist/preload.js');
 
     it('re-exports strict @webdesk/shared normalizeServerBaseUrl from extensionBridge without weakening', () => {
       assert.equal(normalizeServerBaseUrl('https://example.com/api/v1/'), 'https://example.com');
@@ -1393,18 +1397,15 @@ describe('Extension MV3 Core Reliability, Security Filtering & Protocol Parity',
       assert.equal(normalizeServerBaseUrl('not-a-valid-url'), '');
     });
 
-    it('normalizes server URLs and respects session auth mode in extension/public/preload.js', async () => {
-      const preloadCode = fs.readFileSync(preloadScriptPath, 'utf8');
-
+    it('normalizes server URLs and respects session auth mode in TypeScript preload (and compiled dist/preload.js when built)', async () => {
       const runPreload = async (
         localInitial: Record<string, unknown>,
         sessionInitial: Record<string, unknown>,
       ) => {
-        const localStorage = createMemoryLocalStorage();
+        const { localStorage } = installMockWindow();
         localStorage.setItem(EXTENSION_STORAGE_KEYS.AUTH_TOKEN, 'legacy-plaintext-jwt');
 
-        const classListAdded: string[] = [];
-        const sandboxChrome = {
+        globalRecord.chrome = {
           runtime: { id: EXT_ID },
           storage: {
             local: {
@@ -1428,26 +1429,9 @@ describe('Extension MV3 Core Reliability, Security Filtering & Protocol Parity',
           },
         };
 
-        const sandbox: Record<string, unknown> = {
-          URL,
-          Promise,
-          Object,
-          chrome: sandboxChrome,
-          window: { localStorage },
-          document: {
-            documentElement: {
-              classList: {
-                add: (cls: string) => classListAdded.push(cls),
-              },
-            },
-          },
-        };
-        sandbox.globalThis = sandbox;
-
-        vm.runInNewContext(preloadCode, sandbox);
-        const preloadPromise = sandbox.__WEBDESK_PRELOAD__ as Promise<Record<string, unknown>>;
+        const preloadPromise = installWebDeskPreload();
         const payload = await preloadPromise;
-        return { payload, localStorage, classListAdded };
+        return { payload, localStorage };
       };
 
       // Case A: Strips /api/v1/ and query/hash while preserving reverse-proxy subpath
@@ -1495,6 +1479,40 @@ describe('Extension MV3 Core Reliability, Security Filtering & Protocol Parity',
         {},
       );
       assert.equal(caseC.payload[EXTENSION_STORAGE_KEYS.AUTH_TOKEN], undefined);
+
+      // When built, also verify compiled zero-dependency dist/preload.js IIFE executes cleanly in vm
+      if (fs.existsSync(distPreloadPath)) {
+        const compiledCode = fs.readFileSync(distPreloadPath, 'utf8');
+        const vmLs = createMemoryLocalStorage();
+        const sandbox: Record<string, unknown> = {
+          URL,
+          Promise,
+          Object,
+          chrome: {
+            runtime: { id: EXT_ID },
+            storage: {
+              local: {
+                get: (_keys: string[], cb: (items: Record<string, unknown>) => void) =>
+                  cb({
+                    [EXTENSION_STORAGE_KEYS.SERVER_URL]: 'https://compiled.example.com/api/v1/',
+                    [EXTENSION_STORAGE_KEYS.AUTH_TOKEN]: 'compiled-jwt',
+                  }),
+              },
+            },
+          },
+          window: { localStorage: vmLs },
+        };
+        sandbox.globalThis = sandbox;
+        vm.runInNewContext(compiledCode, sandbox);
+        const compiledPayload = await (sandbox.__WEBDESK_PRELOAD__ as Promise<
+          Record<string, unknown>
+        >);
+        assert.equal(
+          vmLs.getItem(EXTENSION_STORAGE_KEYS.SERVER_URL),
+          'https://compiled.example.com',
+        );
+        assert.equal(compiledPayload[EXTENSION_STORAGE_KEYS.AUTH_TOKEN], 'compiled-jwt');
+      }
     });
 
     it('migrates JWT cleanly between chrome.storage.local and chrome.storage.session and syncs readers', async () => {
@@ -1606,12 +1624,12 @@ describe('Extension MV3 Core Reliability, Security Filtering & Protocol Parity',
       assert.equal(mock.badgeState.text, '');
     });
 
-    it('clears bound user id and user-scoped caches in preload.js on session/local logout and removes dead potato logic', async () => {
-      const preloadCode = fs.readFileSync(preloadScriptPath, 'utf8');
+    it('clears bound user id and user-scoped caches in TypeScript preload on session/local logout and removes dead potato logic', async () => {
+      const preloadCode = fs.readFileSync(preloadCorePath, 'utf8');
       assert.equal(
         preloadCode.includes('webdesk_potato_detect_v1'),
         false,
-        'preload.js must no longer contain dead webdesk_potato_detect_v1 logic',
+        'preload core must no longer contain dead webdesk_potato_detect_v1 logic',
       );
 
       const runWithLocalStorage = async (
@@ -1619,11 +1637,11 @@ describe('Extension MV3 Core Reliability, Security Filtering & Protocol Parity',
         sessionInitial: Record<string, unknown>,
         initialWindowLs: Record<string, string>,
       ) => {
-        const ls = createMemoryLocalStorage();
+        const { localStorage: ls } = installMockWindow();
         for (const [k, v] of Object.entries(initialWindowLs)) {
           ls.setItem(k, v);
         }
-        const sandboxChrome = {
+        globalRecord.chrome = {
           runtime: { id: EXT_ID },
           storage: {
             local: {
@@ -1646,16 +1664,7 @@ describe('Extension MV3 Core Reliability, Security Filtering & Protocol Parity',
             },
           },
         };
-        const sandbox: Record<string, unknown> = {
-          URL,
-          Promise,
-          Object,
-          chrome: sandboxChrome,
-          window: { localStorage: ls },
-        };
-        sandbox.globalThis = sandbox;
-        vm.runInNewContext(preloadCode, sandbox);
-        await (sandbox.__WEBDESK_PRELOAD__ as Promise<Record<string, unknown>>);
+        await installWebDeskPreload();
         return ls;
       };
 
@@ -1823,18 +1832,14 @@ describe('Extension MV3 Core Reliability, Security Filtering & Protocol Parity',
   });
 
   describe('8. Audit hardening: preload session resilience, temporary host revocation, bystander sync, preview tab exclusion & ✓ preservation', () => {
-    const currentDir = path.dirname(fileURLToPath(import.meta.url));
-    const preloadScriptPath = path.resolve(currentDir, '../public/preload.js');
-
     it('preserves localStorage caches and leaves __preloadSessionResolved=false when preload session read transiently fails, then retries in hydrateExtensionStorage', async () => {
-      const preloadCode = fs.readFileSync(preloadScriptPath, 'utf8');
       const { localStorage } = installMockWindow();
       localStorage.setItem(WEB_STORAGE_KEYS.BOUND_USER_ID, 'u77');
       localStorage.setItem(`${WEB_STORAGE_KEYS.USER_CONFIG_PREFIX}u77`, '{"pages":["mine"]}');
       localStorage.setItem(`${WEB_STORAGE_KEYS.AI_SESSIONS_USER_PREFIX}u77`, '[{"id":"s1"}]');
 
       let sessionRuntimeErr: { message: string } | undefined = { message: 'session transient I/O' };
-      const sandboxChrome = {
+      globalRecord.chrome = {
         runtime: {
           id: EXT_ID,
           get lastError() {
@@ -1861,20 +1866,7 @@ describe('Extension MV3 Core Reliability, Security Filtering & Protocol Parity',
         },
       };
 
-      const sandbox: Record<string, unknown> = {
-        URL,
-        Promise,
-        Object,
-        chrome: sandboxChrome,
-        window: { localStorage },
-      };
-      sandbox.globalThis = sandbox;
-
-      vm.runInNewContext(preloadCode, sandbox);
-      const preloadPromise = sandbox.__WEBDESK_PRELOAD__ as Promise<
-        Record<string, unknown> & { __preloadSessionResolved?: boolean }
-      >;
-      const payload = await preloadPromise;
+      const payload = await installWebDeskPreload();
 
       // Transient session read failure MUST NOT clear local caches and MUST set __preloadSessionResolved = false
       assert.equal(payload.__preloadSessionResolved, false);
@@ -2170,6 +2162,56 @@ describe('Extension MV3 Core Reliability, Security Filtering & Protocol Parity',
         mock.badgeState.text,
         '✓',
         'Unexpired ✓ feedback badge must be preserved on live drain so SW 2.5s timer clears it',
+      );
+    });
+
+    it('extracts Firefox moz-extension:// Origin UUID, protocol-aware shortcut guide, about:newtab matching, and unified storage keys', () => {
+      assert.equal(POPUP_HEALTH_CACHE_STORAGE_KEY, EXTENSION_STORAGE_KEYS.POPUP_HEALTH_CACHE);
+      assert.equal(
+        CONTEXT_MENU_SIGNATURE_SESSION_KEY,
+        EXTENSION_STORAGE_KEYS.CONTEXT_MENU_SIGNATURE,
+      );
+
+      const ffUuid = '12345678-1234-1234-1234-1234567890ab';
+      const firefoxInfo = resolveExtensionOriginInfo({
+        runtime: {
+          id: 'webdesk@dyos.top',
+          getURL: (p: string) => `moz-extension://${ffUuid}/${p.replace(/^\/+/, '')}`,
+        },
+      });
+      assert.equal(firefoxInfo.protocol, 'moz-extension:');
+      assert.equal(firefoxInfo.isFirefox, true);
+      assert.equal(firefoxInfo.originId, ffUuid);
+      assert.equal(firefoxInfo.runtimeId, 'webdesk@dyos.top');
+      assert.equal(firefoxInfo.usesPerProfileUuid, true);
+      assert.match(firefoxInfo.shortcutGuideText, /about:addons/);
+      assert.doesNotMatch(firefoxInfo.shortcutGuideText, /chrome:\/\/extensions\/shortcuts/);
+
+      const chromeInfo = resolveExtensionOriginInfo({
+        runtime: {
+          id: EXT_ID,
+          getURL: (p: string) => `chrome-extension://${EXT_ID}/${p.replace(/^\/+/, '')}`,
+        },
+      });
+      assert.equal(chromeInfo.protocol, 'chrome-extension:');
+      assert.equal(chromeInfo.isFirefox, false);
+      assert.equal(chromeInfo.originId, EXT_ID);
+      assert.equal(chromeInfo.usesPerProfileUuid, false);
+      assert.match(chromeInfo.shortcutGuideText, /chrome:\/\/extensions\/shortcuts/);
+
+      const ffNewtab = `moz-extension://${ffUuid}/newtab.html`;
+      assert.equal(isMatchingNewTabUrl('about:newtab', ffNewtab), true);
+      assert.equal(isMatchingNewTabUrl('about:newtab/', ffNewtab), true);
+      assert.equal(isMatchingNewTabUrl(ffNewtab, ffNewtab), true);
+      assert.equal(
+        isMatchingNewTabUrl(`${ffNewtab}?preview=1`, ffNewtab, { excludeSandbox: true }),
+        false,
+      );
+      assert.equal(
+        isMatchingNewTabUrl(`chrome-extension://${EXT_ID}/newtab.html`, '', {
+          excludeSandbox: true,
+        }),
+        false,
       );
     });
   });

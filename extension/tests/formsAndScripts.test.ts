@@ -91,7 +91,7 @@ function createTempExtensionFixture(): {
     optional_host_permissions: ['https://*/*', 'http://*/*'],
     content_security_policy: {
       extension_pages:
-        "script-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'",
+        "default-src 'self'; script-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'; img-src 'self' data: blob: https: http:; font-src 'self' data: https: http:; style-src 'self' 'unsafe-inline' https: http:; connect-src 'self' https: http:; frame-src 'self' https: http:",
     },
   };
 
@@ -309,7 +309,7 @@ describe('Extension Build Scripts: verify-manifest.mjs & deterministic pack-exte
         fs.readFileSync(path.join(fixture.distDir, 'manifest.json'), 'utf8'),
       );
       badManifest.content_security_policy.extension_pages =
-        "script-src 'self'; object-src 'none'; base-uri 'self'";
+        "script-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'self'";
       badManifest.host_permissions = ['https://other.example.com/*'];
       fs.writeFileSync(
         path.join(fixture.distDir, 'manifest.json'),
@@ -323,8 +323,11 @@ describe('Extension Build Scripts: verify-manifest.mjs & deterministic pack-exte
         expectedOfficialServerUrl: DEFAULT_OFFICIAL_SERVER_URL,
       });
       assert.equal(badManifestRes.ok, false);
+      assert.ok(badManifestRes.errors.some((e: string) => e.includes("default-src 'self'")));
+      assert.ok(badManifestRes.errors.some((e: string) => e.includes("worker-src 'self'")));
       assert.ok(badManifestRes.errors.some((e: string) => e.includes("frame-ancestors 'none'")));
       assert.ok(badManifestRes.errors.some((e: string) => e.includes("form-action 'self'")));
+      assert.ok(badManifestRes.errors.some((e: string) => e.includes('unsafe-inline')));
       assert.ok(
         badManifestRes.errors.some((e: string) => e.includes('DEFAULT_OFFICIAL_SERVER_URL')),
       );

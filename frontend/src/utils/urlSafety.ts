@@ -5,6 +5,7 @@ import {
   isIpv6LiteralHost,
   isLoopbackHostname,
   isNonLoopbackHttpUrl,
+  sanitizeHttpUrl as sanitizeSharedHttpUrl,
   sanitizeIconCandidateUrl,
 } from '@webdesk/shared';
 
@@ -19,66 +20,32 @@ export {
 };
 
 const CONTROL_CHARS_RE = /[\u0000-\u001F\u007F]/;
-const ENCODED_DOT_RE = /%2e/i;
 
 /**
  * Validate and sanitize external or asset URLs.
- * - Trims leading/trailing whitespace.
- * - When `allowRelativeOrDataImage` is true, permits:
- *   1. `/uploads/...` relative paths (excluding traversal `..`, `%2e`, and backslashes `\\`);
- *   2. Safe raster `data:image/(png|jpeg|jpg|gif|webp|ico);base64,...` URIs
- *      (explicitly excluding `data:image/svg+xml` and `data:text/html`);
- *   3. Same-origin `blob:` ObjectURLs (`blob:${window.location.origin}/...`);
- *   4. Internal IndexedDB asset handles (`idb://wp-...` / `idb://icon-...`).
- * - Otherwise strictly requires `http:` or `https:` validated via `new URL()`.
- * - Returns `''` for any unsafe or malformed input (e.g. `javascript:`, `vbscript:`).
+ * Delegates canonical `http(s):`, `/uploads/`, `idb://`, and raster `data:image/*`
+ * checks to `@webdesk/shared`'s zero-DOM `sanitizeHttpUrl`, extending it with browser-only
+ * same-origin `blob:${window.location.origin}/...` ObjectURL support when
+ * `allowRelativeOrDataImage` is true.
  */
 export function sanitizeHttpUrl(
   rawUrl: string | undefined | null,
   allowRelativeOrDataImage = false,
 ): string {
-  if (typeof rawUrl !== 'string') return '';
-  const trimmed = rawUrl.trim();
-  if (!trimmed || CONTROL_CHARS_RE.test(trimmed)) return '';
-
-  if (allowRelativeOrDataImage) {
+  if (allowRelativeOrDataImage && typeof rawUrl === 'string') {
+    const trimmed = rawUrl.trim();
     if (
-      trimmed.startsWith('/uploads/') &&
-      !trimmed.startsWith('//') &&
-      !trimmed.includes('..') &&
-      !trimmed.includes('\\') &&
-      !ENCODED_DOT_RE.test(trimmed)
-    ) {
-      return trimmed;
-    }
-
-    if (IDB_ASSET_URL_RE.test(trimmed)) {
-      return trimmed;
-    }
-
-    if (
+      trimmed &&
+      !CONTROL_CHARS_RE.test(trimmed) &&
       typeof window !== 'undefined' &&
       window.location.origin !== 'null' &&
       trimmed.startsWith(`blob:${window.location.origin}/`)
     ) {
       return trimmed;
     }
-
-    if (/^data:image\//i.test(trimmed)) {
-      const compactDataUrl = trimmed.replace(/\s+/g, '');
-      return SAFE_DATA_IMAGE_RE.test(compactDataUrl) ? compactDataUrl : '';
-    }
   }
 
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-      return trimmed;
-    }
-    return '';
-  } catch {
-    return '';
-  }
+  return sanitizeSharedHttpUrl(rawUrl, allowRelativeOrDataImage);
 }
 
 /**

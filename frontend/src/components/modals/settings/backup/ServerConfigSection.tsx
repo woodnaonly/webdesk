@@ -1,18 +1,9 @@
-import type React from 'react';
-import { useEffect, useState } from 'react';
+import { DEFAULT_OFFICIAL_SERVER_URL } from '@webdesk/shared';
 import { AlertTriangle, Check, Loader2, Server, Wifi } from 'lucide-react';
-import { DEFAULT_OFFICIAL_SERVER_URL, validateServerUrlInput } from '@webdesk/shared';
-import { type ServerConnectionTestResult, testServerConnection } from '@/api/client';
+import type React from 'react';
+import { useServerEndpointForm } from '@/hooks/useServerEndpointForm';
 import { useAuthStore } from '@/store/useAuthStore';
-import {
-  getServerBaseUrl,
-  isNonLoopbackHttpServerUrl,
-  requestServerHostPermission,
-  runWithTemporaryHostPermission,
-  subscribeExtensionStorageChanges,
-  switchServerEndpointWithCleanup,
-  type TemporaryHostPermissionResult,
-} from '@/utils/extensionBridge';
+import { getServerBaseUrl } from '@/utils/extensionBridge';
 
 export interface ServerConfigSectionProps {
   inExtension: boolean;
@@ -21,179 +12,52 @@ export interface ServerConfigSectionProps {
 export const ServerConfigSection: React.FC<ServerConfigSectionProps> = ({ inExtension }) => {
   const isAuthenticated = useAuthStore((s) => s.isAuthenticated);
 
-  const [serverUrlInput, setServerUrlInput] = useState<string>(() => getServerBaseUrl());
-  const [insecureHttpConfirmed, setInsecureHttpConfirmed] = useState<boolean>(() =>
-    isNonLoopbackHttpServerUrl(getServerBaseUrl()),
-  );
-  const [testingServer, setTestingServer] = useState(false);
-  const [savingServer, setSavingServer] = useState(false);
-  const [serverTestResult, setServerTestResult] = useState<ServerConnectionTestResult | null>(null);
-  const [serverSavedMsg, setServerSavedMsg] = useState<string | null>(null);
-  const [serverErrorMsg, setServerErrorMsg] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (!inExtension) return;
-    return subscribeExtensionStorageChanges({
-      onServerUrlChange: (nextUrl) => {
-        setServerUrlInput(nextUrl);
-        setInsecureHttpConfirmed(isNonLoopbackHttpServerUrl(nextUrl));
-      },
-    });
-  }, [inExtension]);
-
-  const validationOptions = {
-    emptyFallbackUrl: inExtension ? DEFAULT_OFFICIAL_SERVER_URL : '',
-    checkExtensionHostPermission: inExtension,
-  };
-  const draftValidation = validateServerUrlInput(serverUrlInput, validationOptions);
-  const requiresInsecureHttpConfirm = draftValidation.ok
-    ? draftValidation.requiresInsecureHttpConfirm
-    : false;
-
-  const handleSaveServerUrl = async () => {
-    if (savingServer) return;
-    setServerErrorMsg(null);
-    setServerSavedMsg(null);
-
-    const validated = validateServerUrlInput(serverUrlInput, validationOptions);
-    if (!validated.ok) {
-      setServerErrorMsg(validated.error);
-      return;
-    }
-
-    const targetUrl = validated.url;
-
-    if (validated.requiresInsecureHttpConfirm && !insecureHttpConfirmed) {
-      setServerErrorMsg(
-        '非本机回环的明文 HTTP 地址存在凭证泄露风险，请先勾选下方安全风险确认项后再保存',
-      );
-      return;
-    }
-
-    // CRITICAL: Request host permission synchronously on click stack before any `await`
-    const permissionPromise =
-      inExtension && targetUrl
-        ? requestServerHostPermission(targetUrl)
-        : Promise.resolve({ granted: true } as { granted: boolean; error?: string });
-
-    setSavingServer(true);
-    try {
-      const permResult = await permissionPromise;
-      if (!permResult.granted) {
-        setServerErrorMsg(
-          permResult.error ||
-            '未获得该服务器域名的访问权限，请在浏览器授权弹窗中点击「允许」后再保存',
-        );
-        return;
-      }
-
-      const prevUrl = getServerBaseUrl();
-      const wasAuthenticated = isAuthenticated;
-
-      const switched = await switchServerEndpointWithCleanup(targetUrl, {
-        previousServerUrl: prevUrl,
-        isWebCookieAuthenticated: !inExtension && wasAuthenticated,
-      });
-
-      setServerUrlInput(switched.persistedUrl);
-      setInsecureHttpConfirmed(isNonLoopbackHttpServerUrl(switched.persistedUrl));
-
-      if (switched.originChanged && wasAuthenticated) {
+  const {
+    serverInput: serverUrlInput,
+    insecureHttpConfirmed,
+    testing: testingServer,
+    saving: savingServer,
+    testResult: serverTestResult,
+    noticeMsg: serverSavedMsg,
+    errorMsg: serverErrorMsg,
+    requiresInsecureHttpConfirm,
+    canSave,
+    setServerInputValue,
+    setInsecureHttpConfirmedValue,
+    handleTestConnection: handleTestServerUrl,
+    handleSaveServer: handleSaveServerUrl,
+    handleResetDefault: handleResetServerUrl,
+  } = useServerEndpointForm({
+    inExtension,
+    initialServerUrl: getServerBaseUrl(),
+    subscribeExtensionStorage: true,
+    testFailureTarget: 'errorMsg',
+    clearTestResultOnAction: true,
+    getIsWebCookieAuthenticated: () => isAuthenticated,
+    onSwitched: (switched) => {
+      if (switched.originChanged && isAuthenticated) {
         void useAuthStore.getState().refreshAuth();
-        setServerSavedMsg(
-          `已切换后端地址为 ${switched.persistedUrl || '当前站点同源 API'}，原服务器会话已安全退出${
-            inExtension ? '并回收旧自定义域名权限' : ''
-          }，请重新登录`,
-        );
-      } else {
-        setServerSavedMsg(
-          switched.persistedUrl
-            ? `已保存后端地址：${switched.persistedUrl}`
-            : '已恢复使用当前站点同源 API',
-        );
       }
-    } finally {
-      setSavingServer(false);
-    }
-  };
-
-  const handleTestServerUrl = async () => {
-    setServerTestResult(null);
-    setServerSavedMsg(null);
-    setServerErrorMsg(null);
-
-    const validated = validateServerUrlInput(serverUrlInput, validationOptions);
-    if (!validated.ok) {
-      setServerErrorMsg(validated.error);
-      return;
-    }
-
-    const target = validated.url;
-
-    // CRITICAL: Request temporary host permission synchronously on click stack before any `await`,
-    // and automatically revoke it in `finally` if freshly granted solely for this connection test.
-    const testPromise: Promise<TemporaryHostPermissionResult<ServerConnectionTestResult>> =
-      inExtension && target
-        ? runWithTemporaryHostPermission(target, () => testServerConnection(target), {
-            getSavedServerUrl: getServerBaseUrl,
-          })
-        : testServerConnection(target).then((result) => ({
-            granted: true,
-            result,
-            temporaryGrantRevoked: false,
-          }));
-
-    setTestingServer(true);
-    try {
-      const outcome = await testPromise;
-      if (!outcome.granted) {
-        setServerErrorMsg(outcome.error || '测试连接前需在浏览器弹窗中允许访问该服务器域名');
-        return;
+    },
+    formatSaveNotice: (switched) => {
+      if (switched.originChanged && isAuthenticated) {
+        return `已切换后端地址为 ${switched.persistedUrl || '当前站点同源 API'}，原服务器会话已安全退出${
+          inExtension ? '并回收旧自定义域名权限' : ''
+        }，请重新登录`;
       }
-      if (outcome.result) {
-        setServerTestResult(outcome.result);
+      return switched.persistedUrl
+        ? `已保存后端地址：${switched.persistedUrl}`
+        : '已恢复使用当前站点同源 API';
+    },
+    formatResetNotice: (switched) => {
+      if (switched.originChanged && isAuthenticated) {
+        return inExtension
+          ? `已恢复默认地址：${DEFAULT_OFFICIAL_SERVER_URL}，原服务器会话已安全退出并回收旧自定义域名权限`
+          : '已恢复默认同源地址，原自定义服务器会话已安全退出';
       }
-    } finally {
-      setTestingServer(false);
-    }
-  };
-
-  const handleResetServerUrl = async () => {
-    if (savingServer) return;
-    setServerTestResult(null);
-    setServerErrorMsg(null);
-    setServerSavedMsg(null);
-    setInsecureHttpConfirmed(false);
-
-    const prevUrl = getServerBaseUrl();
-    const defaultUrl = inExtension ? DEFAULT_OFFICIAL_SERVER_URL : '';
-    const wasAuthenticated = isAuthenticated;
-
-    setSavingServer(true);
-    try {
-      const switched = await switchServerEndpointWithCleanup(defaultUrl, {
-        previousServerUrl: prevUrl,
-        isWebCookieAuthenticated: !inExtension && wasAuthenticated,
-      });
-
-      setServerUrlInput(switched.persistedUrl);
-
-      if (switched.originChanged && wasAuthenticated) {
-        void useAuthStore.getState().refreshAuth();
-        setServerSavedMsg(
-          inExtension
-            ? `已恢复默认地址：${DEFAULT_OFFICIAL_SERVER_URL}，原服务器会话已安全退出并回收旧自定义域名权限`
-            : '已恢复默认同源地址，原自定义服务器会话已安全退出',
-        );
-      } else {
-        setServerSavedMsg(
-          inExtension ? `已恢复默认地址：${DEFAULT_OFFICIAL_SERVER_URL}` : '已恢复默认同源地址',
-        );
-      }
-    } finally {
-      setSavingServer(false);
-    }
-  };
+      return inExtension ? `已恢复默认地址：${DEFAULT_OFFICIAL_SERVER_URL}` : '已恢复默认同源地址';
+    },
+  });
 
   return (
     <div className="space-y-1.5">
@@ -203,7 +67,7 @@ export const ServerConfigSection: React.FC<ServerConfigSectionProps> = ({ inExte
         </span>
         {inExtension && (
           <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-[#1890ff]/15 text-[#1890ff]">
-            Chrome 扩展模式
+            浏览器扩展模式
           </span>
         )}
       </div>
@@ -226,12 +90,7 @@ export const ServerConfigSection: React.FC<ServerConfigSectionProps> = ({ inExte
           <input
             type="url"
             value={serverUrlInput}
-            onChange={(e) => {
-              setServerUrlInput(e.target.value);
-              setInsecureHttpConfirmed(false);
-              setServerSavedMsg(null);
-              setServerErrorMsg(null);
-            }}
+            onChange={(e) => setServerInputValue(e.target.value)}
             placeholder={
               inExtension
                 ? DEFAULT_OFFICIAL_SERVER_URL
@@ -255,7 +114,7 @@ export const ServerConfigSection: React.FC<ServerConfigSectionProps> = ({ inExte
             </button>
             <button
               type="button"
-              disabled={savingServer || (requiresInsecureHttpConfirm && !insecureHttpConfirmed)}
+              disabled={!canSave}
               onClick={() => void handleSaveServerUrl()}
               className="inline-flex items-center gap-1 px-3 py-2 rounded-lg text-xs font-medium bg-[#1890ff] hover:bg-[#1677ff] text-white cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
             >
@@ -291,12 +150,7 @@ export const ServerConfigSection: React.FC<ServerConfigSectionProps> = ({ inExte
               <input
                 type="checkbox"
                 checked={insecureHttpConfirmed}
-                onChange={(e) => {
-                  setInsecureHttpConfirmed(e.target.checked);
-                  if (e.target.checked) {
-                    setServerErrorMsg(null);
-                  }
-                }}
+                onChange={(e) => setInsecureHttpConfirmedValue(e.target.checked)}
                 className="rounded accent-amber-500 cursor-pointer"
               />
               <span>我知晓明文 HTTP 会暴露登录凭证与 AI 密钥风险</span>

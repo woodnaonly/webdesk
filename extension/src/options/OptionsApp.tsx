@@ -32,38 +32,29 @@ import {
   XCircle,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { type ServerConnectionTestResult, testServerConnection } from '@/api/client';
+import { useServerEndpointForm } from '@/hooks/useServerEndpointForm';
 import {
   clearExtensionAuthTokenEverywhere,
   clearExtensionStoredMetadataUser,
   clearLocalAccountPrivacyCaches,
   type ExtensionMetadata,
   type GrantedExtensionPermissionsSnapshot,
-  hasExtensionHostPermission,
-  isDefaultPermittedServer,
-  isNonLoopbackHttpServerUrl,
   isSessionAuthStorageSupported,
   listGrantedExtensionPermissions,
   normalizeServerBaseUrl,
   type OptionalExtensionApiPermission,
   readExtensionAuthTokenAndMode,
-  requestServerHostPermission,
   revokeOptionalExtensionPermission,
   revokeOptionalHostOriginPattern,
   revokeRemoteSessionBestEffort,
-  runWithTemporaryHostPermission,
   setAuthStorageMode,
-  switchServerEndpointWithCleanup,
 } from '@/utils/extensionBridge';
 import {
   clearCachedPopupServerHealth,
   inspectAuthTokenState,
   openOrFocusWebDeskTab,
+  resolveExtensionOriginInfo,
 } from '../shared/extensionUx.ts';
-import {
-  isOptionsServerInputDirty,
-  validateOptionsServerUrlInput,
-} from '../shared/formValidation.ts';
 
 const PRESET_SERVERS = [
   { label: '线上 webdesk.dyos.top', url: DEFAULT_OFFICIAL_SERVER_URL },
@@ -77,23 +68,18 @@ function getChromeSafe(): typeof chrome | null {
 }
 
 export default function OptionsApp() {
-  const [serverInput, setServerInput] = useState<string>(DEFAULT_OFFICIAL_SERVER_URL);
-  const [savedServerUrl, setSavedServerUrl] = useState<string>(DEFAULT_OFFICIAL_SERVER_URL);
   const [authToken, setAuthToken] = useState<string | null>(null);
+  const authTokenRef = useRef<string | null>(null);
+  authTokenRef.current = authToken;
+
   const [authStorageMode, setAuthStorageModeState] = useState<ExtensionAuthStorageMode>('local');
   const [switchingAuthMode, setSwitchingAuthMode] = useState(false);
   const [authModeNotice, setAuthModeNotice] = useState<string | null>(null);
   const [authModeError, setAuthModeError] = useState<string | null>(null);
   const authStorageModeRef = useRef<ExtensionAuthStorageMode>('local');
   const [meta, setMeta] = useState<ExtensionMetadata | null>(null);
-  const [insecureHttpConfirmed, setInsecureHttpConfirmed] = useState(false);
 
-  const [testing, setTesting] = useState(false);
-  const [testResult, setTestResult] = useState<ServerConnectionTestResult | null>(null);
-  const [saving, setSaving] = useState(false);
   const [clearingAuth, setClearingAuth] = useState(false);
-  const [saveNotice, setSaveNotice] = useState<string | null>(null);
-  const [saveError, setSaveError] = useState<string | null>(null);
   const [copiedExtId, setCopiedExtId] = useState(false);
   const [copyExtIdError, setCopyExtIdError] = useState<string | null>(null);
   const copiedExtIdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -111,7 +97,8 @@ export default function OptionsApp() {
   const [permissionError, setPermissionError] = useState<string | null>(null);
 
   const chromeApi = getChromeSafe();
-  const extensionId = chromeApi?.runtime?.id ?? '';
+  const originInfo = resolveExtensionOriginInfo(chromeApi);
+  const extensionOriginId = originInfo.originId;
   const manifestVersion = chromeApi?.runtime?.getManifest?.().version ?? '1.0.0';
 
   const refreshGrantedPermissions = useCallback(async () => {
@@ -124,6 +111,59 @@ export default function OptionsApp() {
     }
   }, []);
 
+  const passiveTestRef = useRef<(url: string) => Promise<void>>(async () => {});
+
+  const {
+    serverInput,
+    savedServerUrl,
+    insecureHttpConfirmed,
+    testing,
+    saving,
+    testResult,
+    noticeMsg: saveNotice,
+    errorMsg: saveError,
+    requiresInsecureHttpConfirm,
+    isDirty,
+    canSave,
+    setServerInputValue,
+    setInsecureHttpConfirmedValue,
+    syncExternalServerUrl,
+    runPassiveConnectionTest,
+    handleTestConnection: handleInteractiveTest,
+    handleSaveServer,
+    handleResetDefault,
+  } = useServerEndpointForm({
+    inExtension: true,
+    initialServerUrl: DEFAULT_OFFICIAL_SERVER_URL,
+    subscribeExtensionStorage: false,
+    testFailureTarget: 'testResult',
+    clearTestResultOnAction: false,
+    getCurrentAuthToken: () => authTokenRef.current,
+    onBeforeTest: () => clearCachedPopupServerHealth(),
+    onAfterTest: () => {
+      void refreshGrantedPermissions();
+    },
+    onSwitched: (switched) => {
+      void clearCachedPopupServerHealth();
+      if (switched.originChanged) {
+        setMeta(switched.clearedMeta);
+        setAuthToken(null);
+      }
+      void passiveTestRef.current(switched.persistedUrl);
+      void refreshGrantedPermissions();
+    },
+    formatSaveNotice: (switched) =>
+      switched.originChanged
+        ? '后端服务器地址已切换并同步至所有 WebDesk 标签页；原账号会话已安全退出并回收旧域名权限，请在新服务器重新登录。'
+        : '后端服务器地址已保存，已自动同步至所有 WebDesk 标签页',
+    formatResetNotice: (switched) =>
+      switched.originChanged
+        ? `已恢复默认地址 (${DEFAULT_OFFICIAL_SERVER_URL})，原服务器会话已安全退出并回收旧自定义域名权限。`
+        : `已恢复默认地址 (${DEFAULT_OFFICIAL_SERVER_URL})`,
+  });
+
+  passiveTestRef.current = runPassiveConnectionTest;
+
   useEffect(() => {
     return () => {
       if (copiedExtIdTimerRef.current !== null) {
@@ -132,85 +172,6 @@ export default function OptionsApp() {
       }
     };
   }, []);
-
-  const draftValidation = validateOptionsServerUrlInput(serverInput);
-  const requiresInsecureHttpConfirm = draftValidation.ok
-    ? draftValidation.requiresInsecureHttpConfirm
-    : false;
-
-  const runConnectionTest = useCallback(async (targetUrl: string) => {
-    const validated = validateOptionsServerUrlInput(targetUrl);
-    if (!validated.ok) {
-      setTestResult({
-        ok: false,
-        latencyMs: 0,
-        error: validated.error,
-      });
-      return;
-    }
-
-    const clean = validated.url;
-    if (!isDefaultPermittedServer(clean)) {
-      const hasPerm = await hasExtensionHostPermission(clean);
-      if (!hasPerm) {
-        setTestResult({
-          ok: false,
-          latencyMs: 0,
-          error: '尚未授予该服务器地址访问权限，请点击「测试连接」或「保存」一键完成浏览器授权',
-        });
-        return;
-      }
-    }
-    setTesting(true);
-    const res = await testServerConnection(clean);
-    setTestResult(res);
-    setTesting(false);
-  }, []);
-
-  const handleInteractiveTest = async () => {
-    setSaveError(null);
-    const validated = validateOptionsServerUrlInput(serverInput);
-    if (!validated.ok) {
-      setTestResult({
-        ok: false,
-        latencyMs: 0,
-        error: validated.error,
-      });
-      return;
-    }
-
-    const clean = validated.url;
-    setTesting(true);
-    try {
-      // CRITICAL: Invoke `runWithTemporaryHostPermission` with zero preceding `await` so
-      // Chrome Transient User Activation is preserved, and any temporary test-only host
-      // permission is automatically revoked in `finally`.
-      const outcome = await runWithTemporaryHostPermission(
-        clean,
-        async () => {
-          await clearCachedPopupServerHealth();
-          return testServerConnection(clean);
-        },
-        { savedServerUrl },
-      );
-
-      if (!outcome.granted) {
-        setTestResult({
-          ok: false,
-          latencyMs: 0,
-          error: outcome.error || '未授予该服务器域名的访问权限，请在权限弹窗中点击「允许」后再试',
-        });
-        return;
-      }
-
-      if (outcome.result) {
-        setTestResult(outcome.result);
-      }
-    } finally {
-      setTesting(false);
-      void refreshGrantedPermissions();
-    }
-  };
 
   useEffect(() => {
     let mounted = true;
@@ -246,10 +207,8 @@ export default function OptionsApp() {
       }
 
       if (!mounted) return;
-      setServerInput(currentUrl);
-      setSavedServerUrl(currentUrl);
-      setInsecureHttpConfirmed(isNonLoopbackHttpServerUrl(currentUrl));
-      void runConnectionTest(currentUrl);
+      syncExternalServerUrl(currentUrl, { preserveDirtyDraft: false });
+      void runPassiveConnectionTest(currentUrl);
     };
 
     void load();
@@ -287,16 +246,8 @@ export default function OptionsApp() {
           typeof nextRaw === 'string' && nextRaw.trim()
             ? normalizeServerBaseUrl(nextRaw) || DEFAULT_OFFICIAL_SERVER_URL
             : DEFAULT_OFFICIAL_SERVER_URL;
-        setSavedServerUrl((prevSaved) => {
-          setServerInput((prevInput) =>
-            normalizeServerBaseUrl(prevInput) === normalizeServerBaseUrl(prevSaved)
-              ? nextUrl
-              : prevInput,
-          );
-          return nextUrl;
-        });
-        setInsecureHttpConfirmed(isNonLoopbackHttpServerUrl(nextUrl));
-        void runConnectionTest(nextUrl);
+        syncExternalServerUrl(nextUrl, { preserveDirtyDraft: true });
+        void runPassiveConnectionTest(nextUrl);
       }
 
       if (EXTENSION_STORAGE_KEYS.AUTH_TOKEN in changes) {
@@ -324,100 +275,7 @@ export default function OptionsApp() {
       api?.permissions?.onAdded?.removeListener(handlePermissionsChanged);
       api?.permissions?.onRemoved?.removeListener(handlePermissionsChanged);
     };
-  }, [refreshGrantedPermissions, runConnectionTest]);
-
-  const handleSaveServer = async (e?: React.FormEvent) => {
-    e?.preventDefault();
-    setSaveNotice(null);
-    setSaveError(null);
-
-    const validated = validateOptionsServerUrlInput(serverInput);
-    if (!validated.ok) {
-      setSaveError(validated.error);
-      return;
-    }
-
-    const normalized = validated.url;
-
-    if (validated.requiresInsecureHttpConfirm && !insecureHttpConfirmed) {
-      setSaveError(
-        '非本机回环的明文 HTTP 地址存在凭证泄露风险，请先勾选下方安全风险确认项后再保存。',
-      );
-      return;
-    }
-
-    // CRITICAL: Request host permission synchronously on submit stack before any `await`
-    const permissionPromise = !isDefaultPermittedServer(normalized)
-      ? requestServerHostPermission(normalized)
-      : Promise.resolve({ granted: true as const });
-
-    setSaving(true);
-    try {
-      const permOutcome = await permissionPromise;
-      if (!permOutcome.granted) {
-        setSaveError(
-          permOutcome.error || '未授予该服务器域名的访问权限，需允许访问该服务器域名后才能保存。',
-        );
-        return;
-      }
-
-      const switched = await switchServerEndpointWithCleanup(normalized, {
-        previousServerUrl: savedServerUrl,
-        currentAuthToken: authToken,
-      });
-      await clearCachedPopupServerHealth();
-
-      if (switched.originChanged) {
-        setMeta(switched.clearedMeta);
-        setAuthToken(null);
-      }
-
-      setServerInput(switched.persistedUrl);
-      setSavedServerUrl(switched.persistedUrl);
-      setSaveNotice(
-        switched.originChanged
-          ? '后端服务器地址已切换并同步至所有 WebDesk 标签页；原账号会话已安全退出并回收旧域名权限，请在新服务器重新登录。'
-          : '后端服务器地址已保存，已自动同步至所有 WebDesk 标签页',
-      );
-      void runConnectionTest(switched.persistedUrl);
-      void refreshGrantedPermissions();
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const handleResetDefault = async () => {
-    if (saving) return;
-    setSaveNotice(null);
-    setSaveError(null);
-    setInsecureHttpConfirmed(false);
-    setSaving(true);
-
-    try {
-      const switched = await switchServerEndpointWithCleanup(DEFAULT_OFFICIAL_SERVER_URL, {
-        previousServerUrl: savedServerUrl,
-        currentAuthToken: authToken,
-      });
-      await clearCachedPopupServerHealth();
-
-      if (switched.originChanged) {
-        setMeta(switched.clearedMeta);
-        setAuthToken(null);
-      }
-
-      setServerInput(switched.persistedUrl);
-      setSavedServerUrl(switched.persistedUrl);
-      setSaveNotice(
-        switched.originChanged
-          ? `已恢复默认地址 (${DEFAULT_OFFICIAL_SERVER_URL})，原服务器会话已安全退出并回收旧自定义域名权限。`
-          : `已恢复默认地址 (${DEFAULT_OFFICIAL_SERVER_URL})`,
-      );
-      void runConnectionTest(switched.persistedUrl);
-      void refreshGrantedPermissions();
-    } finally {
-      setSaving(false);
-    }
-  };
+  }, [refreshGrantedPermissions, runPassiveConnectionTest, syncExternalServerUrl]);
 
   const handleClearAuth = async () => {
     if (clearingAuth) return;
@@ -486,13 +344,13 @@ export default function OptionsApp() {
   };
 
   const handleCopyExtensionId = async () => {
-    if (!extensionId) return;
+    if (!extensionOriginId) return;
     setCopyExtIdError(null);
     try {
       if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
         throw new Error('clipboard unavailable');
       }
-      await navigator.clipboard.writeText(extensionId);
+      await navigator.clipboard.writeText(extensionOriginId);
       setCopiedExtId(true);
       if (copiedExtIdTimerRef.current !== null) {
         clearTimeout(copiedExtIdTimerRef.current);
@@ -503,7 +361,11 @@ export default function OptionsApp() {
       }, 1800);
     } catch {
       setCopiedExtId(false);
-      setCopyExtIdError('复制到剪贴板失败，请手动选中上方扩展 ID 后复制。');
+      setCopyExtIdError(
+        originInfo.isFirefox
+          ? '复制到剪贴板失败，请手动选中上方 Origin UUID 后复制。'
+          : '复制到剪贴板失败，请手动选中上方扩展 ID 后复制。',
+      );
     }
   };
 
@@ -546,7 +408,6 @@ export default function OptionsApp() {
 
   const totalPages = meta?.pages?.length ?? 0;
   const totalFolders = meta?.pages?.reduce((sum, p) => sum + (p.folders?.length ?? 0), 0) ?? 0;
-  const isDirty = isOptionsServerInputDirty(serverInput, savedServerUrl);
   const authState = inspectAuthTokenState(authToken);
   const sessionStorageSupported = isSessionAuthStorageSupported();
 
@@ -566,7 +427,7 @@ export default function OptionsApp() {
                 <h1 className="text-lg font-semibold ext-text-primary tracking-tight">
                   WebDesk 云桌面 · 扩展设置
                 </h1>
-                <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-blue-500/20 text-blue-300 border border-blue-400/30">
+                <span className="px-2 py-0.5 rounded-full text-[11px] font-medium ext-badge-blue">
                   MV3 v{manifestVersion}
                 </span>
               </div>
@@ -590,7 +451,7 @@ export default function OptionsApp() {
         <section className="ext-glass-panel rounded-2xl p-5 space-y-4">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2.5">
-              <div className="w-8 h-8 rounded-xl bg-blue-500/20 border border-blue-400/30 flex items-center justify-center text-blue-300">
+              <div className="w-8 h-8 rounded-xl ext-badge-blue flex items-center justify-center">
                 <Server className="w-4 h-4" />
               </div>
               <div>
@@ -607,13 +468,7 @@ export default function OptionsApp() {
               <input
                 type="url"
                 value={serverInput}
-                onChange={(e) => {
-                  const nextVal = e.target.value;
-                  setServerInput(nextVal);
-                  setInsecureHttpConfirmed(false);
-                  setSaveNotice(null);
-                  setSaveError(null);
-                }}
+                onChange={(e) => setServerInputValue(e.target.value)}
                 placeholder={DEFAULT_OFFICIAL_SERVER_URL}
                 className="ext-input flex-1 h-10 px-3.5 rounded-xl text-sm font-mono"
               />
@@ -627,13 +482,13 @@ export default function OptionsApp() {
                   {testing ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
                   ) : (
-                    <Wifi className="w-3.5 h-3.5 text-sky-300" />
+                    <Wifi className="w-3.5 h-3.5 ext-text-sky" />
                   )}
                   <span>测试连接</span>
                 </button>
                 <button
                   type="submit"
-                  disabled={saving || (requiresInsecureHttpConfirm && !insecureHttpConfirmed)}
+                  disabled={!canSave}
                   className="h-10 px-4 rounded-xl bg-blue-500 hover:bg-blue-400 text-xs font-semibold text-white flex items-center gap-1.5 shadow-md shadow-blue-500/25 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   {saving ? (
@@ -647,31 +502,26 @@ export default function OptionsApp() {
             </div>
 
             {requiresInsecureHttpConfirm && (
-              <div className="rounded-xl p-3.5 bg-amber-500/15 border border-amber-400/40 space-y-2 text-xs text-amber-100">
+              <div className="rounded-xl p-3.5 ext-badge-amber space-y-2 text-xs">
                 <div className="flex items-start gap-2">
-                  <AlertTriangle className="w-4 h-4 shrink-0 text-amber-300 mt-0.5" />
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
                   <div className="space-y-1 leading-relaxed">
-                    <div className="font-semibold text-amber-200">
+                    <div className="font-semibold">
                       安全风险警告：检测到非本机回环的明文 HTTP 服务器地址
                     </div>
-                    <p className="text-[11px] text-amber-100/90">
+                    <p className="text-[11px] opacity-90">
                       在局域网或公网使用未加密的 <code className="font-mono">http://</code>{' '}
                       传输时，您的账号登录凭证（JWT）与第三方 AI
                       密钥可能被中间人嗅探或劫持。强烈建议配置 HTTPS（TLS）反向代理。
                     </p>
                   </div>
                 </div>
-                <label className="pt-1 flex items-center gap-2 cursor-pointer select-none text-[11px] font-medium text-white">
+                <label className="pt-1 flex items-center gap-2 cursor-pointer select-none text-[11px] font-medium ext-text-primary">
                   <input
                     type="checkbox"
                     checked={insecureHttpConfirmed}
-                    onChange={(e) => {
-                      setInsecureHttpConfirmed(e.target.checked);
-                      if (e.target.checked) {
-                        setSaveError(null);
-                      }
-                    }}
-                    className="rounded accent-amber-400 cursor-pointer"
+                    onChange={(e) => setInsecureHttpConfirmedValue(e.target.checked)}
+                    className="rounded accent-amber-500 cursor-pointer"
                   />
                   <span>我知晓明文 HTTP 会暴露登录凭证与 AI 密钥风险</span>
                 </label>
@@ -686,12 +536,7 @@ export default function OptionsApp() {
                   <button
                     key={preset.url}
                     type="button"
-                    onClick={() => {
-                      setServerInput(preset.url);
-                      setInsecureHttpConfirmed(false);
-                      setSaveNotice(null);
-                      setSaveError(null);
-                    }}
+                    onClick={() => setServerInputValue(preset.url)}
                     className="px-2.5 py-1 rounded-lg ext-btn-subtle transition-colors cursor-pointer"
                   >
                     {preset.label}
@@ -713,17 +558,15 @@ export default function OptionsApp() {
           {/* Health Test Result Banner */}
           {testResult && (
             <div
-              className={`rounded-xl px-3.5 py-2.5 border flex items-center justify-between gap-3 text-xs ${
-                testResult.ok
-                  ? 'bg-emerald-500/12 border-emerald-400/30 text-emerald-200'
-                  : 'bg-rose-500/12 border-rose-400/30 text-rose-200'
+              className={`rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs ${
+                testResult.ok ? 'ext-badge-emerald' : 'ext-badge-rose'
               }`}
             >
               <div className="flex items-center gap-2 min-w-0">
                 {testResult.ok ? (
-                  <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-400" />
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
                 ) : (
-                  <XCircle className="w-4 h-4 shrink-0 text-rose-400" />
+                  <XCircle className="w-4 h-4 shrink-0" />
                 )}
                 <span className="truncate">
                   {testResult.ok
@@ -731,39 +574,39 @@ export default function OptionsApp() {
                     : testResult.error || '无法连接到后端服务器'}
                 </span>
               </div>
-              <span className="shrink-0 font-mono text-[11px] px-2 py-0.5 rounded-md bg-black/25">
+              <span className="shrink-0 font-mono text-[11px] px-2 py-0.5 rounded-md ext-latency-pill">
                 {testResult.latencyMs} ms
               </span>
             </div>
           )}
 
           {saveError && (
-            <div className="rounded-xl px-3.5 py-2.5 bg-rose-500/15 border border-rose-400/35 text-xs text-rose-200 flex items-center gap-2">
-              <XCircle className="w-4 h-4 shrink-0 text-rose-400" />
+            <div className="rounded-xl px-3.5 py-2.5 ext-badge-rose text-xs flex items-center gap-2">
+              <XCircle className="w-4 h-4 shrink-0" />
               <span>{saveError}</span>
             </div>
           )}
 
           {saveNotice && (
-            <div className="rounded-xl px-3.5 py-2 bg-sky-500/15 border border-sky-400/30 text-xs text-sky-200 flex items-center gap-2">
+            <div className="rounded-xl px-3.5 py-2 ext-badge-sky text-xs flex items-center gap-2">
               <Sparkles className="w-3.5 h-3.5 shrink-0" />
               <span>{saveNotice}</span>
             </div>
           )}
 
-          {/* Extension Runtime ID & Self-Hosted CORS Whitelist Guide */}
+          {/* Extension Runtime Origin ID & Self-Hosted CORS Whitelist Guide */}
           <div className="ext-glass-card rounded-xl p-3.5 space-y-2">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
               <div className="min-w-0 flex items-center gap-2 flex-wrap">
-                <span className="text-[11px] font-medium text-slate-300 shrink-0">
-                  当前扩展 ID：
+                <span className="text-[11px] font-medium ext-text-secondary shrink-0">
+                  {originInfo.isFirefox ? '当前 Firefox Origin UUID：' : '当前扩展 ID：'}
                 </span>
-                <code className="px-2 py-0.5 rounded-md bg-black/30 border border-white/10 font-mono text-xs text-sky-200 select-all break-all">
-                  {extensionId || '非扩展运行时环境'}
+                <code className="px-2 py-0.5 rounded-md ext-code-pill font-mono text-xs select-all break-all">
+                  {extensionOriginId || '非扩展运行时环境'}
                 </code>
               </div>
 
-              {extensionId && (
+              {extensionOriginId && (
                 <button
                   type="button"
                   onClick={() => void handleCopyExtensionId()}
@@ -771,27 +614,34 @@ export default function OptionsApp() {
                 >
                   {copiedExtId ? (
                     <>
-                      <Check className="w-3.5 h-3.5 text-emerald-400" />
-                      <span>已复制扩展 ID</span>
+                      <Check className="w-3.5 h-3.5 ext-text-emerald" />
+                      <span>{originInfo.isFirefox ? '已复制 Origin UUID' : '已复制扩展 ID'}</span>
                     </>
                   ) : (
                     <>
-                      <Copy className="w-3.5 h-3.5 text-sky-400" />
-                      <span>一键复制扩展 ID</span>
+                      <Copy className="w-3.5 h-3.5 ext-text-sky" />
+                      <span>
+                        {originInfo.isFirefox ? '一键复制 Origin UUID' : '一键复制扩展 ID'}
+                      </span>
                     </>
                   )}
                 </button>
               )}
             </div>
             {copyExtIdError && (
-              <p className="text-[11px] text-rose-400 leading-relaxed">{copyExtIdError}</p>
+              <p className="text-[11px] ext-text-rose leading-relaxed">{copyExtIdError}</p>
             )}
             <p className="text-[11px] ext-text-muted leading-relaxed">
-              自建生产环境后端请将此 ID 加入{' '}
-              <code className="px-1.5 py-0.5 rounded bg-white/10 font-mono text-[10px] text-slate-200">
+              自建生产环境后端请将此{originInfo.isFirefox ? ' Origin UUID ' : ' ID '}加入{' '}
+              <code className="px-1.5 py-0.5 rounded ext-code-inline font-mono text-[10px]">
                 ALLOWED_EXTENSION_IDS
               </code>{' '}
               环境变量以放行 CORS。
+              {originInfo.isFirefox
+                ? ` Firefox 每次安装/不同配置文件都会为扩展分配独立的 moz-extension:// Origin UUID（与固定附加组件 ID${
+                    originInfo.usesPerProfileUuid ? ` ${originInfo.runtimeId}` : ''
+                  } 不同），跨设备或重装后需同步更新白名单；Chrome / Edge 则使用固定的 32 位扩展 ID。`
+                : ' Chrome / Edge 使用固定 32 位扩展 ID；若使用 Firefox，每个浏览器配置会生成独立的 moz-extension:// Origin UUID，请以 Firefox 扩展设置页显示的 UUID 为准。'}
             </p>
           </div>
         </section>
@@ -800,7 +650,7 @@ export default function OptionsApp() {
         <section className="ext-glass-panel rounded-2xl p-5 space-y-4">
           <div className="flex items-center justify-between gap-3">
             <div className="flex items-center gap-2.5">
-              <div className="w-8 h-8 rounded-xl bg-violet-500/20 border border-violet-400/30 flex items-center justify-center text-violet-300">
+              <div className="w-8 h-8 rounded-xl ext-badge-violet flex items-center justify-center">
                 <ShieldCheck className="w-4 h-4" />
               </div>
               <div>
@@ -816,7 +666,7 @@ export default function OptionsApp() {
                 type="button"
                 disabled={clearingAuth}
                 onClick={() => void handleClearAuth()}
-                className="h-8 px-3 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-400/30 text-xs text-rose-200 flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+                className="h-8 px-3 rounded-lg ext-btn-danger text-xs flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
               >
                 {clearingAuth ? (
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -854,14 +704,14 @@ export default function OptionsApp() {
                 </div>
               </div>
               <span
-                className={`shrink-0 px-2.5 py-1 rounded-full text-[11px] font-medium border ${
+                className={`shrink-0 px-2.5 py-1 rounded-full text-[11px] font-medium ${
                   authState === 'valid'
-                    ? 'bg-emerald-500/15 border-emerald-400/30 text-emerald-300'
+                    ? 'ext-badge-emerald'
                     : authState === 'expired'
-                      ? 'bg-amber-500/15 border-amber-400/35 text-amber-200'
+                      ? 'ext-badge-amber'
                       : authState === 'invalid'
-                        ? 'bg-rose-500/15 border-rose-400/35 text-rose-200'
-                        : 'bg-white/5 border-white/10 text-slate-300'
+                        ? 'ext-badge-rose'
+                        : 'ext-badge-neutral'
                 }`}
               >
                 {authState === 'valid'
@@ -886,7 +736,7 @@ export default function OptionsApp() {
                     : '打开一次新标签页后将自动同步'}
                 </div>
               </div>
-              <Cloud className="w-6 h-6 text-sky-400/75 shrink-0" />
+              <Cloud className="w-6 h-6 ext-text-sky opacity-80 shrink-0" />
             </div>
           </div>
 
@@ -894,17 +744,15 @@ export default function OptionsApp() {
           <div className="ext-glass-card rounded-xl p-3.5 space-y-2">
             <div className="flex items-start justify-between gap-3">
               <div className="flex items-start gap-2.5 min-w-0">
-                <div className="w-7 h-7 rounded-lg bg-sky-500/15 border border-sky-400/30 flex items-center justify-center text-sky-300 shrink-0 mt-0.5">
+                <div className="w-7 h-7 rounded-lg ext-badge-sky flex items-center justify-center shrink-0 mt-0.5">
                   <Lock className="w-3.5 h-3.5" />
                 </div>
                 <div className="min-w-0">
                   <div className="text-xs font-semibold ext-text-primary flex items-center gap-2 flex-wrap">
                     <span>关闭浏览器后自动退出</span>
                     <span
-                      className={`px-1.5 py-0.5 rounded text-[10px] font-medium border ${
-                        authStorageMode === 'session'
-                          ? 'bg-sky-500/20 border-sky-400/35 text-sky-300'
-                          : 'bg-slate-500/10 ext-border-subtle ext-text-secondary'
+                      className={`px-1.5 py-0.5 rounded text-[10px] font-medium ${
+                        authStorageMode === 'session' ? 'ext-badge-sky' : 'ext-badge-neutral'
                       }`}
                     >
                       {authStorageMode === 'session' ? '会话模式 (session)' : '持久模式 (local)'}
@@ -929,26 +777,26 @@ export default function OptionsApp() {
                   aria-label="关闭浏览器后自动退出"
                   className="sr-only peer"
                 />
-                <div className="w-10 h-5.5 rounded-full bg-white/15 border border-white/15 peer-checked:bg-sky-500/80 peer-disabled:opacity-50 transition-colors after:content-[''] after:absolute after:top-0.5 after:left-0.5 after:w-4.5 after:h-4.5 after:rounded-full after:bg-white after:shadow after:transition-transform peer-checked:after:translate-x-4.5" />
+                <div className="w-10 h-5.5 rounded-full ext-toggle-track peer-checked:bg-sky-500 peer-checked:border-sky-500 peer-disabled:opacity-50 transition-colors after:content-[''] after:absolute after:top-0.5 after:left-0.5 after:w-4.5 after:h-4.5 after:rounded-full after:bg-white after:shadow after:transition-transform peer-checked:after:translate-x-4.5" />
               </label>
             </div>
 
             {!sessionStorageSupported && chromeApi && (
-              <p className="text-[11px] text-amber-200/90">
+              <p className="text-[11px] ext-text-amber">
                 当前浏览器运行时未提供 <code className="font-mono">chrome.storage.session</code>
                 ，仅支持扩展本地持久存储。
               </p>
             )}
 
             {authModeError && (
-              <div className="rounded-lg px-3 py-2 bg-rose-500/15 border border-rose-400/35 text-[11px] text-rose-200 flex items-center gap-1.5">
-                <XCircle className="w-3.5 h-3.5 shrink-0 text-rose-400" />
+              <div className="rounded-lg px-3 py-2 ext-badge-rose text-[11px] flex items-center gap-1.5">
+                <XCircle className="w-3.5 h-3.5 shrink-0" />
                 <span>{authModeError}</span>
               </div>
             )}
 
             {authModeNotice && (
-              <div className="rounded-lg px-3 py-2 bg-sky-500/15 border border-sky-400/30 text-[11px] text-sky-200 flex items-center gap-1.5">
+              <div className="rounded-lg px-3 py-2 ext-badge-sky text-[11px] flex items-center gap-1.5">
                 <Sparkles className="w-3.5 h-3.5 shrink-0" />
                 <span>{authModeNotice}</span>
               </div>
@@ -960,7 +808,7 @@ export default function OptionsApp() {
         <section className="ext-glass-panel rounded-2xl p-5 space-y-4">
           <div className="flex items-center justify-between gap-3">
             <div className="flex items-center gap-2.5">
-              <div className="w-8 h-8 rounded-xl bg-amber-500/20 border border-amber-400/30 flex items-center justify-center text-amber-400">
+              <div className="w-8 h-8 rounded-xl ext-badge-amber flex items-center justify-center">
                 <ShieldAlert className="w-4 h-4" />
               </div>
               <div>
@@ -988,7 +836,7 @@ export default function OptionsApp() {
               [
                 {
                   key: 'bookmarks' as const,
-                  title: 'Chrome 书签直读',
+                  title: '浏览器书签直读',
                   desc: '允许在「书签导入」窗口读取浏览器原生书签树',
                   icon: Bookmark,
                 },
@@ -1010,7 +858,7 @@ export default function OptionsApp() {
                 >
                   <div className="min-w-0 space-y-1">
                     <div className="flex items-center gap-2 text-xs font-semibold ext-text-primary">
-                      <Icon className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                      <Icon className="w-3.5 h-3.5 ext-text-sky shrink-0" />
                       <span>{item.title}</span>
                       <code className="text-[10px] font-mono ext-text-muted">{item.key}</code>
                     </div>
@@ -1018,10 +866,8 @@ export default function OptionsApp() {
                   </div>
                   <div className="shrink-0 flex flex-col items-end gap-1.5">
                     <span
-                      className={`px-2 py-0.5 rounded-full text-[10px] font-medium border ${
-                        isGranted
-                          ? 'bg-emerald-500/15 border-emerald-400/35 text-emerald-400'
-                          : 'bg-slate-500/10 ext-border-subtle ext-text-muted'
+                      className={`px-2 py-0.5 rounded-full text-[10px] font-medium ${
+                        isGranted ? 'ext-badge-emerald' : 'ext-badge-neutral'
                       }`}
                     >
                       {isGranted ? '已授权' : '未授权'}
@@ -1031,7 +877,7 @@ export default function OptionsApp() {
                         type="button"
                         disabled={Boolean(revokingPermissionKey)}
                         onClick={() => void handleRevokeApiPermission(item.key, item.title)}
-                        className="h-6.5 px-2 rounded-md bg-rose-500/15 hover:bg-rose-500/25 border border-rose-400/35 text-[11px] text-rose-300 inline-flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50"
+                        className="h-6.5 px-2 rounded-md ext-btn-danger text-[11px] inline-flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50"
                       >
                         {isRevoking ? (
                           <Loader2 className="w-3 h-3 animate-spin" />
@@ -1049,9 +895,9 @@ export default function OptionsApp() {
 
           {/* Custom host permissions */}
           <div className="ext-glass-card rounded-xl p-3.5 space-y-2.5">
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
               <div className="flex items-center gap-2 text-xs font-semibold ext-text-primary">
-                <Globe className="w-3.5 h-3.5 text-violet-400 shrink-0" />
+                <Globe className="w-3.5 h-3.5 ext-text-violet shrink-0" />
                 <span>自定义服务器域名权限</span>
               </div>
               <span className="text-[11px] ext-text-muted">
@@ -1070,7 +916,7 @@ export default function OptionsApp() {
                   return (
                     <li
                       key={originPattern}
-                      className="flex items-center justify-between gap-3 px-3 py-2 rounded-lg bg-black/15 border ext-border-subtle"
+                      className="flex items-center justify-between gap-3 px-3 py-2 rounded-lg ext-surface-inset"
                     >
                       <code className="text-xs font-mono ext-text-primary break-all">
                         {originPattern}
@@ -1079,7 +925,7 @@ export default function OptionsApp() {
                         type="button"
                         disabled={Boolean(revokingPermissionKey)}
                         onClick={() => void handleRevokeHostOrigin(originPattern)}
-                        className="shrink-0 h-7 px-2.5 rounded-md bg-rose-500/15 hover:bg-rose-500/25 border border-rose-400/35 text-[11px] text-rose-300 inline-flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50"
+                        className="shrink-0 h-7 px-2.5 rounded-md ext-btn-danger text-[11px] inline-flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50"
                       >
                         {isRevoking ? (
                           <Loader2 className="w-3 h-3 animate-spin" />
@@ -1095,14 +941,14 @@ export default function OptionsApp() {
             )}
 
             {permissionError && (
-              <div className="rounded-lg px-3 py-2 bg-rose-500/15 border border-rose-400/35 text-[11px] text-rose-300 flex items-center gap-1.5">
+              <div className="rounded-lg px-3 py-2 ext-badge-rose text-[11px] flex items-center gap-1.5">
                 <XCircle className="w-3.5 h-3.5 shrink-0" />
                 <span>{permissionError}</span>
               </div>
             )}
 
             {permissionNotice && (
-              <div className="rounded-lg px-3 py-2 bg-sky-500/15 border border-sky-400/30 text-[11px] text-sky-300 flex items-center gap-1.5">
+              <div className="rounded-lg px-3 py-2 ext-badge-sky text-[11px] flex items-center gap-1.5">
                 <Sparkles className="w-3.5 h-3.5 shrink-0" />
                 <span>{permissionNotice}</span>
               </div>
@@ -1113,7 +959,7 @@ export default function OptionsApp() {
         {/* Section 4: Companion Extension Usage Guide */}
         <section className="ext-glass-panel rounded-2xl p-5 space-y-3.5">
           <div className="flex items-center gap-2.5">
-            <div className="w-8 h-8 rounded-xl bg-sky-500/20 border border-sky-400/30 flex items-center justify-center text-sky-300">
+            <div className="w-8 h-8 rounded-xl ext-badge-sky flex items-center justify-center">
               <Sparkles className="w-4 h-4" />
             </div>
             <div>
@@ -1138,7 +984,7 @@ export default function OptionsApp() {
               },
               {
                 icon: Bookmark,
-                title: 'Chrome 书签直读（按需授权）',
+                title: '浏览器书签直读（按需授权）',
                 desc: '在云桌面的「书签导入」窗口点击读取时按需申请书签权限，无需导出 HTML 文件即可导入本地书签树。',
               },
               {
@@ -1151,7 +997,7 @@ export default function OptionsApp() {
               return (
                 <div key={item.title} className="ext-glass-card rounded-xl p-3.5 space-y-1.5">
                   <div className="flex items-center gap-2 text-xs font-semibold ext-text-primary">
-                    <Icon className="w-4 h-4 text-sky-400 shrink-0" />
+                    <Icon className="w-4 h-4 ext-text-sky shrink-0" />
                     <span>{item.title}</span>
                   </div>
                   <p className="text-[11px] leading-relaxed ext-text-secondary">{item.desc}</p>
@@ -1162,15 +1008,13 @@ export default function OptionsApp() {
 
           <div className="ext-glass-card rounded-xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs ext-text-secondary">
             <div className="flex items-center gap-2">
-              <Keyboard className="w-4 h-4 text-violet-400 shrink-0" />
+              <Keyboard className="w-4 h-4 ext-text-violet shrink-0" />
               <span>全局快捷打开/聚焦云桌面：</span>
               <kbd className="px-2 py-0.5 rounded-md ext-btn-subtle font-mono text-[11px]">
                 Alt + Shift + W
               </kbd>
             </div>
-            <span className="text-[11px] ext-text-muted">
-              可在 chrome://extensions/shortcuts 自定义快捷键
-            </span>
+            <span className="text-[11px] ext-text-muted">{originInfo.shortcutGuideText}</span>
           </div>
         </section>
       </div>

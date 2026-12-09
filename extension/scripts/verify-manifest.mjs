@@ -444,7 +444,9 @@ export function verifyExtensionManifest(options = {}) {
     );
 
     const requiredDirectives = [
+      ['default-src', "'self'"],
       ['script-src', "'self'"],
+      ['worker-src', "'self'"],
       ['object-src', "'none'"],
       ['base-uri', "'self'"],
       ['frame-ancestors', "'none'"],
@@ -459,11 +461,26 @@ export function verifyExtensionManifest(options = {}) {
       }
     }
 
+    const requiredExplicitResourceDirectives = ['img-src', 'font-src', 'style-src', 'connect-src'];
+    for (const directive of requiredExplicitResourceDirectives) {
+      const value = directives.get(directive);
+      if (!value || value.trim().length === 0) {
+        errors.push(
+          `content_security_policy.extension_pages must explicitly declare "${directive}" (got: ${cspPages})`,
+        );
+      }
+    }
+
     if (cspPages.includes("'unsafe-eval'")) {
       errors.push('content_security_policy.extension_pages must NOT contain unsafe-eval');
     }
-    if (cspPages.includes("'unsafe-inline'")) {
-      errors.push('content_security_policy.extension_pages must NOT allow unsafe-inline');
+
+    for (const [directive, value] of directives.entries()) {
+      if (directive !== 'style-src' && value.includes("'unsafe-inline'")) {
+        errors.push(
+          `content_security_policy.extension_pages must NOT allow 'unsafe-inline' in "${directive}"`,
+        );
+      }
     }
   }
 
@@ -680,7 +697,18 @@ export function verifyExtensionManifest(options = {}) {
           'extension/dist/newtab.html does not reference preload.js via <script src="...">',
         );
       } else {
-        assertNonEmptyDistFile(preloadMatch[1], 'newtab.html referenced preload.js');
+        const preloadFullPath = assertNonEmptyDistFile(
+          preloadMatch[1],
+          'newtab.html referenced preload.js',
+        );
+        if (preloadFullPath) {
+          const preloadSource = fs.readFileSync(preloadFullPath, 'utf8');
+          if (/\b(?:import|export)\s*(?:\{|from\b|\*|default\b)/m.test(preloadSource)) {
+            errors.push(
+              'extension/dist/preload.js must be compiled as a standalone synchronous IIFE without ESM import/export statements',
+            );
+          }
+        }
       }
     }
   }

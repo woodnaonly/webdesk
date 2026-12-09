@@ -18,6 +18,7 @@ import {
   clearActionFeedbackBadgeTimestamp,
   decodeJwtExp,
   decodeJwtPayload,
+  EXTENSION_STORAGE_KEYS,
   formatPendingBadgeText,
   getChromeGlobal,
   type HealActionFeedbackBadgeOptions,
@@ -50,10 +51,77 @@ export const MENU_PREFIX_ADD_LINK_TARGET = 'webdesk-add-link:page:';
 
 export const POPUP_HEALTH_CACHE_TTL_MS = 45_000;
 export const POPUP_HEALTH_FAILED_CACHE_TTL_MS = 5_000;
-export const POPUP_HEALTH_CACHE_KEY = 'webdesk_popup_health_cache_v1';
-export const CONTEXT_MENU_SIGNATURE_SESSION_KEY = 'webdesk_ctx_menu_sig_v1';
+export const POPUP_HEALTH_CACHE_KEY = EXTENSION_STORAGE_KEYS.POPUP_HEALTH_CACHE;
+export const CONTEXT_MENU_SIGNATURE_SESSION_KEY = EXTENSION_STORAGE_KEYS.CONTEXT_MENU_SIGNATURE;
 const MAX_CACHED_HEALTH_ORIGINS = 6;
 const MAX_CONTEXT_MENU_PAGES = 20;
+
+export interface ExtensionOriginInfo {
+  protocol: 'chrome-extension:' | 'moz-extension:' | 'other';
+  isFirefox: boolean;
+  /** The Origin host token required by backend `ALLOWED_EXTENSION_IDS` (UUID on Firefox, 32-char ID on Chromium). */
+  originId: string;
+  /** Raw `runtime.id` (e.g. `webdesk@dyos.top` on Firefox or 32-char ID on Chromium). */
+  runtimeId: string;
+  /** True when `originId` is a per-profile UUID distinct from `runtimeId` (Firefox). */
+  usesPerProfileUuid: boolean;
+  /** Protocol-aware keyboard shortcut configuration hint. */
+  shortcutGuideText: string;
+}
+
+export interface ExtensionRuntimeOriginApi {
+  runtime?: {
+    id?: string;
+    getURL?: (path: string) => string;
+  };
+}
+
+export function resolveExtensionOriginInfo(
+  api: ExtensionRuntimeOriginApi | null,
+): ExtensionOriginInfo {
+  const runtimeId = typeof api?.runtime?.id === 'string' ? api.runtime.id.trim() : '';
+
+  if (typeof api?.runtime?.getURL === 'function') {
+    try {
+      const parsed = new URL(api.runtime.getURL(''));
+      if (parsed.protocol === 'moz-extension:') {
+        const originId = parsed.hostname.trim();
+        return {
+          protocol: 'moz-extension:',
+          isFirefox: true,
+          originId,
+          runtimeId,
+          usesPerProfileUuid: Boolean(originId && originId !== runtimeId),
+          shortcutGuideText:
+            '可在 Firefox 扩展管理页（about:addons → 右上角齿轮 → 管理扩展快捷键）自定义快捷键',
+        };
+      }
+      if (parsed.protocol === 'chrome-extension:') {
+        const originId = parsed.hostname.trim() || runtimeId;
+        return {
+          protocol: 'chrome-extension:',
+          isFirefox: false,
+          originId,
+          runtimeId,
+          usesPerProfileUuid: false,
+          shortcutGuideText:
+            '可在 chrome://extensions/shortcuts（Edge 为 edge://extensions/shortcuts）自定义快捷键',
+        };
+      }
+    } catch {
+      // Fall through to protocol-agnostic fallback
+    }
+  }
+
+  return {
+    protocol: 'other',
+    isFirefox: false,
+    originId: runtimeId,
+    runtimeId,
+    usesPerProfileUuid: false,
+    shortcutGuideText: '可在浏览器扩展管理页的「快捷键设置」中自定义快捷键',
+  };
+}
 
 function getUxChrome(): ChromeApiLike | null {
   return getChromeGlobal<ChromeApiLike>();
@@ -62,9 +130,6 @@ function getUxChrome(): ChromeApiLike | null {
 function getExtensionNewTabUrl(api: ChromeApiLike | null): string {
   if (typeof api?.runtime?.getURL === 'function') {
     return api.runtime.getURL('newtab.html');
-  }
-  if (api?.runtime?.id) {
-    return `chrome-extension://${api.runtime.id}/newtab.html`;
   }
   return '';
 }
@@ -85,7 +150,7 @@ function isSandboxPreviewOrShareUrl(rawUrl: string): boolean {
   }
 }
 
-function isMatchingNewTabUrl(
+export function isMatchingNewTabUrl(
   rawUrl: string | undefined,
   extensionNewTabUrl: string,
   options?: { excludeSandbox?: boolean },
@@ -101,7 +166,9 @@ function isMatchingNewTabUrl(
     lower === 'chrome://newtab/' ||
     lower === 'chrome://newtab' ||
     lower === 'edge://newtab/' ||
-    lower === 'edge://newtab'
+    lower === 'edge://newtab' ||
+    lower === 'about:newtab' ||
+    lower === 'about:newtab/'
   ) {
     return true;
   }

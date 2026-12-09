@@ -21,7 +21,7 @@ import {
 } from './chromeRuntime.ts';
 import { removeExtensionHostPermission } from './hostPermissions.ts';
 
-export const POPUP_HEALTH_CACHE_STORAGE_KEY = 'webdesk_popup_health_cache_v1' as const;
+export const POPUP_HEALTH_CACHE_STORAGE_KEY = EXTENSION_STORAGE_KEYS.POPUP_HEALTH_CACHE;
 
 /**
  * Invalidate the cached Popup server health check map in `chrome.storage.session`
