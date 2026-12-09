@@ -125,6 +125,36 @@ const SortableTileWrapper: React.FC<SortableTileWrapperProps> = memo(
 
 SortableTileWrapper.displayName = 'SortableTileWrapper';
 
+export interface TouchSwipeInput {
+  startX: number;
+  startY: number;
+  endX: number;
+  endY: number;
+  isDragging: boolean;
+  pagesLength: number;
+  currentPage: number;
+}
+
+/**
+ * Determine whether a touch gesture is a deliberate horizontal page swipe.
+ * Rejects active drags, short horizontal movements (<= 60px), and vertical/diagonal scrolls.
+ */
+export function resolveSwipePageDelta(input: TouchSwipeInput): -1 | 0 | 1 {
+  if (input.isDragging || input.pagesLength <= 1) return 0;
+  const dx = input.startX - input.endX;
+  const dy = input.startY - input.endY;
+  if (Math.abs(dx) <= 60 || Math.abs(dx) <= Math.abs(dy) * 1.3) {
+    return 0;
+  }
+  if (dx > 0 && input.currentPage < input.pagesLength - 1) {
+    return 1;
+  }
+  if (dx < 0 && input.currentPage > 0) {
+    return -1;
+  }
+  return 0;
+}
+
 export const DesktopGrid: React.FC = () => {
   const currentPage = useDesktopStore((s) => s.currentPage);
   const pagesLength = useDesktopStore((s) => s.pages.length);
@@ -152,7 +182,7 @@ export const DesktopGrid: React.FC = () => {
   const activeDrag = useActiveDrag();
 
   const wheelLockRef = useRef<number>(0);
-  const touchStartXRef = useRef<number | null>(null);
+  const touchStartRef = useRef<{ x: number; y: number } | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const [gridAvailableWidth, setGridAvailableWidth] = useState<number>(() =>
     typeof window !== 'undefined' ? Math.floor(window.innerWidth * 0.9) : 1200,
@@ -284,21 +314,37 @@ export const DesktopGrid: React.FC = () => {
     }
   };
 
-  // Touch swipe pagination
+  // Touch swipe pagination (strict horizontal dominance + ignored during drag)
   const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
-    touchStartXRef.current = e.touches[0]?.clientX ?? null;
+    if (activeDrag !== null || e.touches.length !== 1) {
+      touchStartRef.current = null;
+      return;
+    }
+    const touch = e.touches[0];
+    touchStartRef.current = touch ? { x: touch.clientX, y: touch.clientY } : null;
+  };
+
+  const handleTouchCancel = () => {
+    touchStartRef.current = null;
   };
 
   const handleTouchEnd = (e: React.TouchEvent<HTMLDivElement>) => {
-    if (touchStartXRef.current === null || pagesLength <= 1) return;
-    const endX = e.changedTouches[0]?.clientX ?? touchStartXRef.current;
-    const diff = touchStartXRef.current - endX;
-    touchStartXRef.current = null;
-    if (Math.abs(diff) < 60) return;
-    if (diff > 0 && safePageIndex < pagesLength - 1) {
-      setCurrentPage(safePageIndex + 1);
-    } else if (diff < 0 && safePageIndex > 0) {
-      setCurrentPage(safePageIndex - 1);
+    const start = touchStartRef.current;
+    touchStartRef.current = null;
+    if (!start || pagesLength <= 1 || activeDrag !== null) return;
+    const endTouch = e.changedTouches[0];
+    if (!endTouch) return;
+    const delta = resolveSwipePageDelta({
+      startX: start.x,
+      startY: start.y,
+      endX: endTouch.clientX,
+      endY: endTouch.clientY,
+      isDragging: activeDrag !== null,
+      pagesLength,
+      currentPage: safePageIndex,
+    });
+    if (delta !== 0) {
+      setCurrentPage(safePageIndex + delta);
     }
   };
 
@@ -337,6 +383,7 @@ export const DesktopGrid: React.FC = () => {
       onWheel={handleWheel}
       onTouchStart={handleTouchStart}
       onTouchEnd={handleTouchEnd}
+      onTouchCancel={handleTouchCancel}
       onClick={handleEmptyClick}
       onContextMenu={handleEmptyContextMenu}
       className="desktop-scrollbar relative z-10 mt-6 w-full flex-1 overflow-x-hidden overflow-y-auto px-[5%] pt-3 pb-32 transition-opacity duration-300"

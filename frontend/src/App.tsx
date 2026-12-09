@@ -1,6 +1,6 @@
 import type React from 'react';
 import { Suspense, useEffect } from 'react';
-import { AppErrorBoundary, lazyWithRetry } from '@/components/ErrorBoundary';
+import { AppErrorBoundary, ModalErrorBoundary, lazyWithRetry } from '@/components/ErrorBoundary';
 import { ClockWidget } from '@/components/desktop/ClockWidget';
 import { DesktopDndCoordinator } from '@/components/desktop/DesktopDndCoordinator';
 import { DesktopGrid } from '@/components/desktop/DesktopGrid';
@@ -172,16 +172,22 @@ function AppContent() {
   return (
     <div
       onContextMenu={handleRootContextMenu}
-      className="relative h-screen w-screen overflow-hidden select-none"
+      className="relative h-screen supports-[height:100dvh]:h-dvh w-screen overflow-hidden select-none"
     >
       {/* Dynamic Dual-Resolution Wallpaper Layer */}
       <WallpaperLayer />
 
       {/* Sandbox Preview Mode Banner (lazy-mounted only in ?preview= sandbox) */}
       {isPreviewMode && (
-        <Suspense fallback={null}>
-          <PreviewBanner />
-        </Suspense>
+        <ModalErrorBoundary
+          modalKey="previewBanner"
+          modalName="预览模式横幅"
+          onClose={() => useDesktopStore.getState().exitPreviewMode()}
+        >
+          <Suspense fallback={null}>
+            <PreviewBanner />
+          </Suspense>
+        </ModalErrorBoundary>
       )}
 
       {/* Top-Right Controls */}
@@ -208,24 +214,42 @@ function AppContent() {
 
         {/* Folder Overlay (lazy-mounted on demand only when openFolderId is active) */}
         {openFolderId && (
-          <Suspense fallback={null}>
-            <FolderModal />
-          </Suspense>
+          <ModalErrorBoundary
+            modalKey={`folder:${openFolderId}`}
+            modalName="文件夹弹窗"
+            onClose={() => useModalStore.getState().closeFolder()}
+          >
+            <Suspense fallback={null}>
+              <FolderModal />
+            </Suspense>
+          </ModalErrorBoundary>
         )}
       </DesktopDndCoordinator>
 
       {/* Context Menu, Modals, Built-in Tools, Emergency Rescue Cabin & Toasts */}
       {hasContextMenu && (
-        <Suspense fallback={null}>
-          <ContextMenu />
-        </Suspense>
+        <ModalErrorBoundary
+          modalKey="contextMenu"
+          modalName="右键菜单"
+          onClose={() => useModalStore.getState().closeContextMenu()}
+        >
+          <Suspense fallback={null}>
+            <ContextMenu />
+          </Suspense>
+        </ModalErrorBoundary>
       )}
       <ModalHost />
       <ToolsHost />
       {rescueModalOpen && (
-        <Suspense fallback={null}>
-          <RescueModal />
-        </Suspense>
+        <ModalErrorBoundary
+          modalKey="rescueModal"
+          modalName="紧急救援舱"
+          onClose={() => useModalStore.getState().setRescueModalOpen(false)}
+        >
+          <Suspense fallback={null}>
+            <RescueModal />
+          </Suspense>
+        </ModalErrorBoundary>
       )}
       <ToastContainer />
     </div>

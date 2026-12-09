@@ -7,9 +7,11 @@ import { applyCustomCssToDom } from '@/utils/cssSafety';
 import { applyCustomFont } from '@/utils/fontLoader';
 import { applyPotatoMode } from '@/utils/potatoMode';
 import {
+  applyThemeColorMeta,
   applyWallpaperCssTokens,
   computeDotsBottomOffset,
   resolveDomThemeAttributes,
+  resolveThemeMetaColor,
   subscribeSystemColorScheme,
 } from '@/utils/themeTokens';
 
@@ -22,6 +24,7 @@ function applyThemeClass(theme: ThemeMode): void {
   const root = document.documentElement;
   root.classList.toggle('dark', isDark);
   root.setAttribute('data-theme', dataTheme);
+  applyThemeColorMeta(resolveThemeMetaColor(dataTheme, isDark));
 }
 
 /**

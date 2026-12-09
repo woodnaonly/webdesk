@@ -99,6 +99,47 @@ export interface ResolvedDomThemeAttributes {
   dataTheme: 'light' | 'dark' | 'sunset';
 }
 
+export const THEME_META_COLORS = {
+  light: '#f1f5f9',
+  dark: '#0f172a',
+  sunsetDay: '#faf3ea',
+  sunsetNight: '#1e1612',
+} as const;
+
+export function resolveThemeMetaColor(
+  dataTheme: 'light' | 'dark' | 'sunset',
+  isDark: boolean,
+): string {
+  if (dataTheme === 'sunset') {
+    return isDark ? THEME_META_COLORS.sunsetNight : THEME_META_COLORS.sunsetDay;
+  }
+  return isDark ? THEME_META_COLORS.dark : THEME_META_COLORS.light;
+}
+
+export function applyThemeColorMeta(color: string): void {
+  if (typeof document === 'undefined') return;
+  const existing =
+    typeof document.querySelector === 'function'
+      ? document.querySelector<HTMLMetaElement>('meta[name="theme-color"]')
+      : null;
+  if (existing && typeof existing.setAttribute === 'function') {
+    existing.setAttribute('content', color);
+    return;
+  }
+  if (
+    document.head &&
+    typeof document.createElement === 'function' &&
+    typeof document.head.appendChild === 'function'
+  ) {
+    const meta = document.createElement('meta');
+    if (meta && typeof meta.setAttribute === 'function') {
+      meta.setAttribute('name', 'theme-color');
+      meta.setAttribute('content', color);
+      document.head.appendChild(meta);
+    }
+  }
+}
+
 export function resolveDomThemeAttributes(
   theme: ThemeMode,
   systemPrefersDark = false,
@@ -132,6 +173,7 @@ export function applyDomThemeTokens(input: DomThemeTokenInput, now = new Date())
 
   root.classList.toggle('dark', isDark);
   root.setAttribute('data-theme', dataTheme);
+  applyThemeColorMeta(resolveThemeMetaColor(dataTheme, isDark));
 }
 
 export function subscribeSystemColorScheme(onChange: () => void): () => void {

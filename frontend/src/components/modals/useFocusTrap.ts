@@ -9,10 +9,63 @@ const FOCUSABLE_SELECTOR = [
   '[tabindex]:not([tabindex="-1"])',
 ].join(', ');
 
-function isElementVisible(el: HTMLElement): boolean {
-  if (el.getAttribute('aria-hidden') === 'true') return false;
-  const style = window.getComputedStyle(el);
-  if (style.display === 'none' || style.visibility === 'hidden') return false;
+type VisibilityCheckElement = HTMLElement & {
+  checkVisibility?: (options?: { checkOpacity?: boolean; checkVisibilityCSS?: boolean }) => boolean;
+};
+
+function hasHiddenOrInertAncestor(el: HTMLElement): boolean {
+  if (typeof el.closest === 'function') {
+    if (el.closest('[aria-hidden="true"], [inert], [hidden]')) {
+      return true;
+    }
+    return false;
+  }
+  let cur: HTMLElement | null = el;
+  while (cur) {
+    if (
+      cur.getAttribute?.('aria-hidden') === 'true' ||
+      cur.hasAttribute?.('inert') ||
+      cur.hasAttribute?.('hidden')
+    ) {
+      return true;
+    }
+    cur = cur.parentElement;
+  }
+  return false;
+}
+
+export function isElementVisible(el: HTMLElement): boolean {
+  if (el.isConnected === false) return false;
+  if (hasHiddenOrInertAncestor(el)) return false;
+
+  const checkVisibility = (el as VisibilityCheckElement).checkVisibility;
+  if (typeof checkVisibility === 'function') {
+    try {
+      return Boolean(checkVisibility.call(el, { checkOpacity: false, checkVisibilityCSS: true }));
+    } catch {
+      // Fall through to legacy visibility checks
+    }
+  }
+
+  if (typeof el.getClientRects === 'function' && el.getClientRects().length === 0) {
+    return false;
+  }
+
+  if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+    let cur: HTMLElement | null = el;
+    while (cur) {
+      const style = window.getComputedStyle(cur);
+      if (
+        style.display === 'none' ||
+        style.visibility === 'hidden' ||
+        style.visibility === 'collapse'
+      ) {
+        return false;
+      }
+      cur = cur.parentElement;
+    }
+  }
+
   return true;
 }
 

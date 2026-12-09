@@ -58,7 +58,7 @@ const SortableDockItem: React.FC<SortableDockItemProps> = React.memo(
       <div
         ref={setNodeRef}
         style={style}
-        className={`group relative flex flex-col items-center select-none ${
+        className={`group relative flex shrink-0 flex-col items-center select-none ${
           isDragging ? 'opacity-40' : ''
         }`}
       >
@@ -116,7 +116,21 @@ export const DockBar: React.FC = () => {
   const activeDrag = useActiveDrag();
   const { isDockDropActive } = useDesktopOverlayDnd();
   const [hovered, setHovered] = useState(false);
+  const [isNarrowViewport, setIsNarrowViewport] = useState<boolean>(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(max-width: 639px)').matches
+      : false,
+  );
   const dockContainerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mql = window.matchMedia('(max-width: 639px)');
+    const onChange = () => setIsNarrowViewport(mql.matches);
+    onChange();
+    mql.addEventListener('change', onChange);
+    return () => mql.removeEventListener('change', onChange);
+  }, []);
 
   // Dismiss touch-revealed autoHide dock when tapping outside
   useEffect(() => {
@@ -172,7 +186,10 @@ export const DockBar: React.FC = () => {
   const dockOpacity = Math.max(0, Math.min(1, dockSettings.opacity));
   const dockBg = `rgba(var(--dock-bg-rgb), ${dockOpacity})`;
 
-  const dockIconRadius = Math.max(8, Math.round((iconRadius / 64) * dockSettings.iconSize));
+  const effectiveIconSize = isNarrowViewport
+    ? Math.min(dockSettings.iconSize, 42)
+    : dockSettings.iconSize;
+  const dockIconRadius = Math.max(8, Math.round((iconRadius / 64) * effectiveIconSize));
 
   const isRevealed =
     !dockSettings.autoHide || hovered || isDraggingDockCompatible || isDraggingFromDock;
@@ -185,7 +202,7 @@ export const DockBar: React.FC = () => {
           onMouseEnter={() => setHovered(true)}
           onPointerDown={() => setHovered(true)}
           onTouchStart={() => setHovered(true)}
-          className="fixed right-0 bottom-0 left-0 z-30 flex h-5 items-end justify-center pb-1"
+          className="fixed right-0 bottom-0 left-0 z-30 flex h-5 items-end justify-center pb-[max(0.25rem,env(safe-area-inset-bottom))]"
         >
           <button
             type="button"
@@ -200,7 +217,7 @@ export const DockBar: React.FC = () => {
         ref={dockContainerRef}
         onMouseEnter={() => setHovered(true)}
         onMouseLeave={() => setHovered(false)}
-        className="fixed bottom-2 left-1/2 z-30 transition-transform duration-200 ease-out"
+        className="fixed bottom-[max(0.5rem,env(safe-area-inset-bottom))] left-1/2 z-30 max-w-[calc(100vw-1rem)] transition-transform duration-200 ease-out"
         style={{
           transform: `translate(-50%, ${isRevealed ? '0' : 'calc(100% + 16px)'})`,
         }}
@@ -208,15 +225,15 @@ export const DockBar: React.FC = () => {
         <SortableContext items={dockSortableIds} strategy={horizontalListSortingStrategy}>
           <div
             ref={setDockDropRef}
-            className={`glass-dock flex max-w-[95vw] items-center gap-3.5 rounded-[16px] px-3 py-2 transition-all duration-150 ${
+            className={`glass-dock desktop-scrollbar flex max-w-[95vw] items-center gap-2 overflow-x-auto overscroll-x-contain rounded-[16px] px-2 py-1.5 transition-all duration-150 sm:gap-3.5 sm:px-3 sm:py-2 ${
               isDockDropActive
                 ? 'scale-[1.03] ring-2 ring-sky-400 shadow-[0_0_24px_rgba(56,189,248,0.45)]'
                 : ''
             }`}
             style={{
               backgroundColor: dockBg,
-              minHeight: `${dockSettings.iconSize + 16}px`,
-              minWidth: dock.length === 0 ? `${dockSettings.iconSize + 48}px` : undefined,
+              minHeight: `${effectiveIconSize + (isNarrowViewport ? 12 : 16)}px`,
+              minWidth: dock.length === 0 ? `${effectiveIconSize + 48}px` : undefined,
             }}
           >
             {dock.length === 0 ? (
@@ -226,14 +243,14 @@ export const DockBar: React.FC = () => {
                 <React.Fragment key={item.id}>
                   {idx === dividerIndex && (
                     <div
-                      className="mx-0.5 w-px self-stretch rounded-full bg-white/35"
+                      className="mx-0.5 w-px shrink-0 self-stretch rounded-full bg-white/35"
                       style={{ marginBlock: '6px' }}
                     />
                   )}
                   <SortableDockItem
                     item={item}
                     index={idx}
-                    iconSize={dockSettings.iconSize}
+                    iconSize={effectiveIconSize}
                     iconRadius={dockIconRadius}
                     showLabels={dockSettings.showLabels}
                     openInNewTab={openInNewTab}

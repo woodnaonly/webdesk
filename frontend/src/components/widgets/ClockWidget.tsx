@@ -1,6 +1,6 @@
 import type React from 'react';
 import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
-import { lazyWithRetry } from '@/components/ErrorBoundary';
+import { ModalErrorBoundary, lazyWithRetry } from '@/components/ErrorBoundary';
 import { toast } from '@/components/desktop/ToastContainer';
 import { usePageVisibility } from '@/hooks/usePageVisibility';
 import { useDesktopStore } from '@/store/useDesktopStore';
@@ -69,6 +69,11 @@ function buildNaturalWeatherBrief(weather: WeatherResponse, now: Date): string {
   }
 
   return `${weather.city} · 当前${currentCond} ${currentTemp}°C`;
+}
+
+export function computeResponsiveClockFontSize(fontSize: number, showSeconds: boolean): string {
+  const safePx = Number.isFinite(fontSize) ? Math.max(24, Math.round(fontSize)) : 64;
+  return showSeconds ? `min(${safePx}px, 13.5vw)` : `min(${safePx}px, 18vw)`;
 }
 
 export const ClockWidget: React.FC = () => {
@@ -220,14 +225,14 @@ export const ClockWidget: React.FC = () => {
         onKeyDown={handleKeyDown}
         onContextMenu={handleContextMenu}
         title="单击展开万年历与今日待办 · Alt+单击或双击切换极简模式 · 右键时钟设置"
-        className="group flex cursor-pointer flex-col items-center justify-center rounded-2xl px-3 py-1 outline-none select-none focus-visible:ring-2 focus-visible:ring-[#1890ff]"
+        className="group flex max-w-full cursor-pointer flex-col items-center justify-center rounded-2xl px-3 py-1 outline-none select-none focus-visible:ring-2 focus-visible:ring-[#1890ff]"
         style={{ color: clock.color || '#ffffff' }}
       >
-        <div className="flex items-baseline justify-center gap-1.5">
+        <div className="flex max-w-full items-baseline justify-center gap-1.5">
           <time
             className="clock-tabular transition-transform duration-200 group-hover:scale-[1.015]"
             style={{
-              fontSize: `${clock.fontSize}px`,
+              fontSize: computeResponsiveClockFontSize(clock.fontSize, clock.showSeconds),
               fontWeight: clock.fontWeight || 500,
             }}
           >
@@ -237,7 +242,7 @@ export const ClockWidget: React.FC = () => {
             <span
               className="font-medium tracking-wider opacity-85"
               style={{
-                fontSize: `${Math.max(14, Math.round(clock.fontSize * 0.28))}px`,
+                fontSize: `min(${Math.max(14, Math.round(clock.fontSize * 0.28))}px, 4.8vw)`,
                 textShadow: '0 2px 8px rgba(0,0,0,0.28)',
               }}
             >
@@ -270,13 +275,19 @@ export const ClockWidget: React.FC = () => {
       </div>
 
       {calendarOpen && (
-        <Suspense fallback={null}>
-          <CalendarTodoPopover
-            open={calendarOpen}
-            onClose={() => setCalendarOpen(false)}
-            anchorEl={rootRef.current}
-          />
-        </Suspense>
+        <ModalErrorBoundary
+          modalKey="calendarTodoPopover"
+          modalName="万年历与待办浮层"
+          onClose={() => setCalendarOpen(false)}
+        >
+          <Suspense fallback={null}>
+            <CalendarTodoPopover
+              open={calendarOpen}
+              onClose={() => setCalendarOpen(false)}
+              anchorEl={rootRef.current}
+            />
+          </Suspense>
+        </ModalErrorBoundary>
       )}
     </>
   );
