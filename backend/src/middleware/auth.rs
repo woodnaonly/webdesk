@@ -19,6 +19,7 @@ pub const AUTH_COOKIE_NAME: &str = "webdesk_token";
 pub struct AuthUser {
     pub user_id: String,
     pub username: String,
+    pub token_version: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -235,6 +236,7 @@ async fn verify_token_and_version(token: &str, app_state: &AppState) -> Result<A
             return Ok(AuthUser {
                 user_id: claims.sub,
                 username,
+                token_version: claims.ver,
             });
         }
         AuthCacheLookup::VersionFloor(min_token_version) => {
@@ -270,6 +272,7 @@ async fn verify_token_and_version(token: &str, app_state: &AppState) -> Result<A
     Ok(AuthUser {
         user_id: claims.sub,
         username,
+        token_version: claims.ver,
     })
 }
 

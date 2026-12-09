@@ -331,15 +331,16 @@ pub fn evaluate_embed_headers(headers: &axum::http::HeaderMap) -> CheckEmbedResp
     }
 }
 
-pub(crate) fn classify_embed_fetch_error(err: &reqwest::Error) -> CheckEmbedResponse {
-    if let Some(ssrf_or_dns) = net_guard::classify_ssrf_or_dns_error(err) {
+pub(crate) fn classify_embed_fetch_error(err: reqwest::Error) -> CheckEmbedResponse {
+    if let Some(ssrf_or_dns) = net_guard::classify_ssrf_or_dns_error(&err) {
         return CheckEmbedResponse {
             embeddable: false,
             reason: Some(ssrf_or_dns.to_string()),
         };
     }
-    // Obscure timeout vs connection-refused differences so check-embed cannot act as a third-party port-liveness oracle
-    tracing::debug!(error = %err, "check-embed upstream probe failed");
+    // Obscure timeout vs connection-refused differences so check-embed cannot act as a third-party port-liveness oracle,
+    // and strip URL query strings from reqwest::Error before logging.
+    tracing::debug!(error = %err.without_url(), "check-embed upstream probe failed");
     CheckEmbedResponse {
         embeddable: false,
         reason: Some("目标站点无法连接或响应异常，建议在新标签页中打开".to_string()),

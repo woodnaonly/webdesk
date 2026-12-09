@@ -456,7 +456,7 @@ async fn fetch_icon(
                     if let Some(ssrf_or_dns_err) = net_guard::classify_ssrf_or_dns_error(&err) {
                         return Err(ssrf_or_dns_err);
                     }
-                    tracing::debug!(url = %safe_log_url, error = %err, "fetch-icon HTTP request fell back to default icon");
+                    tracing::debug!(url = %safe_log_url, error = %err.without_url(), "fetch-icon HTTP request fell back to default icon");
                 }
             }
 
@@ -564,7 +564,7 @@ async fn check_embed(
                             (evaluated, CHECK_EMBED_CACHE_TTL_SECS)
                         }
                         Err(err) => (
-                            classify_embed_fetch_error(&err),
+                            classify_embed_fetch_error(err),
                             CHECK_EMBED_ERR_CACHE_TTL_SECS,
                         ),
                     }
@@ -596,7 +596,7 @@ async fn check_embed(
                                 (evaluated, CHECK_EMBED_CACHE_TTL_SECS)
                             }
                             Err(get_err) => (
-                                classify_embed_fetch_error(&get_err),
+                                classify_embed_fetch_error(get_err),
                                 CHECK_EMBED_ERR_CACHE_TTL_SECS,
                             ),
                         }

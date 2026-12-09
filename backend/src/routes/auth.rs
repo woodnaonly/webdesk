@@ -562,6 +562,10 @@ async fn delete_me(
     .await?
     .ok_or_else(|| AppError::Unauthorized("用户不存在或登录已过期".to_string()))?;
 
+    if user.token_version != auth.token_version {
+        return Err(AppError::Unauthorized("会话已失效，请重新登录".to_string()));
+    }
+
     let valid = crypto::verify_password_with_semaphore(
         req.current_password,
         user.password_hash,
@@ -592,7 +596,7 @@ async fn delete_me(
             .fetch_optional(&mut *tx)
             .await?;
 
-    if current_ver != Some(user.token_version) {
+    if current_ver != Some(auth.token_version) {
         let _ = tx.rollback().await;
         return Err(AppError::Unauthorized("用户不存在或登录已过期".to_string()));
     }
@@ -611,7 +615,7 @@ async fn delete_me(
 
     let deleted_res = sqlx::query("DELETE FROM users WHERE id = ?1 AND token_version = ?2")
         .bind(&user.id)
-        .bind(user.token_version)
+        .bind(auth.token_version)
         .execute(&mut *tx)
         .await?;
 
@@ -626,7 +630,7 @@ async fn delete_me(
         .auth_rate_limiter
         .clear_password_change_failures(&user.id);
     state
-        .invalidate_auth_cache_with_version(&user.id, user.token_version.saturating_add(1))
+        .invalidate_auth_cache_with_version(&user.id, auth.token_version.saturating_add(1))
         .await;
 
     // Best-effort immediate physical cleanup for the deleted user's uploads; any file that fails
@@ -840,6 +844,12 @@ async fn update_password(
     .await?
     .ok_or_else(|| AppError::Unauthorized("用户不存在或登录已过期".to_string()))?;
 
+    if user.token_version != auth.token_version {
+        return Err(AppError::Unauthorized(
+            "会话已失效，请重新登录后再修改密码".to_string(),
+        ));
+    }
+
     let valid = crypto::verify_password_with_semaphore(
         req.current_password,
         user.password_hash,
@@ -876,7 +886,7 @@ async fn update_password(
     .bind(&new_hash)
     .bind(&now)
     .bind(&user.id)
-    .bind(user.token_version)
+    .bind(auth.token_version)
     .fetch_optional(&state.db)
     .await?
     else {
