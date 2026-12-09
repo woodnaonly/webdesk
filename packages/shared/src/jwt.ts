@@ -15,8 +15,7 @@ export interface JwtPayloadClaims {
   [key: string]: unknown;
 }
 
-const BASE64_ALPHABET =
-  'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+const BASE64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 
 function decodeBase64UrlToUtf8(segment: string): string | null {
   if (!segment || !/^[A-Za-z0-9_-]+={0,2}$/.test(segment)) {
@@ -34,7 +33,12 @@ function decodeBase64UrlToUtf8(segment: string): string | null {
     const c3 = padded[i + 2] === '=' ? -1 : BASE64_ALPHABET.indexOf(padded[i + 2]);
     const c4 = padded[i + 3] === '=' ? -1 : BASE64_ALPHABET.indexOf(padded[i + 3]);
 
-    if (c1 < 0 || c2 < 0 || (padded[i + 2] !== '=' && c3 < 0) || (padded[i + 3] !== '=' && c4 < 0)) {
+    if (
+      c1 < 0 ||
+      c2 < 0 ||
+      (padded[i + 2] !== '=' && c3 < 0) ||
+      (padded[i + 3] !== '=' && c4 < 0)
+    ) {
       return null;
     }
 
@@ -51,7 +55,10 @@ function decodeBase64UrlToUtf8(segment: string): string | null {
   // Decode UTF-8 bytes without requiring DOM/Node globals
   const TextDecoderCtor = (
     globalThis as unknown as {
-      TextDecoder?: new (label?: string, options?: { fatal?: boolean }) => {
+      TextDecoder?: new (
+        label?: string,
+        options?: { fatal?: boolean },
+      ) => {
         decode: (input: Uint8Array) => string;
       };
     }

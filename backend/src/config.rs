@@ -19,7 +19,7 @@ pub const DEFAULT_AI_ALLOWED_LOCAL_PORTS: &[u16] = &[11434, 1234];
 pub const MIN_JWT_EXPIRES_DAYS: i64 = 1;
 pub const MAX_JWT_EXPIRES_DAYS: i64 = 365;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AppConfig {
     pub host: String,
     pub port: u16,
@@ -29,8 +29,10 @@ pub struct AppConfig {
     pub frontend_dist_dir: String,
     pub presets_path: String,
     pub jwt_secret: String,
+    pub jwt_secret_previous: Option<String>,
     pub jwt_expires_days: i64,
     pub encryption_key: String,
+    pub encryption_key_previous: Option<String>,
     pub cookie_secure: bool,
     pub cors_origins: Vec<String>,
     pub allowed_extension_ids: Vec<String>,
@@ -38,6 +40,7 @@ pub struct AppConfig {
     pub max_users: Option<u64>,
     pub ai_allow_local_base_url: bool,
     pub ai_allowed_local_ports: Vec<u16>,
+    pub ai_allowed_local_hosts: Vec<String>,
     pub ai_require_auth_for_proxy: bool,
     pub daily_hot_api_url: Option<String>,
     pub trust_proxy_headers: bool,
@@ -48,6 +51,145 @@ pub struct AppConfig {
     pub directory_proxy_rate_limit_per_min: usize,
     pub max_concurrent_ai_streams: usize,
     pub argon2_max_concurrency: usize,
+    pub log_format: String,
+    pub metrics_token: Option<String>,
+}
+
+impl fmt::Debug for AppConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AppConfig")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("dev_mode", &self.dev_mode)
+            .field("database_url", &self.database_url)
+            .field("upload_dir", &self.upload_dir)
+            .field("frontend_dist_dir", &self.frontend_dist_dir)
+            .field("presets_path", &self.presets_path)
+            .field("jwt_secret", &"[REDACTED]")
+            .field(
+                "jwt_secret_previous",
+                &self.jwt_secret_previous.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("jwt_expires_days", &self.jwt_expires_days)
+            .field("encryption_key", &"[REDACTED]")
+            .field(
+                "encryption_key_previous",
+                &self.encryption_key_previous.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("cookie_secure", &self.cookie_secure)
+            .field("cors_origins", &self.cors_origins)
+            .field("allowed_extension_ids", &self.allowed_extension_ids)
+            .field("allow_registration", &self.allow_registration)
+            .field("max_users", &self.max_users)
+            .field("ai_allow_local_base_url", &self.ai_allow_local_base_url)
+            .field("ai_allowed_local_ports", &self.ai_allowed_local_ports)
+            .field("ai_allowed_local_hosts", &self.ai_allowed_local_hosts)
+            .field("ai_require_auth_for_proxy", &self.ai_require_auth_for_proxy)
+            .field("daily_hot_api_url", &self.daily_hot_api_url)
+            .field("trust_proxy_headers", &self.trust_proxy_headers)
+            .field("trusted_proxies", &self.trusted_proxies)
+            .field("max_upload_quota_mb", &self.max_upload_quota_mb)
+            .field("upload_rate_limit_per_min", &self.upload_rate_limit_per_min)
+            .field(
+                "ai_chat_rate_limit_per_min",
+                &self.ai_chat_rate_limit_per_min,
+            )
+            .field(
+                "directory_proxy_rate_limit_per_min",
+                &self.directory_proxy_rate_limit_per_min,
+            )
+            .field("max_concurrent_ai_streams", &self.max_concurrent_ai_streams)
+            .field("argon2_max_concurrency", &self.argon2_max_concurrency)
+            .field("log_format", &self.log_format)
+            .field(
+                "metrics_token",
+                &self.metrics_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
+fn read_secret_from_env_or_file<F>(
+    get_var: &F,
+    direct_names: &[&str],
+    file_var_name: &str,
+) -> Result<Option<String>, String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    for name in direct_names {
+        if let Some(val) = get_var(name)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            return Ok(Some(val));
+        }
+    }
+
+    if let Some(file_path) = get_var(file_var_name)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        let content = std::fs::read_to_string(&file_path).map_err(|err| {
+            format!(
+                "安全启动校验失败：无法读取 {file_var_name} 指定的密钥文件（{file_path}）: {err}"
+            )
+        })?;
+        let trimmed = content.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(format!(
+                "安全启动校验失败：{file_var_name} 指定的密钥文件内容为空（{file_path}）"
+            ));
+        }
+        return Ok(Some(trimmed));
+    }
+
+    Ok(None)
+}
+
+pub fn parse_ai_allowed_local_hosts_strict(
+    raw: Option<&str>,
+    fail_fast: bool,
+) -> Result<Vec<String>, String> {
+    let Some(raw_val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(Vec::new());
+    };
+
+    let mut out = Vec::new();
+    for token in raw_val.split(',') {
+        let normalized = crate::net_guard::normalize_host_for_policy(token);
+        if normalized.is_empty() {
+            continue;
+        }
+        let invalid_chars = normalized.contains("://")
+            || normalized.contains('/')
+            || normalized.contains('?')
+            || normalized.contains('#')
+            || normalized.contains('@')
+            || normalized.chars().any(|c| c.is_whitespace());
+        let forbidden_target = crate::net_guard::is_metadata_hostname(&normalized)
+            || normalized
+                .parse::<IpAddr>()
+                .is_ok_and(crate::net_guard::is_always_disallowed_ip);
+
+        if invalid_chars || forbidden_target {
+            if fail_fast {
+                return Err(format!(
+                    "安全启动校验失败：AI_ALLOWED_LOCAL_HOSTS 包含非法或受禁用的主机条目 \"{token}\""
+                ));
+            }
+            tracing::warn!(
+                value = %token,
+                "Invalid or forbidden host in AI_ALLOWED_LOCAL_HOSTS, ignoring entry"
+            );
+            continue;
+        }
+
+        if !out.contains(&normalized) {
+            out.push(normalized);
+        }
+    }
+    Ok(out)
 }
 
 fn parse_bool_strict<F>(
@@ -456,11 +598,16 @@ impl AppConfig {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| resolve_default_path("../docs/presets.json", "docs/presets.json"));
 
-        let jwt_secret_env = get_var("JWT_SECRET")
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        let jwt_secret_env =
+            read_secret_from_env_or_file(&get_var, &["JWT_SECRET"], "JWT_SECRET_FILE")?;
         let using_default_jwt = jwt_secret_env.is_none();
         let jwt_secret = jwt_secret_env.unwrap_or_else(|| DEFAULT_DEV_JWT_SECRET.to_string());
+        let jwt_secret_previous = read_secret_from_env_or_file(
+            &get_var,
+            &["JWT_SECRET_PREVIOUS"],
+            "JWT_SECRET_PREVIOUS_FILE",
+        )?
+        .filter(|prev| prev != &jwt_secret);
 
         let jwt_expires_days = match get_var("JWT_EXPIRES_DAYS") {
             Some(raw) if !raw.trim().is_empty() => match raw.trim().parse::<i64>() {
@@ -486,16 +633,19 @@ impl AppConfig {
             _ => 7,
         };
 
-        let enc_key_env = get_var("AI_ENCRYPTION_KEY")
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                get_var("ENCRYPTION_KEY")
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-            });
+        let enc_key_env = read_secret_from_env_or_file(
+            &get_var,
+            &["AI_ENCRYPTION_KEY", "ENCRYPTION_KEY"],
+            "AI_ENCRYPTION_KEY_FILE",
+        )?;
         let using_default_enc = enc_key_env.is_none();
         let encryption_key = enc_key_env.unwrap_or_else(|| DEFAULT_DEV_ENCRYPTION_KEY.to_string());
+        let encryption_key_previous = read_secret_from_env_or_file(
+            &get_var,
+            &["AI_ENCRYPTION_KEY_PREVIOUS"],
+            "AI_ENCRYPTION_KEY_PREVIOUS_FILE",
+        )?
+        .filter(|prev| prev != &encryption_key);
 
         let cookie_secure = parse_bool_strict(&get_var, "COOKIE_SECURE", false, strict_env)?;
 
@@ -555,6 +705,10 @@ impl AppConfig {
             get_var("AI_ALLOWED_LOCAL_PORTS").as_deref(),
             strict_env,
         )?;
+        let ai_allowed_local_hosts = parse_ai_allowed_local_hosts_strict(
+            get_var("AI_ALLOWED_LOCAL_HOSTS").as_deref(),
+            strict_env,
+        )?;
         let ai_require_auth_for_proxy = parse_bool_strict(
             &get_var,
             "AI_REQUIRE_AUTH_FOR_PROXY",
@@ -562,9 +716,35 @@ impl AppConfig {
             strict_env,
         )?;
 
-        let daily_hot_api_url = get_var("DAILY_HOT_API_URL")
+        let daily_hot_api_url = match get_var("DAILY_HOT_API_URL")
             .map(|s| s.trim().trim_end_matches('/').to_string())
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.is_empty())
+        {
+            Some(url_str) => match url::Url::parse(&url_str) {
+                Ok(parsed) => {
+                    match crate::net_guard::validate_admin_configured_service_url(&parsed, true) {
+                        Ok(()) => {
+                            tracing::info!(
+                                daily_hot_api_url = %url_str,
+                                "Validated configured DAILY_HOT_API_URL upstream"
+                            );
+                            Some(url_str)
+                        }
+                        Err(err) => {
+                            return Err(format!(
+                                "安全启动校验失败：DAILY_HOT_API_URL 配置不安全（{url_str}）：{err}"
+                            ));
+                        }
+                    }
+                }
+                Err(_) => {
+                    return Err(format!(
+                        "安全启动校验失败：DAILY_HOT_API_URL 不是有效的 URL（{url_str}）"
+                    ));
+                }
+            },
+            None => None,
+        };
 
         let trust_proxy_headers =
             parse_bool_strict(&get_var, "TRUST_PROXY_HEADERS", false, strict_env)?;
@@ -653,6 +833,25 @@ impl AppConfig {
             _ => DEFAULT_ARGON2_MAX_CONCURRENCY,
         };
 
+        let log_format = match get_var("LOG_FORMAT")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+        {
+            Some(ref fmt) if matches!(fmt.as_str(), "json" | "text") => fmt.clone(),
+            Some(other) => {
+                tracing::warn!(
+                    value = %other,
+                    "Invalid LOG_FORMAT value (expected 'text' or 'json'), falling back to 'text'"
+                );
+                "text".to_string()
+            }
+            None => "text".to_string(),
+        };
+
+        let metrics_token = get_var("METRICS_TOKEN")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
         let cfg = Self {
             host,
             port,
@@ -662,8 +861,10 @@ impl AppConfig {
             frontend_dist_dir,
             presets_path,
             jwt_secret,
+            jwt_secret_previous,
             jwt_expires_days,
             encryption_key,
+            encryption_key_previous,
             cookie_secure,
             cors_origins,
             allowed_extension_ids,
@@ -671,6 +872,7 @@ impl AppConfig {
             max_users,
             ai_allow_local_base_url,
             ai_allowed_local_ports,
+            ai_allowed_local_hosts,
             ai_require_auth_for_proxy,
             daily_hot_api_url,
             trust_proxy_headers,
@@ -681,6 +883,8 @@ impl AppConfig {
             directory_proxy_rate_limit_per_min,
             max_concurrent_ai_streams,
             argon2_max_concurrency,
+            log_format,
+            metrics_token,
         };
 
         cfg.validate_security(is_prod_env)?;
@@ -802,8 +1006,10 @@ impl Default for AppConfig {
             frontend_dist_dir: resolve_default_path("../frontend/dist", "frontend/dist"),
             presets_path: resolve_default_path("../docs/presets.json", "docs/presets.json"),
             jwt_secret: DEFAULT_DEV_JWT_SECRET.to_string(),
+            jwt_secret_previous: None,
             jwt_expires_days: 7,
             encryption_key: DEFAULT_DEV_ENCRYPTION_KEY.to_string(),
+            encryption_key_previous: None,
             cookie_secure: false,
             cors_origins: vec![
                 "http://localhost:5173".to_string(),
@@ -814,6 +1020,7 @@ impl Default for AppConfig {
             max_users: None,
             ai_allow_local_base_url: false,
             ai_allowed_local_ports: DEFAULT_AI_ALLOWED_LOCAL_PORTS.to_vec(),
+            ai_allowed_local_hosts: Vec::new(),
             ai_require_auth_for_proxy: false,
             daily_hot_api_url: None,
             trust_proxy_headers: false,
@@ -824,6 +1031,8 @@ impl Default for AppConfig {
             directory_proxy_rate_limit_per_min: DEFAULT_DIRECTORY_PROXY_RATE_LIMIT_PER_MIN,
             max_concurrent_ai_streams: DEFAULT_MAX_CONCURRENT_AI_STREAMS,
             argon2_max_concurrency: DEFAULT_ARGON2_MAX_CONCURRENCY,
+            log_format: "text".to_string(),
+            metrics_token: None,
         }
     }
 }

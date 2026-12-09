@@ -8,6 +8,7 @@ import {
   type RawBootPresetPage,
 } from './bootPresets.ts';
 import { ICON_FALLBACK_COLORS, pickFallbackColor } from './constants.ts';
+import { sanitizePlainRecord } from '../utils/tileStyleSafety.ts';
 import {
   isItemType,
   isSystemAction,
@@ -172,10 +173,7 @@ function isSafePresetColorOrGradient(val: string): boolean {
 }
 
 function normalizePresetConfigRecord(raw: unknown): Record<string, unknown> | undefined {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    return undefined;
-  }
-  return { ...(raw as Record<string, unknown>) };
+  return sanitizePlainRecord(raw);
 }
 
 function normalizePresetShell(rawShell: unknown): TileShellStyle | undefined {
@@ -211,20 +209,23 @@ export function normalizePresetItem(item: RawPresetItem): DesktopItem {
     typeof item.bgColor === 'string' && isSafePresetColorOrGradient(item.bgColor)
       ? item.bgColor.trim()
       : undefined;
+  const widgetType = toWidgetType(item.widgetType);
+  const action = toSystemAction(item.action);
+  const children = item.children?.map(normalizePresetItem);
 
   return {
     id: item.id,
     type: toItemType(item.type),
     name: item.name,
     size: toItemSize(item.size),
-    url: item.url,
-    icon: item.icon,
-    iconText: item.iconText,
-    bgColor: safeBgColor,
-    description: item.description,
-    children: item.children?.map(normalizePresetItem),
-    widgetType: toWidgetType(item.widgetType),
-    action: toSystemAction(item.action),
+    ...(item.url !== undefined ? { url: item.url } : {}),
+    ...(item.icon !== undefined ? { icon: item.icon } : {}),
+    ...(item.iconText !== undefined ? { iconText: item.iconText } : {}),
+    ...(safeBgColor !== undefined ? { bgColor: safeBgColor } : {}),
+    ...(item.description !== undefined ? { description: item.description } : {}),
+    ...(children !== undefined ? { children } : {}),
+    ...(widgetType !== undefined ? { widgetType } : {}),
+    ...(action !== undefined ? { action } : {}),
     ...(config ? { config } : {}),
     ...(shell ? { shell } : {}),
   };
@@ -244,16 +245,17 @@ function normalizePresetDockItem(item: RawBootDockItem): DockItem {
     typeof item.bgColor === 'string' && isSafePresetColorOrGradient(item.bgColor)
       ? item.bgColor.trim()
       : undefined;
+  const action = toSystemAction(item.action);
 
   return {
     id: item.id,
     type: toDockType(item.type),
     name: item.name,
-    url: item.url,
-    icon: item.icon,
-    iconText: item.iconText,
-    bgColor: safeBgColor,
-    action: toSystemAction(item.action),
+    ...(item.url !== undefined ? { url: item.url } : {}),
+    ...(item.icon !== undefined ? { icon: item.icon } : {}),
+    ...(item.iconText !== undefined ? { iconText: item.iconText } : {}),
+    ...(safeBgColor !== undefined ? { bgColor: safeBgColor } : {}),
+    ...(action !== undefined ? { action } : {}),
   };
 }
 
@@ -526,6 +528,9 @@ export const CUSTOM_ICON_BG_SWATCHES: readonly string[] = [
 ];
 
 function deepClone<T>(value: T): T {
+  if (typeof structuredClone === 'function') {
+    return structuredClone(value);
+  }
   return JSON.parse(JSON.stringify(value)) as T;
 }
 

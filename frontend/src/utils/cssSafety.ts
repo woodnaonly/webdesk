@@ -668,10 +668,7 @@ export function sanitizeCustomCss(rawCss: string): string {
 /**
  * Mount, update, or remove `<style id="webdesk-custom-css">` in `document.head`.
  */
-export function applyCustomCssToDom(
-  rawCss: string | undefined | null,
-  enabled = true,
-): string {
+export function applyCustomCssToDom(rawCss: string | undefined | null, enabled = true): string {
   if (typeof document === 'undefined') {
     return enabled && typeof rawCss === 'string' ? sanitizeCustomCss(rawCss) : '';
   }

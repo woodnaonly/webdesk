@@ -239,16 +239,11 @@ export const WallpaperModal: React.FC<WallpaperModalProps> = ({ open, onClose })
   }, [bingList, curatedList, galleryPresets]);
 
   const isFavorited = useCallback(
-    (url: string) =>
-      favoriteWallpapers.includes(url) || cloudFavorites.some((f) => f.url === url),
+    (url: string) => favoriteWallpapers.includes(url) || cloudFavorites.some((f) => f.url === url),
     [favoriteWallpapers, cloudFavorites],
   );
 
-  const handleApplyWallpaper = (
-    type: WallpaperType,
-    value: string,
-    thumbnail?: string | null,
-  ) => {
+  const handleApplyWallpaper = (type: WallpaperType, value: string, thumbnail?: string | null) => {
     if (type === 'image' || type === 'bing') {
       const safeUrl = sanitizeHttpUrl(resolveAssetUrl(value), true);
       if (!safeUrl) {

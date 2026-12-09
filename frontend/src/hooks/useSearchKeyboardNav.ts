@@ -183,7 +183,7 @@ export function resolveEnterKeyAction<THit extends SearchHitBase>(params: {
 
   // Ctrl/Cmd + Enter: jump to desktop page / open folder & flash-highlight target tile
   if (ctrlOrMetaKey) {
-    const targetHit = activeRow?.kind === 'local' ? activeRow.hit : localHits[0] ?? null;
+    const targetHit = activeRow?.kind === 'local' ? activeRow.hit : (localHits[0] ?? null);
     if (targetHit) {
       return { type: 'locate-local-hit', hit: targetHit };
     }
@@ -191,7 +191,7 @@ export function resolveEnterKeyAction<THit extends SearchHitBase>(params: {
 
   // Alt + Enter: instant-open the first local hit (or currently selected local hit)
   if (altKey) {
-    const targetHit = activeRow?.kind === 'local' ? activeRow.hit : localHits[0] ?? null;
+    const targetHit = activeRow?.kind === 'local' ? activeRow.hit : (localHits[0] ?? null);
     if (targetHit) {
       return { type: 'execute-local-hit', hit: targetHit };
     }

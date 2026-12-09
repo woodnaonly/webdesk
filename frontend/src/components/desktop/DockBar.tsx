@@ -1,10 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useDroppable } from '@dnd-kit/core';
-import {
-  SortableContext,
-  horizontalListSortingStrategy,
-  useSortable,
-} from '@dnd-kit/sortable';
+import { SortableContext, horizontalListSortingStrategy, useSortable } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
@@ -25,15 +21,7 @@ interface SortableDockItemProps {
 }
 
 const SortableDockItem: React.FC<SortableDockItemProps> = React.memo(
-  ({
-    item,
-    index,
-    iconSize,
-    iconRadius,
-    showLabels,
-    openInNewTab,
-    onContextMenu,
-  }) => {
+  ({ item, index, iconSize, iconRadius, showLabels, openInNewTab, onContextMenu }) => {
     const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
       id: `dock:${item.id}`,
       data: {
@@ -232,9 +220,7 @@ export const DockBar: React.FC = () => {
             }}
           >
             {dock.length === 0 ? (
-              <span className="px-3 text-xs font-medium text-white/85">
-                拖入此处固定到 Dock
-              </span>
+              <span className="px-3 text-xs font-medium text-white/85">拖入此处固定到 Dock</span>
             ) : (
               dock.map((item, idx) => (
                 <React.Fragment key={item.id}>

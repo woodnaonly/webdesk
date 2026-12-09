@@ -5,7 +5,7 @@ use axum::{
         rejection::{BytesRejection, JsonRejection, QueryRejection},
         FromRequest, FromRequestParts, Query, Request,
     },
-    http::{request::Parts, StatusCode},
+    http::{header, request::Parts, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -54,6 +54,23 @@ pub struct ApiErrorBody {
     pub message: String,
 }
 
+fn is_sqlite_transient_busy(err: &sqlx::Error) -> bool {
+    match err {
+        sqlx::Error::PoolTimedOut => true,
+        sqlx::Error::Database(db_err) => {
+            if let Some(code) = db_err.code() {
+                // SQLITE_BUSY (5), SQLITE_LOCKED (6), and extended busy/locked codes
+                if matches!(code.as_ref(), "5" | "6" | "261" | "517" | "773" | "262") {
+                    return true;
+                }
+            }
+            let msg = db_err.message().to_ascii_lowercase();
+            msg.contains("database is locked") || msg.contains("database table is locked")
+        }
+        _ => false,
+    }
+}
+
 impl AppError {
     pub fn status_code(&self) -> StatusCode {
         match self {
@@ -66,6 +83,9 @@ impl AppError {
             AppError::UnprocessableEntity(_) => StatusCode::UNPROCESSABLE_ENTITY,
             AppError::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
             AppError::BadGateway(_) => StatusCode::BAD_GATEWAY,
+            AppError::Database(err) if is_sqlite_transient_busy(err) => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
             AppError::Database(_) | AppError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -75,6 +95,10 @@ impl AppError {
             AppError::BadGateway(detail) => {
                 tracing::warn!(detail = %detail, "Upstream gateway error");
                 "上游服务请求失败，请稍后重试".to_string()
+            }
+            AppError::Database(err) if is_sqlite_transient_busy(err) => {
+                tracing::warn!(error = %err, "Database temporarily busy or pool timed out (503)");
+                "数据库服务繁忙，请稍后重试".to_string()
             }
             AppError::Database(err) => {
                 tracing::error!(error = %err, "Database error");
@@ -92,11 +116,20 @@ impl AppError {
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         let status = self.status_code();
+        let retry_after = match status {
+            StatusCode::TOO_MANY_REQUESTS => Some(HeaderValue::from_static("60")),
+            StatusCode::SERVICE_UNAVAILABLE => Some(HeaderValue::from_static("5")),
+            _ => None,
+        };
         let body = ApiErrorBody {
             code: status.as_u16(),
             message: self.client_message(),
         };
-        (status, Json(body)).into_response()
+        let mut resp = (status, Json(body)).into_response();
+        if let Some(val) = retry_after {
+            resp.headers_mut().insert(header::RETRY_AFTER, val);
+        }
+        resp
     }
 }
 

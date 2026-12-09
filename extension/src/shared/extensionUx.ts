@@ -9,7 +9,8 @@
  *    multi-page + Dock two-level context menu builder.
  */
 import {
-  PENDING_BADGE_BG_COLOR,
+  type ChromeApiLike,
+  type ChromeTabLike,
   callChromeSafe,
   chromeStorageSessionGetDetailed,
   chromeStorageSessionRemoveAsync,
@@ -19,23 +20,22 @@ import {
   decodeJwtPayload,
   formatPendingBadgeText,
   getChromeGlobal,
+  type HealActionFeedbackBadgeOptions,
   healStalePendingFeedbackBadge,
   isChromeStorageSessionAvailable,
   isJwtExpired,
   isTransientFeedbackBadgeText,
+  PENDING_BADGE_BG_COLOR,
   recordActionFeedbackBadgeTimestamp,
   syncPendingBookmarksBadge,
-  type ChromeApiLike,
-  type ChromeTabLike,
-  type HealActionFeedbackBadgeOptions,
 } from '@webdesk/shared';
 
 export {
-  PENDING_BADGE_BG_COLOR,
   clearActionFeedbackBadgeTimestamp,
   decodeJwtPayload,
   formatPendingBadgeText,
   isTransientFeedbackBadgeText,
+  PENDING_BADGE_BG_COLOR,
   recordActionFeedbackBadgeTimestamp,
 };
 
@@ -49,6 +49,7 @@ export const MENU_PREFIX_ADD_PAGE_TARGET = 'webdesk-add-page:page:';
 export const MENU_PREFIX_ADD_LINK_TARGET = 'webdesk-add-link:page:';
 
 export const POPUP_HEALTH_CACHE_TTL_MS = 45_000;
+export const POPUP_HEALTH_FAILED_CACHE_TTL_MS = 5_000;
 export const POPUP_HEALTH_CACHE_KEY = 'webdesk_popup_health_cache_v1';
 export const CONTEXT_MENU_SIGNATURE_SESSION_KEY = 'webdesk_ctx_menu_sig_v1';
 const MAX_CACHED_HEALTH_ORIGINS = 6;
@@ -68,10 +69,33 @@ function getExtensionNewTabUrl(api: ChromeApiLike | null): string {
   return '';
 }
 
-function isMatchingNewTabUrl(rawUrl: string | undefined, extensionNewTabUrl: string): boolean {
+function isSandboxPreviewOrShareUrl(rawUrl: string): boolean {
+  const queryStart = rawUrl.indexOf('?');
+  if (queryStart < 0) return false;
+  const hashStart = rawUrl.indexOf('#', queryStart);
+  const queryPart =
+    hashStart >= 0 ? rawUrl.slice(queryStart + 1, hashStart) : rawUrl.slice(queryStart + 1);
+  if (!queryPart) return false;
+
+  try {
+    const params = new URLSearchParams(queryPart);
+    return params.has('preview') || params.has('share');
+  } catch {
+    return /(?:^|&)(?:preview|share)(?:=|$)/i.test(queryPart);
+  }
+}
+
+function isMatchingNewTabUrl(
+  rawUrl: string | undefined,
+  extensionNewTabUrl: string,
+  options?: { excludeSandbox?: boolean },
+): boolean {
   if (typeof rawUrl !== 'string') return false;
   const clean = rawUrl.trim();
   if (!clean) return false;
+  if (options?.excludeSandbox && isSandboxPreviewOrShareUrl(clean)) {
+    return false;
+  }
   const lower = clean.toLowerCase();
   if (
     lower === 'chrome://newtab/' ||
@@ -84,9 +108,7 @@ function isMatchingNewTabUrl(rawUrl: string | undefined, extensionNewTabUrl: str
   if (extensionNewTabUrl) {
     const extLower = extensionNewTabUrl.toLowerCase();
     return (
-      lower === extLower ||
-      lower.startsWith(`${extLower}?`) ||
-      lower.startsWith(`${extLower}#`)
+      lower === extLower || lower.startsWith(`${extLower}?`) || lower.startsWith(`${extLower}#`)
     );
   }
   return false;
@@ -99,26 +121,22 @@ function queryTabsSafe(
   const queryFn = api.tabs?.query;
   if (typeof queryFn !== 'function') return Promise.resolve([]);
 
-  return callChromeSafe<ChromeTabLike[]>(
-    (cb) => queryFn.call(api.tabs, queryInfo, cb),
-    [],
-  ).then((tabs) => (Array.isArray(tabs) ? tabs : []));
+  return callChromeSafe<ChromeTabLike[]>((cb) => queryFn.call(api.tabs, queryInfo, cb), []).then(
+    (tabs) => (Array.isArray(tabs) ? tabs : []),
+  );
 }
 
 function updateTabActiveSafe(api: ChromeApiLike, tabId: number): Promise<boolean> {
   const updateFn = api.tabs?.update;
   if (typeof updateFn !== 'function') return Promise.resolve(false);
 
-  return callChromeSafe<boolean>(
-    (cb) => {
-      const maybePromise = updateFn.call(api.tabs, tabId, { active: true }, () => cb(true));
-      if (maybePromise && typeof (maybePromise as Promise<unknown>).then === 'function') {
-        return (maybePromise as Promise<unknown>).then(() => true);
-      }
-      return undefined;
-    },
-    false,
-  );
+  return callChromeSafe<boolean>((cb) => {
+    const maybePromise = updateFn.call(api.tabs, tabId, { active: true }, () => cb(true));
+    if (maybePromise && typeof (maybePromise as Promise<unknown>).then === 'function') {
+      return (maybePromise as Promise<unknown>).then(() => true);
+    }
+    return undefined;
+  }, false);
 }
 
 function focusWindowBestEffort(api: ChromeApiLike, windowId?: number): Promise<void> {
@@ -127,34 +145,28 @@ function focusWindowBestEffort(api: ChromeApiLike, windowId?: number): Promise<v
     return Promise.resolve();
   }
 
-  return callChromeSafe<void>(
-    (cb) => {
-      const maybePromise = updateWin.call(api.windows, windowId, { focused: true }, () =>
-        cb(undefined),
-      );
-      if (maybePromise && typeof (maybePromise as Promise<unknown>).then === 'function') {
-        return (maybePromise as Promise<unknown>).then(() => undefined);
-      }
-      return undefined;
-    },
-    undefined,
-  );
+  return callChromeSafe<void>((cb) => {
+    const maybePromise = updateWin.call(api.windows, windowId, { focused: true }, () =>
+      cb(undefined),
+    );
+    if (maybePromise && typeof (maybePromise as Promise<unknown>).then === 'function') {
+      return (maybePromise as Promise<unknown>).then(() => undefined);
+    }
+    return undefined;
+  }, undefined);
 }
 
 function createNewTabSafe(api: ChromeApiLike): Promise<boolean> {
   const createFn = api.tabs?.create;
   if (typeof createFn !== 'function') return Promise.resolve(false);
 
-  return callChromeSafe<boolean>(
-    (cb) => {
-      const maybePromise = createFn.call(api.tabs, {}, () => cb(true));
-      if (maybePromise && typeof (maybePromise as Promise<unknown>).then === 'function') {
-        return (maybePromise as Promise<unknown>).then(() => true);
-      }
-      return undefined;
-    },
-    false,
-  );
+  return callChromeSafe<boolean>((cb) => {
+    const maybePromise = createFn.call(api.tabs, {}, () => cb(true));
+    if (maybePromise && typeof (maybePromise as Promise<unknown>).then === 'function') {
+      return (maybePromise as Promise<unknown>).then(() => true);
+    }
+    return undefined;
+  }, false);
 }
 
 // ============================================================================
@@ -162,7 +174,8 @@ function createNewTabSafe(api: ChromeApiLike): Promise<boolean> {
 // ============================================================================
 
 /**
- * Detect whether at least one live WebDesk `newtab.html` tab context currently exists.
+ * Detect whether at least one live WebDesk `newtab.html` tab context currently exists
+ * (excluding read-only `?preview=` and `?share=` sandbox tabs).
  */
 export async function hasActiveWebDeskNewTab(): Promise<boolean> {
   const api = getUxChrome();
@@ -172,11 +185,16 @@ export async function hasActiveWebDeskNewTab(): Promise<boolean> {
 
   if (typeof api.runtime.getContexts === 'function' && newtabUrl) {
     try {
+      // Query without exact `documentUrls` filter so query/hash variants are matched in JS
       const contexts = await api.runtime.getContexts({
         contextTypes: ['TAB'],
-        documentUrls: [newtabUrl],
       });
-      if (Array.isArray(contexts) && contexts.length > 0) {
+      if (
+        Array.isArray(contexts) &&
+        contexts.some((ctx) =>
+          isMatchingNewTabUrl(ctx.documentUrl, newtabUrl, { excludeSandbox: true }),
+        )
+      ) {
         return true;
       }
     } catch {
@@ -187,8 +205,8 @@ export async function hasActiveWebDeskNewTab(): Promise<boolean> {
   const currentTabs = await queryTabsSafe(api, { currentWindow: true });
   return currentTabs.some(
     (tab) =>
-      isMatchingNewTabUrl(tab.url, newtabUrl) ||
-      isMatchingNewTabUrl(tab.pendingUrl, newtabUrl),
+      isMatchingNewTabUrl(tab.url, newtabUrl, { excludeSandbox: true }) ||
+      isMatchingNewTabUrl(tab.pendingUrl, newtabUrl, { excludeSandbox: true }),
   );
 }
 
@@ -212,11 +230,15 @@ export async function openOrFocusWebDeskTab(): Promise<{
   // 1. Primary zero-permission lookup: Chromium 116+ `chrome.runtime.getContexts`
   if (typeof api.runtime.getContexts === 'function' && newtabUrl) {
     try {
-      const contexts = await api.runtime.getContexts({
+      const allTabContexts = await api.runtime.getContexts({
         contextTypes: ['TAB'],
-        documentUrls: [newtabUrl],
       });
-      if (Array.isArray(contexts) && contexts.length > 0) {
+      const contexts = Array.isArray(allTabContexts)
+        ? allTabContexts.filter((ctx) =>
+            isMatchingNewTabUrl(ctx.documentUrl, newtabUrl, { excludeSandbox: true }),
+          )
+        : [];
+      if (contexts.length > 0) {
         const activeTabs = await queryTabsSafe(api, { active: true, currentWindow: true });
         const currentWindowId = activeTabs[0]?.windowId;
 
@@ -228,8 +250,7 @@ export async function openOrFocusWebDeskTab(): Promise<{
                   typeof ctx.tabId === 'number' &&
                   ctx.tabId >= 0,
               )
-            : undefined) ??
-          contexts.find((ctx) => typeof ctx.tabId === 'number' && ctx.tabId >= 0);
+            : undefined) ?? contexts.find((ctx) => typeof ctx.tabId === 'number' && ctx.tabId >= 0);
 
         if (preferred && typeof preferred.tabId === 'number') {
           candidateTabId = preferred.tabId;
@@ -248,8 +269,8 @@ export async function openOrFocusWebDeskTab(): Promise<{
       (tab) =>
         typeof tab.id === 'number' &&
         tab.id >= 0 &&
-        (isMatchingNewTabUrl(tab.url, newtabUrl) ||
-          isMatchingNewTabUrl(tab.pendingUrl, newtabUrl)),
+        (isMatchingNewTabUrl(tab.url, newtabUrl, { excludeSandbox: true }) ||
+          isMatchingNewTabUrl(tab.pendingUrl, newtabUrl, { excludeSandbox: true })),
     );
     if (matchedTab && typeof matchedTab.id === 'number') {
       candidateTabId = matchedTab.id;
@@ -309,9 +330,7 @@ async function readSessionHealthMap(): Promise<CachedHealthMap | null> {
   const res = await chromeStorageSessionGetDetailed(POPUP_HEALTH_CACHE_KEY);
   if (res.hasError) return null;
   const raw = res.data[POPUP_HEALTH_CACHE_KEY];
-  return raw && typeof raw === 'object' && !Array.isArray(raw)
-    ? (raw as CachedHealthMap)
-    : {};
+  return raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as CachedHealthMap) : {};
 }
 
 async function writeSessionHealthMap(nextMap: CachedHealthMap): Promise<void> {
@@ -319,10 +338,20 @@ async function writeSessionHealthMap(nextMap: CachedHealthMap): Promise<void> {
   await chromeStorageSessionSetAsync({ [POPUP_HEALTH_CACHE_KEY]: nextMap }).catch(() => {});
 }
 
+function isFailedHealthResult(result: unknown): boolean {
+  return (
+    Boolean(result) &&
+    typeof result === 'object' &&
+    !Array.isArray(result) &&
+    (result as { ok?: unknown }).ok === false
+  );
+}
+
 export async function getCachedPopupServerHealth<T>(
   serverUrl: string,
-  ttlMs: number = POPUP_HEALTH_CACHE_TTL_MS,
+  ttlMs?: number,
   now: number = Date.now(),
+  failedTtlMs: number = POPUP_HEALTH_FAILED_CACHE_TTL_MS,
 ): Promise<T | null> {
   const key = normalizeHealthServerKey(serverUrl);
   if (!key) return null;
@@ -339,8 +368,15 @@ export async function getCachedPopupServerHealth<T>(
     return null;
   }
 
+  const effectiveTtlMs =
+    typeof ttlMs === 'number'
+      ? ttlMs
+      : isFailedHealthResult(candidate.result)
+        ? failedTtlMs
+        : POPUP_HEALTH_CACHE_TTL_MS;
+
   const ageMs = now - candidate.cachedAt;
-  if (ageMs < 0 || ageMs >= ttlMs) {
+  if (ageMs < 0 || ageMs >= effectiveTtlMs) {
     memoryHealthCache.delete(key);
     return null;
   }
@@ -580,6 +616,11 @@ export async function setPersistedContextMenuSignature(signature: string): Promi
   await chromeStorageSessionSetAsync({
     [CONTEXT_MENU_SIGNATURE_SESSION_KEY]: signature,
   }).catch(() => {});
+}
+
+export async function clearPersistedContextMenuSignature(): Promise<void> {
+  if (!isChromeStorageSessionAvailable()) return;
+  await chromeStorageSessionRemoveAsync(CONTEXT_MENU_SIGNATURE_SESSION_KEY).catch(() => {});
 }
 
 /**

@@ -94,6 +94,21 @@ export function resolveIsDarkTheme(
   return theme === 'dark' || (theme === 'auto' && systemPrefersDark);
 }
 
+export interface ResolvedDomThemeAttributes {
+  isDark: boolean;
+  dataTheme: 'light' | 'dark' | 'sunset';
+}
+
+export function resolveDomThemeAttributes(
+  theme: ThemeMode,
+  systemPrefersDark = false,
+  now = new Date(),
+): ResolvedDomThemeAttributes {
+  const isDark = resolveIsDarkTheme(theme, systemPrefersDark, now);
+  const dataTheme = theme === 'sunset' ? 'sunset' : isDark ? 'dark' : 'light';
+  return { isDark, dataTheme };
+}
+
 export function applyWallpaperCssTokens(
   wallpaper: Pick<WallpaperSettings, 'blur' | 'maskOpacity'>,
 ): void {
@@ -113,10 +128,10 @@ export function applyDomThemeTokens(input: DomThemeTokenInput, now = new Date())
   const prefersDark =
     typeof window !== 'undefined' &&
     Boolean(window.matchMedia?.('(prefers-color-scheme: dark)').matches);
-  const shouldDark = resolveIsDarkTheme(input.layout.theme, prefersDark, now);
+  const { isDark, dataTheme } = resolveDomThemeAttributes(input.layout.theme, prefersDark, now);
 
-  root.classList.toggle('dark', shouldDark);
-  root.setAttribute('data-theme', shouldDark ? 'dark' : 'light');
+  root.classList.toggle('dark', isDark);
+  root.setAttribute('data-theme', dataTheme);
 }
 
 export function subscribeSystemColorScheme(onChange: () => void): () => void {

@@ -24,10 +24,7 @@ import {
   parseNetscapeBookmarks,
 } from '@/utils/bookmarks';
 import { isChromeExtension } from '@/utils/extensionBridge';
-import {
-  readChromeBookmarks,
-  requestExtensionPermission,
-} from '@/utils/extensionOptionalApis';
+import { readChromeBookmarks, requestExtensionPermission } from '@/utils/extensionOptionalApis';
 import { MacCloseButton, ModalShell } from './ModalShell';
 
 export interface BookmarksModalProps {
@@ -161,7 +158,10 @@ export const BookmarksModal: React.FC<BookmarksModalProps> = ({ open, onClose })
     const html = exportToNetscapeBookmarks(pages);
     const stamp = new Date().toISOString().slice(0, 10);
     downloadTextFile(`webdesk-bookmarks-${stamp}.html`, html, 'text/html;charset=utf-8');
-    setNotice({ type: 'ok', text: '已导出标准 Netscape HTML 书签文件，可直接导入 Chrome / Edge / Firefox' });
+    setNotice({
+      type: 'ok',
+      text: '已导出标准 Netscape HTML 书签文件，可直接导入 Chrome / Edge / Firefox',
+    });
   };
 
   const handleExportJson = () => {
@@ -258,7 +258,8 @@ export const BookmarksModal: React.FC<BookmarksModalProps> = ({ open, onClose })
               从 Chrome / Edge / Firefox 导入 HTML 书签
             </h3>
             <p className="text-xs text-[var(--mac-text-secondary)] mt-0.5">
-              在浏览器书签管理器中选择「导出书签」得到 .html 文件，拖入下方即可自动识别文件夹与网站图标。
+              在浏览器书签管理器中选择「导出书签」得到 .html
+              文件，拖入下方即可自动识别文件夹与网站图标。
             </p>
           </div>
 

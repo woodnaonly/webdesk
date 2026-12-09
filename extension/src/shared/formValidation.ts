@@ -4,15 +4,15 @@
  */
 import {
   DEFAULT_OFFICIAL_SERVER_URL,
-  normalizeServerBaseUrl,
-  validateServerUrlInput,
   type ItemSize,
+  normalizeServerBaseUrl,
   type ServerUrlValidationResult,
+  validateServerUrlInput,
 } from '@webdesk/shared';
 import {
-  MAX_FAVICON_URL_LENGTH,
   deriveFaviconFromUrl,
   extractWebHostname,
+  MAX_FAVICON_URL_LENGTH,
   sanitizeBookmarkFaviconUrl,
   validateAndNormalizeWebUrl,
   validateCustomFaviconUrl,
@@ -120,9 +120,7 @@ export function validatePopupBookmarkForm(
     finalSize: input.targetType === 'page' ? input.size : '1x1',
     targetType: input.targetType,
     targetPageId:
-      input.targetType === 'page' || input.targetType === 'folder'
-        ? input.targetPageId
-        : undefined,
+      input.targetType === 'page' || input.targetType === 'folder' ? input.targetPageId : undefined,
     targetFolderId: input.targetType === 'folder' ? input.targetFolderId : undefined,
   };
 }

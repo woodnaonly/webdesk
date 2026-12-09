@@ -48,10 +48,7 @@ export const ResetSettingsPanel: React.FC = () => {
             </div>
             <div className="text-xs text-[var(--mac-text-secondary)] mt-1">
               仅恢复搜索栏、Dock、图标尺寸、时钟、壁纸与主题等设置项为默认值，
-              <strong className="text-[var(--mac-text-primary)]">
-                保留所有桌面图标与文件夹
-              </strong>
-              。
+              <strong className="text-[var(--mac-text-primary)]">保留所有桌面图标与文件夹</strong>。
             </div>
           </div>
           <button
@@ -149,8 +146,9 @@ export const AboutSettingsPanel: React.FC = () => {
             </span>
           </div>
           <p className="text-xs text-[var(--mac-text-secondary)] mt-1 leading-relaxed">
-            高质感 macOS 毛玻璃风格云端桌面起始页，基于 Rust (Axum + SQLite) 与 React 19 + TypeScript
-            构建，融合多实例小组件生态、同屏混合检索、6 位短码免登录快传与零白屏离线缓存。
+            高质感 macOS 毛玻璃风格云端桌面起始页，基于 Rust (Axum + SQLite) 与 React 19 +
+            TypeScript 构建，融合多实例小组件生态、同屏混合检索、6
+            位短码免登录快传与零白屏离线缓存。
           </p>
         </div>
       </div>
@@ -179,10 +177,16 @@ export const AboutSettingsPanel: React.FC = () => {
             { key: '单击 / 双击时钟', desc: '单击呼出月历待办浮层；双击切换「极简模式」' },
             { key: '/ · Tab / Shift+Tab', desc: '聚焦主搜索框，正反向循环切换搜索引擎' },
             { key: 'Alt + 1 ~ 9', desc: '秒开当前桌面页前 9 个常用网站磁贴' },
-            { key: '右键桌面 / 时钟 / 图标', desc: '上下文感知菜单（按住 Alt/Ctrl+右键呼出原生菜单）' },
+            {
+              key: '右键桌面 / 时钟 / 图标',
+              desc: '上下文感知菜单（按住 Alt/Ctrl+右键呼出原生菜单）',
+            },
             { key: 'Ctrl/Cmd + Shift + ?', desc: '唤起自定义 CSS 紧急自救与原始配置抢救面板' },
           ].map((item) => (
-            <div key={item.key} className="px-4 py-2.5 flex flex-wrap items-center justify-between gap-2">
+            <div
+              key={item.key}
+              className="px-4 py-2.5 flex flex-wrap items-center justify-between gap-2"
+            >
               <span className="text-[var(--mac-text-secondary)]">{item.desc}</span>
               <kbd className="px-2 py-0.5 rounded-md bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] font-mono text-[11px] text-[var(--mac-text-primary)] shrink-0">
                 {item.key}

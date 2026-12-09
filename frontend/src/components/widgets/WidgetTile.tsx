@@ -22,21 +22,15 @@ const LAZY_WIDGET_MAP: Record<WidgetType, LazyWidgetComponent> = {
   weather: lazyWithRetry(() =>
     import('./WeatherWidget').then((m) => ({ default: m.WeatherWidget })),
   ),
-  todo: lazyWithRetry(() =>
-    import('./TodoWidget').then((m) => ({ default: m.TodoWidget })),
-  ),
-  notes: lazyWithRetry(() =>
-    import('./NotesWidget').then((m) => ({ default: m.NotesWidget })),
-  ),
+  todo: lazyWithRetry(() => import('./TodoWidget').then((m) => ({ default: m.TodoWidget }))),
+  notes: lazyWithRetry(() => import('./NotesWidget').then((m) => ({ default: m.NotesWidget }))),
   pomodoro: lazyWithRetry(() =>
     import('./PomodoroWidget').then((m) => ({ default: m.PomodoroWidget })),
   ),
   translate: lazyWithRetry(() =>
     import('./QuickTranslateWidget').then((m) => ({ default: m.QuickTranslateWidget })),
   ),
-  ai: lazyWithRetry(() =>
-    import('./AiQuickWidget').then((m) => ({ default: m.AiQuickWidget })),
-  ),
+  ai: lazyWithRetry(() => import('./AiQuickWidget').then((m) => ({ default: m.AiQuickWidget }))),
   clock: lazyWithRetry(() =>
     import('./WorldClockWidget').then((m) => ({ default: m.WorldClockWidget })),
   ),
@@ -46,9 +40,7 @@ const LAZY_WIDGET_MAP: Record<WidgetType, LazyWidgetComponent> = {
   hotlist: lazyWithRetry(() =>
     import('./HotListWidget').then((m) => ({ default: m.HotListWidget })),
   ),
-  quotes: lazyWithRetry(() =>
-    import('./QuotesWidget').then((m) => ({ default: m.QuotesWidget })),
-  ),
+  quotes: lazyWithRetry(() => import('./QuotesWidget').then((m) => ({ default: m.QuotesWidget }))),
 };
 
 const WidgetChunkFallback: React.FC<{ compact?: boolean }> = ({ compact }) => (
@@ -125,9 +117,7 @@ export const WidgetTile: React.FC<WidgetTileProps> = ({ item, width, height }) =
   };
 
   const renderLazyWidget = () => {
-    const LazyComp = resolvedItem.widgetType
-      ? LAZY_WIDGET_MAP[resolvedItem.widgetType]
-      : undefined;
+    const LazyComp = resolvedItem.widgetType ? LAZY_WIDGET_MAP[resolvedItem.widgetType] : undefined;
     if (!LazyComp) {
       return (
         <div className="w-full h-full flex items-center justify-center bg-slate-900/55 text-white/80 text-xs p-2">

@@ -209,7 +209,10 @@ export const AiSettingsPanel: React.FC<AiSettingsPanelProps> = ({
 
   return (
     <div className="flex-1 overflow-y-auto mac-scrollbar p-5">
-      <form onSubmit={(e) => void handleSaveSettings(e)} className="max-w-[640px] mx-auto space-y-4">
+      <form
+        onSubmit={(e) => void handleSaveSettings(e)}
+        className="max-w-[640px] mx-auto space-y-4"
+      >
         {/* Quick Provider Presets */}
         <div className="bg-mac p-4 space-y-2.5">
           <div className="text-xs font-semibold">快捷服务商预设（OpenAI 兼容接口）</div>
@@ -381,7 +384,8 @@ export const AiSettingsPanel: React.FC<AiSettingsPanelProps> = ({
               </div>
               <p className="text-[11px] leading-relaxed text-[var(--mac-text-secondary)]">
                 默认关闭（API Key 仅保存在本机浏览器）。开启后，后端将使用{' '}
-                <code className="font-mono">AES-256-GCM</code> 加密存储您的 API Key，便于多设备安全漫游。
+                <code className="font-mono">AES-256-GCM</code> 加密存储您的 API
+                Key，便于多设备安全漫游。
               </p>
             </div>
 

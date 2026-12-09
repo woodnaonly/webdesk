@@ -19,297 +19,6 @@ pub const DEFAULT_RATE_LIMIT_SHARDS: usize = 32;
 pub const DEFAULT_AUTH_RATE_LIMIT_SHARDS: usize = 16;
 const SHARD_EVICT_SCAN_BUDGET: usize = 64;
 
-fn check_bucket_allowed(
-    map: &mut HashMap<String, Vec<Instant>>,
-    key: &str,
-    window: Duration,
-    max_failures: usize,
-    now: Instant,
-) -> bool {
-    if let Some(timestamps) = map.get_mut(key) {
-        timestamps.retain(|&t| now.saturating_duration_since(t) < window);
-        if timestamps.len() >= max_failures {
-            return false;
-        }
-        if timestamps.is_empty() {
-            map.remove(key);
-        }
-    }
-    true
-}
-
-fn record_bucket_event(
-    map: &mut HashMap<String, Vec<Instant>>,
-    key: String,
-    window: Duration,
-    max_keys: usize,
-    now: Instant,
-) {
-    if !map.contains_key(&key) && map.len() >= max_keys {
-        prune_instant_map(map, window, now);
-        if map.len() >= max_keys {
-            if let Some(oldest_key) = map
-                .iter()
-                .min_by_key(|(_, list)| list.last().copied().unwrap_or(now))
-                .map(|(k, _)| k.clone())
-            {
-                map.remove(&oldest_key);
-            }
-        }
-    }
-    let list = map.entry(key).or_default();
-    list.retain(|&t| now.saturating_duration_since(t) < window);
-    list.push(now);
-}
-
-fn prune_instant_map(map: &mut HashMap<String, Vec<Instant>>, window: Duration, now: Instant) {
-    map.retain(|_, list| {
-        list.retain(|&t| now.saturating_duration_since(t) < window);
-        !list.is_empty()
-    });
-}
-
-#[derive(Debug)]
-struct ShardedInstantTable {
-    shards: Vec<StdMutex<HashMap<String, Vec<Instant>>>>,
-    hasher: RandomState,
-    max_keys_per_shard: usize,
-}
-
-impl ShardedInstantTable {
-    fn new(shard_count: usize, total_capacity: usize) -> Self {
-        let count = shard_count.max(1);
-        let max_keys_per_shard = total_capacity.div_ceil(count).max(1);
-        let shards = (0..count).map(|_| StdMutex::new(HashMap::new())).collect();
-        Self {
-            shards,
-            hasher: RandomState::new(),
-            max_keys_per_shard,
-        }
-    }
-
-    fn shard_index(&self, key: &str) -> usize {
-        (self.hasher.hash_one(key) as usize) % self.shards.len()
-    }
-
-    fn check_allowed(
-        &self,
-        key: &str,
-        window: Duration,
-        max_failures: usize,
-        now: Instant,
-    ) -> bool {
-        let idx = self.shard_index(key);
-        let mut map = self.shards[idx].lock().unwrap_or_else(|e| e.into_inner());
-        check_bucket_allowed(&mut map, key, window, max_failures, now)
-    }
-
-    fn record_event(&self, key: String, window: Duration, now: Instant) {
-        let idx = self.shard_index(&key);
-        let mut map = self.shards[idx].lock().unwrap_or_else(|e| e.into_inner());
-        record_bucket_event(&mut map, key, window, self.max_keys_per_shard, now);
-    }
-
-    fn check_and_record(
-        &self,
-        key: String,
-        window: Duration,
-        max_attempts: usize,
-        now: Instant,
-    ) -> bool {
-        let idx = self.shard_index(&key);
-        let mut map = self.shards[idx].lock().unwrap_or_else(|e| e.into_inner());
-        if !map.contains_key(&key) && map.len() >= self.max_keys_per_shard {
-            prune_instant_map(&mut map, window, now);
-            if map.len() >= self.max_keys_per_shard {
-                if let Some(oldest_key) = map
-                    .iter()
-                    .min_by_key(|(_, list)| list.last().copied().unwrap_or(now))
-                    .map(|(k, _)| k.clone())
-                {
-                    map.remove(&oldest_key);
-                }
-            }
-        }
-
-        let list = map.entry(key).or_default();
-        list.retain(|&t| now.saturating_duration_since(t) < window);
-        if list.len() >= max_attempts {
-            return false;
-        }
-        list.push(now);
-        true
-    }
-
-    fn remove(&self, key: &str) {
-        let idx = self.shard_index(key);
-        let mut map = self.shards[idx].lock().unwrap_or_else(|e| e.into_inner());
-        map.remove(key);
-    }
-
-    fn contains_key(&self, key: &str) -> bool {
-        let idx = self.shard_index(key);
-        let map = self.shards[idx].lock().unwrap_or_else(|e| e.into_inner());
-        map.contains_key(key)
-    }
-
-    fn len(&self) -> usize {
-        self.shards
-            .iter()
-            .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).len())
-            .sum()
-    }
-
-    fn prune_expired(&self, window: Duration, now: Instant) {
-        for shard in &self.shards {
-            let mut map = shard.lock().unwrap_or_else(|e| e.into_inner());
-            prune_instant_map(&mut map, window, now);
-        }
-    }
-}
-
-/// Sharded, low-contention authentication rate limiter with process-random hashing.
-#[derive(Debug)]
-pub struct AuthRateLimiter {
-    login_ip_failures: ShardedInstantTable,
-    login_failures: ShardedInstantTable,
-    password_failures: ShardedInstantTable,
-    register_attempts: ShardedInstantTable,
-}
-
-impl Default for AuthRateLimiter {
-    fn default() -> Self {
-        Self::new(DEFAULT_AUTH_RATE_LIMIT_SHARDS, MAX_RATE_LIMIT_KEYS)
-    }
-}
-
-impl AuthRateLimiter {
-    pub fn new(shard_count: usize, total_capacity: usize) -> Self {
-        Self {
-            login_ip_failures: ShardedInstantTable::new(shard_count, total_capacity),
-            login_failures: ShardedInstantTable::new(shard_count, total_capacity),
-            password_failures: ShardedInstantTable::new(shard_count, total_capacity),
-            register_attempts: ShardedInstantTable::new(shard_count, total_capacity),
-        }
-    }
-
-    fn login_account_key(client_ip: &str, account: &str) -> String {
-        format!("login:{client_ip}:{}", account.trim().to_ascii_lowercase())
-    }
-
-    /// Dual-dimension login check: enforces both per-IP failure budget (prevents random-account
-    /// cache eviction bypass) and per-(IP, account) failure budget.
-    pub fn check_login_ip_and_account(&self, client_ip: &str, account: &str) -> bool {
-        let now = Instant::now();
-        let ip_ok = self.login_ip_failures.check_allowed(
-            client_ip,
-            LOGIN_WINDOW,
-            MAX_LOGIN_IP_FAILURES_PER_WINDOW,
-            now,
-        );
-        let acct_key = Self::login_account_key(client_ip, account);
-        let acct_ok = self.login_failures.check_allowed(
-            &acct_key,
-            LOGIN_WINDOW,
-            MAX_LOGIN_FAILURES_PER_WINDOW,
-            now,
-        );
-        ip_ok && acct_ok
-    }
-
-    pub fn record_login_ip_and_account_failure(&self, client_ip: &str, account: &str) {
-        let now = Instant::now();
-        self.login_ip_failures
-            .record_event(client_ip.to_string(), LOGIN_WINDOW, now);
-        self.login_failures.record_event(
-            Self::login_account_key(client_ip, account),
-            LOGIN_WINDOW,
-            now,
-        );
-    }
-
-    /// Clear per-(IP, account) failures on successful login without resetting per-IP failure budget.
-    pub fn clear_login_account_failures(&self, client_ip: &str, account: &str) {
-        let acct_key = Self::login_account_key(client_ip, account);
-        self.login_failures.remove(&acct_key);
-    }
-
-    pub fn check_password_change_allowed(&self, user_id: &str, client_ip: &str) -> bool {
-        let now = Instant::now();
-        let ip_key = format!("pw_ip:{client_ip}");
-        let user_key = format!("pw_user:{user_id}");
-        let ip_ok = self.password_failures.check_allowed(
-            &ip_key,
-            LOGIN_WINDOW,
-            MAX_LOGIN_IP_FAILURES_PER_WINDOW,
-            now,
-        );
-        let user_ok = self.password_failures.check_allowed(
-            &user_key,
-            LOGIN_WINDOW,
-            MAX_PASSWORD_FAILURES_PER_WINDOW,
-            now,
-        );
-        ip_ok && user_ok
-    }
-
-    pub fn record_password_change_failure(&self, user_id: &str, client_ip: &str) {
-        let now = Instant::now();
-        self.password_failures
-            .record_event(format!("pw_ip:{client_ip}"), LOGIN_WINDOW, now);
-        self.password_failures
-            .record_event(format!("pw_user:{user_id}"), LOGIN_WINDOW, now);
-    }
-
-    pub fn clear_password_change_failures(&self, user_id: &str) {
-        self.password_failures.remove(&format!("pw_user:{user_id}"));
-    }
-
-    pub fn check_login_allowed(&self, key: &str) -> bool {
-        self.login_failures.check_allowed(
-            key,
-            LOGIN_WINDOW,
-            MAX_LOGIN_FAILURES_PER_WINDOW,
-            Instant::now(),
-        )
-    }
-
-    pub fn record_login_failure(&self, key: String) {
-        self.login_failures
-            .record_event(key, LOGIN_WINDOW, Instant::now());
-    }
-
-    pub fn clear_login_failures(&self, key: &str) {
-        self.login_failures.remove(key);
-    }
-
-    pub fn check_and_record_register(&self, key: String) -> bool {
-        self.register_attempts.check_and_record(
-            key,
-            REGISTER_WINDOW,
-            MAX_REGISTERS_PER_WINDOW,
-            Instant::now(),
-        )
-    }
-
-    pub fn prune_expired(&self) {
-        let now = Instant::now();
-        self.login_ip_failures.prune_expired(LOGIN_WINDOW, now);
-        self.login_failures.prune_expired(LOGIN_WINDOW, now);
-        self.password_failures.prune_expired(LOGIN_WINDOW, now);
-        self.register_attempts.prune_expired(REGISTER_WINDOW, now);
-    }
-
-    pub fn has_login_failure_entry(&self, client_ip: &str, account: &str) -> bool {
-        let acct_key = Self::login_account_key(client_ip, account);
-        self.login_failures.contains_key(&acct_key)
-    }
-
-    pub fn login_failure_keys_len(&self) -> usize {
-        self.login_failures.len()
-    }
-}
-
 #[derive(Debug, Clone)]
 struct RateLimitBucket {
     window: Duration,
@@ -426,9 +135,66 @@ impl ShardedRateLimiter {
         (self.hasher.hash_one(key) as usize) % self.shards.len()
     }
 
-    pub fn check_and_record(&self, key: &str, window: Duration, max_attempts: usize) -> bool {
+    pub fn check_allowed(&self, key: &str, window: Duration, max_attempts: usize) -> bool {
         if max_attempts == 0 {
             return false;
+        }
+        let now = Instant::now();
+        let shard_idx = self.shard_index(key);
+        let mut shard = self.shards[shard_idx]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        if let Some(bucket) = shard.buckets.get_mut(key) {
+            bucket
+                .timestamps
+                .retain(|&t| now.saturating_duration_since(t) < window);
+            if bucket.timestamps.len() >= max_attempts {
+                return false;
+            }
+            if bucket.timestamps.is_empty() {
+                shard.buckets.remove(key);
+            }
+        }
+        true
+    }
+
+    pub fn record_event(&self, key: &str, window: Duration) {
+        let now = Instant::now();
+        let shard_idx = self.shard_index(key);
+        let mut shard = self.shards[shard_idx]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        if !shard.buckets.contains_key(key) {
+            shard.evict_for_capacity(self.max_keys_per_shard, now);
+            shard.order.push_back(key.to_string());
+        }
+
+        let bucket = shard
+            .buckets
+            .entry(key.to_string())
+            .or_insert_with(|| RateLimitBucket {
+                window,
+                timestamps: Vec::new(),
+            });
+        bucket
+            .timestamps
+            .retain(|&t| now.saturating_duration_since(t) < window);
+        bucket.window = window;
+        bucket.timestamps.push(now);
+    }
+
+    /// Atomically check budget and reserve one timestamp slot, returning the reserved `Instant`
+    /// token so callers can roll back the reservation via [`Self::rollback_slot`] on success/error.
+    pub fn try_reserve_slot(
+        &self,
+        key: &str,
+        window: Duration,
+        max_attempts: usize,
+    ) -> Option<Instant> {
+        if max_attempts == 0 {
+            return None;
         }
         let now = Instant::now();
         let shard_idx = self.shard_index(key);
@@ -455,10 +221,51 @@ impl ShardedRateLimiter {
         bucket.window = window;
 
         if bucket.timestamps.len() >= max_attempts {
-            return false;
+            return None;
         }
         bucket.timestamps.push(now);
-        true
+        Some(now)
+    }
+
+    /// Roll back a single previously reserved slot token (e.g. when authentication succeeds or
+    /// aborts due to a transient backend/semaphore error).
+    pub fn rollback_slot(&self, key: &str, token: Instant) {
+        let shard_idx = self.shard_index(key);
+        let mut shard = self.shards[shard_idx]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let should_remove = if let Some(bucket) = shard.buckets.get_mut(key) {
+            if let Some(pos) = bucket.timestamps.iter().rposition(|&t| t == token) {
+                bucket.timestamps.remove(pos);
+            }
+            bucket.timestamps.is_empty()
+        } else {
+            false
+        };
+        if should_remove {
+            shard.buckets.remove(key);
+        }
+    }
+
+    pub fn check_and_record(&self, key: &str, window: Duration, max_attempts: usize) -> bool {
+        self.try_reserve_slot(key, window, max_attempts).is_some()
+    }
+
+    pub fn remove(&self, key: &str) {
+        let shard_idx = self.shard_index(key);
+        let mut shard = self.shards[shard_idx]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        shard.buckets.remove(key);
+    }
+
+    pub fn contains_key(&self, key: &str) -> bool {
+        let shard_idx = self.shard_index(key);
+        let shard = self.shards[shard_idx]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        shard.buckets.contains_key(key)
     }
 
     pub fn prune_expired(&self) {
@@ -482,6 +289,273 @@ impl ShardedRateLimiter {
 
     pub fn shard_count(&self) -> usize {
         self.shards.len()
+    }
+}
+
+/// RAII guard for a pre-reserved login attempt slot (eliminates concurrent Argon2id brute-force TOCTOU).
+///
+/// - Call [`Self::commit_failure`] on invalid credentials so the reserved IP + account slots remain recorded.
+/// - Call [`Self::commit_success`] on valid credentials to roll back the IP slot and clear per-account failures.
+/// - If dropped without committing (e.g. DB error, Argon2 semaphore timeout, or task cancellation),
+///   both reserved slots are rolled back automatically.
+pub struct LoginAttemptGuard<'a> {
+    limiter: &'a AuthRateLimiter,
+    client_ip: String,
+    acct_key: String,
+    ip_token: Instant,
+    acct_token: Instant,
+    committed: bool,
+}
+
+impl<'a> LoginAttemptGuard<'a> {
+    /// Keep the pre-reserved failure slots recorded on failed authentication.
+    pub fn commit_failure(mut self) {
+        self.committed = true;
+    }
+
+    /// Roll back the pre-reserved IP slot and clear per-(IP, account) failure history on success.
+    pub fn commit_success(mut self) {
+        self.committed = true;
+        self.limiter
+            .login_ip_failures
+            .rollback_slot(&self.client_ip, self.ip_token);
+        self.limiter.login_failures.remove(&self.acct_key);
+    }
+}
+
+impl Drop for LoginAttemptGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.limiter
+                .login_ip_failures
+                .rollback_slot(&self.client_ip, self.ip_token);
+            self.limiter
+                .login_failures
+                .rollback_slot(&self.acct_key, self.acct_token);
+        }
+    }
+}
+
+/// RAII guard for a pre-reserved password-verification attempt slot (`update_password` / `delete_me`).
+pub struct PasswordAttemptGuard<'a> {
+    limiter: &'a AuthRateLimiter,
+    ip_key: String,
+    user_key: String,
+    ip_token: Instant,
+    user_token: Instant,
+    committed: bool,
+}
+
+impl<'a> PasswordAttemptGuard<'a> {
+    /// Keep the pre-reserved failure slots recorded on wrong current password.
+    pub fn commit_failure(mut self) {
+        self.committed = true;
+    }
+
+    /// Roll back the IP slot and clear per-user failure history on successful password verification.
+    pub fn commit_success(mut self) {
+        self.committed = true;
+        self.limiter
+            .password_failures
+            .rollback_slot(&self.ip_key, self.ip_token);
+        self.limiter.password_failures.remove(&self.user_key);
+    }
+}
+
+impl Drop for PasswordAttemptGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.limiter
+                .password_failures
+                .rollback_slot(&self.ip_key, self.ip_token);
+            self.limiter
+                .password_failures
+                .rollback_slot(&self.user_key, self.user_token);
+        }
+    }
+}
+
+/// Sharded, low-contention authentication rate limiter built directly on [`ShardedRateLimiter`].
+#[derive(Debug)]
+pub struct AuthRateLimiter {
+    login_ip_failures: ShardedRateLimiter,
+    login_failures: ShardedRateLimiter,
+    password_failures: ShardedRateLimiter,
+    register_attempts: ShardedRateLimiter,
+}
+
+impl Default for AuthRateLimiter {
+    fn default() -> Self {
+        Self::new(DEFAULT_AUTH_RATE_LIMIT_SHARDS, MAX_RATE_LIMIT_KEYS)
+    }
+}
+
+impl AuthRateLimiter {
+    pub fn new(shard_count: usize, total_capacity: usize) -> Self {
+        Self {
+            login_ip_failures: ShardedRateLimiter::new(shard_count, total_capacity),
+            login_failures: ShardedRateLimiter::new(shard_count, total_capacity),
+            password_failures: ShardedRateLimiter::new(shard_count, total_capacity),
+            register_attempts: ShardedRateLimiter::new(shard_count, total_capacity),
+        }
+    }
+
+    fn login_account_key(client_ip: &str, account: &str) -> String {
+        format!("login:{client_ip}:{}", account.trim().to_ascii_lowercase())
+    }
+
+    /// Atomically pre-reserve both IP and (IP, account) attempt slots BEFORE Argon2id runs,
+    /// defeating concurrent TOCTOU brute-force bursts.
+    pub fn try_reserve_login_attempt(
+        &self,
+        client_ip: &str,
+        account: &str,
+    ) -> Option<LoginAttemptGuard<'_>> {
+        let ip_token = self.login_ip_failures.try_reserve_slot(
+            client_ip,
+            LOGIN_WINDOW,
+            MAX_LOGIN_IP_FAILURES_PER_WINDOW,
+        )?;
+        let acct_key = Self::login_account_key(client_ip, account);
+        let Some(acct_token) = self.login_failures.try_reserve_slot(
+            &acct_key,
+            LOGIN_WINDOW,
+            MAX_LOGIN_FAILURES_PER_WINDOW,
+        ) else {
+            self.login_ip_failures.rollback_slot(client_ip, ip_token);
+            return None;
+        };
+
+        Some(LoginAttemptGuard {
+            limiter: self,
+            client_ip: client_ip.to_string(),
+            acct_key,
+            ip_token,
+            acct_token,
+            committed: false,
+        })
+    }
+
+    /// Atomically pre-reserve both IP and user password-verification attempt slots BEFORE Argon2id runs.
+    pub fn try_reserve_password_attempt(
+        &self,
+        user_id: &str,
+        client_ip: &str,
+    ) -> Option<PasswordAttemptGuard<'_>> {
+        let ip_key = format!("pw_ip:{client_ip}");
+        let user_key = format!("pw_user:{user_id}");
+        let ip_token = self.password_failures.try_reserve_slot(
+            &ip_key,
+            LOGIN_WINDOW,
+            MAX_LOGIN_IP_FAILURES_PER_WINDOW,
+        )?;
+        let Some(user_token) = self.password_failures.try_reserve_slot(
+            &user_key,
+            LOGIN_WINDOW,
+            MAX_PASSWORD_FAILURES_PER_WINDOW,
+        ) else {
+            self.password_failures.rollback_slot(&ip_key, ip_token);
+            return None;
+        };
+
+        Some(PasswordAttemptGuard {
+            limiter: self,
+            ip_key,
+            user_key,
+            ip_token,
+            user_token,
+            committed: false,
+        })
+    }
+
+    /// Dual-dimension login check: enforces both per-IP failure budget (prevents random-account
+    /// cache eviction bypass) and per-(IP, account) failure budget.
+    pub fn check_login_ip_and_account(&self, client_ip: &str, account: &str) -> bool {
+        let ip_ok = self.login_ip_failures.check_allowed(
+            client_ip,
+            LOGIN_WINDOW,
+            MAX_LOGIN_IP_FAILURES_PER_WINDOW,
+        );
+        let acct_key = Self::login_account_key(client_ip, account);
+        let acct_ok = self.login_failures.check_allowed(
+            &acct_key,
+            LOGIN_WINDOW,
+            MAX_LOGIN_FAILURES_PER_WINDOW,
+        );
+        ip_ok && acct_ok
+    }
+
+    pub fn record_login_ip_and_account_failure(&self, client_ip: &str, account: &str) {
+        self.login_ip_failures.record_event(client_ip, LOGIN_WINDOW);
+        let acct_key = Self::login_account_key(client_ip, account);
+        self.login_failures.record_event(&acct_key, LOGIN_WINDOW);
+    }
+
+    /// Clear per-(IP, account) failures on successful login without resetting per-IP failure budget.
+    pub fn clear_login_account_failures(&self, client_ip: &str, account: &str) {
+        let acct_key = Self::login_account_key(client_ip, account);
+        self.login_failures.remove(&acct_key);
+    }
+
+    pub fn check_password_change_allowed(&self, user_id: &str, client_ip: &str) -> bool {
+        let ip_key = format!("pw_ip:{client_ip}");
+        let user_key = format!("pw_user:{user_id}");
+        let ip_ok = self.password_failures.check_allowed(
+            &ip_key,
+            LOGIN_WINDOW,
+            MAX_LOGIN_IP_FAILURES_PER_WINDOW,
+        );
+        let user_ok = self.password_failures.check_allowed(
+            &user_key,
+            LOGIN_WINDOW,
+            MAX_PASSWORD_FAILURES_PER_WINDOW,
+        );
+        ip_ok && user_ok
+    }
+
+    pub fn record_password_change_failure(&self, user_id: &str, client_ip: &str) {
+        self.password_failures
+            .record_event(&format!("pw_ip:{client_ip}"), LOGIN_WINDOW);
+        self.password_failures
+            .record_event(&format!("pw_user:{user_id}"), LOGIN_WINDOW);
+    }
+
+    pub fn clear_password_change_failures(&self, user_id: &str) {
+        self.password_failures.remove(&format!("pw_user:{user_id}"));
+    }
+
+    pub fn check_login_allowed(&self, key: &str) -> bool {
+        self.login_failures
+            .check_allowed(key, LOGIN_WINDOW, MAX_LOGIN_FAILURES_PER_WINDOW)
+    }
+
+    pub fn record_login_failure(&self, key: String) {
+        self.login_failures.record_event(&key, LOGIN_WINDOW);
+    }
+
+    pub fn clear_login_failures(&self, key: &str) {
+        self.login_failures.remove(key);
+    }
+
+    pub fn check_and_record_register(&self, key: String) -> bool {
+        self.register_attempts
+            .check_and_record(&key, REGISTER_WINDOW, MAX_REGISTERS_PER_WINDOW)
+    }
+
+    pub fn prune_expired(&self) {
+        self.login_ip_failures.prune_expired();
+        self.login_failures.prune_expired();
+        self.password_failures.prune_expired();
+        self.register_attempts.prune_expired();
+    }
+
+    pub fn has_login_failure_entry(&self, client_ip: &str, account: &str) -> bool {
+        let acct_key = Self::login_account_key(client_ip, account);
+        self.login_failures.contains_key(&acct_key)
+    }
+
+    pub fn login_failure_keys_len(&self) -> usize {
+        self.login_failures.len()
     }
 }
 
@@ -555,5 +629,46 @@ mod tests {
             "active 1-hour bucket must survive pruning of expired 5ms entries"
         );
         assert_eq!(limiter.len(), 1);
+    }
+
+    #[test]
+    fn test_auth_attempt_reservation_blocks_concurrent_burst_and_rolls_back_on_drop_or_success() {
+        let limiter = AuthRateLimiter::default();
+        let ip = "198.51.100.77";
+        let acct = "alice";
+
+        // Hold 10 concurrent in-flight login guards simultaneously -> 11th is immediately rejected!
+        let mut guards = Vec::new();
+        for _ in 0..MAX_LOGIN_FAILURES_PER_WINDOW {
+            guards.push(
+                limiter
+                    .try_reserve_login_attempt(ip, acct)
+                    .expect("within per-account burst budget"),
+            );
+        }
+        assert!(
+            limiter.try_reserve_login_attempt(ip, acct).is_none(),
+            "11th concurrent login attempt must be rejected before Argon2id runs"
+        );
+
+        // Dropping 1 uncommitted guard (simulating transient DB/semaphore error) releases its slot
+        drop(guards.pop());
+        let retry_guard = limiter
+            .try_reserve_login_attempt(ip, acct)
+            .expect("slot returned on uncommitted drop");
+        retry_guard.commit_failure();
+
+        // Commit remaining 9 as failures -> account is now at 10 failures (still blocked)
+        for g in guards {
+            g.commit_failure();
+        }
+        assert!(limiter.try_reserve_login_attempt(ip, acct).is_none());
+
+        // Separate account on same IP can succeed and does not burn IP quota on success
+        let ok_guard = limiter
+            .try_reserve_login_attempt(ip, "bob")
+            .expect("bob allowed on same IP");
+        ok_guard.commit_success();
+        assert!(!limiter.has_login_failure_entry(ip, "bob"));
     }
 }

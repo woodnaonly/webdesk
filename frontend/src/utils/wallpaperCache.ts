@@ -191,7 +191,9 @@ async function computeStringHash(text: string): Promise<string> {
     typeof TextEncoder !== 'undefined'
       ? new TextEncoder().encode(text)
       : Uint8Array.from(text, (c) => c.charCodeAt(0) & 0xff);
-  return computeBufferHash(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
+  return computeBufferHash(
+    bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
+  );
 }
 
 function canvasToBlob(
@@ -382,10 +384,7 @@ export function getTinyWallpaperPoster(expectedUrl?: string | null): string | nu
  * Update or clear the 0ms synchronous tiny wallpaper poster in `localStorage`.
  * Stores `{ url, poster }` JSON when `sourceUrl` is supplied for account & wallpaper URL isolation.
  */
-export function setTinyWallpaperPoster(
-  dataUri: string | null,
-  sourceUrl?: string | null,
-): void {
+export function setTinyWallpaperPoster(dataUri: string | null, sourceUrl?: string | null): void {
   if (typeof window === 'undefined') return;
   try {
     if (dataUri?.startsWith('data:image/')) {
@@ -445,9 +444,7 @@ export async function saveLocalWallpaperToIdb(file: File | Blob): Promise<string
  * - `<= 6KB`: directly returns WebP/PNG Base64 DataURI (participates in lightweight cloud sync).
  * - `> 6KB`: stores in IndexedDB `icons` store and returns `idb://icon-{hash}`.
  */
-export async function saveLocalIconToIdb(
-  blobOrCanvas: Blob | HTMLCanvasElement,
-): Promise<string> {
+export async function saveLocalIconToIdb(blobOrCanvas: Blob | HTMLCanvasElement): Promise<string> {
   let blob: Blob;
   if (typeof HTMLCanvasElement !== 'undefined' && blobOrCanvas instanceof HTMLCanvasElement) {
     let candidate = await canvasToBlob(blobOrCanvas, 'image/webp', 0.9);
@@ -588,10 +585,7 @@ export async function findCachedRemoteWallpaperHandle(url: string): Promise<stri
 /**
  * Retrieve raw `Blob` from IndexedDB for an `idb://wp-...` or `idb://icon-...` handle.
  */
-export async function getIdbAssetBlob(
-  idbUrl: string,
-  preferSmall = false,
-): Promise<Blob | null> {
+export async function getIdbAssetBlob(idbUrl: string, preferSmall = false): Promise<Blob | null> {
   if (!isIdbAssetUrl(idbUrl)) return null;
   const recordId = idbUrl.trim().slice('idb://'.length);
 
@@ -621,10 +615,7 @@ function makePoolKey(idbUrl: string, preferSmall: boolean): string {
 /**
  * Synchronously peek an already-resolved `blob:` ObjectURL from the in-memory ref-counted pool.
  */
-export function peekPooledIdbObjectUrl(
-  idbUrl: string,
-  preferSmall = false,
-): string | null {
+export function peekPooledIdbObjectUrl(idbUrl: string, preferSmall = false): string | null {
   if (!isIdbAssetUrl(idbUrl)) return null;
   const entry = objectUrlPool.get(makePoolKey(idbUrl, preferSmall));
   return entry?.objectUrl ?? null;
@@ -634,10 +625,7 @@ export function peekPooledIdbObjectUrl(
  * Acquire a reference-counted same-origin `blob:` ObjectURL for an `idb://` asset handle.
  * Pair with `releaseIdbObjectUrl(idbUrl, preferSmall)` on component unmount.
  */
-export async function acquireIdbObjectUrl(
-  idbUrl: string,
-  preferSmall = false,
-): Promise<string> {
+export async function acquireIdbObjectUrl(idbUrl: string, preferSmall = false): Promise<string> {
   if (!isIdbAssetUrl(idbUrl)) return idbUrl;
   const poolKey = makePoolKey(idbUrl, preferSmall);
 

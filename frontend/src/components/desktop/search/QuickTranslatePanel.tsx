@@ -1,12 +1,5 @@
 import type React from 'react';
-import {
-  ArrowRightLeft,
-  Check,
-  Copy,
-  ExternalLink,
-  Languages,
-  Loader2,
-} from 'lucide-react';
+import { ArrowRightLeft, Check, Copy, ExternalLink, Languages, Loader2 } from 'lucide-react';
 import {
   buildExternalTranslateUrl,
   buildSortedExternalTranslateLinks,

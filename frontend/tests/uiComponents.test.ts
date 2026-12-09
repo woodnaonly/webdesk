@@ -340,7 +340,10 @@ describe('1. AuthModal split subforms (validation & SSR rendering)', () => {
       }),
     );
     assert.ok(loginIdleHtml.includes('用户名或邮箱'));
-    assert.ok(loginIdleHtml.includes('autoComplete="username"') || loginIdleHtml.includes('autocomplete="username"'));
+    assert.ok(
+      loginIdleHtml.includes('autoComplete="username"') ||
+        loginIdleHtml.includes('autocomplete="username"'),
+    );
     assert.ok(loginIdleHtml.includes('立即登录'));
 
     const loginBusyHtml = renderToStaticMarkup(
@@ -442,18 +445,12 @@ describe('2. Shared IconAppearanceEditor, helpers & EditItemModal reset architec
       formatIconSourceDisplay('https://example.com/icon.png'),
       'https://example.com/icon.png',
     );
-    assert.equal(
-      formatIconSourceDisplay('idb://icon-abc123'),
-      '[本地高清缓存] idb://icon-abc123',
-    );
+    assert.equal(formatIconSourceDisplay('idb://icon-abc123'), '[本地高清缓存] idb://icon-abc123');
     assert.equal(
       formatIconSourceDisplay('data:image/png;base64,AAAA', 'mdi:github'),
       '[Iconify 2x 位图] mdi:github',
     );
-    assert.equal(
-      formatIconSourceDisplay('data:image/png;base64,AAAA'),
-      '[内联优化位图 DataURI]',
-    );
+    assert.equal(formatIconSourceDisplay('data:image/png;base64,AAAA'), '[内联优化位图 DataURI]');
 
     const cfg = { city: '上海', iconifyId: 'mdi:weather', iconifyColor: '#ffffff' };
     assert.deepEqual(extractIconifyMeta(cfg), {

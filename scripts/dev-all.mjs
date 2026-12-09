@@ -177,10 +177,13 @@ export function terminateChild(
   }
   try {
     if (platform === 'win32' && child.pid) {
-      spawnFn('taskkill', ['/pid', String(child.pid), '/T', '/F'], {
+      const killer = spawnFn('taskkill', ['/pid', String(child.pid), '/T', '/F'], {
         stdio: 'ignore',
         windowsHide: true,
       });
+      if (killer && typeof killer.on === 'function') {
+        killer.on('error', () => {});
+      }
       return;
     }
 
@@ -200,14 +203,136 @@ export function terminateChild(
   }
 }
 
-function main() {
+export function runServices(
+  services,
+  {
+    platform = process.platform,
+    childEnv = buildChildEnv(process.env),
+    useColor = Boolean(process.stdout.isTTY),
+    spawnFn = spawn,
+    stdout = process.stdout,
+    stderr = process.stderr,
+    forceKillTimeoutMs = FORCE_KILL_TIMEOUT_MS,
+    registerSignals = true,
+  } = {},
+) {
+  const isWin = platform === 'win32';
+  const children = new Map();
+  let shuttingDown = false;
+  let finalExitCode = 0;
+  let forceKillTimer = null;
+  let settled = false;
+
+  return new Promise((resolve) => {
+    const clearForceKillTimer = () => {
+      if (forceKillTimer) {
+        clearTimeout(forceKillTimer);
+        forceKillTimer = null;
+      }
+    };
+
+    const finish = (exitCode) => {
+      if (settled) return;
+      settled = true;
+      clearForceKillTimer();
+      if (registerSignals) {
+        process.off('SIGINT', onSigInt);
+        process.off('SIGTERM', onSigTerm);
+      }
+      resolve(exitCode);
+    };
+
+    const shutdown = (signal, exitCode = 0) => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      finalExitCode = exitCode;
+      process.exitCode = finalExitCode;
+      stdout.write(`\n[dev-all] Received ${signal}, stopping all dev services...\n`);
+      const forwardSignal = signal === 'SIGINT' ? 'SIGINT' : 'SIGTERM';
+      for (const child of children.values()) {
+        terminateChild(child, forwardSignal, { platform, spawnFn });
+      }
+
+      if (children.size === 0) {
+        finish(finalExitCode);
+        return;
+      }
+
+      forceKillTimer = setTimeout(() => {
+        if (children.size === 0) return;
+        stderr.write(
+          `[dev-all] Force killing ${children.size} remaining service(s) after ${forceKillTimeoutMs}ms timeout...\n`,
+        );
+        for (const child of children.values()) {
+          terminateChild(child, 'SIGKILL', { platform, spawnFn });
+        }
+        finish(finalExitCode || 1);
+      }, forceKillTimeoutMs);
+      forceKillTimer.unref();
+    };
+
+    const onSigInt = () => shutdown('SIGINT', 0);
+    const onSigTerm = () => shutdown('SIGTERM', 0);
+
+    if (registerSignals) {
+      process.on('SIGINT', onSigInt);
+      process.on('SIGTERM', onSigTerm);
+    }
+
+    if (services.length === 0) {
+      finish(0);
+      return;
+    }
+
+    for (const svc of services) {
+      const prefix = formatPrefix(svc.name, svc.color, useColor);
+      const child = spawnFn(svc.command, svc.args, {
+        cwd: svc.cwd,
+        env: childEnv,
+        shell: false,
+        detached: !isWin,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      children.set(svc.name, child);
+
+      pipePrefixed(child.stdout, stdout, prefix);
+      pipePrefixed(child.stderr, stderr, prefix);
+
+      child.on('error', (err) => {
+        children.delete(svc.name);
+        stderr.write(`${prefix} Failed to start (${svc.command}): ${err.message}\n`);
+        if (!shuttingDown) {
+          shutdown('ERROR', 1);
+        } else if (finalExitCode === 0) {
+          finalExitCode = 1;
+          process.exitCode = 1;
+        }
+        if (children.size === 0) {
+          finish(finalExitCode);
+        }
+      });
+
+      child.on('exit', (code, signal) => {
+        children.delete(svc.name);
+        if (!shuttingDown) {
+          const reason = signal ? `signal ${signal}` : `exit code ${code ?? 0}`;
+          stderr.write(`[dev-all] Service "${svc.name}" exited unexpectedly (${reason}).\n`);
+          shutdown('EXIT', code && code !== 0 ? code : 1);
+        }
+        if (children.size === 0) {
+          finish(finalExitCode);
+        }
+      });
+    }
+  });
+}
+
+async function main() {
   let opts;
   try {
     opts = parseCliArgs(process.argv.slice(2));
   } catch (err) {
-    process.stderr.write(
-      `[dev-all] ERROR: ${err instanceof Error ? err.message : String(err)}\n`,
-    );
+    process.stderr.write(`[dev-all] ERROR: ${err instanceof Error ? err.message : String(err)}\n`);
     process.exit(1);
   }
 
@@ -216,89 +341,14 @@ function main() {
     return;
   }
 
-  const isWin = process.platform === 'win32';
-  const useColor = Boolean(process.stdout.isTTY);
-  const childEnv = buildChildEnv(process.env);
   const services = buildServiceSpecs(opts);
-  const children = new Map();
-  let shuttingDown = false;
-  let finalExitCode = 0;
-  let forceKillTimer = null;
-
-  const clearForceKillTimer = () => {
-    if (forceKillTimer) {
-      clearTimeout(forceKillTimer);
-      forceKillTimer = null;
-    }
-  };
-
-  const shutdown = (signal, exitCode = 0) => {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    finalExitCode = exitCode;
-    process.stdout.write(`\n[dev-all] Received ${signal}, stopping all dev services...\n`);
-    const forwardSignal = signal === 'SIGINT' ? 'SIGINT' : 'SIGTERM';
-    for (const child of children.values()) {
-      terminateChild(child, forwardSignal);
-    }
-
-    if (children.size > 0) {
-      forceKillTimer = setTimeout(() => {
-        if (children.size === 0) return;
-        process.stderr.write(
-          `[dev-all] Force killing ${children.size} remaining service(s) after ${FORCE_KILL_TIMEOUT_MS}ms timeout...\n`,
-        );
-        for (const child of children.values()) {
-          terminateChild(child, 'SIGKILL');
-        }
-        process.exit(finalExitCode || 1);
-      }, FORCE_KILL_TIMEOUT_MS);
-      forceKillTimer.unref();
-    }
-  };
-
-  process.on('SIGINT', () => shutdown('SIGINT', 0));
-  process.on('SIGTERM', () => shutdown('SIGTERM', 0));
-
-  for (const svc of services) {
-    const prefix = formatPrefix(svc.name, svc.color, useColor);
-    const child = spawn(svc.command, svc.args, {
-      cwd: svc.cwd,
-      env: childEnv,
-      shell: false,
-      detached: !isWin,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    children.set(svc.name, child);
-
-    pipePrefixed(child.stdout, process.stdout, prefix);
-    pipePrefixed(child.stderr, process.stderr, prefix);
-
-    child.on('error', (err) => {
-      process.stderr.write(`${prefix} Failed to start (${svc.command}): ${err.message}\n`);
-      shutdown('ERROR', 1);
-    });
-
-    child.on('exit', (code, signal) => {
-      children.delete(svc.name);
-      if (!shuttingDown) {
-        const reason = signal ? `signal ${signal}` : `exit code ${code ?? 0}`;
-        process.stderr.write(
-          `[dev-all] Service "${svc.name}" exited unexpectedly (${reason}).\n`,
-        );
-        shutdown('EXIT', code && code !== 0 ? code : 1);
-      }
-      if (children.size === 0) {
-        clearForceKillTimer();
-        process.exit(finalExitCode);
-      }
-    });
-  }
+  const exitCode = await runServices(services);
+  process.exitCode = exitCode;
+  process.exit(exitCode);
 }
 
 const isDirectExecution =
-  process.argv[1] &&
-  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+  process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 
 if (isDirectExecution) {
   main();

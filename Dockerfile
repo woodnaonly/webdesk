@@ -18,7 +18,8 @@ COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
 COPY frontend/package.json ./frontend/package.json
 COPY extension/package.json ./extension/package.json
 COPY packages/shared/package.json ./packages/shared/package.json
-RUN corepack enable && corepack install
+RUN --mount=type=cache,id=corepack-cache,target=/root/.cache/node/corepack \
+    corepack enable && corepack install
 
 RUN --mount=type=cache,id=pnpm-store,target=/pnpm/store \
     pnpm --filter webdesk-frontend... install --frozen-lockfile --store-dir=/pnpm/store
@@ -66,10 +67,10 @@ RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
     cargo build --release --locked
 
 # ==============================================================================
-# Stage 3: Minimal Production Runtime (Debian Bookworm Slim, setpriv drop-privs)
+# Stage 3: Shared Minimal Production Base (Debian Bookworm Slim)
 # Note: `docs/presets.json` is already embedded inside `webdesk-backend` at compile time.
 # ==============================================================================
-FROM debian:bookworm-slim AS runtime
+FROM debian:bookworm-slim AS runtime-base
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates tzdata \
@@ -108,7 +109,15 @@ CMD ["/app/webdesk-backend"]
 # ==============================================================================
 # Stage 4: Strictly Non-Root Runtime Target (Kubernetes / Hadolint DL3002 compliant)
 # Pre-create & chown `./data` to `1000:1000` on host or configure fsGroup: 1000 in K8s.
+# Build explicitly with: `docker build --target runtime-rootless .`
 # ==============================================================================
-FROM runtime AS runtime-rootless
+FROM runtime-base AS runtime-rootless
 
 USER 1000:1000
+
+# ==============================================================================
+# Stage 5 (Default): Production Runtime (setpriv privilege drop to webdesk 1000:1000)
+# Kept as the final stage so plain `docker build .` works seamlessly with default
+# non-chowned host bind mounts while dropping root privileges before exec.
+# ==============================================================================
+FROM runtime-base AS runtime

@@ -100,7 +100,9 @@ function installMockWindow(origin = 'https://webdesk.dyos.top'): MemoryStorage {
   return localStorage;
 }
 
-function installMockChromeExtension(extensionId = 'gcjapfhfjkajhphodmbapdfgafoodajg'): MockChromeEnv {
+function installMockChromeExtension(
+  extensionId = 'gcjapfhfjkajhphodmbapdfgafoodajg',
+): MockChromeEnv {
   const localStore = new Map<string, unknown>();
   const removedOrigins: string[][] = [];
 
@@ -214,8 +216,14 @@ describe('P0-P3 security & architecture regressions', () => {
       ].join('\n');
 
       const cleaned = sanitizeCustomCss(obfuscatedCss);
-      assert.ok(!cleaned.toLowerCase().includes('@import'), 'All @import variants must be stripped');
-      assert.ok(!cleaned.toLowerCase().includes('@charset'), 'All @charset variants must be stripped');
+      assert.ok(
+        !cleaned.toLowerCase().includes('@import'),
+        'All @import variants must be stripped',
+      );
+      assert.ok(
+        !cleaned.toLowerCase().includes('@charset'),
+        'All @charset variants must be stripped',
+      );
       assert.ok(!cleaned.includes('evil.com'), 'No external exfiltration host may survive');
       assert.ok(!cleaned.toLowerCase().includes('javascript:'), 'No javascript: URI may survive');
       assert.ok(!cleaned.toLowerCase().includes('expression('), 'No IE expression() may survive');
@@ -259,7 +267,9 @@ describe('P0-P3 security & architecture regressions', () => {
       assert.ok(cleaned.includes('border-radius: 22px;'));
       assert.ok(cleaned.includes('backdrop-filter: blur(18px) saturate(160%);'));
       assert.ok(
-        cleaned.includes('linear-gradient(135deg, rgba(255, 255, 255, 0.22), rgba(255, 255, 255, 0.08))'),
+        cleaned.includes(
+          'linear-gradient(135deg, rgba(255, 255, 255, 0.22), rgba(255, 255, 255, 0.08))',
+        ),
       );
       assert.ok(cleaned.includes('url("/uploads/wall-1x.webp") 1x'));
       assert.ok(cleaned.includes('url("/uploads/wall-2x.webp") 2x'));
@@ -284,7 +294,9 @@ describe('P0-P3 security & architecture regressions', () => {
         true,
       );
       assert.equal(
-        isSafeColorOrGradient('radial-gradient(circle at 20% 20%, rgba(56,189,248,0.4), transparent 70%)'),
+        isSafeColorOrGradient(
+          'radial-gradient(circle at 20% 20%, rgba(56,189,248,0.4), transparent 70%)',
+        ),
         true,
       );
 
@@ -302,7 +314,11 @@ describe('P0-P3 security & architecture regressions', () => {
         'linear-gradient(red, blue) /* comment */',
       ];
       for (const bad of unsafeBackgrounds) {
-        assert.equal(isSafeColorOrGradient(bad), false, `Expected isSafeColorOrGradient to reject: ${bad}`);
+        assert.equal(
+          isSafeColorOrGradient(bad),
+          false,
+          `Expected isSafeColorOrGradient to reject: ${bad}`,
+        );
       }
     });
   });
@@ -350,7 +366,10 @@ describe('P0-P3 security & architecture regressions', () => {
       assert.deepEqual(readAccountScopedAiSessions(202, storage), []);
 
       // User 101 reads back own isolated data accurately
-      assert.equal(readAccountScopedAiConfig(101, DEFAULT_AI, storage).apiKey, 'sk-user-101-secret');
+      assert.equal(
+        readAccountScopedAiConfig(101, DEFAULT_AI, storage).apiKey,
+        'sk-user-101-secret',
+      );
       assert.equal(readAccountScopedAiSessions(101, storage)[0]?.title, 'User 101 私密对话');
 
       // Runtime guards filter out corrupted sessions/messages without crashing
@@ -469,7 +488,10 @@ describe('P0-P3 security & architecture regressions', () => {
         false,
       );
       assert.equal(
-        await removeExtensionHostPermission('https://private.example.com:8443', DEFAULT_EXT_SERVER_URL),
+        await removeExtensionHostPermission(
+          'https://private.example.com:8443',
+          DEFAULT_EXT_SERVER_URL,
+        ),
         true,
       );
       assert.deepEqual(removedOrigins, [['http://127.0.0.1/*'], ['https://private.example.com/*']]);
@@ -517,10 +539,7 @@ describe('P0-P3 security & architecture regressions', () => {
         buildAccountScopedStorageKey(WEB_STORAGE_KEYS.AI_CONFIG, null),
         GUEST_AI_CONFIG_STORAGE_KEY,
       );
-      assert.equal(
-        buildPendingBookmarkKey('abc'),
-        getPendingBookmarkStorageKey('abc'),
-      );
+      assert.equal(buildPendingBookmarkKey('abc'), getPendingBookmarkStorageKey('abc'));
       assert.equal(EXTENSION_STORAGE_KEYS.AUTH_TOKEN, EXT_STORAGE_KEYS.AUTH_TOKEN);
 
       // Verify widget, tile size, share TTL type guards, and aligned 100MB upload quota

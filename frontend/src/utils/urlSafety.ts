@@ -19,12 +19,13 @@ export {
 };
 
 const CONTROL_CHARS_RE = /[\u0000-\u001F\u007F]/;
+const ENCODED_DOT_RE = /%2e/i;
 
 /**
  * Validate and sanitize external or asset URLs.
  * - Trims leading/trailing whitespace.
  * - When `allowRelativeOrDataImage` is true, permits:
- *   1. `/uploads/...`, `/api/...` relative paths;
+ *   1. `/uploads/...` relative paths (excluding traversal `..`, `%2e`, and backslashes `\\`);
  *   2. Safe raster `data:image/(png|jpeg|jpg|gif|webp|ico);base64,...` URIs
  *      (explicitly excluding `data:image/svg+xml` and `data:text/html`);
  *   3. Same-origin `blob:` ObjectURLs (`blob:${window.location.origin}/...`);
@@ -42,9 +43,11 @@ export function sanitizeHttpUrl(
 
   if (allowRelativeOrDataImage) {
     if (
-      (trimmed.startsWith('/uploads/') || trimmed.startsWith('/api/')) &&
+      trimmed.startsWith('/uploads/') &&
       !trimmed.startsWith('//') &&
-      !trimmed.includes('..')
+      !trimmed.includes('..') &&
+      !trimmed.includes('\\') &&
+      !ENCODED_DOT_RE.test(trimmed)
     ) {
       return trimmed;
     }
@@ -79,7 +82,7 @@ export function sanitizeHttpUrl(
 }
 
 /**
- * Validate URL safety (allowing relative `/uploads/`, `/api/`, same-origin `blob:`, `idb://`, and raster `data:image/`)
+ * Validate URL safety (allowing relative `/uploads/`, same-origin `blob:`, `idb://`, and raster `data:image/`)
  * and escape characters (`\`, `"`, `'`, `(`, `)`, control chars) for safe CSS `url("...")` interpolation.
  */
 export function escapeCssUrl(rawUrl: string | undefined | null): string {
@@ -101,8 +104,7 @@ export function escapeCssUrl(rawUrl: string | undefined | null): string {
  */
 export function isSameOriginPreviewUrl(url: string, currentOrigin?: string): boolean {
   if (!url) return false;
-  const origin =
-    currentOrigin ?? (typeof window !== 'undefined' ? window.location.origin : '');
+  const origin = currentOrigin ?? (typeof window !== 'undefined' ? window.location.origin : '');
   try {
     const base = origin && origin !== 'null' ? origin : 'http://localhost';
     const parsed = new URL(url, base);

@@ -5,6 +5,7 @@ use axum::{
     http::{header, header::HeaderName, HeaderValue, Method},
     middleware::{self as axum_middleware, Next},
     response::Response,
+    routing::get,
     Router,
 };
 use tower_http::{
@@ -21,6 +22,7 @@ pub mod infra;
 pub mod middleware;
 pub mod models;
 pub mod net_guard;
+pub mod ops;
 pub mod routes;
 pub mod seed;
 pub mod utils;
@@ -35,13 +37,18 @@ use crate::{
 const JSON_API_BODY_LIMIT_BYTES: usize = 1024 * 1024; // 1 MB default for regular JSON APIs
 
 /// Build the local `--healthcheck` probe URL for the configured `HOST` and `PORT`.
-/// Uses IPv6 loopback `[::1]` when listening on `::1` or `::`.
+/// Maps wildcard bind addresses `0.0.0.0` -> `127.0.0.1` and `::` -> `[::1]`,
+/// and probes the actual bound IP/host directly otherwise.
 pub fn healthcheck_probe_url(host: &str, port: u16) -> String {
     let cleaned = host.trim().trim_matches(['[', ']']);
-    if matches!(cleaned, "::1" | "::") {
-        format!("http://[::1]:{port}/api/v1/health")
-    } else {
+    if cleaned.is_empty() || cleaned == "0.0.0.0" {
         format!("http://127.0.0.1:{port}/api/v1/health")
+    } else if cleaned == "::" {
+        format!("http://[::1]:{port}/api/v1/health")
+    } else if cleaned.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("http://[{cleaned}]:{port}/api/v1/health")
+    } else {
+        format!("http://{cleaned}:{port}/api/v1/health")
     }
 }
 
@@ -206,12 +213,17 @@ fn build_cors_layer(config: &AppConfig) -> CorsLayer {
         .allow_credentials(true)
 }
 
+const BASELINE_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https:; img-src 'self' data: blob: https: http:; font-src 'self' data: https:; connect-src 'self' https: http:; frame-src https: http:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
+const BASELINE_PERMISSIONS_POLICY: &str =
+    "camera=(), microphone=(), geolocation=(self), payment=(), usb=()";
+
 async fn global_security_headers(
     State(state): State<Arc<AppState>>,
     req: Request,
     next: Next,
 ) -> Response {
     let mut res = next.run(req).await;
+    state.metrics.record_http_status(res.status().as_u16());
     let headers = res.headers_mut();
     headers
         .entry(header::X_CONTENT_TYPE_OPTIONS)
@@ -222,10 +234,39 @@ async fn global_security_headers(
     headers
         .entry(header::X_FRAME_OPTIONS)
         .or_insert_with(|| HeaderValue::from_static("DENY"));
+    headers
+        .entry(header::CONTENT_SECURITY_POLICY)
+        .or_insert_with(|| HeaderValue::from_static(BASELINE_CSP));
+    headers
+        .entry(HeaderName::from_static("permissions-policy"))
+        .or_insert_with(|| HeaderValue::from_static(BASELINE_PERMISSIONS_POLICY));
     if state.config.cookie_secure {
         headers
             .entry(header::STRICT_TRANSPORT_SECURITY)
             .or_insert_with(|| HeaderValue::from_static("max-age=31536000; includeSubDomains"));
+    }
+    res
+}
+
+async fn spa_cache_headers(req: Request, next: Next) -> Response {
+    let is_hashed_asset = req.uri().path().starts_with("/assets/");
+    let mut res = next.run(req).await;
+    if res.status().is_success() {
+        let is_html = res
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/html"));
+
+        if is_hashed_asset && !is_html {
+            res.headers_mut().insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=31536000, immutable"),
+            );
+        } else if is_html {
+            res.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        }
     }
     res
 }
@@ -256,14 +297,17 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .layer(axum_middleware::from_fn(upload_static_security_headers));
 
     let mut router = Router::new()
+        .route("/metrics", get(routes::metrics_handler))
         .nest("/api/v1", routes::api_router())
         .nest("/uploads", upload_router);
 
     let dist_dir = Path::new(&state.config.frontend_dist_dir);
     let index_html = dist_dir.join("index.html");
     if index_html.is_file() {
-        let spa_service = ServeDir::new(dist_dir).not_found_service(ServeFile::new(index_html));
-        router = router.fallback_service(spa_service);
+        let spa_router = Router::new()
+            .fallback_service(ServeDir::new(dist_dir).fallback(ServeFile::new(index_html)))
+            .layer(axum_middleware::from_fn(spa_cache_headers));
+        router = router.fallback_service(spa_router);
     }
 
     router

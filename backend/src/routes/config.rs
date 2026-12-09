@@ -5,11 +5,11 @@ use axum::{
     routing::{delete, get, post},
     Json, Router,
 };
-use chrono::Utc;
 use sqlx::{Sqlite, Transaction};
 use uuid::Uuid;
 
 use crate::{
+    db,
     error::{AppBytes, AppError, AppJson, AppResult},
     middleware::auth::AuthUser,
     models::{
@@ -101,7 +101,7 @@ async fn get_config(
                 config,
                 version: 0,
                 is_default: true,
-                updated_at: Utc::now().to_rfc3339(),
+                updated_at: db::utc_now_rfc3339(),
             }))
         }
     }
@@ -113,7 +113,7 @@ async fn force_upsert_user_config_tx(
     user_id: &str,
     config_json: &str,
 ) -> AppResult<(i64, String)> {
-    let now = Utc::now().to_rfc3339();
+    let now = db::utc_now_rfc3339();
     let new_version: i64 = sqlx::query_scalar(
         r#"
         INSERT INTO user_configs (user_id, config_json, version, updated_at)
@@ -193,7 +193,7 @@ async fn save_config(
     let config_json = serde_json::to_string(&req.config)
         .map_err(|e| AppError::BadRequest(format!("配置序列化失败: {e}")))?;
 
-    let now = Utc::now().to_rfc3339();
+    let now = db::utc_now_rfc3339();
 
     let version: i64 = match req.expected_version {
         Some(exp) if exp < 0 => {
@@ -273,7 +273,7 @@ async fn save_safety_backup_tx(
 ) -> Result<(), sqlx::Error> {
     let pre_id = Uuid::new_v4().to_string();
     let pre_size = config_json.len() as i64;
-    let pre_now = Utc::now().to_rfc3339();
+    let pre_now = db::utc_now_rfc3339();
     sqlx::query(
         r#"
         INSERT INTO config_backups (id, user_id, note, source, config_json, size_bytes, created_at)
@@ -479,7 +479,7 @@ async fn create_backup(
 
     let id = Uuid::new_v4().to_string();
     let size_bytes = config_json.len() as i64;
-    let created_at = Utc::now().to_rfc3339();
+    let created_at = db::utc_now_rfc3339();
 
     sqlx::query(
         r#"

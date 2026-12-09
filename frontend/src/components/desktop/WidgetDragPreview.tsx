@@ -62,8 +62,7 @@ export function canItemsMerge(
 export function isDockCompatibleItem(item: DesktopItem | undefined): boolean {
   if (!item) return false;
   return (
-    item.size === '1x1' &&
-    (item.type === 'link' || item.type === 'system' || item.type === 'tool')
+    item.size === '1x1' && (item.type === 'link' || item.type === 'system' || item.type === 'tool')
   );
 }
 
@@ -98,12 +97,7 @@ export const WidgetDragPreview: React.FC<WidgetDragPreviewProps> = React.memo(({
     iconSettings.showName,
     iconSettings.nameFontSize,
   );
-  const dims = getTileDimensions(
-    item.size,
-    iconSettings.size,
-    iconSettings.gapX,
-    effectiveGapY,
-  );
+  const dims = getTileDimensions(item.size, iconSettings.size, iconSettings.gapX, effectiveGapY);
 
   const shell = item.shell;
   const isFrameless = shell?.frameless === true;

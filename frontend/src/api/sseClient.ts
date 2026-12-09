@@ -41,7 +41,11 @@ function extractSseErrorMessage(payload: unknown, fallback: string): string {
   if (typeof payload.message === 'string' && payload.message.trim()) {
     return payload.message;
   }
-  if (isPlainRecord(payload.error) && typeof payload.error.message === 'string' && payload.error.message.trim()) {
+  if (
+    isPlainRecord(payload.error) &&
+    typeof payload.error.message === 'string' &&
+    payload.error.message.trim()
+  ) {
     return payload.error.message;
   }
   return fallback;

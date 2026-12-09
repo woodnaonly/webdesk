@@ -19,16 +19,8 @@ import { ApiError } from '@/api/client';
 import { widgetApi } from '@/api/endpoints';
 import { toast } from '@/components/desktop/ToastContainer';
 import { ActionPopover } from '@/components/widgets/ActionPopover';
-import {
-  convertTemp,
-  setCachedWeather,
-  type TempUnit,
-} from '@/components/widgets/weatherCache';
-import type {
-  WeatherCityCandidate,
-  WeatherCoords,
-  WeatherResponse,
-} from '@/types';
+import { convertTemp, setCachedWeather, type TempUnit } from '@/components/widgets/weatherCache';
+import type { WeatherCityCandidate, WeatherCoords, WeatherResponse } from '@/types';
 import {
   POPULAR_CITIES,
   formatCandidateSubtext,
@@ -228,13 +220,7 @@ export const WeatherDetailPopover: React.FC<WeatherDetailPopoverProps> = ({
   const sunsetStr = formatSunClock(todayForecast?.sunset);
 
   return (
-    <ActionPopover
-      open={open}
-      onClose={onClose}
-      anchorEl={anchorEl}
-      width={408}
-      maxHeight={540}
-    >
+    <ActionPopover open={open} onClose={onClose} anchorEl={anchorEl} width={408} maxHeight={540}>
       <div className="flex items-center justify-between px-4 py-3 border-b border-white/12 shrink-0">
         <div className="flex items-center gap-1.5 text-sm font-semibold min-w-0">
           <MapPin className="w-4 h-4 text-sky-400 shrink-0" />
@@ -391,7 +377,10 @@ export const WeatherDetailPopover: React.FC<WeatherDetailPopoverProps> = ({
             </div>
           </div>
 
-          <form onSubmit={(e) => void handleSubmitCitySearch(e)} className="flex items-center gap-2">
+          <form
+            onSubmit={(e) => void handleSubmitCitySearch(e)}
+            className="flex items-center gap-2"
+          >
             <div className="relative flex-1">
               <Search className="w-3.5 h-3.5 text-white/45 absolute left-2.5 top-1/2 -translate-y-1/2" />
               <input

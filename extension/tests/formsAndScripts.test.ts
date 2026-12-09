@@ -4,14 +4,21 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import { DEFAULT_OFFICIAL_SERVER_URL } from '@webdesk/shared';
+import { buildFirefoxExtension, transformManifestForFirefox } from '../scripts/build-firefox.mjs';
+import { generateIcons, renderIcon, validatePngBuffer } from '../scripts/generate-icons.mjs';
 import {
+  assertZip32Bounds,
   buildDeterministicZip,
+  packExtension,
   resolveZipDate,
   toDosDateTime,
 } from '../scripts/pack-extension.mjs';
 import {
   scanHtmlForForbiddenScripts,
+  scanHtmlForInlineEventHandlers,
+  scanHtmlForLinkAssets,
   verifyExtensionManifest,
+  verifyManifestVersionSync,
 } from '../scripts/verify-manifest.mjs';
 import {
   isOptionsServerInputDirty,
@@ -88,9 +95,16 @@ function createTempExtensionFixture(): {
     },
   };
 
-  fs.writeFileSync(path.join(publicDir, 'manifest.json'), JSON.stringify(manifest, null, 2), 'utf8');
+  fs.writeFileSync(
+    path.join(publicDir, 'manifest.json'),
+    JSON.stringify(manifest, null, 2),
+    'utf8',
+  );
   fs.writeFileSync(path.join(distDir, 'manifest.json'), JSON.stringify(manifest, null, 2), 'utf8');
-  fs.writeFileSync(path.join(iconsDir, 'icon-16.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a]));
+  fs.writeFileSync(
+    path.join(iconsDir, 'icon-16.png'),
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a]),
+  );
   fs.writeFileSync(path.join(distDir, 'preload.js'), 'console.log("preload");\n', 'utf8');
   fs.writeFileSync(path.join(distDir, 'background.js'), 'import "./assets/shared.js";\n', 'utf8');
   fs.writeFileSync(path.join(assetsDir, 'shared.js'), 'export const ok = true;\n', 'utf8');
@@ -165,9 +179,15 @@ describe('Extension OptionsApp & PopupApp Pure Form Validation', () => {
     }
 
     // Dirty state helper
-    assert.equal(isOptionsServerInputDirty(`${DEFAULT_OFFICIAL_SERVER_URL}/`, DEFAULT_OFFICIAL_SERVER_URL), false);
+    assert.equal(
+      isOptionsServerInputDirty(`${DEFAULT_OFFICIAL_SERVER_URL}/`, DEFAULT_OFFICIAL_SERVER_URL),
+      false,
+    );
     assert.equal(isOptionsServerInputDirty('ftp://bad', DEFAULT_OFFICIAL_SERVER_URL), true);
-    assert.equal(isOptionsServerInputDirty('https://other.example.com', DEFAULT_OFFICIAL_SERVER_URL), true);
+    assert.equal(
+      isOptionsServerInputDirty('https://other.example.com', DEFAULT_OFFICIAL_SERVER_URL),
+      true,
+    );
   });
 
   it('validates PopupApp bookmark form inputs, rejects unsafe custom icons and missing folders, and normalizes dock size', () => {
@@ -240,7 +260,11 @@ describe('Extension Build Scripts: verify-manifest.mjs & deterministic pack-exte
         verifyDist: true,
         expectedOfficialServerUrl: DEFAULT_OFFICIAL_SERVER_URL,
       });
-      assert.equal(okRes.ok, true, `Expected fixture to pass, errors=${JSON.stringify(okRes.errors)}`);
+      assert.equal(
+        okRes.ok,
+        true,
+        `Expected fixture to pass, errors=${JSON.stringify(okRes.errors)}`,
+      );
 
       // Negative 1: inline <script> inside popup.html
       fs.writeFileSync(
@@ -301,7 +325,9 @@ describe('Extension Build Scripts: verify-manifest.mjs & deterministic pack-exte
       assert.equal(badManifestRes.ok, false);
       assert.ok(badManifestRes.errors.some((e: string) => e.includes("frame-ancestors 'none'")));
       assert.ok(badManifestRes.errors.some((e: string) => e.includes("form-action 'self'")));
-      assert.ok(badManifestRes.errors.some((e: string) => e.includes('DEFAULT_OFFICIAL_SERVER_URL')));
+      assert.ok(
+        badManifestRes.errors.some((e: string) => e.includes('DEFAULT_OFFICIAL_SERVER_URL')),
+      );
 
       // Direct unit check for scanHtmlForForbiddenScripts
       const scanBad = scanHtmlForForbiddenScripts(
@@ -343,7 +369,10 @@ describe('Extension Build Scripts: verify-manifest.mjs & deterministic pack-exte
 
       const entries = parseZipEntrySummaries(zip1.buffer);
       assert.ok(entries.length > 0);
-      assert.ok(entries.every((e) => !e.name.includes('\\')), 'All ZIP paths must be POSIX');
+      assert.ok(
+        entries.every((e) => !e.name.includes('\\')),
+        'All ZIP paths must be POSIX',
+      );
       assert.ok(entries.every((e) => !e.name.endsWith('.map') && !e.name.endsWith('.DS_Store')));
       assert.ok(entries.every((e) => e.dosTime === 0 && e.dosDate === 0x0021));
 
@@ -364,6 +393,282 @@ describe('Extension Build Scripts: verify-manifest.mjs & deterministic pack-exte
       assert.throws(() => resolveZipDate('not-an-epoch'), /Invalid SOURCE_DATE_EPOCH/);
     } finally {
       fixture.cleanup();
+    }
+  });
+
+  it('detects dynamic import(), forbidden SW globals, public/dist manifest parity, missing <link href>, inline on*= handlers, and prerelease version_name rules', () => {
+    const fixture = createTempExtensionFixture();
+    try {
+      // 1. Dynamic import() and forbidden SW globals in background.js
+      fs.writeFileSync(
+        path.join(fixture.distDir, 'background.js'),
+        [
+          'import "./assets/shared.js";',
+          '// Comment mentioning localStorage and eval( should be ignored',
+          'const msg = "XMLHttpRequest in string should be ignored";',
+          'const mod = import("./assets/shared.js");',
+          'const a = localStorage.getItem("x");',
+          'const b = sessionStorage.getItem("y");',
+          'const c = new XMLHttpRequest();',
+          'const d = HTMLElement;',
+          'const e = eval("1+1");',
+          'const f = new Function("return 1");',
+        ].join('\n'),
+        'utf8',
+      );
+      const swBad = verifyExtensionManifest({
+        extensionDir: fixture.extDir,
+        verifyDist: true,
+        expectedOfficialServerUrl: DEFAULT_OFFICIAL_SERVER_URL,
+      });
+      assert.equal(swBad.ok, false);
+      assert.ok(swBad.errors.some((e: string) => e.includes('dynamic import()')));
+      assert.ok(swBad.errors.some((e: string) => e.includes('localStorage')));
+      assert.ok(swBad.errors.some((e: string) => e.includes('sessionStorage')));
+      assert.ok(swBad.errors.some((e: string) => e.includes('XMLHttpRequest')));
+      assert.ok(swBad.errors.some((e: string) => e.includes('HTMLElement')));
+      assert.ok(swBad.errors.some((e: string) => e.includes('eval(')));
+      assert.ok(swBad.errors.some((e: string) => e.includes('new Function(')));
+
+      // Restore clean background.js (comments/strings with forbidden words must NOT false-positive)
+      fs.writeFileSync(
+        path.join(fixture.distDir, 'background.js'),
+        'import "./assets/shared.js";\n// avoid localStorage, eval(, new Function(\nconst s = "import() HTMLElement XMLHttpRequest";\n',
+        'utf8',
+      );
+
+      // 2. <link rel="stylesheet|modulepreload|icon" href> missing asset & external href + inline on*= attribute
+      fs.writeFileSync(
+        path.join(fixture.distDir, 'popup.html'),
+        [
+          '<!doctype html><html><head>',
+          '<link rel="stylesheet" href="./assets/missing.css">',
+          '<link rel="modulepreload" href="https://cdn.evil.example/mod.js">',
+          '<link rel="icon" href="./icons/icon-16.png">',
+          '</head><body>',
+          '<button onclick="alert(1)">Click</button>',
+          '<script type="module" src="./assets/app.js"></script>',
+          '</body></html>',
+        ].join(''),
+        'utf8',
+      );
+      const htmlBad = verifyExtensionManifest({
+        extensionDir: fixture.extDir,
+        verifyDist: true,
+        expectedOfficialServerUrl: DEFAULT_OFFICIAL_SERVER_URL,
+      });
+      assert.equal(htmlBad.ok, false);
+      assert.ok(htmlBad.errors.some((e: string) => e.includes('missing.css')));
+      assert.ok(htmlBad.errors.some((e: string) => e.includes('external <link')));
+      assert.ok(
+        htmlBad.errors.some((e: string) => e.includes('inline event handler attribute "onclick"')),
+      );
+
+      // Direct scanner unit checks
+      assert.equal(
+        scanHtmlForInlineEventHandlers(
+          '<div onload="x()">ok</div><!-- <a onclick="y()"> -->',
+          't.html',
+        ).length,
+        1,
+      );
+      const linkScan = scanHtmlForLinkAssets(
+        '<link rel="stylesheet" href="./a.css"><link rel="icon" href="data:image/png;base64,AA==">',
+        't.html',
+      );
+      assert.equal(linkScan.errors.length, 0);
+      assert.deepEqual(linkScan.localLinkHrefs, [{ rel: 'stylesheet', href: './a.css' }]);
+
+      // Restore popup.html
+      fs.writeFileSync(
+        path.join(fixture.distDir, 'popup.html'),
+        '<!doctype html><html><body><script type="module" src="./assets/app.js"></script></body></html>',
+        'utf8',
+      );
+
+      // 3. public/manifest.json vs dist/manifest.json parity check
+      const distManifest = JSON.parse(
+        fs.readFileSync(path.join(fixture.distDir, 'manifest.json'), 'utf8'),
+      );
+      distManifest.short_name = 'DriftedName';
+      fs.writeFileSync(
+        path.join(fixture.distDir, 'manifest.json'),
+        JSON.stringify(distManifest, null, 2),
+        'utf8',
+      );
+      const parityBad = verifyExtensionManifest({
+        extensionDir: fixture.extDir,
+        verifyDist: true,
+        expectedOfficialServerUrl: DEFAULT_OFFICIAL_SERVER_URL,
+      });
+      assert.equal(parityBad.ok, false);
+      assert.ok(parityBad.errors.some((e: string) => e.includes('Manifest parity mismatch')));
+
+      // 4. Prerelease version_name validation rules
+      assert.deepEqual(
+        verifyManifestVersionSync({ version: '1.2.0', version_name: '1.2.0-rc.1' }, '1.2.0-rc.1'),
+        [],
+      );
+      assert.ok(
+        verifyManifestVersionSync({ version: '1.2.0' }, '1.2.0-rc.1').some((e: string) =>
+          e.includes('Prerelease version mismatch'),
+        ),
+      );
+      assert.ok(
+        verifyManifestVersionSync(
+          { version: '1.2.0-rc.1', version_name: '1.2.0-rc.1' },
+          '1.2.0-rc.1',
+        ).some((e: string) => e.includes('Invalid MV3 manifest.version')),
+      );
+      assert.ok(
+        verifyManifestVersionSync({ version: '1.2.0', version_name: '1.2.0-rc.1' }, '1.2.0').some(
+          (e: string) => e.includes('Stable release version_name mismatch'),
+        ),
+      );
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  it('runs verifyExtensionManifest before zipping in packExtension and enforces ZIP32 bounds', () => {
+    const fixture = createTempExtensionFixture();
+    try {
+      // Valid fixture packs cleanly
+      const packed = packExtension({
+        extensionDir: fixture.extDir,
+        expectedOfficialServerUrl: DEFAULT_OFFICIAL_SERVER_URL,
+      });
+      assert.equal(packed.version, '1.0.0');
+      assert.ok(fs.existsSync(packed.outZipPath));
+
+      // Prerelease version_name is reflected in zip filename
+      const pkg = { name: 'webdesk-chrome-extension', version: '1.2.0-rc.1' };
+      fs.writeFileSync(
+        path.join(fixture.extDir, 'package.json'),
+        JSON.stringify(pkg, null, 2),
+        'utf8',
+      );
+      const manifest = JSON.parse(
+        fs.readFileSync(path.join(fixture.extDir, 'public', 'manifest.json'), 'utf8'),
+      );
+      manifest.version = '1.2.0';
+      manifest.version_name = '1.2.0-rc.1';
+      fs.writeFileSync(
+        path.join(fixture.extDir, 'public', 'manifest.json'),
+        JSON.stringify(manifest, null, 2),
+        'utf8',
+      );
+      fs.writeFileSync(
+        path.join(fixture.distDir, 'manifest.json'),
+        JSON.stringify(manifest, null, 2),
+        'utf8',
+      );
+      const packedRc = packExtension({
+        extensionDir: fixture.extDir,
+        expectedOfficialServerUrl: DEFAULT_OFFICIAL_SERVER_URL,
+      });
+      assert.equal(packedRc.version, '1.2.0-rc.1');
+      assert.ok(packedRc.outZipPath.endsWith('webdesk-extension-v1.2.0-rc.1.zip'));
+
+      // Tampering dist HTML causes packExtension() to fail pre-audit before writing ZIP
+      fs.writeFileSync(
+        path.join(fixture.distDir, 'popup.html'),
+        '<!doctype html><html><body><script>evil()</script></body></html>',
+        'utf8',
+      );
+      assert.throws(
+        () =>
+          packExtension({
+            extensionDir: fixture.extDir,
+            expectedOfficialServerUrl: DEFAULT_OFFICIAL_SERVER_URL,
+          }),
+        /Manifest\/dist audit failed before packing/,
+      );
+
+      // ZIP32 bounds assertions reject entry count > 0xffff and offset/size > 0xffffffff
+      assert.throws(() => assertZip32Bounds({ entryCount: 0x10000 }), /entry count limit exceeded/);
+      assert.throws(() => assertZip32Bounds({ localOffset: 0x100000000 }), /offset limit exceeded/);
+      assert.throws(
+        () => buildDeterministicZip(fixture.distDir, { maxEntries: 1 }),
+        /entry count limit exceeded/,
+      );
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  it('validates PNG IHDR headers/dimensions in generate-icons.mjs and transforms Firefox MV3 manifest', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'webdesk-icons-ff-test-'));
+    try {
+      // 1. Valid generated PNG passes IHDR validation
+      const png32 = renderIcon(32);
+      const validRes = validatePngBuffer(png32, 32);
+      assert.equal(validRes.ok, true);
+      if (validRes.ok) {
+        assert.equal(validRes.width, 32);
+        assert.equal(validRes.height, 32);
+      }
+
+      // Wrong expected dimension fails
+      const wrongDim = validatePngBuffer(png32, 48);
+      assert.equal(wrongDim.ok, false);
+
+      // Corrupted IHDR CRC fails
+      const badCrcBuf = Buffer.from(png32);
+      badCrcBuf[30] ^= 0xff;
+      assert.equal(validatePngBuffer(badCrcBuf, 32).ok, false);
+
+      // Invalid signature / truncated buffer fails
+      assert.equal(validatePngBuffer(Buffer.from('not-a-png'), 16).ok, false);
+
+      // generateIcons regenerates corrupted existing icon files instead of skipping
+      const iconDir = path.join(tmpDir, 'icons');
+      fs.mkdirSync(iconDir, { recursive: true });
+      fs.writeFileSync(path.join(iconDir, 'icon-16.png'), Buffer.from('corrupt-bytes'));
+      const firstRun = generateIcons({ outputDir: iconDir, sizes: [16, 32], silent: true });
+      assert.equal(firstRun.skipped, false);
+      assert.equal(firstRun.files.length, 2);
+
+      // Second run skips because all icons pass IHDR validation
+      const secondRun = generateIcons({ outputDir: iconDir, sizes: [16, 32], silent: true });
+      assert.equal(secondRun.skipped, true);
+
+      // 2. Firefox MV3 manifest transform & isolated dist-firefox build
+      const fixture = createTempExtensionFixture();
+      try {
+        const chromeManifest = JSON.parse(
+          fs.readFileSync(path.join(fixture.distDir, 'manifest.json'), 'utf8'),
+        );
+        const ffManifest = transformManifestForFirefox(chromeManifest);
+        assert.equal('minimum_chrome_version' in ffManifest, false);
+        assert.deepEqual(ffManifest.background, {
+          scripts: ['background.js'],
+          type: 'module',
+        });
+        const gecko = (
+          ffManifest.browser_specific_settings as {
+            gecko: { id: string; strict_min_version: string };
+          }
+        ).gecko;
+        assert.equal(gecko.id, 'webdesk@dyos.top');
+        assert.ok(gecko.strict_min_version);
+
+        // Input Chrome manifest was NOT mutated
+        assert.equal(chromeManifest.minimum_chrome_version, '116');
+        assert.equal(chromeManifest.background.service_worker, 'background.js');
+
+        const ffBuild = buildFirefoxExtension({ extensionDir: fixture.extDir });
+        assert.ok(fs.existsSync(ffBuild.manifestPath));
+        // Chrome dist/manifest.json remains untouched
+        const chromeDistAfter = JSON.parse(
+          fs.readFileSync(path.join(fixture.distDir, 'manifest.json'), 'utf8'),
+        );
+        assert.equal(chromeDistAfter.background.service_worker, 'background.js');
+      } finally {
+        fixture.cleanup();
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });

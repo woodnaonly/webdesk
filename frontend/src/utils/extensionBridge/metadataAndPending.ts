@@ -1,32 +1,32 @@
 import {
-  EXTENSION_STORAGE_KEYS,
   chromeStorageLocalGetByPrefix,
   chromeStorageLocalGetDetailed,
   chromeStorageLocalRemoveAsync,
   chromeStorageLocalSetAsync,
   clearActionFeedbackBadgeTimestamp,
   countPendingBookmarksInStorage,
+  EXTENSION_STORAGE_KEYS,
   enqueuePendingBookmark,
   healStalePendingFeedbackBadge,
   isTransientFeedbackBadgeText,
   isValidPendingExtensionBookmark,
+  type PendingExtensionBookmark,
   readActionBadgeTextSafe,
   safePendingBookmarkCreatedAt,
   syncActionBadgeForCount,
   withPendingQueueLock,
-  type PendingExtensionBookmark,
 } from '@webdesk/shared';
 import type { DesktopPage, UserProfile } from '../../types/index.ts';
 import {
-  MAX_PENDING_EXTENSION_BOOKMARKS,
+  type ChromeStorageChange,
+  type ExtensionMetadata,
+  type ExtensionMetaPage,
+  type ExtensionMetaUser,
   getChromeApi,
   getLastMirroredUser,
   isChromeExtension,
+  MAX_PENDING_EXTENSION_BOOKMARKS,
   setLastMirroredUser,
-  type ChromeStorageChange,
-  type ExtensionMetaPage,
-  type ExtensionMetaUser,
-  type ExtensionMetadata,
 } from './chromeRuntime.ts';
 
 function extractValidMetaUser(raw: unknown): ExtensionMetaUser | null {
@@ -94,10 +94,7 @@ export function flushExtensionMetadataWrites(): Promise<void> {
  *   from `chrome.storage.local` before writing so an older logged-out tab never overwrites
  *   a newly logged-in user with `user: null`.
  */
-export function syncExtensionMetadata(
-  pages: DesktopPage[],
-  user?: UserProfile | null,
-): void {
+export function syncExtensionMetadata(pages: DesktopPage[], user?: UserProfile | null): void {
   const explicitUserProvided = user !== undefined;
   const explicitMetaUser: ExtensionMetaUser | null = user
     ? {
@@ -190,17 +187,17 @@ async function syncOrHealActionBadgeAfterDrain(drainedAny: boolean): Promise<voi
   }
 
   const remaining = await countPendingBookmarksInStorage();
-  if (remaining <= 0) {
-    await clearActionFeedbackBadgeTimestamp();
-    syncActionBadgeForCount(0, false);
+  const currentBadge = await readActionBadgeTextSafe();
+  if (isTransientFeedbackBadgeText(currentBadge)) {
+    // Only heal if stale (respects fresh SW feedback timestamp in `webdesk_feedback_badge_ts`),
+    // preserving an unexpired `'✓'` feedback badge on live drain to 0 so the SW 2.5s timer clears it.
+    await healStalePendingFeedbackBadge();
     return;
   }
 
-  const currentBadge = await readActionBadgeTextSafe();
-  if (isTransientFeedbackBadgeText(currentBadge)) {
-    // Only heal if stale (respects fresh SW feedback timestamp) and reconciles to `remaining`,
-    // never blindly clearing a positive remaining queue count.
-    await healStalePendingFeedbackBadge();
+  if (remaining <= 0) {
+    await clearActionFeedbackBadgeTimestamp();
+    syncActionBadgeForCount(0, false);
     return;
   }
 

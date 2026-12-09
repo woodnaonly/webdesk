@@ -397,29 +397,27 @@ pub(crate) async fn get_daily_quote(
         ));
     }
 
-    if params.refresh.unwrap_or(false) {
-        let refresh_subject = match maybe_user.as_ref() {
-            Some(u) => format!("user:{}", u.user_id),
-            None => format!("ip:{}", client_ip.rate_key),
-        };
-        if !state.widget_rate_limiter.check_and_record(
-            &format!("widget_refresh:quote:{refresh_subject}"),
-            Duration::from_secs(60),
-            QUOTE_FORCE_REFRESH_RATE_LIMIT_PER_MIN,
-        ) {
-            tracing::warn!(
-                event = "widgets.quote.force_refresh_rate_limited",
-                subject = %refresh_subject,
-                "Daily quote force refresh rate limit exceeded (429)"
-            );
-            return Err(AppError::TooManyRequests(
-                "每日一言强制刷新过于频繁，请稍后再试".to_string(),
-            ));
-        }
-    }
-
     let hitokoto_cat = normalize_quote_category(params.category.as_deref());
     let force_refresh = params.refresh.unwrap_or(false) && maybe_user.is_some();
+    if force_refresh {
+        if let Some(user) = maybe_user.as_ref() {
+            let refresh_subject = format!("user:{}", user.user_id);
+            if !state.widget_rate_limiter.check_and_record(
+                &format!("widget_refresh:quote:{refresh_subject}"),
+                Duration::from_secs(60),
+                QUOTE_FORCE_REFRESH_RATE_LIMIT_PER_MIN,
+            ) {
+                tracing::warn!(
+                    event = "widgets.quote.force_refresh_rate_limited",
+                    subject = %refresh_subject,
+                    "Daily quote force refresh rate limit exceeded (429)"
+                );
+                return Err(AppError::TooManyRequests(
+                    "每日一言强制刷新过于频繁，请稍后再试".to_string(),
+                ));
+            }
+        }
+    }
     let cache_key = format!("quote:v1:{}", hitokoto_cat.unwrap_or("all"));
 
     let tiered = TieredCache::memory_only(&state);

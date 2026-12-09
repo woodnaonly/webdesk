@@ -166,8 +166,7 @@ const JsonTreeNode: React.FC<JsonTreeNodeProps> = ({
       : Object.entries(value as Record<string, unknown>);
     const openBracket = isArray ? '[' : '{';
     const closeBracket = isArray ? ']' : '}';
-    const visibleEntries =
-      entries.length > childLimit ? entries.slice(0, childLimit) : entries;
+    const visibleEntries = entries.length > childLimit ? entries.slice(0, childLimit) : entries;
     const remainingEntriesCount = Math.max(0, entries.length - visibleEntries.length);
 
     return (
@@ -309,7 +308,8 @@ const HighlightedJsonCode: React.FC<{ code: string }> = ({ code }) => {
         <div className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/25 bg-amber-500/12 px-2.5 py-1 text-[11px] font-medium text-amber-700 dark:text-amber-300">
           <Zap className="h-3.5 w-3.5 shrink-0" />
           <span>
-            大文本已启用极速渲染模式（{(code.length / 1024).toFixed(1)} KB，已跳过全量语法高亮以保障流畅度）
+            大文本已启用极速渲染模式（{(code.length / 1024).toFixed(1)}{' '}
+            KB，已跳过全量语法高亮以保障流畅度）
           </span>
         </div>
         <pre className="font-mono text-xs leading-relaxed whitespace-pre-wrap break-words text-[var(--mac-text-primary)] select-text">
@@ -638,7 +638,11 @@ export const JsonFormatterModal: React.FC<JsonFormatterModalProps> = ({ onClose 
               onClick={() => void handleCopy()}
               className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-mac hover:brightness-95 dark:hover:brightness-110 text-xs font-medium transition cursor-pointer"
             >
-              {copied ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
+              {copied ? (
+                <Check className="w-3.5 h-3.5 text-emerald-500" />
+              ) : (
+                <Copy className="w-3.5 h-3.5" />
+              )}
               {copied ? '已复制' : '复制'}
             </button>
             <button
@@ -734,7 +738,8 @@ export const JsonFormatterModal: React.FC<JsonFormatterModalProps> = ({ onClose 
                     <div className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/25 bg-sky-500/12 px-2.5 py-1 text-[11px] font-medium text-sky-700 dark:text-sky-300">
                       <Zap className="h-3.5 w-3.5 shrink-0" />
                       <span>
-                        大节点树保护已启用（共 {parsed.nodeCount} 个节点）：自动展开深度限制为 {LARGE_TREE_MAX_AUTO_EXPAND_DEPTH} 层，点击任意分支可按需展开
+                        大节点树保护已启用（共 {parsed.nodeCount} 个节点）：自动展开深度限制为{' '}
+                        {LARGE_TREE_MAX_AUTO_EXPAND_DEPTH} 层，点击任意分支可按需展开
                       </span>
                     </div>
                   )}

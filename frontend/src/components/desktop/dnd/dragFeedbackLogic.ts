@@ -13,8 +13,7 @@ export const TILE_MERGE_DWELL_MS = 420;
 export function isDockCompatibleDesktopItem(item: DesktopItem | undefined): boolean {
   if (!item) return false;
   return (
-    item.size === '1x1' &&
-    (item.type === 'link' || item.type === 'system' || item.type === 'tool')
+    item.size === '1x1' && (item.type === 'link' || item.type === 'system' || item.type === 'tool')
   );
 }
 

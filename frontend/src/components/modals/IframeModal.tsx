@@ -13,6 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import { directoryApi } from '@/api/endpoints';
+import { useCopyToClipboard } from '@/hooks/useCopyToClipboard';
 import type { IframePreviewTarget } from '@/store/useModalStore';
 import { extractDomain, getFaviconUrl, normalizeUrl } from '@/utils/layout';
 import {
@@ -40,7 +41,7 @@ export const IframeModal: React.FC<IframeModalProps> = ({ target, onClose }) => 
   const [iframeLoading, setIframeLoading] = useState(true);
   const [reloadKey, setReloadKey] = useState(0);
   const [isFullscreen, setIsFullscreen] = useState(false);
-  const [copied, setCopied] = useState(false);
+  const { copied, copy } = useCopyToClipboard(1800);
 
   const safeUrl = useMemo(() => {
     if (!target?.url) return '';
@@ -106,15 +107,9 @@ export const IframeModal: React.FC<IframeModalProps> = ({ target, onClose }) => 
     window.open(safeUrl, '_blank', 'noopener,noreferrer');
   }, [safeUrl]);
 
-  const handleCopyUrl = async () => {
+  const handleCopyUrl = () => {
     if (!safeUrl) return;
-    try {
-      await navigator.clipboard.writeText(safeUrl);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1800);
-    } catch {
-      // ignore clipboard errors
-    }
+    void copy(safeUrl);
   };
 
   const handleRefresh = () => {
@@ -176,6 +171,7 @@ export const IframeModal: React.FC<IframeModalProps> = ({ target, onClose }) => 
               type="button"
               onClick={handleRefresh}
               title="刷新小窗网页"
+              aria-label="刷新小窗网页"
               className="p-1.5 rounded-lg text-[var(--mac-text-secondary)] hover:text-[var(--mac-text-primary)] hover:bg-black/6 dark:hover:bg-white/10 transition-colors cursor-pointer"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${iframeLoading ? 'animate-spin' : ''}`} />
@@ -185,8 +181,9 @@ export const IframeModal: React.FC<IframeModalProps> = ({ target, onClose }) => 
           {safeUrl && (
             <button
               type="button"
-              onClick={() => void handleCopyUrl()}
+              onClick={handleCopyUrl}
               title="复制网页链接"
+              aria-label={copied ? '已复制网页链接' : '复制网页链接'}
               className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-medium text-[var(--mac-text-primary)] hover:bg-black/6 dark:hover:bg-white/10 transition-colors cursor-pointer"
             >
               {copied ? (
@@ -209,6 +206,7 @@ export const IframeModal: React.FC<IframeModalProps> = ({ target, onClose }) => 
             type="button"
             onClick={() => setIsFullscreen((v) => !v)}
             title={isFullscreen ? '退出全屏小窗' : '放大至全屏预览'}
+            aria-label={isFullscreen ? '退出全屏小窗' : '放大至全屏预览'}
             className="p-1.5 rounded-lg text-[var(--mac-text-secondary)] hover:text-[var(--mac-text-primary)] hover:bg-black/6 dark:hover:bg-white/10 transition-colors cursor-pointer"
           >
             {isFullscreen ? (
@@ -233,6 +231,7 @@ export const IframeModal: React.FC<IframeModalProps> = ({ target, onClose }) => 
             type="button"
             onClick={onClose}
             title="关闭速览窗 (Esc)"
+            aria-label="关闭速览窗"
             className="p-1.5 rounded-lg text-[var(--mac-text-secondary)] hover:text-red-500 hover:bg-red-500/10 transition-colors cursor-pointer"
           >
             <X className="w-4 h-4" />
@@ -325,10 +324,14 @@ export const IframeModal: React.FC<IframeModalProps> = ({ target, onClose }) => 
                 </button>
                 <button
                   type="button"
-                  onClick={() => void handleCopyUrl()}
+                  onClick={handleCopyUrl}
                   className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl text-xs font-medium bg-white/80 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] cursor-pointer"
                 >
-                  {copied ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
+                  {copied ? (
+                    <Check className="w-3.5 h-3.5 text-emerald-500" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5" />
+                  )}
                   <span>{copied ? '已复制链接' : '复制网址'}</span>
                 </button>
               </div>

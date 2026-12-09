@@ -120,18 +120,99 @@ export function checkActiveWalWrite(
   nowMs = Date.now(),
 ) {
   if (!fs.existsSync(walPath)) {
-    return { active: false, ageMs: null, sizeBytes: 0 };
+    return { active: false, nonEmptyWal: false, ageMs: null, sizeBytes: 0 };
   }
   const stat = fs.statSync(walPath);
   if (!stat.isFile() || stat.size === 0) {
-    return { active: false, ageMs: Math.max(0, nowMs - stat.mtimeMs), sizeBytes: stat.size };
+    return {
+      active: false,
+      nonEmptyWal: false,
+      ageMs: Math.max(0, nowMs - stat.mtimeMs),
+      sizeBytes: stat.size,
+    };
   }
   const ageMs = nowMs - stat.mtimeMs;
   return {
     active: ageMs < activeWindowMs,
+    nonEmptyWal: true,
     ageMs: Math.max(0, Math.round(ageMs)),
     sizeBytes: stat.size,
   };
+}
+
+/**
+ * Probes whether another live process currently holds a SQLite connection/lock on `dbPath`
+ * (even if the process has been idle longer than the 5s WAL mtime window).
+ */
+export async function probeDatabaseExclusiveLock(dbPath) {
+  if (!fs.existsSync(dbPath)) {
+    return { locked: false, reason: null };
+  }
+  let stat;
+  try {
+    stat = fs.statSync(dbPath);
+  } catch {
+    return { locked: false, reason: null };
+  }
+  if (!stat.isFile() || stat.size < 16) {
+    return { locked: false, reason: null };
+  }
+
+  // Verify SQLite magic header before probing so fake/corrupt files do not fail open/closed unexpectedly
+  let headerBuf;
+  try {
+    const fd = fs.openSync(dbPath, 'r');
+    try {
+      headerBuf = Buffer.alloc(16);
+      fs.readSync(fd, headerBuf, 0, 16, 0);
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch (err) {
+    if (err && (err.code === 'EBUSY' || err.code === 'EACCES' || err.code === 'EPERM')) {
+      return { locked: true, reason: err.message };
+    }
+    return { locked: false, reason: null };
+  }
+
+  if (headerBuf.toString('ascii') !== 'SQLite format 3\0') {
+    return { locked: false, reason: null };
+  }
+
+  const { DatabaseSync } = await import('node:sqlite');
+  let db = null;
+  try {
+    db = new DatabaseSync(dbPath);
+    db.exec('PRAGMA busy_timeout = 0;');
+    db.exec('PRAGMA locking_mode = EXCLUSIVE;');
+    db.exec('BEGIN EXCLUSIVE;');
+    db.exec('ROLLBACK;');
+    return { locked: false, reason: null };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    const code = err && typeof err === 'object' ? String(err.errcode ?? err.code ?? '') : '';
+    if (
+      /database is locked|database table is locked|busy|SQLITE_BUSY|SQLITE_LOCKED/i.test(message) ||
+      code === '5' ||
+      code === '6'
+    ) {
+      return { locked: true, reason: message };
+    }
+    return { locked: false, reason: null };
+  } finally {
+    if (db) {
+      try {
+        db.exec('PRAGMA locking_mode = NORMAL;');
+      } catch {
+        // Ignore cleanup errors when database was busy/locked
+      }
+      try {
+        db.close();
+      } catch {
+        // Ignore close errors
+      }
+    }
+  }
 }
 
 function applySafeMode(targetPath, mode) {
@@ -159,7 +240,10 @@ export function ensureSafeDir(dirPath, stopAtDir = null) {
       toEnsure.push(cursor);
     } else {
       // Also enforce safe baseline on the requested leaf directory (and subdirectories inside stopBoundary)
-      if (cursor === resolvedTarget || (stopBoundary && cursor.startsWith(stopBoundary + path.sep))) {
+      if (
+        cursor === resolvedTarget ||
+        (stopBoundary && cursor.startsWith(stopBoundary + path.sep))
+      ) {
         toEnsure.push(cursor);
       }
       break;
@@ -666,7 +750,11 @@ function replaceUploadsAtomically(targetDir, entries) {
 }
 
 export async function applyRestore(verified, archivePath, targetDir, force, options = {}) {
-  const { allowActiveWal = false, activeWalWindowMs = ACTIVE_WAL_WINDOW_MS } = options;
+  const {
+    allowActiveWal = false,
+    activeWalWindowMs = ACTIVE_WAL_WINDOW_MS,
+    replaceUploadsFn = replaceUploadsAtomically,
+  } = options;
   const targetDbPath = path.join(targetDir, 'webdesk.db');
   const walPath = `${targetDbPath}-wal`;
   const shmPath = `${targetDbPath}-shm`;
@@ -677,7 +765,23 @@ export async function applyRestore(verified, archivePath, targetDir, force, opti
     );
   }
 
-  // Guard against restoring over a live SQLite database that is still actively writing to WAL
+  // Guard 1: Check whether a live process currently holds an active SQLite connection/lock
+  // (catches running idle servers even when the -wal mtime is older than 5 seconds).
+  const lockCheck = await probeDatabaseExclusiveLock(targetDbPath);
+  if (lockCheck.locked) {
+    if (!allowActiveWal) {
+      throw new Error(
+        `Refusing to restore: active SQLite database lock detected on "${targetDbPath}" (${lockCheck.reason}). ` +
+          'Stop the running WebDesk server/container (`docker compose stop webdesk`) first, ' +
+          'or pass --allow-active-wal if you are certain no process is using the database.',
+      );
+    }
+    console.warn(
+      `[restore-sqlite] WARN: Overriding active SQLite lock guard (--allow-active-wal) on "${targetDbPath}".`,
+    );
+  }
+
+  // Guard 2: Check whether target SQLite -wal file shows recent writes or uncheckpointed frames
   const walCheck = checkActiveWalWrite(walPath, activeWalWindowMs);
   if (walCheck.active) {
     if (!allowActiveWal) {
@@ -690,6 +794,11 @@ export async function applyRestore(verified, archivePath, targetDir, force, opti
     }
     console.warn(
       `[restore-sqlite] WARN: Overriding active WAL guard (--allow-active-wal); "${walPath}" was modified ${walCheck.ageMs}ms ago.`,
+    );
+  } else if (walCheck.nonEmptyWal) {
+    console.warn(
+      `[restore-sqlite] WARN: Non-empty uncheckpointed WAL detected at "${walPath}" ` +
+        `(${walCheck.sizeBytes} bytes, modified ${walCheck.ageMs}ms ago). Proceeding because no live lock was detected.`,
     );
   }
 
@@ -711,6 +820,9 @@ export async function applyRestore(verified, archivePath, targetDir, force, opti
 
   let effectiveVerified = verified;
   let ownedStagingDir = verified.stagingDir ?? null;
+  let dbRollbackBackupPath = null;
+  let hadPreviousDb = false;
+  let dbOverwritten = false;
 
   try {
     if (!ownedStagingDir) {
@@ -725,16 +837,66 @@ export async function applyRestore(verified, archivePath, targetDir, force, opti
       throw new Error('Staged database entry is unavailable for restore.');
     }
 
+    // Snapshot existing webdesk.db before overwriting so any uploads/ swap failure rolls back cleanly
+    if (fs.existsSync(targetDbPath)) {
+      hadPreviousDb = true;
+      dbRollbackBackupPath = path.join(
+        targetDir,
+        `.webdesk.db.pre-restore-${process.pid}-${Date.now()}`,
+      );
+      fs.copyFileSync(targetDbPath, dbRollbackBackupPath);
+      applySafeMode(dbRollbackBackupPath, SAFE_FILE_MODE);
+    }
+
     copyFileAtomicallyWithSafeMode(dbEntry.stagingPath, targetDbPath);
+    dbOverwritten = true;
     console.log(`[restore-sqlite] Restored SQLite database to: ${targetDbPath}`);
 
     const uploadsTarget = path.join(targetDir, 'uploads');
-    const restoredUploads = replaceUploadsAtomically(targetDir, effectiveVerified.entries);
+    const restoredUploads = replaceUploadsFn(targetDir, effectiveVerified.entries);
     console.log(
       `[restore-sqlite] Atomically replaced ${uploadsTarget} with ${restoredUploads} upload file(s) (dir=0755, file=0644)`,
     );
+
+    if (dbRollbackBackupPath && fs.existsSync(dbRollbackBackupPath)) {
+      fs.rmSync(dbRollbackBackupPath, { force: true });
+      dbRollbackBackupPath = null;
+    }
+
     return { restoredUploads };
+  } catch (err) {
+    if (dbOverwritten) {
+      try {
+        if (hadPreviousDb && dbRollbackBackupPath && fs.existsSync(dbRollbackBackupPath)) {
+          fs.renameSync(dbRollbackBackupPath, targetDbPath);
+          applySafeMode(targetDbPath, SAFE_FILE_MODE);
+          dbRollbackBackupPath = null;
+          console.warn(
+            `[restore-sqlite] Rolled back "${targetDbPath}" to pre-restore snapshot after uploads/ failure.`,
+          );
+        } else if (!hadPreviousDb && fs.existsSync(targetDbPath)) {
+          fs.rmSync(targetDbPath, { force: true });
+          console.warn(
+            `[restore-sqlite] Removed newly restored "${targetDbPath}" after uploads/ failure.`,
+          );
+        }
+      } catch (rollbackErr) {
+        console.error(
+          `[restore-sqlite] ERROR: Failed to roll back "${targetDbPath}": ${
+            rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)
+          }`,
+        );
+      }
+    }
+    throw err;
   } finally {
+    if (dbRollbackBackupPath && fs.existsSync(dbRollbackBackupPath)) {
+      try {
+        fs.rmSync(dbRollbackBackupPath, { force: true });
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
     if (ownedStagingDir && fs.existsSync(ownedStagingDir)) {
       fs.rmSync(ownedStagingDir, { recursive: true, force: true });
     }
@@ -801,8 +963,7 @@ async function main() {
 }
 
 const isDirectExecution =
-  process.argv[1] &&
-  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+  process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 
 if (isDirectExecution) {
   main().catch((err) => {

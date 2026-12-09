@@ -27,10 +27,7 @@ export function getFocusableElements(container: HTMLElement): HTMLElement[] {
  * 2. Moves initial focus inside the modal container (unless an inner `autoFocus` element already holds focus);
  * 3. Strictly cycles `Tab` / `Shift+Tab` among focusable elements within `containerRef`.
  */
-export function useFocusTrap(
-  containerRef: RefObject<HTMLElement | null>,
-  active = true,
-): void {
+export function useFocusTrap(containerRef: RefObject<HTMLElement | null>, active = true): void {
   useEffect(() => {
     if (!active || typeof document === 'undefined' || typeof window === 'undefined') {
       return;

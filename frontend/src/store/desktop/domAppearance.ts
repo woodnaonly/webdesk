@@ -10,14 +10,13 @@ export function computeAppearanceSignature(
   settings: UserSettings,
   allowCustomCss: boolean,
 ): string {
-  const sunsetBit =
-    settings.layout.theme === 'sunset' ? (resolveSunsetIsDark() ? '1' : '0') : '-';
+  const sunsetBit = settings.layout.theme === 'sunset' ? (resolveSunsetIsDark() ? '1' : '0') : '-';
   return [
     settings.layout.theme,
     sunsetBit,
     settings.layout.potatoMode ?? 'auto',
     settings.layout.customFontFamily ?? '',
-    settings.layout.customFontUrl ?? '',
+    allowCustomCss ? (settings.layout.customFontUrl ?? '') : '',
     allowCustomCss ? '1' : '0',
     allowCustomCss ? (settings.layout.customCss ?? '') : '',
     settings.wallpaper.blur,
@@ -49,6 +48,9 @@ export function applyAllDomAppearanceEffects(
 
   applyDomThemeTokens(settings);
   applyPotatoMode(settings.layout.potatoMode ?? 'auto');
-  applyCustomFont(settings.layout.customFontFamily, settings.layout.customFontUrl);
+  applyCustomFont(
+    settings.layout.customFontFamily,
+    allowCustomCss ? settings.layout.customFontUrl : undefined,
+  );
   applyCustomCssToDom(settings.layout.customCss, allowCustomCss);
 }

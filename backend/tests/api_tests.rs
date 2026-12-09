@@ -834,8 +834,9 @@ async fn test_upload_valid_invalid_and_oversized() {
         assert_eq!(svg_res.status(), 422);
     }
 
-    // Oversized > 10MB -> 413
-    let oversized = vec![0xABu8; 10 * 1024 * 1024 + 128];
+    // Oversized > 10MB (with valid PNG header so magic-bytes fail-fast passes) -> 413
+    let mut oversized = vec![0xABu8; 10 * 1024 * 1024 + 128];
+    oversized[..8].copy_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
     let big_body = build_multipart_body(
         boundary,
         Some("wallpaper"),

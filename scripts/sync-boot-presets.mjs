@@ -165,7 +165,9 @@ function runMain() {
 
   for (const arg of args) {
     if (arg !== '--check') {
-      console.error(`[sync-boot-presets] ERROR: Unknown argument "${arg}" (pass --help for usage).`);
+      console.error(
+        `[sync-boot-presets] ERROR: Unknown argument "${arg}" (pass --help for usage).`,
+      );
       process.exit(1);
     }
   }
@@ -216,8 +218,7 @@ function runMain() {
 }
 
 const isDirectExecution =
-  process.argv[1] &&
-  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+  process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 
 if (isDirectExecution) {
   runMain();

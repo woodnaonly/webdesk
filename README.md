@@ -68,10 +68,10 @@ WebDesk 是一套开箱即用的个人云桌面与浏览器新标签页全栈套
 node scripts/init-env.mjs
 
 # 常见快捷场景：
-# - 同机反代部署（自动设置 BIND_HOST=127.0.0.1）：
-node scripts/init-env.mjs --bind-loopback
-# - 本机或内网纯 HTTP 快速体验（自动设置 COOKIE_SECURE=false）：
-node scripts/init-env.mjs --http-local
+# - 同机反代部署（自动设置 BIND_HOST=127.0.0.1 并同步生产域名 CORS_ORIGINS）：
+node scripts/init-env.mjs --bind-loopback --origin=https://desk.example.com
+# - 本机或内网纯 HTTP 自定义端口快速体验（自动设置 COOKIE_SECURE=false 并同步 PORT / CORS_ORIGINS）：
+node scripts/init-env.mjs --http-local --port=8080
 ```
 
 若宿主机未安装 Node.js，也可手动复制模板并填入随机密钥：
@@ -104,11 +104,13 @@ docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 
 ### 可选：极致无特权 Rootless 模式（Kubernetes / 零 Capabilities）
 
-`Dockerfile` 提供末尾显式声明 `USER 1000:1000` 的 `runtime-rootless` 构建目标；`docker-entrypoint.sh` 在非 root 分支下会自动执行 `test -r -w -x` 可写性预检并在权限异常时给出精确修复指令：
+`Dockerfile` 将默认的 `runtime`（`setpriv` 降权）作为末尾默认构建目标以确保普通 `docker build .` 兼容宿主机默认卷，同时在前面提供显式声明 `USER 1000:1000` 的 `runtime-rootless` 构建目标，并在 GHCR 同步发布 `-rootless` 多架构镜像标签（如 `ghcr.io/woodnaonly/webdesk:latest-rootless`）；`docker-entrypoint.sh` 在非 root 分支下会自动执行 `test -r -w -x` 可写性预检并在权限异常时给出精确修复指令：
 
 ```bash
 mkdir -p ./data/uploads ./data/.uploads_tmp
 chown -R 1000:1000 ./data
+# 直接拉取 GHCR rootless 镜像：在 .env 中设置 WEBDESK_IMAGE=ghcr.io/woodnaonly/webdesk:latest-rootless
+# 或本地从源码构建：
 DOCKER_TARGET=runtime-rootless docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 ```
 
@@ -123,11 +125,13 @@ DOCKER_TARGET=runtime-rootless docker compose -f docker-compose.yml -f docker-co
 | `PORT` | `3000` | 否 | 宿主机对外映射端口（容器内部固定监听 `3000`） |
 | `MEM_LIMIT` | `512m` | 否 | Docker Compose 容器内存硬上限 |
 | `WEBDESK_ENV` | `production` | 推荐 | 设为 `production` 时强制启用高强度密钥门禁，且禁止同时开启 `DEV_MODE=true` |
-| `JWT_SECRET` | 无 | **是** | HS256 JWT 签名密钥（长度 >= 32 字节，严禁与 `AI_ENCRYPTION_KEY` 相同） |
-| `AI_ENCRYPTION_KEY` | 无 | **是** | 云端 AI Key AES-256-GCM 主密钥（长度 >= 32 字节，严禁与 `JWT_SECRET` 相同） |
+| `JWT_SECRET` | 无 | **是** | HS256 JWT 签名密钥（>= 32 字节，严禁与 `AI_ENCRYPTION_KEY` 相同；也支持 `JWT_SECRET_FILE`） |
+| `JWT_SECRET_FILE` / `JWT_SECRET_PREVIOUS` | 空 | 否 | Docker Secrets 密钥文件路径（`*_FILE`）与上一代轮换密钥（`*_PREVIOUS` / `*_PREVIOUS_FILE`） |
+| `AI_ENCRYPTION_KEY` | 无 | **是** | 云端 AI Key AES-256-GCM 主密钥（>= 32 字节，严禁与 `JWT_SECRET` 相同；也支持 `AI_ENCRYPTION_KEY_FILE`） |
+| `AI_ENCRYPTION_KEY_FILE` / `AI_ENCRYPTION_KEY_PREVIOUS` | 空 | 否 | Docker Secrets 密钥文件路径与上一代轮换密钥（解密后自动透明升级为新密钥密文） |
 | `JWT_EXPIRES_DAYS` | `7` | 否 | JWT 会话有效天数（`1..=365`） |
 | `COOKIE_SECURE` | `true`（Compose） | 推荐 | HTTPS 公网部署保持 `true`；纯 HTTP 调试需设为 `false` |
-| `CORS_ORIGINS` | `http://localhost:3000,http://127.0.0.1:3000` | 推荐 | 允许跨域的 Web 来源白名单（英文逗号分隔，禁止 `*`） |
+| `CORS_ORIGINS` | `http://localhost:3000,http://127.0.0.1:3000` | 推荐 | 允许跨域与 Cookie CSRF 校验的 Web 来源白名单（逗号分隔，禁止 `*`；严格同源自动放行） |
 | `ALLOWED_EXTENSION_IDS` | `gcjapfhfjkajhphodmbapdfgafoodajg` | 否 | 允许跨域访问的浏览器扩展 ID 白名单（英文逗号分隔） |
 | `ALLOW_REGISTRATION` | `true` | 否 | 是否允许新用户注册；个人私有实例在首号注册完成后可设为 `false` |
 | `MAX_USERS` | 空（不限制） | 否 | 可选最大注册用户数上限（例如个人单用户设为 `1`） |
@@ -137,15 +141,39 @@ DOCKER_TARGET=runtime-rootless docker compose -f docker-compose.yml -f docker-co
 | `UPLOAD_RATE_LIMIT_PER_MIN` | `20` | 否 | 文件上传接口每分钟滑动窗口请求上限 |
 | `ARGON2_MAX_CONCURRENCY` | `6` | 否 | Argon2id 密码哈希/校验并发信号量上限（`1..=64`） |
 | `AI_REQUIRE_AUTH_FOR_PROXY` | `true` | 推荐 | 要求登录才可调用 `POST /api/v1/ai/chat`，防公网匿名滥用 |
-| `AI_CHAT_RATE_LIMIT_PER_MIN` | `30` | 否 | AI 对话代理单 IP 每分钟请求上限 |
+| `AI_CHAT_RATE_LIMIT_PER_MIN` | `30` | 否 | AI 对话代理每分钟限流上限（已登录按用户计数，匿名按 IP 计数） |
 | `AI_MAX_CONCURRENT_STREAMS` | `32` | 否 | AI 对话代理全局并发请求上限（覆盖流式与非流式） |
 | `DIRECTORY_PROXY_RATE_LIMIT_PER_MIN` | `60` | 否 | 站点图标抓取与小窗嵌入预检接口每分钟限流上限 |
-| `DAILY_HOT_API_URL` | 空 | 否 | 可选外置 `DailyHotApi` 地址；未配置或失败时自动回退 Rust 原生抓取 |
-| `AI_ALLOW_LOCAL_BASE_URL` | `false` | 否 | 是否允许 AI 代理访问本机/内网模型服务（公网务必保持 `false`） |
-| `AI_ALLOWED_LOCAL_PORTS` | `11434,1234` | 否 | `AI_ALLOW_LOCAL_BASE_URL=true` 时允许访问的本机端口白名单（Ollama / LM Studio） |
+| `DAILY_HOT_API_URL` | 空 | 否 | 可选外置 `DailyHotApi` 地址（允许 Docker 私网容器如 `http://dailyhot:6688`，仍阻断云元数据 IP；失败自动回退原生抓取） |
+| `AI_ALLOW_LOCAL_BASE_URL` | `false` | 否 | 是否允许 AI 代理通过 `http://` 访问本机/白名单内网模型（公网地址强制 `https://`，公网部署务必保持 `false`） |
+| `AI_ALLOWED_LOCAL_PORTS` | `11434,1234` | 否 | `AI_ALLOW_LOCAL_BASE_URL=true` 时允许访问的目标端口白名单（Ollama / LM Studio） |
+| `AI_ALLOWED_LOCAL_HOSTS` | 空（仅回环） | 否 | `AI_ALLOW_LOCAL_BASE_URL=true` 时额外放行的内网主机名/IP 白名单（如 `host.docker.internal,192.168.1.50`） |
 | `DATABASE_URL` | `sqlite:/app/data/webdesk.db?mode=rwc` | 否 | SQLite 连接串（入口脚本自动推导数据目录与 DB 前缀权限） |
 | `UPLOAD_DIR` | `/app/data/uploads` | 否 | 上传目录（入口脚本自动同步维护同级 `.<basename>_tmp` 暂存目录权限） |
 | `RUST_LOG` | `info` | 否 | 服务端日志级别（`trace \| debug \| info \| warn \| error`） |
+| `LOG_FORMAT` | `text` | 否 | 服务端日志格式（`text` 文本 \| `json` 单行结构化 JSON） |
+| `METRICS_TOKEN` | 空（关闭） | 否 | 可选 Prometheus `/metrics` 与 `/api/v1/metrics` 鉴权令牌（未设置时返回 `404`） |
+
+### 内置 Rust 运维 CLI 与 Docker Secrets
+
+无需在宿主机安装 Node.js 或 `sqlite3`，可直接通过容器内的 `/app/webdesk-backend`（或本地构建二进制）执行零依赖运维命令：
+
+```bash
+# 1. 在线热备份 SQLite 单文件快照（VACUUM INTO，拒绝覆盖已存在文件）
+docker compose exec webdesk /app/webdesk-backend --backup /app/data/webdesk-backup.db
+
+# 2. 忘记密码时重置账号密码（Argon2id 哈希并自增 token_version 立即吊销全部旧会话）
+docker compose exec -e WEBDESK_NEW_PASSWORD='NewStrongPassword!' webdesk \
+  /app/webdesk-backend --reset-password alice
+
+# 3. 零依赖生成高熵 .env 文件（等效于 node scripts/init-env.mjs）
+docker run --rm -v "$PWD:/out" ghcr.io/woodnaonly/webdesk:latest --init-env /out/.env
+
+# 4. 内置健康检查探针（仅在 /api/v1/health 返回 HTTP 200 时退出 0）
+docker compose exec webdesk /app/webdesk-backend --healthcheck
+```
+
+> **Docker Secrets 与无停机密钥轮换**：支持通过 `JWT_SECRET_FILE` / `AI_ENCRYPTION_KEY_FILE` 从只读文件（如 `/run/secrets/jwt_secret`）加载密钥；轮换密钥时，将旧密钥移入 `JWT_SECRET_PREVIOUS` / `AI_ENCRYPTION_KEY_PREVIOUS` 并填入新密钥重启即可平滑过渡。
 
 ---
 
@@ -157,13 +185,14 @@ DOCKER_TARGET=runtime-rootless docker compose -f docker-compose.yml -f docker-co
 
 ```nginx
 server {
-    listen 443 ssl http2;
+    listen 443 ssl;
+    http2 on;
     server_name desk.example.com;
 
     # ssl_certificate / ssl_certificate_key ...
     client_max_body_size 2m;
 
-    # 1. AI 流式对话 SSE：关闭代理缓冲
+    # 1. AI 流式对话 SSE：关闭代理缓冲并放宽长推理流读超时
     location = /api/v1/ai/chat {
         proxy_pass http://127.0.0.1:3000;
         proxy_http_version 1.1;
@@ -175,13 +204,14 @@ server {
         proxy_buffering off;
         proxy_cache off;
         chunked_transfer_encoding on;
-        proxy_read_timeout 300s;
+        proxy_read_timeout 600s;
     }
 
     # 2. 图片上传接口：对齐后端 12MB 路由限额
     location = /api/v1/upload {
         client_max_body_size 12m;
         proxy_pass http://127.0.0.1:3000;
+        proxy_http_version 1.1;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -204,26 +234,40 @@ server {
 
 ```caddyfile
 desk.example.com {
-    encode zstd gzip
+    # 排除 AI SSE 接口压缩，避免压缩缓冲区阻塞实时流式输出
+    @not_ai not path /api/v1/ai/chat
+    encode @not_ai zstd gzip
 
-    # 上传接口放行 12MB，常规路由保持精简限额
-    @upload path /api/v1/upload
-    request_body @upload {
-        max_size 12MB
-    }
-
-    # AI 流式对话接口：flush_interval -1 立即透传每个 SSE 块
+    # 1. AI 流式对话接口：flush_interval -1 立即透传每个 SSE 块并放宽长推理超时
     handle /api/v1/ai/chat {
+        request_body {
+            max_size 2MB
+        }
         reverse_proxy 127.0.0.1:3000 {
             flush_interval -1
             header_up X-Real-IP {remote_host}
             transport http {
-                response_header_timeout 300s
+                response_header_timeout 600s
+                read_timeout 600s
             }
         }
     }
 
+    # 2. 上传接口放行 12MB
+    handle /api/v1/upload {
+        request_body {
+            max_size 12MB
+        }
+        reverse_proxy 127.0.0.1:3000 {
+            header_up X-Real-IP {remote_host}
+        }
+    }
+
+    # 3. 其余路由保持 2MB 精简请求体上限
     handle {
+        request_body {
+            max_size 2MB
+        }
         reverse_proxy 127.0.0.1:3000 {
             header_up X-Real-IP {remote_host}
         }
@@ -233,7 +277,7 @@ desk.example.com {
 
 ### 3. Traefik v3（Docker Labels 动态配置示例）
 
-将以下 `labels` 与反代网络追加至 `docker-compose.override.yml`（Traefik 默认透传 SSE 流，按需配置上传限额中间件）：
+将以下 `labels` 与反代网络追加至 `docker-compose.override.yml`（Traefik 默认透传 SSE 流；**务必在 `.env` 中设置 `TRUST_PROXY_HEADERS=true` 并将 `traefik-public` 所在 Docker 网段加入 `TRUSTED_PROXIES`**，例如 `TRUSTED_PROXIES=127.0.0.1/32,::1/128,172.16.0.0/12`，以便后端准确解析真实客户端 IP）：
 
 ```yaml
 services:
@@ -246,7 +290,7 @@ services:
       - "traefik.http.routers.webdesk.entrypoints=websecure"
       - "traefik.http.routers.webdesk.tls.certresolver=letsencrypt"
       - "traefik.http.services.webdesk.loadbalancer.server.port=3000"
-      - "traefik.http.services.webdesk.loadbalancer.responseforwarding.flushinterval=100ms"
+      - "traefik.http.services.webdesk.loadbalancer.responseforwarding.flushinterval=-1"
       - "traefik.http.middlewares.webdesk-buffering.buffering.maxRequestBodyBytes=12582912"
       - "traefik.http.routers.webdesk.middlewares=webdesk-buffering"
 
@@ -308,6 +352,8 @@ node scripts/restore-sqlite.mjs --archive=./backups/webdesk-full-YYYYMMDD-HHMMSS
 
 ### Linux / macOS 定时热备（`crontab -e`）
 
+> **权限提示**：容器内进程以 UID `1000`（`webdesk`）运行并持有 `./data/webdesk.db` 及 `-wal`/`-shm` 属主。建议优先以 **UID `1000` 用户**运行下方定时任务（与容器文件属主一致，且不会产生 root 属主的 WAL/SHM 侧车文件）；若必须通过 `root` 的 crontab 执行，请确认 `./data` 权限或改用容器内置 `--backup` CLI。
+
 ```cron
 # 每天凌晨 03:15 执行 WebDesk 在线热备并保留最近 14 天归档
 15 3 * * * cd /opt/webdesk && /usr/bin/node scripts/backup-sqlite.mjs --db=./data/webdesk.db --out-dir=./backups --keep-days=14 >> /var/log/webdesk-backup.log 2>&1
@@ -352,7 +398,7 @@ pnpm dev
 pnpm dev -- --with-extension
 ```
 
-> **Windows 提示**：`scripts/dev-all.mjs` 会自动探测 `%USERPROFILE%\.cargo\bin` 并注入子进程 `PATH`，无需每次手工修改终端环境变量；POSIX 平台则通过独立进程组与 5 秒强杀兜底确保 `Ctrl+C` 不遗留孤儿 `webdesk-backend` 进程。
+> **Windows 提示**：`scripts/dev-all.mjs` 与 `scripts/run-cargo.mjs` 会自动探测 `%USERPROFILE%\.cargo\bin` 并注入子进程 `PATH`，无需每次手工修改终端环境变量；POSIX 平台则通过独立进程组与 5 秒强杀兜底确保 `Ctrl+C` 不遗留孤儿 `webdesk-backend` 进程。
 
 ### 常用工程命令
 

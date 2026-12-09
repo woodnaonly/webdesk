@@ -1,5 +1,6 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo } from 'react';
 import { Bot, Check, Copy, User } from 'lucide-react';
+import { useCopyToClipboard } from '@/hooks/useCopyToClipboard';
 import type { AiRole } from '@/types';
 import { sanitizeHttpUrl } from '@/utils/urlSafety';
 
@@ -9,16 +10,10 @@ interface CodeBlockProps {
 }
 
 const CodeBlock: React.FC<CodeBlockProps> = React.memo(({ language, code }) => {
-  const [copied, setCopied] = useState(false);
+  const { copied, copy } = useCopyToClipboard(1600);
 
-  const handleCopy = async () => {
-    try {
-      await navigator.clipboard.writeText(code);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1600);
-    } catch {
-      // ignore clipboard errors
-    }
+  const handleCopy = () => {
+    void copy(code);
   };
 
   return (
@@ -27,7 +22,7 @@ const CodeBlock: React.FC<CodeBlockProps> = React.memo(({ language, code }) => {
         <span className="font-mono lowercase">{language || 'text'}</span>
         <button
           type="button"
-          onClick={() => void handleCopy()}
+          onClick={handleCopy}
           className="inline-flex items-center gap-1 text-slate-300 hover:text-white transition cursor-pointer"
         >
           {copied ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
@@ -136,11 +131,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(
         const openFenceMatch = /(?:^|\r?\n)```/.exec(remaining);
         if (openFenceMatch) {
           const matchPos = openFenceMatch.index;
-          const prefixLen = remaining.startsWith('```')
-            ? 0
-            : remaining[matchPos] === '\r'
-              ? 2
-              : 1;
+          const prefixLen = remaining.startsWith('```') ? 0 : remaining[matchPos] === '\r' ? 2 : 1;
           const fenceStart = matchPos + prefixLen;
           if (fenceStart > 0) {
             parts.push({ type: 'text', content: remaining.slice(0, fenceStart) });
@@ -233,18 +224,12 @@ export interface ChatMessageBubbleProps {
 
 export const ChatMessageBubble: React.FC<ChatMessageBubbleProps> = React.memo(
   ({ role, content, isStreaming }) => {
-    const [copied, setCopied] = useState(false);
+    const { copied, copy } = useCopyToClipboard(1500);
     const isUser = role === 'user';
 
-    const handleCopy = async () => {
+    const handleCopy = () => {
       if (!content) return;
-      try {
-        await navigator.clipboard.writeText(content);
-        setCopied(true);
-        window.setTimeout(() => setCopied(false), 1500);
-      } catch {
-        // ignore clipboard errors
-      }
+      void copy(content);
     };
 
     return (
@@ -281,7 +266,7 @@ export const ChatMessageBubble: React.FC<ChatMessageBubbleProps> = React.memo(
             <div className="mt-1.5 pt-1 border-t border-[var(--mac-divider)] flex items-center justify-end">
               <button
                 type="button"
-                onClick={() => void handleCopy()}
+                onClick={handleCopy}
                 className="inline-flex items-center gap-1 text-[10px] text-[var(--mac-text-secondary)] hover:text-[#1890ff] cursor-pointer"
               >
                 {copied ? (

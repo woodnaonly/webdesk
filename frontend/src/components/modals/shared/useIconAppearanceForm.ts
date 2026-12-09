@@ -1,10 +1,7 @@
 import { useCallback, useState } from 'react';
 import { directoryApi } from '@/api/endpoints';
 import { CUSTOM_ICON_BG_SWATCHES } from '@/data/defaultPresets';
-import {
-  useIconFileUpload,
-  type IconUploadMessageOverrides,
-} from '@/hooks/useIconFileUpload';
+import { useIconFileUpload, type IconUploadMessageOverrides } from '@/hooks/useIconFileUpload';
 import { useIdbAssetUrl } from '@/hooks/useIdbAssetUrl';
 import type { ItemSize } from '@/types';
 import { resolveAssetUrl } from '@/utils/extensionBridge';
@@ -42,8 +39,7 @@ const DEFAULT_FETCH_MESSAGES = {
   invalidUrl: '请先输入有效的网站地址',
   fetched: '已自动抓取站点图标与信息',
   faviconFallback: '已使用站点默认 Favicon',
-  iconifyApplied: (iconifyId: string) =>
-    `已应用矢量图标 ${iconifyId} 并安全光栅化为 2x 高清位图`,
+  iconifyApplied: (iconifyId: string) => `已应用矢量图标 ${iconifyId} 并安全光栅化为 2x 高清位图`,
 };
 
 export function useIconAppearanceForm({

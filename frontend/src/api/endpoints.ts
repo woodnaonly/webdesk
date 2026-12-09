@@ -105,8 +105,7 @@ export const configApi = {
     apiRequest<SaveConfigResponse>('/config', { method: 'PUT', body: req }),
   resetSettings: () =>
     apiRequest<ResetConfigResponse>('/config/reset-settings', { method: 'POST' }),
-  resetIcons: () =>
-    apiRequest<ResetConfigResponse>('/config/reset-icons', { method: 'POST' }),
+  resetIcons: () => apiRequest<ResetConfigResponse>('/config/reset-icons', { method: 'POST' }),
 };
 
 // ============================================================================

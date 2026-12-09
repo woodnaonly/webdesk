@@ -7,13 +7,101 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
+import zlib from 'node:zlib';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+export const ICON_SIZES = [16, 32, 48, 128];
+export const PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+
+const VALID_PNG_BIT_DEPTHS = new Set([1, 2, 4, 8, 16]);
+const VALID_PNG_COLOR_TYPES = new Set([0, 2, 3, 4, 6]);
 const OUTPUT_DIR = path.resolve(__dirname, '../public/icons');
-const SIZES = [16, 32, 48, 128];
+const SIZES = ICON_SIZES;
+
+/**
+ * Validate PNG signature, IHDR chunk structure, CRC32 checksum, color/bit-depth metadata,
+ * and exact pixel dimensions (`expectedSize` x `expectedSize` when provided).
+ */
+export function validatePngBuffer(buffer, expectedSize) {
+  if (!Buffer.isBuffer(buffer) && !(buffer instanceof Uint8Array)) {
+    return { ok: false, error: 'Expected Buffer or Uint8Array' };
+  }
+  const buf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer);
+  if (buf.length < 33) {
+    return { ok: false, error: `PNG too short (${buf.length} bytes < 33 bytes minimum)` };
+  }
+  if (!buf.subarray(0, 8).equals(PNG_SIGNATURE)) {
+    return { ok: false, error: 'Invalid PNG magic signature' };
+  }
+
+  const ihdrLen = buf.readUInt32BE(8);
+  const ihdrType = buf.subarray(12, 16).toString('ascii');
+  if (ihdrLen !== 13 || ihdrType !== 'IHDR') {
+    return {
+      ok: false,
+      error: `Invalid PNG IHDR header (length=${ihdrLen}, type=${JSON.stringify(ihdrType)})`,
+    };
+  }
+
+  const expectedCrc = zlib.crc32(buf.subarray(12, 29)) >>> 0;
+  const actualCrc = buf.readUInt32BE(29);
+  if (actualCrc !== expectedCrc) {
+    return {
+      ok: false,
+      error: `IHDR CRC mismatch (expected 0x${expectedCrc.toString(16)}, got 0x${actualCrc.toString(16)})`,
+    };
+  }
+
+  const width = buf.readUInt32BE(16);
+  const height = buf.readUInt32BE(20);
+  const bitDepth = buf[24];
+  const colorType = buf[25];
+
+  if (width <= 0 || height <= 0) {
+    return { ok: false, error: `Invalid PNG dimensions: ${width}x${height}` };
+  }
+  if (!VALID_PNG_BIT_DEPTHS.has(bitDepth) || !VALID_PNG_COLOR_TYPES.has(colorType)) {
+    return {
+      ok: false,
+      error: `Invalid PNG IHDR format (bitDepth=${bitDepth}, colorType=${colorType})`,
+    };
+  }
+  if (typeof expectedSize === 'number' && (width !== expectedSize || height !== expectedSize)) {
+    return {
+      ok: false,
+      error: `PNG dimension mismatch: expected ${expectedSize}x${expectedSize}, got ${width}x${height}`,
+    };
+  }
+
+  return { ok: true, width, height, bitDepth, colorType };
+}
+
+export function validatePngFile(filePath, expectedSize) {
+  try {
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile() || stat.size < 33) {
+      return { ok: false, error: `Invalid or truncated PNG file: ${filePath}` };
+    }
+    const headerBuf = Buffer.alloc(33);
+    const fd = fs.openSync(filePath, 'r');
+    try {
+      const bytesRead = fs.readSync(fd, headerBuf, 0, 33, 0);
+      if (bytesRead < 33) {
+        return { ok: false, error: `Truncated PNG header in ${filePath}` };
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+    return validatePngBuffer(headerBuf, expectedSize);
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
 
 // ============================================================================
 // Minimal Standard PNG Encoder (RGBA 8-bit, built-in zlib.crc32 + deflate)
@@ -31,7 +119,7 @@ function makeChunk(type, data) {
   return Buffer.concat([lenBuf, typeBuf, data, crcBuf]);
 }
 
-function encodePng(width, height, rgba) {
+export function encodePng(width, height, rgba) {
   const signature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 
   const ihdr = Buffer.alloc(13);
@@ -286,7 +374,7 @@ function sampleIconPixel(u, v, size) {
   return color;
 }
 
-function renderIcon(size) {
+export function renderIcon(size) {
   const rgba = Buffer.alloc(size * size * 4);
   const ss = size <= 32 ? 4 : 3; // supersampling grid per pixel
   const invTotal = 1 / (ss * ss);
@@ -329,34 +417,56 @@ function renderIcon(size) {
   return encodePng(size, size, rgba);
 }
 
-function allTargetIconsExist() {
-  return SIZES.every((size) => {
-    const filePath = path.join(OUTPUT_DIR, `icon-${size}.png`);
-    try {
-      const stat = fs.statSync(filePath);
-      return stat.isFile() && stat.size > 0;
-    } catch {
-      return false;
-    }
+export function allTargetIconsExist(outputDir = OUTPUT_DIR, sizes = SIZES) {
+  return sizes.every((size) => {
+    const filePath = path.join(outputDir, `icon-${size}.png`);
+    return validatePngFile(filePath, size).ok;
   });
+}
+
+export function generateIcons(options = {}) {
+  const outputDir = options.outputDir ?? OUTPUT_DIR;
+  const sizes = options.sizes ?? SIZES;
+  const forceRegenerate = Boolean(options.force);
+  const silent = Boolean(options.silent);
+
+  if (!forceRegenerate && allTargetIconsExist(outputDir, sizes)) {
+    if (!silent) {
+      console.log(
+        `[generate-icons] Skipped — all target icons (${sizes.map((s) => `icon-${s}.png`).join(', ')}) passed PNG IHDR validation (pass --force to regenerate).`,
+      );
+    }
+    return { skipped: true, files: [] };
+  }
+
+  fs.mkdirSync(outputDir, { recursive: true });
+  const generated = [];
+  for (const size of sizes) {
+    const pngBuffer = renderIcon(size);
+    const check = validatePngBuffer(pngBuffer, size);
+    if (!check.ok) {
+      throw new Error(`Generated invalid PNG for icon-${size}.png: ${check.error}`);
+    }
+    const filePath = path.join(outputDir, `icon-${size}.png`);
+    fs.writeFileSync(filePath, pngBuffer);
+    generated.push(filePath);
+    if (!silent) {
+      console.log(
+        `Generated ${path.relative(process.cwd(), filePath)} (${size}x${size}, ${pngBuffer.length} bytes)`,
+      );
+    }
+  }
+  return { skipped: false, files: generated };
 }
 
 function main() {
   const forceRegenerate = process.argv.slice(2).includes('--force');
-  if (!forceRegenerate && allTargetIconsExist()) {
-    console.log(
-      `[generate-icons] Skipped — all target icons (${SIZES.map((s) => `icon-${s}.png`).join(', ')}) already exist (pass --force to regenerate).`,
-    );
-    return;
-  }
-
-  fs.mkdirSync(OUTPUT_DIR, { recursive: true });
-  for (const size of SIZES) {
-    const pngBuffer = renderIcon(size);
-    const filePath = path.join(OUTPUT_DIR, `icon-${size}.png`);
-    fs.writeFileSync(filePath, pngBuffer);
-    console.log(`Generated ${path.relative(process.cwd(), filePath)} (${size}x${size}, ${pngBuffer.length} bytes)`);
-  }
+  generateIcons({ force: forceRegenerate });
 }
 
-main();
+const isDirectExecution =
+  process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+
+if (isDirectExecution) {
+  main();
+}

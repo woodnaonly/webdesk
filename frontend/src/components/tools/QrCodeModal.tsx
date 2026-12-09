@@ -346,7 +346,9 @@ export const QrCodeModal: React.FC<QrCodeModalProps> = ({ onClose }) => {
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between text-xs">
                   <span>导出尺寸</span>
-                  <span className="font-mono text-[var(--mac-text-secondary)]">{size} × {size} px</span>
+                  <span className="font-mono text-[var(--mac-text-secondary)]">
+                    {size} × {size} px
+                  </span>
                 </div>
                 <input
                   type="range"

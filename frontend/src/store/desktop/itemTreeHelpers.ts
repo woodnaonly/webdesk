@@ -131,7 +131,5 @@ export function computeMergedFolderPageItems(
       { ...source, size: '1x1' },
     ],
   };
-  return pageItems
-    .filter((i) => i.id !== sourceId)
-    .map((i) => (i.id === targetId ? newFolder : i));
+  return pageItems.filter((i) => i.id !== sourceId).map((i) => (i.id === targetId ? newFolder : i));
 }

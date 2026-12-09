@@ -47,10 +47,12 @@ export interface ToolRegistryEntry {
 
 function invokeTrigger(trigger: ToolTriggerDescriptor): void {
   if (trigger.kind === 'modal') {
-    useModalStore.getState().openModal(
-      trigger.modalId,
-      trigger.settingsTab ? { settingsTab: trigger.settingsTab } : undefined,
-    );
+    useModalStore
+      .getState()
+      .openModal(
+        trigger.modalId,
+        trigger.settingsTab ? { settingsTab: trigger.settingsTab } : undefined,
+      );
     return;
   }
   if (typeof window !== 'undefined') {
@@ -94,7 +96,17 @@ export const TOOL_REGISTRY: Record<ToolId, ToolRegistryEntry> = {
     name: '系统设置',
     description: '管理打开方式、搜索栏、图标网格、时钟、壁纸、布局、云备份与高级个性化',
     category: 'system',
-    keywords: ['设置', '偏好', '配置', '系统设置', '备份', '主题', 'settings', 'preferences', 'config'],
+    keywords: [
+      '设置',
+      '偏好',
+      '配置',
+      '系统设置',
+      '备份',
+      '主题',
+      'settings',
+      'preferences',
+      'config',
+    ],
     iconName: 'Settings',
     gradient: 'linear-gradient(145deg, #94a3b8 0%, #475569 100%)',
     bgColor: '#475569',
@@ -235,9 +247,7 @@ for (const entry of TOOL_LIST) {
   }
 }
 
-export function getToolRegistryEntry(
-  idOrAction?: string | null,
-): ToolRegistryEntry | undefined {
+export function getToolRegistryEntry(idOrAction?: string | null): ToolRegistryEntry | undefined {
   if (!idOrAction) return undefined;
   return ACTION_TO_TOOL_MAP.get(idOrAction);
 }

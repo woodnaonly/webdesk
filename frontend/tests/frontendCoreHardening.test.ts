@@ -9,13 +9,7 @@ import {
   registerSessionExpiredHandler,
   resetSessionExpiredLockForTests,
 } from '../src/api/client.ts';
-import {
-  authApi,
-  directoryApi,
-  searchApi,
-  wallpaperApi,
-  widgetApi,
-} from '../src/api/endpoints.ts';
+import { authApi, directoryApi, searchApi, wallpaperApi, widgetApi } from '../src/api/endpoints.ts';
 import { createDefaultDesktopConfig } from '../src/data/defaultPresets.ts';
 import {
   cancelCloudSyncDebounce,
@@ -429,7 +423,12 @@ describe('1. cloudSyncEngine cross-account isolation, hide-flush 401 & 409 recov
         Object.assign(state, patch);
       },
     });
-    return { state, setConfig: (c: DesktopConfig) => { config = c; } };
+    return {
+      state,
+      setConfig: (c: DesktopConfig) => {
+        config = c;
+      },
+    };
   }
 
   it('discards in-flight runSyncLoop response when boundUserId switches mid-request', async () => {
@@ -787,8 +786,7 @@ describe('3. useAiStore stream controller guard, deleteSession stop & syncCloudS
     });
 
     // Case 1: Failure on same account rolls back config to prevConfig and sets error
-    globalThis.fetch = async () =>
-      jsonResponse(500, { code: 500, message: '云端加密保存失败' });
+    globalThis.fetch = async () => jsonResponse(500, { code: 500, message: '云端加密保存失败' });
 
     await assert.rejects(() =>
       useAiStore.getState().syncCloudSettings({
@@ -935,8 +933,14 @@ describe('5. fontLoader.ts untrusted stylesheet blocking & direct font allowlist
 
     // Malicious / unknown external stylesheets MUST be rejected
     assert.equal(isTrustedFontStylesheetUrl('https://evil.example.com/steal.css'), false);
-    assert.equal(isTrustedFontStylesheetUrl('https://cdn.jsdelivr.net/npm/evil-pkg/payload.css'), false);
-    assert.equal(isTrustedFontStylesheetUrl('https://user:pass@fonts.googleapis.com/css2?family=Inter'), false);
+    assert.equal(
+      isTrustedFontStylesheetUrl('https://cdn.jsdelivr.net/npm/evil-pkg/payload.css'),
+      false,
+    );
+    assert.equal(
+      isTrustedFontStylesheetUrl('https://user:pass@fonts.googleapis.com/css2?family=Inter'),
+      false,
+    );
     assert.equal(validateCustomFontUrl('https://evil.example.com/inject.css').ok, false);
 
     applyCustomFont('EvilFont', 'https://evil.example.com/inject.css');
@@ -945,7 +949,9 @@ describe('5. fontLoader.ts untrusted stylesheet blocking & direct font allowlist
 
     // Trusted font CDN stylesheets ARE allowed
     assert.equal(
-      isTrustedFontStylesheetUrl('https://fonts.googleapis.com/css2?family=Inter:wght@400;600&display=swap'),
+      isTrustedFontStylesheetUrl(
+        'https://fonts.googleapis.com/css2?family=Inter:wght@400;600&display=swap',
+      ),
       true,
     );
     assert.equal(isTrustedFontStylesheetUrl('https://fonts.bunny.net/css?family=inter:400'), true);
@@ -1080,7 +1086,13 @@ describe('7. applyPendingExtensionBookmark sync persistence & strict security va
     const badEntries: PendingExtensionBookmark[] = [
       { id: 'bad-1', title: 'XSS', url: 'javascript:alert(1)', targetType: 'page', createdAt: 1 },
       { id: 'bad-2', title: 'Chrome', url: 'chrome://settings', targetType: 'page', createdAt: 2 },
-      { id: 'bad-3', title: 'Data', url: 'data:text/html,<svg/onload=alert(1)>', targetType: 'page', createdAt: 3 },
+      {
+        id: 'bad-3',
+        title: 'Data',
+        url: 'data:text/html,<svg/onload=alert(1)>',
+        targetType: 'page',
+        createdAt: 3,
+      },
     ];
     for (const bad of badEntries) {
       assert.equal(store.getState().applyPendingExtensionBookmark(bad), false);
@@ -1099,7 +1111,11 @@ describe('7. applyPendingExtensionBookmark sync persistence & strict security va
     });
 
     assert.equal(applied, true);
-    assert.equal(hasPendingLocalPersistence(), false, 'local persistence must be flushed synchronously');
+    assert.equal(
+      hasPendingLocalPersistence(),
+      false,
+      'local persistence must be flushed synchronously',
+    );
 
     const added = store.getState().pages[0].items.at(-1);
     assert.ok(added);
@@ -1109,16 +1125,24 @@ describe('7. applyPendingExtensionBookmark sync persistence & strict security va
 
     // Verify immediate disk write without waiting 250ms debounce
     const rawSaved = localStorage.getItem(getConfigStorageKeyForUser('u-ext-bm'));
-    assert.ok(rawSaved, 'Config must already be written to localStorage before applyPendingExtensionBookmark returns');
+    assert.ok(
+      rawSaved,
+      'Config must already be written to localStorage before applyPendingExtensionBookmark returns',
+    );
     const savedConfig = JSON.parse(rawSaved) as DesktopConfig;
-    assert.ok(savedConfig.pages[0].items.some((item) => item.url === 'https://docs.example.com/guide'));
+    assert.ok(
+      savedConfig.pages[0].items.some((item) => item.url === 'https://docs.example.com/guide'),
+    );
   });
 
   it('aligns layout.ts URL helpers with @webdesk/shared security semantics', () => {
     assert.equal(normalizeUrl('javascript:alert(1)'), '');
     assert.equal(normalizeUrl('github.com/webdesk'), 'https://github.com/webdesk');
     assert.equal(extractDomain('https://www.rust-lang.org/learn'), 'rust-lang.org');
-    assert.equal(getFaviconUrl('https://docs.example.com/a/b'), 'https://docs.example.com/favicon.ico');
+    assert.equal(
+      getFaviconUrl('https://docs.example.com/a/b'),
+      'https://docs.example.com/favicon.ico',
+    );
     assert.equal(getFaviconUrl('javascript:alert(1)'), '');
   });
 });

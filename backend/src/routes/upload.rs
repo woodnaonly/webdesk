@@ -29,6 +29,8 @@ pub use svg::validate_safe_svg;
 const MAX_UPLOAD_BYTES: usize = 10 * 1024 * 1024; // 10 MB file size cap for raster images
 pub const MAX_SVG_UPLOAD_BYTES: usize = 256 * 1024; // 256 KB file size cap for SVG icons
 pub const UPLOAD_BODY_LIMIT_BYTES: usize = 12 * 1024 * 1024; // 12 MB multipart body cap
+const MAX_PURPOSE_FIELD_BYTES: usize = 64;
+const UPLOAD_DELETE_RATE_LIMIT_PER_MIN: usize = 60;
 
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
@@ -131,6 +133,56 @@ fn validate_magic_bytes(ext: &str, bytes: &[u8]) -> AppResult<()> {
     }
 
     Ok(())
+}
+
+/// Incrementally validate raster magic bytes as soon as enough header bytes have arrived (<= 16 bytes),
+/// failing fast before creating or writing to a temp file on disk.
+/// Returns `Ok(true)` once validated, `Ok(false)` if more bytes are needed, or `Err(422)` on mismatch.
+fn check_raster_magic_prefix(ext: &str, header: &[u8]) -> AppResult<bool> {
+    match ext {
+        "png" => {
+            if header.len() < 8 {
+                return Ok(false);
+            }
+            validate_magic_bytes(ext, header)?;
+            Ok(true)
+        }
+        "jpg" => {
+            if header.len() < 3 {
+                return Ok(false);
+            }
+            validate_magic_bytes(ext, header)?;
+            Ok(true)
+        }
+        "gif" => {
+            if header.len() < 6 {
+                return Ok(false);
+            }
+            validate_magic_bytes(ext, header)?;
+            Ok(true)
+        }
+        "webp" => {
+            if header.len() < 12 {
+                return Ok(false);
+            }
+            validate_magic_bytes(ext, header)?;
+            Ok(true)
+        }
+        "ico" => {
+            if header.len() >= 4 && header.starts_with(&[0x00, 0x00, 0x01, 0x00]) {
+                return Ok(true);
+            }
+            if header.len() < 8 {
+                return Ok(false);
+            }
+            validate_magic_bytes(ext, header)?;
+            Ok(true)
+        }
+        _ => {
+            validate_magic_bytes(ext, header)?;
+            Ok(true)
+        }
+    }
 }
 
 fn sanitize_original_name(raw: Option<&str>) -> String {
@@ -357,10 +409,22 @@ async fn upload_image(
         let field_name = field.name().unwrap_or("").to_string();
         match field_name.as_str() {
             "purpose" => {
-                let val = field
-                    .text()
+                let mut purpose_bytes = Vec::with_capacity(MAX_PURPOSE_FIELD_BYTES);
+                while let Some(chunk) = field
+                    .chunk()
                     .await
-                    .map_err(|e| AppError::BadRequest(format!("读取 purpose 字段失败: {e}")))?;
+                    .map_err(|e| AppError::BadRequest(format!("读取 purpose 字段失败: {e}")))?
+                {
+                    if purpose_bytes.len().saturating_add(chunk.len()) > MAX_PURPOSE_FIELD_BYTES {
+                        return Err(AppError::BadRequest(format!(
+                            "purpose 字段长度不能超过 {MAX_PURPOSE_FIELD_BYTES} 字节"
+                        )));
+                    }
+                    purpose_bytes.extend_from_slice(&chunk);
+                }
+                let val = String::from_utf8(purpose_bytes).map_err(|_| {
+                    AppError::BadRequest("purpose 字段必须为有效的 UTF-8 文本".to_string())
+                })?;
                 let trimmed = val.trim();
                 if !trimmed.is_empty() {
                     if !matches!(trimmed, "wallpaper" | "icon" | "avatar") {
@@ -426,11 +490,8 @@ async fn upload_image(
                     }
                     staged = Some(StagedUpload::InMemory(buf));
                 } else {
-                    // Stream raster image to an isolated temp directory outside `upload_dir`
-                    // so `ServeDir` can never expose `.tmp-*` files.
-                    fs::create_dir_all(&temp_dir).await.map_err(|e| {
-                        AppError::Internal(format!("create temp upload dir failed: {e}"))
-                    })?;
+                    // Fail-fast: validate raster magic bytes on the first chunk (<= 16 bytes)
+                    // BEFORE creating or writing any temp file to disk.
                     let tmp_path = temp_dir.join(format!(".tmp-{}.{}", Uuid::new_v4(), img_type.0));
                     // Declare RAII guard BEFORE opening file handle so on early return/cancel/drop
                     // the file handle closes first (required on Windows) and the guard unlinks the file.
@@ -438,10 +499,10 @@ async fn upload_image(
 
                     let mut total_size = 0usize;
                     let mut header = Vec::with_capacity(16);
+                    let mut pending_prefix = Vec::with_capacity(16);
+                    let mut magic_validated = false;
                     {
-                        let mut tmp_file = fs::File::create(&tmp_path).await.map_err(|e| {
-                            AppError::Internal(format!("create temp upload file failed: {e}"))
-                        })?;
+                        let mut tmp_file: Option<fs::File> = None;
 
                         while let Some(chunk) = field.chunk().await.map_err(|e| {
                             let msg = e.to_string();
@@ -469,14 +530,60 @@ async fn upload_image(
                                 let take = (16 - header.len()).min(chunk.len());
                                 header.extend_from_slice(&chunk[..take]);
                             }
-                            tmp_file.write_all(&chunk).await.map_err(|e| {
-                                AppError::Internal(format!("write temp upload file failed: {e}"))
-                            })?;
+                            if !magic_validated {
+                                pending_prefix.extend_from_slice(&chunk);
+                                if check_raster_magic_prefix(img_type.0, &pending_prefix)? {
+                                    magic_validated = true;
+                                    fs::create_dir_all(&temp_dir).await.map_err(|e| {
+                                        AppError::Internal(format!(
+                                            "create temp upload dir failed: {e}"
+                                        ))
+                                    })?;
+                                    let mut file =
+                                        fs::File::create(&tmp_path).await.map_err(|e| {
+                                            AppError::Internal(format!(
+                                                "create temp upload file failed: {e}"
+                                            ))
+                                        })?;
+                                    file.write_all(&pending_prefix).await.map_err(|e| {
+                                        AppError::Internal(format!(
+                                            "write temp upload file failed: {e}"
+                                        ))
+                                    })?;
+                                    pending_prefix.clear();
+                                    tmp_file = Some(file);
+                                } else if pending_prefix.len() >= 16 {
+                                    validate_magic_bytes(img_type.0, &pending_prefix)?;
+                                }
+                            } else if let Some(ref mut file) = tmp_file {
+                                file.write_all(&chunk).await.map_err(|e| {
+                                    AppError::Internal(format!(
+                                        "write temp upload file failed: {e}"
+                                    ))
+                                })?;
+                            }
                             total_size = next_size;
                         }
-                        tmp_file.flush().await.map_err(|e| {
-                            AppError::Internal(format!("flush temp upload file failed: {e}"))
-                        })?;
+
+                        if let Some(ref mut file) = tmp_file {
+                            file.flush().await.map_err(|e| {
+                                AppError::Internal(format!("flush temp upload file failed: {e}"))
+                            })?;
+                        } else if !pending_prefix.is_empty() {
+                            validate_magic_bytes(img_type.0, &pending_prefix)?;
+                            fs::create_dir_all(&temp_dir).await.map_err(|e| {
+                                AppError::Internal(format!("create temp upload dir failed: {e}"))
+                            })?;
+                            let mut file = fs::File::create(&tmp_path).await.map_err(|e| {
+                                AppError::Internal(format!("create temp upload file failed: {e}"))
+                            })?;
+                            file.write_all(&pending_prefix).await.map_err(|e| {
+                                AppError::Internal(format!("write temp upload file failed: {e}"))
+                            })?;
+                            file.flush().await.map_err(|e| {
+                                AppError::Internal(format!("flush temp upload file failed: {e}"))
+                            })?;
+                        }
                     }
 
                     staged = Some(StagedUpload::TempFile {
@@ -550,24 +657,7 @@ async fn upload_image(
         .map_err(|e| AppError::Internal(format!("create upload dir failed: {e}")))?;
 
     let file_path = upload_dir.join(&filename);
-    // Declare the guard BEFORE writing/persisting to `file_path` so partial writes or
-    // cancellation during SVG `fs::write` or cross-mount copy are always cleaned up.
-    let mut final_file_guard = TempUploadGuard::new(file_path.clone());
-    match staged_upload {
-        StagedUpload::InMemory(bytes) => {
-            fs::write(&file_path, &bytes)
-                .await
-                .map_err(|e| AppError::Internal(format!("save uploaded file failed: {e}")))?;
-        }
-        StagedUpload::TempFile { guard, .. } => {
-            guard
-                .persist(&file_path)
-                .await
-                .map_err(|e| AppError::Internal(format!("finalize uploaded file failed: {e}")))?;
-        }
-    }
-
-    let created_at = Utc::now().to_rfc3339();
+    let created_at = db::format_utc_rfc3339(Utc::now());
 
     // Exclusive SQLite write transaction (`BEGIN IMMEDIATE`) eliminates concurrent upload TOCTOU quota bypass!
     let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
@@ -602,7 +692,28 @@ async fn upload_image(
     .execute(&mut *tx)
     .await?;
 
-    tx.commit().await?;
+    // Persist file into final `upload_dir` ONLY after quota check + INSERT succeed and BEFORE commit.
+    // `final_file_guard` guarantees cleanup if persist or commit fails.
+    let mut final_file_guard = TempUploadGuard::new(file_path.clone());
+    match staged_upload {
+        StagedUpload::InMemory(bytes) => {
+            fs::write(&file_path, &bytes)
+                .await
+                .map_err(|e| AppError::Internal(format!("save uploaded file failed: {e}")))?;
+        }
+        StagedUpload::TempFile { guard, .. } => {
+            guard
+                .persist(&file_path)
+                .await
+                .map_err(|e| AppError::Internal(format!("finalize uploaded file failed: {e}")))?;
+        }
+    }
+
+    if let Err(err) = tx.commit().await {
+        let _ = fs::remove_file(&file_path).await;
+        final_file_guard.disarm();
+        return Err(AppError::Database(err));
+    }
     final_file_guard.disarm();
 
     Ok(ApiResponse::ok(UploadResponse {
@@ -621,6 +732,21 @@ async fn delete_upload(
     auth: AuthUser,
     AxumPath(raw_id): AxumPath<String>,
 ) -> AppResult<Json<ApiResponse<DeleteIdResponse>>> {
+    if !state.write_rate_limiter.check_and_record(
+        &format!("upload_delete:user:{}", auth.user_id),
+        Duration::from_secs(60),
+        UPLOAD_DELETE_RATE_LIMIT_PER_MIN,
+    ) {
+        tracing::warn!(
+            event = "upload.delete.rate_limited",
+            user_id = %auth.user_id,
+            "Upload delete rate limit exceeded (429)"
+        );
+        return Err(AppError::TooManyRequests(
+            "删除操作过于频繁，请稍后再试".to_string(),
+        ));
+    }
+
     let target = raw_id.trim();
     if target.is_empty() {
         return Err(AppError::NotFound("上传文件不存在".to_string()));

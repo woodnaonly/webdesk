@@ -189,7 +189,8 @@ export const SHARED_CONSTANT_SPECS = [
     kind: 'string',
     tsRegex: /\bexport\s+const\s+REQUEST_ID_HEADER\s*=\s*['"]([^'"]+)['"]/,
     rustNames: ['REQUEST_ID_HEADER_NAME', 'REQUEST_ID_HEADER'],
-    rustRegex: /\bconst\s+(?:REQUEST_ID_HEADER_NAME|REQUEST_ID_HEADER)\s*:\s*&str\s*=\s*"([^"]+)"\s*;/,
+    rustRegex:
+      /\bconst\s+(?:REQUEST_ID_HEADER_NAME|REQUEST_ID_HEADER)\s*:\s*&str\s*=\s*"([^"]+)"\s*;/,
   },
   // Quota & Body Size Limits
   {
@@ -204,7 +205,8 @@ export const SHARED_CONSTANT_SPECS = [
     kind: 'number',
     tsRegex: /\bMAX_SINGLE_UPLOAD_BYTES\s*:\s*([^,\n}]+)/,
     rustNames: ['MAX_UPLOAD_BYTES', 'MAX_SINGLE_UPLOAD_BYTES'],
-    rustRegex: /\bconst\s+(?:MAX_UPLOAD_BYTES|MAX_SINGLE_UPLOAD_BYTES)\s*:\s*[A-Za-z0-9_]+\s*=\s*([^;]+);/,
+    rustRegex:
+      /\bconst\s+(?:MAX_UPLOAD_BYTES|MAX_SINGLE_UPLOAD_BYTES)\s*:\s*[A-Za-z0-9_]+\s*=\s*([^;]+);/,
   },
   {
     name: 'MAX_SVG_UPLOAD_BYTES',
@@ -363,6 +365,169 @@ export function verifySharedConstants(baseDir = rootDir, specs = SHARED_CONSTANT
   return { ok: errors.length === 0, errors, verified };
 }
 
+function extractStringArrayLiteral(source, varName) {
+  const regex = new RegExp(`\\b(?:var|const|let)\\s+${varName}\\s*=\\s*\\[([\\s\\S]*?)\\]\\s*;`);
+  const match = source.match(regex);
+  if (!match) return null;
+  const items = [];
+  const itemRegex = /['"]([^'"]+)['"]/g;
+  let m = itemRegex.exec(match[1]);
+  while (m) {
+    items.push(m[1]);
+    m = itemRegex.exec(match[1]);
+  }
+  return items;
+}
+
+function extractStringVarLiteral(source, varName) {
+  const regex = new RegExp(`\\b(?:var|const|let)\\s+${varName}\\s*=\\s*['"]([^'"]+)['"]\\s*;`);
+  const match = source.match(regex);
+  return match ? match[1] : null;
+}
+
+function extractConstObjectStrings(source, objName) {
+  const regex = new RegExp(
+    `\\bexport\\s+const\\s+${objName}\\s*=\\s*\\{([\\s\\S]*?)\\}\\s*as\\s+const`,
+  );
+  const match = source.match(regex);
+  if (!match) return null;
+  const map = new Map();
+  const entryRegex = /^\s*([A-Z0-9_]+)\s*:\s*['"]([^'"]+)['"]\s*,?/gm;
+  let m = entryRegex.exec(match[1]);
+  while (m) {
+    map.set(m[1], m[2]);
+    m = entryRegex.exec(match[1]);
+  }
+  return map;
+}
+
+/**
+ * Verifies that storage keys hardcoded in `extension/public/preload.js` (plain IIFE without imports)
+ * remain strictly synchronized with `WEB_STORAGE_KEYS` and `EXTENSION_STORAGE_KEYS` in `packages/shared/src/`.
+ */
+export function verifyPreloadStorageKeys(baseDir = rootDir) {
+  const sharedSrcDir = path.join(baseDir, 'packages', 'shared', 'src');
+  const preloadPath = path.join(baseDir, 'extension', 'public', 'preload.js');
+  const errors = [];
+
+  if (!fs.existsSync(preloadPath)) {
+    return { ok: false, errors: [`Missing preload script: ${preloadPath}`], checked: 0 };
+  }
+  const tsFiles = walkFilesByExt(sharedSrcDir, '.ts');
+  let webKeys = null;
+  let extKeys = null;
+  for (const filePath of tsFiles) {
+    const text = fs.readFileSync(filePath, 'utf8');
+    if (!webKeys) webKeys = extractConstObjectStrings(text, 'WEB_STORAGE_KEYS');
+    if (!extKeys) extKeys = extractConstObjectStrings(text, 'EXTENSION_STORAGE_KEYS');
+  }
+
+  if (!webKeys || !extKeys) {
+    return {
+      ok: false,
+      errors: [
+        'Failed to extract WEB_STORAGE_KEYS / EXTENSION_STORAGE_KEYS from packages/shared/src/',
+      ],
+      checked: 0,
+    };
+  }
+
+  const preloadText = fs.readFileSync(preloadPath, 'utf8');
+  const localKeys = extractStringArrayLiteral(preloadText, 'PRELOAD_LOCAL_KEYS');
+  const sessionKeys = extractStringArrayLiteral(preloadText, 'PRELOAD_SESSION_KEYS');
+  const boundUserIdKey = extractStringVarLiteral(preloadText, 'BOUND_USER_ID_KEY');
+  const privacyPrefixes = extractStringArrayLiteral(preloadText, 'SESSION_PRIVACY_PREFIXES');
+
+  const expectedLocalKeys = [
+    extKeys.get('SERVER_URL'),
+    extKeys.get('AUTH_TOKEN'),
+    extKeys.get('AUTH_STORAGE_MODE'),
+  ];
+  const expectedSessionKeys = [extKeys.get('AUTH_TOKEN')];
+  const expectedBoundUserId = webKeys.get('BOUND_USER_ID');
+  const expectedPrivacyPrefixes = [
+    webKeys.get('USER_CONFIG_PREFIX'),
+    webKeys.get('AI_SESSIONS_USER_PREFIX'),
+    webKeys.get('AI_CONFIG_USER_PREFIX'),
+  ];
+
+  const compareArrays = (label, actual, expected) => {
+    if (!actual) {
+      errors.push(`extension/public/preload.js: missing ${label}`);
+      return;
+    }
+    const sortedActual = [...actual].sort();
+    const sortedExpected = [...expected].sort();
+    if (
+      sortedActual.length !== sortedExpected.length ||
+      sortedActual.some((val, idx) => val !== sortedExpected[idx])
+    ) {
+      errors.push(
+        `Preload storage key drift in ${label}: preload.js (${JSON.stringify(actual)}) !== shared constants (${JSON.stringify(expected)})`,
+      );
+    }
+  };
+
+  compareArrays('PRELOAD_LOCAL_KEYS', localKeys, expectedLocalKeys);
+  compareArrays('PRELOAD_SESSION_KEYS', sessionKeys, expectedSessionKeys);
+  compareArrays('SESSION_PRIVACY_PREFIXES', privacyPrefixes, expectedPrivacyPrefixes);
+
+  if (!boundUserIdKey) {
+    errors.push('extension/public/preload.js: missing BOUND_USER_ID_KEY');
+  } else if (boundUserIdKey !== expectedBoundUserId) {
+    errors.push(
+      `Preload storage key drift in BOUND_USER_ID_KEY: preload.js (${JSON.stringify(boundUserIdKey)}) !== shared constants (${JSON.stringify(expectedBoundUserId)})`,
+    );
+  }
+
+  return { ok: errors.length === 0, errors, checked: 4 };
+}
+
+/**
+ * Verifies that `extension/package.json` and `frontend/package.json` declare identical runtime
+ * `dependencies` so extension Vite builds (which alias `@` -> `../frontend/src`) never break
+ * due to a runtime dependency added in one package and forgotten in the other.
+ */
+export function verifyRuntimeDependencyParity(baseDir = rootDir) {
+  const fePkgPath = path.join(baseDir, 'frontend', 'package.json');
+  const extPkgPath = path.join(baseDir, 'extension', 'package.json');
+  const errors = [];
+
+  if (!fs.existsSync(fePkgPath) || !fs.existsSync(extPkgPath)) {
+    return {
+      ok: false,
+      errors: [
+        'Missing frontend/package.json or extension/package.json for runtime dependency parity check',
+      ],
+      checked: 0,
+    };
+  }
+
+  const feDeps = JSON.parse(fs.readFileSync(fePkgPath, 'utf8')).dependencies ?? {};
+  const extDeps = JSON.parse(fs.readFileSync(extPkgPath, 'utf8')).dependencies ?? {};
+  const allNames = new Set([...Object.keys(feDeps), ...Object.keys(extDeps)]);
+
+  for (const name of [...allNames].sort()) {
+    const feSpec = feDeps[name];
+    const extSpec = extDeps[name];
+    if (feSpec === undefined) {
+      errors.push(
+        `Runtime dependency drift: "${name}" is in extension/package.json (${extSpec}) but missing from frontend/package.json`,
+      );
+    } else if (extSpec === undefined) {
+      errors.push(
+        `Runtime dependency drift: "${name}" is in frontend/package.json (${feSpec}) but missing from extension/package.json`,
+      );
+    } else if (feSpec !== extSpec) {
+      errors.push(
+        `Runtime dependency version drift for "${name}": frontend/package.json (${feSpec}) !== extension/package.json (${extSpec})`,
+      );
+    }
+  }
+
+  return { ok: errors.length === 0, errors, checked: allNames.size };
+}
+
 function runMain() {
   const args = new Set(process.argv.slice(2));
   if (args.has('-h') || args.has('--help')) {
@@ -380,9 +545,13 @@ function runMain() {
   }
 
   const result = verifySharedConstants(rootDir);
-  if (!result.ok) {
-    console.error(`[check-shared-constants] FAILED with ${result.errors.length} issue(s):`);
-    for (const err of result.errors) {
+  const preloadResult = verifyPreloadStorageKeys(rootDir);
+  const runtimeDepsResult = verifyRuntimeDependencyParity(rootDir);
+  const allErrors = [...result.errors, ...preloadResult.errors, ...runtimeDepsResult.errors];
+
+  if (allErrors.length > 0) {
+    console.error(`[check-shared-constants] FAILED with ${allErrors.length} issue(s):`);
+    for (const err of allErrors) {
       console.error(`  - ${err}`);
     }
     process.exit(1);
@@ -392,13 +561,13 @@ function runMain() {
     .map((item) => `${item.name}=${JSON.stringify(item.value)}`)
     .join(', ');
   console.log(
-    `[check-shared-constants] OK — Verified ${result.verified.length} cross-language shared constants: ${summary}.`,
+    `[check-shared-constants] OK — Verified ${result.verified.length} cross-language constants, ` +
+      `${preloadResult.checked} preload.js key groups, and ${runtimeDepsResult.checked} shared runtime dependencies: ${summary}.`,
   );
 }
 
 const isDirectExecution =
-  process.argv[1] &&
-  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+  process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 
 if (isDirectExecution) {
   runMain();

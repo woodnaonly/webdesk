@@ -271,10 +271,9 @@ export const OmniSuggestionsDropdown: React.FC<OmniSuggestionsDropdownProps> = (
     )}
 
     {/* Divider when both local hits and lower web section exist */}
-    {localHits.length > 0 &&
-      (suggestions.length > 0 || (!directUrl && localSearchFirst)) && (
-        <div className="mx-3 my-1.5 h-px bg-black/8 dark:bg-white/10" />
-      )}
+    {localHits.length > 0 && (suggestions.length > 0 || (!directUrl && localSearchFirst)) && (
+      <div className="mx-3 my-1.5 h-px bg-black/8 dark:bg-white/10" />
+    )}
 
     {/* Explicit Web Search Row when localSearchFirst === true */}
     {!directUrl &&

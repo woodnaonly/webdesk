@@ -1,10 +1,6 @@
 import { widgetApi } from '@/api/endpoints';
 import type { WeatherCoords, WeatherResponse } from '@/types';
-import {
-  SUN_TIMES_STORAGE_KEY,
-  parseTimeMinutes,
-  type CachedSunTimes,
-} from '@/utils/themeTokens';
+import { SUN_TIMES_STORAGE_KEY, parseTimeMinutes, type CachedSunTimes } from '@/utils/themeTokens';
 
 export { SUN_TIMES_STORAGE_KEY, parseTimeMinutes, type CachedSunTimes };
 

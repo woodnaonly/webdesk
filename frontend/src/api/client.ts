@@ -27,6 +27,17 @@ let sessionExpiredHandler: SessionExpiredHandler | null = null;
 let sessionAuthStatusGetter: SessionAuthStatusGetter = () => false;
 let sessionExpiredLockUntil = 0;
 let sessionWasLoggedOutAfterExpiry = false;
+let sessionEpoch = 0;
+
+export function getApiSessionEpoch(): number {
+  return sessionEpoch;
+}
+
+export function bumpApiSessionEpoch(): number {
+  sessionEpoch += 1;
+  inFlightGetRequests.clear();
+  return sessionEpoch;
+}
 
 export function resetSessionExpiredLockForTests(): void {
   sessionExpiredLockUntil = 0;
@@ -49,9 +60,7 @@ export function isSessionAuthenticated(): boolean {
 
 export function isAuthFlowPath(path: string): boolean {
   const normalized = path.startsWith('/') ? path : `/${path}`;
-  const stripped = normalized.startsWith(API_BASE)
-    ? normalized.slice(API_BASE.length)
-    : normalized;
+  const stripped = normalized.startsWith(API_BASE) ? normalized.slice(API_BASE.length) : normalized;
   return stripped.startsWith('/auth/');
 }
 
@@ -87,6 +96,7 @@ export function notifySessionExpired(message?: string): void {
   sessionWasLoggedOutAfterExpiry = false;
 
   setAuthToken(null);
+  bumpApiSessionEpoch();
   sessionExpiredHandler?.(message);
 
   sessionWasLoggedOutAfterExpiry = !getAuthToken() && !isSessionAuthenticated();
@@ -162,9 +172,7 @@ export function buildApiUrl(
     : `${API_BASE}${normalizedPath}`;
 
   const base =
-    baseUrlOverride !== undefined
-      ? normalizeServerBaseUrl(baseUrlOverride)
-      : getServerBaseUrl();
+    baseUrlOverride !== undefined ? normalizeServerBaseUrl(baseUrlOverride) : getServerBaseUrl();
   const fullPath = base ? `${base}${apiPath}` : apiPath;
 
   if (!query) return fullPath;
@@ -205,17 +213,14 @@ function extractEnvelopeError(
     const rawMsg = payload.message;
     const rawCode = payload.code;
     const message = typeof rawMsg === 'string' && rawMsg.trim() ? rawMsg : fallbackMessage;
-    const code =
-      typeof rawCode === 'number' && rawCode !== API_SUCCESS_CODE ? rawCode : httpStatus;
+    const code = typeof rawCode === 'number' && rawCode !== API_SUCCESS_CODE ? rawCode : httpStatus;
     return { message, code };
   }
   return { message: fallbackMessage, code: httpStatus };
 }
 
 export function isAbortLikeError(err: unknown): boolean {
-  return Boolean(
-    err && typeof err === 'object' && 'name' in err && err.name === 'AbortError',
-  );
+  return Boolean(err && typeof err === 'object' && 'name' in err && err.name === 'AbortError');
 }
 
 function createAbortError(): Error {
@@ -494,8 +499,7 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
         },
       });
     } catch (err) {
-      const isBrowserOffline =
-        typeof navigator !== 'undefined' && navigator.onLine === false;
+      const isBrowserOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
       const canRetry =
         allowSingleRetry &&
         !isBrowserOffline &&
@@ -525,7 +529,7 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
     if (signal?.aborted) {
       throw createAbortError();
     }
-    const dedupeKey = `GET:${buildApiUrl(path, query)}:${getAuthToken() ?? ''}`;
+    const dedupeKey = `GET:${buildApiUrl(path, query)}:epoch=${sessionEpoch}`;
     let shared = inFlightGetRequests.get(dedupeKey) as Promise<T> | undefined;
     if (!shared) {
       // Do not bind a single caller's AbortSignal to the shared fetch so aborting one caller

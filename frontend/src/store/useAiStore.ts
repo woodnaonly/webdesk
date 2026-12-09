@@ -154,8 +154,7 @@ export const useAiStore = create<AiStoreState>((set, get) => ({
     set((state) => {
       const remaining = state.sessions.filter((s) => s.id !== id);
       const nextSessions = remaining.length > 0 ? remaining : [createEmptySession()];
-      const nextActive =
-        state.activeSessionId === id ? nextSessions[0].id : state.activeSessionId;
+      const nextActive = state.activeSessionId === id ? nextSessions[0].id : state.activeSessionId;
       saveLocalSessions(nextSessions, state.boundUserId);
       return { sessions: nextSessions, activeSessionId: nextActive };
     });

@@ -1,22 +1,9 @@
 import type React from 'react';
-import {
-  BarChart3,
-  Flame,
-  Pause,
-  Play,
-  RotateCcw,
-  Volume2,
-  VolumeX,
-  X,
-} from 'lucide-react';
+import { BarChart3, Flame, Pause, Play, RotateCcw, Volume2, VolumeX, X } from 'lucide-react';
 import { ActionPopover } from '@/components/widgets/ActionPopover';
 import type { WidgetData } from '@/types';
 import type { PomodoroMode } from '@/utils/pomodoroSync';
-import {
-  MODE_META,
-  formatSeconds,
-  type PomodoroHistoryStats,
-} from './pomodoroHelpers';
+import { MODE_META, formatSeconds, type PomodoroHistoryStats } from './pomodoroHelpers';
 
 export interface PomodoroProgressRingProps {
   sizePx: number;
@@ -115,13 +102,7 @@ export const PomodoroStatsPopover: React.FC<PomodoroStatsPopoverProps> = ({
   const meta = MODE_META[mode];
 
   return (
-    <ActionPopover
-      open={open}
-      onClose={onClose}
-      anchorEl={anchorEl}
-      width={380}
-      maxHeight={480}
-    >
+    <ActionPopover open={open} onClose={onClose} anchorEl={anchorEl} width={380} maxHeight={480}>
       <div className="flex items-center justify-between px-4 py-3 border-b border-white/12">
         <div className="flex items-center gap-2 text-sm font-semibold">
           <Flame className="w-4 h-4 text-rose-400" />
@@ -134,7 +115,11 @@ export const PomodoroStatsPopover: React.FC<PomodoroStatsPopoverProps> = ({
             className="p-1.5 rounded-lg bg-white/8 hover:bg-white/16 text-white/80 hover:text-white transition cursor-pointer"
             title={configMuted ? '开启到点提示音' : '到点静音'}
           >
-            {configMuted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
+            {configMuted ? (
+              <VolumeX className="w-3.5 h-3.5" />
+            ) : (
+              <Volume2 className="w-3.5 h-3.5" />
+            )}
           </button>
           <button
             type="button"

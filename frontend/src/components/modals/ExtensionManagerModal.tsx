@@ -314,7 +314,8 @@ export const ExtensionManagerModal: React.FC<ExtensionManagerModalProps> = ({ op
                   需要授权「扩展管理」可选权限
                 </h3>
                 <p className="text-xs text-[var(--mac-text-secondary)] leading-relaxed">
-                  为保护您的隐私并遵循 Chrome 应用商店最小权限规范，WebDesk 默认不常驻申请扩展管理权限。点击下方按钮并在浏览器弹窗中允许后，即可在此快速搜索、开关或卸载扩展。
+                  为保护您的隐私并遵循 Chrome 应用商店最小权限规范，WebDesk
+                  默认不常驻申请扩展管理权限。点击下方按钮并在浏览器弹窗中允许后，即可在此快速搜索、开关或卸载扩展。
                 </p>
               </div>
               {notice && (
@@ -664,7 +665,8 @@ export const ExtensionManagerModal: React.FC<ExtensionManagerModalProps> = ({ op
                     </>
                   ) : (
                     <>
-                      在 Chrome 应用商店搜索 <strong>WebDesk 云桌面</strong> 一键安装；若使用离线发行包，请先将扩展压缩包解压到本地目录。
+                      在 Chrome 应用商店搜索 <strong>WebDesk 云桌面</strong>{' '}
+                      一键安装；若使用离线发行包，请先将扩展压缩包解压到本地目录。
                     </>
                   )}
                 </div>

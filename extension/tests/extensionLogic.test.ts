@@ -1,36 +1,60 @@
-import { afterEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import vm from 'node:vm';
+import { afterEach, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
 import {
+  buildPendingBookmarkKey,
   DEFAULT_OFFICIAL_SERVER_URL,
   EXTENSION_STORAGE_KEYS,
+  enqueuePendingBookmark,
   ICON_FALLBACK_COLORS,
+  isIpv6LiteralHost,
+  type PendingExtensionBookmark,
+  pickFallbackColor,
   QUOTA_LIMITS,
   WEB_STORAGE_KEYS,
-  buildPendingBookmarkKey,
-  enqueuePendingBookmark,
-  isIpv6LiteralHost,
-  pickFallbackColor,
-  type PendingExtensionBookmark,
 } from '@webdesk/shared';
 import {
   ICON_FALLBACK_COLORS as FE_FALLBACK_COLORS,
   pickFallbackColor as pickFeFallbackColor,
 } from '../../frontend/src/data/constants.ts';
 import {
-  CONTEXT_MENU_SIGNATURE_SESSION_KEY,
-  MENU_ID_ADD_LINK,
-  MENU_ID_ADD_LINK_DOCK,
-  MENU_ID_ADD_LINK_ROOT,
-  MENU_ID_ADD_PAGE,
-  MENU_ID_ADD_PAGE_DOCK,
-  MENU_ID_ADD_PAGE_ROOT,
-  PENDING_BADGE_BG_COLOR,
-  POPUP_HEALTH_CACHE_TTL_MS,
+  clearExtensionAuthTokenEverywhere,
+  clearExtensionStoredMetadataUser,
+  clearLocalAccountPrivacyCaches,
+  consumePendingExtensionAdds,
+  enqueuePendingExtensionBookmark,
+  flushExtensionMetadataWrites,
+  getAuthStorageMode,
+  getAuthToken,
+  getServerBaseUrl,
+  hydrateExtensionStorage,
+  isDefaultPermittedServer,
+  isNonLoopbackHttpServerUrl,
+  listGrantedExtensionPermissions,
+  normalizeServerBaseUrl,
+  onAuthStorageModeChange,
+  POPUP_HEALTH_CACHE_STORAGE_KEY,
+  readExtensionAuthTokenAndMode,
+  removeExtensionHostPermission,
+  requestServerHostPermission,
+  resolveHostPermissionTarget,
+  revokeOptionalExtensionPermission,
+  revokeOptionalHostOriginPattern,
+  runWithTemporaryHostPermission,
+  setAuthStorageMode,
+  setAuthToken,
+  setServerBaseUrl,
+  subscribeExtensionStorageChanges,
+  switchServerEndpointWithCleanup,
+  syncExtensionMetadata,
+} from '../../frontend/src/utils/extensionBridge/index.ts';
+import { openExtensionOptionsUrl } from '../../frontend/src/utils/extensionOptionalApis.ts';
+import {
   buildContextMenuDefinitions,
+  CONTEXT_MENU_SIGNATURE_SESSION_KEY,
   clearCachedPopupServerHealth,
   computeContextMenuPagesSignature,
   createExtensionBookmarkId,
@@ -40,58 +64,39 @@ import {
   getCachedPopupServerHealth,
   getJwtExpiryMs,
   getPersistedContextMenuSignature,
+  hasActiveWebDeskNewTab,
   healStaleActionFeedbackBadge,
   inspectAuthTokenState,
   isTransientFeedbackBadgeText,
+  MENU_ID_ADD_LINK,
+  MENU_ID_ADD_LINK_DOCK,
+  MENU_ID_ADD_LINK_ROOT,
+  MENU_ID_ADD_PAGE,
+  MENU_ID_ADD_PAGE_DOCK,
+  MENU_ID_ADD_PAGE_ROOT,
   openOrFocusWebDeskTab,
+  PENDING_BADGE_BG_COLOR,
+  POPUP_HEALTH_CACHE_TTL_MS,
+  POPUP_HEALTH_FAILED_CACHE_TTL_MS,
   parseContextMenuClickTarget,
+  recordActionFeedbackBadgeTimestamp,
   setCachedPopupServerHealth,
   setPersistedContextMenuSignature,
   syncPendingQueueActionBadge,
 } from '../src/shared/extensionUx.ts';
 import {
-  EXT_ICON_FALLBACK_COLORS,
-  MAX_FAVICON_URL_LENGTH,
   deriveFaviconFromUrl,
   deriveLinkFallbackTitle,
+  EXT_ICON_FALLBACK_COLORS,
   isLoopbackHostname,
   isNonLoopbackHttpUrl,
+  MAX_FAVICON_URL_LENGTH,
   pickExtFallbackColor,
   sanitizeBookmarkFaviconUrl,
   sanitizeIconCandidateUrl,
   validateAndNormalizeWebUrl,
   validateCustomFaviconUrl,
 } from '../src/shared/urlUtils.ts';
-import {
-  clearExtensionStoredMetadataUser,
-  consumePendingExtensionAdds,
-  enqueuePendingExtensionBookmark,
-  getAuthToken,
-  getServerBaseUrl,
-  hydrateExtensionStorage,
-  isDefaultPermittedServer,
-  isNonLoopbackHttpServerUrl,
-  normalizeServerBaseUrl,
-  removeExtensionHostPermission,
-  requestServerHostPermission,
-  resolveHostPermissionTarget,
-  setAuthToken,
-  setServerBaseUrl,
-  subscribeExtensionStorageChanges,
-  switchServerEndpointWithCleanup,
-} from '../../frontend/src/utils/extensionBridge.ts';
-import {
-  clearExtensionAuthTokenEverywhere,
-  clearLocalAccountPrivacyCaches,
-  getAuthStorageMode,
-  readExtensionAuthTokenAndMode,
-  setAuthStorageMode,
-} from '../../frontend/src/utils/extensionBridge/authAndServer.ts';
-import {
-  flushExtensionMetadataWrites,
-  syncExtensionMetadata,
-} from '../../frontend/src/utils/extensionBridge/metadataAndPending.ts';
-import { openExtensionOptionsUrl } from '../../frontend/src/utils/extensionOptionalApis.ts';
 
 interface MemoryWindowStorage {
   readonly length: number;
@@ -179,9 +184,7 @@ const originalPreload = globalRecord.__WEBDESK_PRELOAD__;
 const originalFetch = globalRecord.fetch;
 const originalNavigator = globalRecord.navigator;
 
-function installMockWindow(
-  origin = `chrome-extension://${EXT_ID}`,
-): {
+function installMockWindow(origin = `chrome-extension://${EXT_ID}`): {
   localStorage: MemoryWindowStorage;
   openedUrls: string[];
 } {
@@ -234,20 +237,13 @@ function installMockChrome(initialOptions: MockChromeOptions = {}): MockChromeCo
     }) => Promise<MockExtensionContext[]>;
   } = {
     id: EXT_ID,
-    getURL: (relPath: string) =>
-      `chrome-extension://${EXT_ID}/${relPath.replace(/^\/+/, '')}`,
+    getURL: (relPath: string) => `chrome-extension://${EXT_ID}/${relPath.replace(/^\/+/, '')}`,
     getContexts: async (filter) => {
       return activeContexts.filter((ctx) => {
-        if (
-          filter.contextTypes &&
-          !filter.contextTypes.includes(ctx.contextType)
-        ) {
+        if (filter.contextTypes && !filter.contextTypes.includes(ctx.contextType)) {
           return false;
         }
-        if (
-          filter.documentUrls &&
-          !filter.documentUrls.includes(ctx.documentUrl)
-        ) {
+        if (filter.documentUrls && !filter.documentUrls.includes(ctx.documentUrl)) {
           return false;
         }
         return true;
@@ -255,10 +251,7 @@ function installMockChrome(initialOptions: MockChromeOptions = {}): MockChromeCo
     },
   };
 
-  const withRuntimeError = <T>(
-    errMsg: string | null | undefined,
-    invokeCb: () => T,
-  ): T => {
+  const withRuntimeError = <T>(errMsg: string | null | undefined, invokeCb: () => T): T => {
     if (errMsg) {
       runtimeObj.lastError = { message: errMsg };
       try {
@@ -391,10 +384,7 @@ function installMockChrome(initialOptions: MockChromeOptions = {}): MockChromeCo
 
   const sessionArea: Record<string, unknown> | undefined = options.enableSessionStorage
     ? {
-        get: (
-          keys?: string | string[] | null,
-          cb?: (items: Record<string, unknown>) => void,
-        ) => {
+        get: (keys?: string | string[] | null, cb?: (items: Record<string, unknown>) => void) => {
           const out: Record<string, unknown> = {};
           if (!keys) {
             for (const [k, v] of sessionStore.entries()) out[k] = v;
@@ -437,31 +427,20 @@ function installMockChrome(initialOptions: MockChromeOptions = {}): MockChromeCo
         cb?.(filtered);
         return Promise.resolve(filtered);
       },
-      update: (
-        tabId: number,
-        props: { active?: boolean },
-        cb?: (tab: MockTabEntry) => void,
-      ) => {
+      update: (tabId: number, props: { active?: boolean }, cb?: (tab: MockTabEntry) => void) => {
         updatedTabs.push({ tabId, props });
         const resultTab: MockTabEntry = { id: tabId, ...props };
         cb?.(resultTab);
         return Promise.resolve(resultTab);
       },
-      create: (
-        props: { url?: string; active?: boolean },
-        cb?: (tab: unknown) => void,
-      ) => {
+      create: (props: { url?: string; active?: boolean }, cb?: (tab: unknown) => void) => {
         createdTabs.push(props);
         cb?.({ id: 1, ...props });
         return Promise.resolve({ id: 1, ...props });
       },
     },
     windows: {
-      update: (
-        windowId: number,
-        _info: { focused?: boolean },
-        cb?: (win: unknown) => void,
-      ) => {
+      update: (windowId: number, _info: { focused?: boolean }, cb?: (win: unknown) => void) => {
         focusedWindows.push(windowId);
         cb?.({ id: windowId, focused: true });
         return Promise.resolve({ id: windowId, focused: true });
@@ -801,7 +780,17 @@ describe('Extension MV3 Core Reliability, Security Filtering & Protocol Parity',
     });
 
     it('does not lock onto https://h/favicon.ico on partial typing and supports domains, LAN hosts, ports, and IPv6', () => {
-      for (const partial of ['h', 'ht', 'http', 'https', 'https:', 'https:/', 'https://', 'https://g', 'https://github.c']) {
+      for (const partial of [
+        'h',
+        'ht',
+        'http',
+        'https',
+        'https:',
+        'https:/',
+        'https://',
+        'https://g',
+        'https://github.c',
+      ]) {
         assert.equal(
           deriveFaviconFromUrl(partial),
           '',
@@ -823,10 +812,7 @@ describe('Extension MV3 Core Reliability, Security Filtering & Protocol Parity',
         'http://[::1]:3000/favicon.ico',
       );
 
-      assert.equal(
-        validateAndNormalizeWebUrl('http://localhost:5173'),
-        'http://localhost:5173',
-      );
+      assert.equal(validateAndNormalizeWebUrl('http://localhost:5173'), 'http://localhost:5173');
       assert.equal(
         deriveFaviconFromUrl('http://localhost:5173'),
         'http://localhost:5173/favicon.ico',
@@ -1331,7 +1317,10 @@ describe('Extension MV3 Core Reliability, Security Filtering & Protocol Parity',
       assert.equal(inspectAuthTokenState('opaque-token', nowMs), 'invalid');
       assert.equal(inspectAuthTokenState('header.payload', nowMs), 'invalid');
       assert.equal(inspectAuthTokenState('a.!!!invalid-b64!!!.c', nowMs), 'invalid');
-      assert.equal(inspectAuthTokenState(makeMockJwt({ sub: 'u1', exp: 'not-a-number' }), nowMs), 'invalid');
+      assert.equal(
+        inspectAuthTokenState(makeMockJwt({ sub: 'u1', exp: 'not-a-number' }), nowMs),
+        'invalid',
+      );
 
       // Custom skewSeconds works via @webdesk/shared isJwtExpired
       const nearExpiryJwt = makeMockJwt({ sub: 'u1', exp: nowSec + 15 });
@@ -1343,10 +1332,7 @@ describe('Extension MV3 Core Reliability, Security Filtering & Protocol Parity',
       const id1 = createExtensionBookmarkId();
       const id2 = createExtensionBookmarkId();
 
-      assert.match(
-        id1,
-        /^ext-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
-      );
+      assert.match(id1, /^ext-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i);
       assert.notEqual(id1, id2);
     });
 
@@ -1381,7 +1367,9 @@ describe('Extension MV3 Core Reliability, Security Filtering & Protocol Parity',
       assert.equal(svgRes.ok, false);
       const jsRes = validateCustomFaviconUrl('javascript:alert(1)');
       assert.equal(jsRes.ok, false);
-      const longRes = validateCustomFaviconUrl(`https://example.com/${'a'.repeat(MAX_FAVICON_URL_LENGTH)}`);
+      const longRes = validateCustomFaviconUrl(
+        `https://example.com/${'a'.repeat(MAX_FAVICON_URL_LENGTH)}`,
+      );
       assert.equal(longRes.ok, false);
     });
   });
@@ -1392,7 +1380,10 @@ describe('Extension MV3 Core Reliability, Security Filtering & Protocol Parity',
 
     it('re-exports strict @webdesk/shared normalizeServerBaseUrl from extensionBridge without weakening', () => {
       assert.equal(normalizeServerBaseUrl('https://example.com/api/v1/'), 'https://example.com');
-      assert.equal(normalizeServerBaseUrl('https://example.com/sub/api/?foo=1'), 'https://example.com/sub');
+      assert.equal(
+        normalizeServerBaseUrl('https://example.com/sub/api/?foo=1'),
+        'https://example.com/sub',
+      );
       assert.equal(
         normalizeServerBaseUrl('https://example.com/sub/api/v1/?foo=1#frag'),
         'https://example.com/sub',
@@ -1467,7 +1458,10 @@ describe('Extension MV3 Core Reliability, Security Filtering & Protocol Parity',
         },
         {},
       );
-      assert.equal(caseA.localStorage.getItem(EXTENSION_STORAGE_KEYS.SERVER_URL), 'https://example.com/sub');
+      assert.equal(
+        caseA.localStorage.getItem(EXTENSION_STORAGE_KEYS.SERVER_URL),
+        'https://example.com/sub',
+      );
       assert.equal(caseA.localStorage.getItem(EXTENSION_STORAGE_KEYS.AUTH_TOKEN), null);
       assert.equal(caseA.payload[EXTENSION_STORAGE_KEYS.AUTH_TOKEN], 'local-jwt-a');
       assert.equal(caseA.payload[EXTENSION_STORAGE_KEYS.AUTH_STORAGE_MODE], 'local');
@@ -1483,7 +1477,10 @@ describe('Extension MV3 Core Reliability, Security Filtering & Protocol Parity',
           [EXTENSION_STORAGE_KEYS.AUTH_TOKEN]: 'live-session-jwt-b',
         },
       );
-      assert.equal(caseB.localStorage.getItem(EXTENSION_STORAGE_KEYS.SERVER_URL), 'https://example.com');
+      assert.equal(
+        caseB.localStorage.getItem(EXTENSION_STORAGE_KEYS.SERVER_URL),
+        'https://example.com',
+      );
       assert.equal(caseB.localStorage.getItem(EXTENSION_STORAGE_KEYS.AUTH_TOKEN), null);
       assert.equal(caseB.payload[EXTENSION_STORAGE_KEYS.AUTH_STORAGE_MODE], 'session');
       assert.equal(caseB.payload[EXTENSION_STORAGE_KEYS.AUTH_TOKEN], 'live-session-jwt-b');
@@ -1545,7 +1542,12 @@ describe('Extension MV3 Core Reliability, Security Filtering & Protocol Parity',
       );
       assert.deepEqual(observedTokens, []);
       mock.emitStorageChange(
-        { [EXTENSION_STORAGE_KEYS.AUTH_TOKEN]: { oldValue: 'jwt-fresh-session', newValue: 'jwt-session-2' } },
+        {
+          [EXTENSION_STORAGE_KEYS.AUTH_TOKEN]: {
+            oldValue: 'jwt-fresh-session',
+            newValue: 'jwt-session-2',
+          },
+        },
         'session',
       );
       assert.deepEqual(observedTokens, ['jwt-session-2']);
@@ -1674,7 +1676,10 @@ describe('Extension MV3 Core Reliability, Security Filtering & Protocol Parity',
       );
       assert.equal(lsSessionExpired.getItem(WEB_STORAGE_KEYS.BOUND_USER_ID), null);
       assert.equal(lsSessionExpired.getItem(`${WEB_STORAGE_KEYS.USER_CONFIG_PREFIX}u42`), null);
-      assert.equal(lsSessionExpired.getItem(`${WEB_STORAGE_KEYS.AI_SESSIONS_USER_PREFIX}u42`), null);
+      assert.equal(
+        lsSessionExpired.getItem(`${WEB_STORAGE_KEYS.AI_SESSIONS_USER_PREFIX}u42`),
+        null,
+      );
       assert.equal(lsSessionExpired.getItem(`${WEB_STORAGE_KEYS.AI_CONFIG_USER_PREFIX}u42`), null);
       assert.equal(lsSessionExpired.getItem(WEB_STORAGE_KEYS.GUEST_CONFIG), '{"pages":["guest"]}');
 
@@ -1700,7 +1705,10 @@ describe('Extension MV3 Core Reliability, Security Filtering & Protocol Parity',
         },
       );
       assert.equal(lsSessionActive.getItem(WEB_STORAGE_KEYS.BOUND_USER_ID), 'u42');
-      assert.equal(lsSessionActive.getItem(`${WEB_STORAGE_KEYS.USER_CONFIG_PREFIX}u42`), '{"pages":[]}');
+      assert.equal(
+        lsSessionActive.getItem(`${WEB_STORAGE_KEYS.USER_CONFIG_PREFIX}u42`),
+        '{"pages":[]}',
+      );
 
       // OptionsApp handleClearAuth helper: clearLocalAccountPrivacyCaches
       const { localStorage } = installMockWindow();
@@ -1793,9 +1801,7 @@ describe('Extension MV3 Core Reliability, Security Filtering & Protocol Parity',
         updatedAt: 5000,
       });
 
-      syncExtensionMetadata([
-        { id: 'p-new', name: '新页面', items: [] },
-      ]);
+      syncExtensionMetadata([{ id: 'p-new', name: '新页面', items: [] }]);
       await flushExtensionMetadataWrites();
 
       const mergedMeta = mock.localStore.get(EXTENSION_STORAGE_KEYS.META) as {
@@ -1813,6 +1819,358 @@ describe('Extension MV3 Core Reliability, Security Filtering & Protocol Parity',
         user: unknown;
       };
       assert.equal(clearedMeta.user, null);
+    });
+  });
+
+  describe('8. Audit hardening: preload session resilience, temporary host revocation, bystander sync, preview tab exclusion & ✓ preservation', () => {
+    const currentDir = path.dirname(fileURLToPath(import.meta.url));
+    const preloadScriptPath = path.resolve(currentDir, '../public/preload.js');
+
+    it('preserves localStorage caches and leaves __preloadSessionResolved=false when preload session read transiently fails, then retries in hydrateExtensionStorage', async () => {
+      const preloadCode = fs.readFileSync(preloadScriptPath, 'utf8');
+      const { localStorage } = installMockWindow();
+      localStorage.setItem(WEB_STORAGE_KEYS.BOUND_USER_ID, 'u77');
+      localStorage.setItem(`${WEB_STORAGE_KEYS.USER_CONFIG_PREFIX}u77`, '{"pages":["mine"]}');
+      localStorage.setItem(`${WEB_STORAGE_KEYS.AI_SESSIONS_USER_PREFIX}u77`, '[{"id":"s1"}]');
+
+      let sessionRuntimeErr: { message: string } | undefined = { message: 'session transient I/O' };
+      const sandboxChrome = {
+        runtime: {
+          id: EXT_ID,
+          get lastError() {
+            return sessionRuntimeErr;
+          },
+        },
+        storage: {
+          local: {
+            get: (_keys: string[], cb: (items: Record<string, unknown>) => void) => {
+              const savedErr = sessionRuntimeErr;
+              sessionRuntimeErr = undefined;
+              cb({
+                [EXTENSION_STORAGE_KEYS.SERVER_URL]: DEFAULT_OFFICIAL_SERVER_URL,
+                [EXTENSION_STORAGE_KEYS.AUTH_STORAGE_MODE]: 'session',
+              });
+              sessionRuntimeErr = savedErr;
+            },
+          },
+          session: {
+            get: (_keys: string[], cb: (items: Record<string, unknown>) => void) => {
+              cb({});
+            },
+          },
+        },
+      };
+
+      const sandbox: Record<string, unknown> = {
+        URL,
+        Promise,
+        Object,
+        chrome: sandboxChrome,
+        window: { localStorage },
+      };
+      sandbox.globalThis = sandbox;
+
+      vm.runInNewContext(preloadCode, sandbox);
+      const preloadPromise = sandbox.__WEBDESK_PRELOAD__ as Promise<
+        Record<string, unknown> & { __preloadSessionResolved?: boolean }
+      >;
+      const payload = await preloadPromise;
+
+      // Transient session read failure MUST NOT clear local caches and MUST set __preloadSessionResolved = false
+      assert.equal(payload.__preloadSessionResolved, false);
+      assert.equal(localStorage.getItem(WEB_STORAGE_KEYS.BOUND_USER_ID), 'u77');
+      assert.equal(
+        localStorage.getItem(`${WEB_STORAGE_KEYS.USER_CONFIG_PREFIX}u77`),
+        '{"pages":["mine"]}',
+      );
+      assert.equal(
+        localStorage.getItem(`${WEB_STORAGE_KEYS.AI_SESSIONS_USER_PREFIX}u77`),
+        '[{"id":"s1"}]',
+      );
+
+      // Now hydrateExtensionStorage() retries chrome.storage.session and recovers the live session token
+      const mock = installMockChrome({ enableSessionStorage: true });
+      mock.sessionStore.set(EXTENSION_STORAGE_KEYS.AUTH_TOKEN, 'recovered-session-jwt');
+      globalRecord.__WEBDESK_PRELOAD__ = Promise.resolve(payload);
+
+      const hydrated = await hydrateExtensionStorage();
+      assert.equal(hydrated.token, 'recovered-session-jwt');
+      assert.equal(localStorage.getItem(WEB_STORAGE_KEYS.BOUND_USER_ID), 'u77');
+    });
+
+    it('revokes freshly granted temporary host permissions in finally for Test Connection while keeping saved/existing grants', async () => {
+      installMockWindow();
+      const mock = installMockChrome();
+      const chromeAny = globalRecord.chrome as {
+        permissions: {
+          contains: (req: { origins?: string[] }, cb?: (res: boolean) => void) => Promise<boolean>;
+          getAll?: (
+            cb?: (res: { permissions?: string[]; origins?: string[] }) => void,
+          ) => Promise<unknown>;
+          remove: (
+            req: { permissions?: string[]; origins?: string[] },
+            cb?: (removed: boolean) => void,
+          ) => Promise<boolean>;
+        };
+      };
+
+      const grantedOrigins = new Set<string>([`${DEFAULT_OFFICIAL_SERVER_URL}/*`]);
+      const grantedPerms = new Set<string>(['storage', 'bookmarks', 'management']);
+      const removedPermCalls: Array<{ permissions?: string[]; origins?: string[] }> = [];
+
+      chromeAny.permissions.contains = (req, cb) => {
+        const hasAll = (req.origins ?? []).every((o) => grantedOrigins.has(o));
+        cb?.(hasAll);
+        return Promise.resolve(hasAll);
+      };
+      chromeAny.permissions.getAll = (cb) => {
+        const out = {
+          permissions: Array.from(grantedPerms),
+          origins: Array.from(grantedOrigins),
+        };
+        cb?.(out);
+        return Promise.resolve(out);
+      };
+      chromeAny.permissions.remove = (req, cb) => {
+        removedPermCalls.push(req);
+        for (const o of req.origins ?? []) grantedOrigins.delete(o);
+        for (const p of req.permissions ?? []) grantedPerms.delete(p);
+        cb?.(true);
+        return Promise.resolve(true);
+      };
+
+      // Case 1: Temporary test on unsaved staging origin -> revokes in finally
+      const tempRes = await runWithTemporaryHostPermission(
+        'https://staging.example.com:8443',
+        async () => ({ ok: true, latencyMs: 12 }),
+        { savedServerUrl: DEFAULT_OFFICIAL_SERVER_URL },
+      );
+      assert.equal(tempRes.granted, true);
+      assert.equal(tempRes.temporaryGrantRevoked, true);
+      assert.deepEqual(tempRes.result, { ok: true, latencyMs: 12 });
+      assert.deepEqual(removedPermCalls[0], { origins: ['https://staging.example.com/*'] });
+
+      // Case 2: Task throws -> STILL revokes temporary permission in finally
+      await assert.rejects(
+        () =>
+          runWithTemporaryHostPermission(
+            'https://failing.example.com',
+            async () => {
+              throw new Error('network boom');
+            },
+            { savedServerUrl: DEFAULT_OFFICIAL_SERVER_URL },
+          ),
+        /network boom/,
+      );
+      assert.deepEqual(removedPermCalls[1], { origins: ['https://failing.example.com/*'] });
+
+      // Case 3: Previously granted origin -> NOT revoked
+      grantedOrigins.add('https://existing.example.com/*');
+      const existingRes = await runWithTemporaryHostPermission(
+        'https://existing.example.com',
+        async () => 'ok',
+        { savedServerUrl: DEFAULT_OFFICIAL_SERVER_URL },
+      );
+      assert.equal(existingRes.temporaryGrantRevoked, false);
+      assert.equal(removedPermCalls.length, 2);
+
+      // Case 4: Unseen origin that matches savedServerUrl -> NOT revoked
+      const savedRes = await runWithTemporaryHostPermission(
+        'https://saved.example.com',
+        async () => 'ok',
+        { savedServerUrl: 'https://saved.example.com' },
+      );
+      assert.equal(savedRes.temporaryGrantRevoked, false);
+      assert.equal(removedPermCalls.length, 2);
+
+      // Case 5: listGrantedExtensionPermissions & revoke helpers
+      const listed = await listGrantedExtensionPermissions();
+      assert.ok(listed.permissions.includes('bookmarks'));
+      assert.deepEqual(listed.customOrigins, ['https://existing.example.com/*']);
+
+      assert.equal(await revokeOptionalExtensionPermission('bookmarks'), true);
+      assert.equal(
+        await revokeOptionalHostOriginPattern(`${DEFAULT_OFFICIAL_SERVER_URL}/*`),
+        false,
+      );
+      assert.equal(await revokeOptionalHostOriginPattern('https://existing.example.com/*'), true);
+      assert.equal(mock.requestedOrigins.length >= 3, true);
+    });
+
+    it('avoids bystander chrome.storage.remove race on SERVER_URL change, purges caches on session mode switch, and invalidates Popup health cache', async () => {
+      const { localStorage } = installMockWindow();
+      const mock = installMockChrome({ enableSessionStorage: true });
+      const localRemoveCalls: Array<string | string[]> = [];
+      const sessionRemoveCalls: Array<string | string[]> = [];
+
+      const chromeStorage = (
+        globalRecord.chrome as {
+          storage: {
+            local: { remove: (k: string | string[], cb?: () => void) => Promise<void> };
+            session: { remove: (k: string | string[], cb?: () => void) => Promise<void> };
+          };
+        }
+      ).storage;
+      const origLocalRemove = chromeStorage.local.remove;
+      const origSessionRemove = chromeStorage.session.remove;
+      chromeStorage.local.remove = (keys, cb) => {
+        localRemoveCalls.push(keys);
+        return origLocalRemove(keys, cb);
+      };
+      chromeStorage.session.remove = (keys, cb) => {
+        sessionRemoveCalls.push(keys);
+        return origSessionRemove(keys, cb);
+      };
+
+      // 1. Bystander tab reacts to SERVER_URL origin change without touching chrome.storage.remove
+      setAuthToken('tab-token');
+      localRemoveCalls.length = 0;
+      sessionRemoveCalls.length = 0;
+      const seenUrls: string[] = [];
+      const unsub = subscribeExtensionStorageChanges({
+        onServerUrlChange: (url) => seenUrls.push(url),
+      });
+
+      mock.emitStorageChange(
+        {
+          [EXTENSION_STORAGE_KEYS.SERVER_URL]: {
+            oldValue: DEFAULT_OFFICIAL_SERVER_URL,
+            newValue: 'https://new-server.example.com',
+          },
+        },
+        'local',
+      );
+      unsub();
+
+      assert.deepEqual(seenUrls, ['https://new-server.example.com']);
+      assert.equal(getAuthToken(), null);
+      assert.equal(
+        localRemoveCalls.length,
+        0,
+        'Bystander tab must NOT call chrome.storage.local.remove',
+      );
+      assert.equal(
+        sessionRemoveCalls.length,
+        0,
+        'Bystander tab must NOT call chrome.storage.session.remove',
+      );
+
+      // 2. setAuthStorageMode('session') purges stale other-account caches and emits onAuthStorageModeChange
+      localStorage.setItem(WEB_STORAGE_KEYS.BOUND_USER_ID, 'u-old');
+      localStorage.setItem(`${WEB_STORAGE_KEYS.USER_CONFIG_PREFIX}u-old`, '{"pages":["old"]}');
+      localStorage.setItem(`${WEB_STORAGE_KEYS.AI_CONFIG_USER_PREFIX}u-old`, '{"key":"secret"}');
+
+      const observedModes: string[] = [];
+      const unsubMode = onAuthStorageModeChange((m) => observedModes.push(m));
+      await setAuthStorageMode('session');
+      unsubMode();
+
+      assert.deepEqual(observedModes, ['session']);
+      assert.equal(localStorage.getItem(WEB_STORAGE_KEYS.BOUND_USER_ID), null);
+      assert.equal(localStorage.getItem(`${WEB_STORAGE_KEYS.USER_CONFIG_PREFIX}u-old`), null);
+      assert.equal(localStorage.getItem(`${WEB_STORAGE_KEYS.AI_CONFIG_USER_PREFIX}u-old`), null);
+
+      // 3. setServerBaseUrl invalidates Popup health cache key in chrome.storage.session
+      mock.sessionStore.set(POPUP_HEALTH_CACHE_STORAGE_KEY, {
+        'https://webdesk.dyos.top': { result: { ok: true }, cachedAt: Date.now() },
+      });
+      setServerBaseUrl('https://another.example.com');
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(mock.sessionStore.has(POPUP_HEALTH_CACHE_STORAGE_KEY), false);
+
+      // 4. Failed Popup health check cache expires after 5s (POPUP_HEALTH_FAILED_CACHE_TTL_MS) by default
+      const t0 = 1_780_000_000_000;
+      await setCachedPopupServerHealth(
+        'https://offline.example.com',
+        { ok: false, latencyMs: 1200, error: 'offline' },
+        t0,
+      );
+      const hitWithin5s = await getCachedPopupServerHealth(
+        'https://offline.example.com',
+        undefined,
+        t0 + POPUP_HEALTH_FAILED_CACHE_TTL_MS - 100,
+      );
+      assert.ok(hitWithin5s);
+      const expiredAfter5s = await getCachedPopupServerHealth(
+        'https://offline.example.com',
+        undefined,
+        t0 + POPUP_HEALTH_FAILED_CACHE_TTL_MS + 10,
+      );
+      assert.equal(expiredAfter5s, null);
+    });
+
+    it('matches newtab.html query/hash contexts without exact documentUrls filter and excludes ?preview= and ?share= sandbox tabs', async () => {
+      installMockWindow();
+      const mock = installMockChrome();
+      const receivedFilters: Array<{ contextTypes?: string[]; documentUrls?: string[] }> = [];
+
+      const runtimeAny = (
+        globalRecord.chrome as {
+          runtime: {
+            getContexts: (f: {
+              contextTypes?: string[];
+              documentUrls?: string[];
+            }) => Promise<unknown[]>;
+          };
+        }
+      ).runtime;
+      const origGetContexts = runtimeAny.getContexts;
+      runtimeAny.getContexts = async (filter) => {
+        receivedFilters.push(filter);
+        return origGetContexts(filter);
+      };
+
+      // Only preview & share sandbox tabs open -> hasActiveWebDeskNewTab() MUST return false
+      mock.activeContexts.push(
+        { contextType: 'TAB', documentUrl: `${NEWTAB_HTML_URL}?preview=code123`, tabId: 11 },
+        { contextType: 'TAB', documentUrl: `${NEWTAB_HTML_URL}?share=code456#top`, tabId: 12 },
+      );
+      assert.equal(await hasActiveWebDeskNewTab(), false);
+      assert.equal(
+        receivedFilters[0]?.documentUrls,
+        undefined,
+        'Must not pass exact documentUrls filter',
+      );
+
+      // Regular newtab with query/hash -> hasActiveWebDeskNewTab() MUST return true and openOrFocusWebDeskTab focuses it
+      mock.activeContexts.push({
+        contextType: 'TAB',
+        documentUrl: `${NEWTAB_HTML_URL}?tab=home#page-1`,
+        tabId: 55,
+        windowId: 9,
+      });
+      assert.equal(await hasActiveWebDeskNewTab(), true);
+      const focused = await openOrFocusWebDeskTab();
+      assert.deepEqual(focused, { action: 'focused', tabId: 55 });
+    });
+
+    it('preserves unexpired ✓ feedback badge when consumePendingExtensionAdds drains pending queue to 0', async () => {
+      installMockWindow();
+      const mock = installMockChrome({ enableGetKeys: true, enableSessionStorage: true });
+
+      mock.badgeState.text = '✓';
+      await recordActionFeedbackBadgeTimestamp(Date.now());
+      await enqueuePendingBookmark({
+        id: 'preserve-check-1',
+        title: 'Fresh Right Click',
+        url: 'https://fresh.example.com',
+        targetType: 'page',
+        createdAt: Date.now(),
+      });
+
+      const consumed: string[] = [];
+      const unsub = consumePendingExtensionAdds((entry) => {
+        consumed.push(entry.id);
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      unsub();
+
+      assert.deepEqual(consumed, ['preserve-check-1']);
+      assert.equal(
+        mock.badgeState.text,
+        '✓',
+        'Unexpired ✓ feedback badge must be preserved on live drain so SW 2.5s timer clears it',
+      );
     });
   });
 });

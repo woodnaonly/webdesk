@@ -173,10 +173,13 @@ export const useModalStore = create<ModalStoreState>((set) => ({
     }
     set({ highlightedItemId: id });
     if (id) {
-      highlightClearTimer = setTimeout(() => {
-        highlightClearTimer = null;
-        set((state) => (state.highlightedItemId === id ? { highlightedItemId: null } : state));
-      }, Math.max(300, durationMs));
+      highlightClearTimer = setTimeout(
+        () => {
+          highlightClearTimer = null;
+          set((state) => (state.highlightedItemId === id ? { highlightedItemId: null } : state));
+        },
+        Math.max(300, durationMs),
+      );
     }
   },
 }));

@@ -102,14 +102,32 @@ export const TRUSTED_FONT_STYLESHEET_HOSTS: ReadonlySet<string> = new Set([
   'fontsapi.zeoseven.com',
 ]);
 
-const PACKAGE_FONT_CDN_HOSTS: ReadonlySet<string> = new Set([
+const JSDELIVR_FONT_CDN_HOSTS: ReadonlySet<string> = new Set([
   'cdn.jsdelivr.net',
   'fastly.jsdelivr.net',
-  'unpkg.com',
 ]);
 
-const PACKAGE_FONT_CDN_PATH_RE =
-  /(?:^|\/)(?:@fontsource(?:-variable)?\/|[^/]*(?:font|webfont|wenkai|misans|harmonyos|puhuiti|noto-|source-han|jetbrains-mono|fira-code|inter)[^/]*\/)/i;
+const UNPKG_FONT_CDN_HOSTS: ReadonlySet<string> = new Set(['unpkg.com']);
+
+const VETTED_NPM_FONT_PACKAGES_SEGMENT =
+  '(?:@fontsource(?:-variable)?\\/[a-z0-9._-]+|@chinese-fonts\\/[a-z0-9._-]+|lxgw-wenkai(?:-screen|-lite)?-webfont|misans|harmonyos-sans|alibaba-puhuiti)(?:@[a-z0-9._+-]+)?\\/';
+
+/**
+ * Strict allowlist for package CDN font stylesheets.
+ * Forbids `/gh/` arbitrary GitHub repos and untrusted npm packages; only permits
+ * `/npm/@fontsource/*`, `/npm/@fontsource-variable/*`, and explicitly vetted font packages.
+ */
+export const PACKAGE_FONT_CDN_PATH_RE = new RegExp(
+  `^\\/npm\\/${VETTED_NPM_FONT_PACKAGES_SEGMENT}[a-z0-9._/@+-]+\\.css$`,
+  'i',
+);
+
+const UNPKG_FONT_CDN_PATH_RE = new RegExp(
+  `^\\/${VETTED_NPM_FONT_PACKAGES_SEGMENT}[a-z0-9._/@+-]+\\.css$`,
+  'i',
+);
+
+const UNSAFE_CDN_PATH_RE = /\.\.|%2e|\\/i;
 
 const PROBE_BASELINES = ['monospace', 'sans-serif', 'serif'] as const;
 const PROBE_SAMPLE_TEXT = 'mmmmmmmmmmlli0123456789永和九年霞鹜鸿蒙普惠';
@@ -145,9 +163,15 @@ export function isTrustedFontStylesheetUrl(rawUrl: string | undefined | null): b
     if (TRUSTED_FONT_STYLESHEET_HOSTS.has(host)) {
       return true;
     }
-    if (PACKAGE_FONT_CDN_HOSTS.has(host)) {
+    if (JSDELIVR_FONT_CDN_HOSTS.has(host)) {
       const lowerPath = parsed.pathname.toLowerCase();
-      return lowerPath.endsWith('.css') && PACKAGE_FONT_CDN_PATH_RE.test(lowerPath);
+      if (UNSAFE_CDN_PATH_RE.test(lowerPath)) return false;
+      return PACKAGE_FONT_CDN_PATH_RE.test(lowerPath);
+    }
+    if (UNPKG_FONT_CDN_HOSTS.has(host)) {
+      const lowerPath = parsed.pathname.toLowerCase();
+      if (UNSAFE_CDN_PATH_RE.test(lowerPath)) return false;
+      return UNPKG_FONT_CDN_PATH_RE.test(lowerPath);
     }
     return false;
   } catch {
@@ -297,7 +321,9 @@ export function applyCustomFont(
       const targetFamily = cleanFamily || WEBFONT_FAMILY_ALIAS;
       injectedFamily = targetFamily;
 
-      const existingStyle = document.getElementById(CUSTOM_FONT_STYLE_ID) as HTMLStyleElement | null;
+      const existingStyle = document.getElementById(
+        CUSTOM_FONT_STYLE_ID,
+      ) as HTMLStyleElement | null;
       const styleEl = existingStyle ?? document.createElement('style');
       if (!existingStyle) {
         styleEl.id = CUSTOM_FONT_STYLE_ID;

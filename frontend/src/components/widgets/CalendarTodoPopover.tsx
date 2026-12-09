@@ -66,8 +66,7 @@ function getSolarTerm(year: number, month1To12: number, day: number): string | n
   const idxB = idxA + 1;
 
   for (const idx of [idxA, idxB]) {
-    const ms =
-      31556925974.7 * (year - 1900) + SOLAR_TERM_INFO[idx] * 60_000 + baseEpoch;
+    const ms = 31556925974.7 * (year - 1900) + SOLAR_TERM_INFO[idx] * 60_000 + baseEpoch;
     const termDate = new Date(ms);
     if (termDate.getUTCDate() === day) {
       return SOLAR_TERM_NAMES[idx];
@@ -250,12 +249,14 @@ export const CalendarTodoPopover: React.FC<CalendarTodoPopoverProps> = ({
   );
 
   const selectedCell = useMemo(
-    () => cells.find((c) => isSameDay(c.date, selectedDate)) ?? cells.find((c) => c.isToday) ?? cells[0],
+    () =>
+      cells.find((c) => isSameDay(c.date, selectedDate)) ??
+      cells.find((c) => c.isToday) ??
+      cells[0],
     [cells, selectedDate],
   );
 
-  const isViewingTodayMonth =
-    viewYear === today.getFullYear() && viewMonth === today.getMonth();
+  const isViewingTodayMonth = viewYear === today.getFullYear() && viewMonth === today.getMonth();
 
   const handlePrevMonth = () => {
     if (viewMonth === 0) {
@@ -494,7 +495,9 @@ export const CalendarTodoPopover: React.FC<CalendarTodoPopoverProps> = ({
             {todos.length === 0 ? (
               <div className="h-full flex flex-col items-center justify-center text-center py-6 text-[11px] text-white/45">
                 <span>今日暂无待办事项</span>
-                <span className="text-[10px] text-white/35 mt-0.5">在上方输入框快速记下一件事吧</span>
+                <span className="text-[10px] text-white/35 mt-0.5">
+                  在上方输入框快速记下一件事吧
+                </span>
               </div>
             ) : (
               todos.map((todo) => {

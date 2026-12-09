@@ -100,7 +100,7 @@ export const WallpaperSettingsPanel: React.FC = () => {
         </div>
         {theme === 'sunset' && (
           <div className="px-4 py-2.5 text-[11px] text-[var(--mac-text-secondary)]">
-            日出日落模式已开启：白天自动采用通透浅色外观，日落后自动切换深色护眼主题。
+            落日暖琥珀模式已开启：白天呈现温润暖调琥珀外观，日落后自动切换深色琥珀暮光护眼主题。
           </div>
         )}
       </CardGroup>

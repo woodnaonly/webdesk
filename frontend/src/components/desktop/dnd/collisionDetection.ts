@@ -82,9 +82,7 @@ export function createDesktopCollisionDetection(
         return pointerWithinFn({ ...args, droppableContainers: externalTargets });
       }
 
-      const folderTargets = filterContainersById(containers, (id) =>
-        id.startsWith('folder-item:'),
-      );
+      const folderTargets = filterContainersById(containers, (id) => id.startsWith('folder-item:'));
       const hits = pointerWithinFn({ ...args, droppableContainers: folderTargets });
       if (hits.length > 0) return hits;
       return closestCenterFn({ ...args, droppableContainers: folderTargets });

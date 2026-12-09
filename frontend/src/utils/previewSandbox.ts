@@ -1,10 +1,7 @@
 import { createDefaultDesktopConfig } from '../data/defaultPresets.ts';
 import type { DesktopConfig, DesktopItem, DesktopPage, DockItem } from '../types/index.ts';
 import { parseConfigFromJson } from './bookmarks.ts';
-import {
-  PREVIEW_SESSION_STORAGE_KEY,
-  type PreviewPresetId,
-} from './previewQuery.ts';
+import { PREVIEW_SESSION_STORAGE_KEY, type PreviewPresetId } from './previewQuery.ts';
 
 export * from './previewQuery.ts';
 
@@ -561,9 +558,7 @@ export function getPreviewPresetById(rawId: string): PreviewPresetDefinition | n
   const key = rawId.trim().toLowerCase();
   if (!key) return null;
   return (
-    PREVIEW_PRESETS.find(
-      (preset) => preset.id === key || preset.aliases.includes(key),
-    ) ?? null
+    PREVIEW_PRESETS.find((preset) => preset.id === key || preset.aliases.includes(key)) ?? null
   );
 }
 

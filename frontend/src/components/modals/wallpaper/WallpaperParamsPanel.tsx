@@ -57,9 +57,7 @@ export const WallpaperParamsPanel: React.FC<WallpaperParamsPanelProps> = ({
 
       <div className="bg-mac divide-y divide-[var(--mac-divider)]">
         <div className="px-4 py-3.5 space-y-2">
-          <div className="text-[13px] font-medium text-[var(--mac-text-primary)]">
-            壁纸遮罩暗度
-          </div>
+          <div className="text-[13px] font-medium text-[var(--mac-text-primary)]">壁纸遮罩暗度</div>
           <MacSlider
             value={wallpaper.maskOpacity}
             min={0}
@@ -70,9 +68,7 @@ export const WallpaperParamsPanel: React.FC<WallpaperParamsPanelProps> = ({
           />
         </div>
         <div className="px-4 py-3.5 space-y-2">
-          <div className="text-[13px] font-medium text-[var(--mac-text-primary)]">
-            背景模糊半径
-          </div>
+          <div className="text-[13px] font-medium text-[var(--mac-text-primary)]">背景模糊半径</div>
           <MacSlider
             value={wallpaper.blur}
             min={0}

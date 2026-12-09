@@ -107,10 +107,7 @@ function installMockWindow(origin = 'https://webdesk.dyos.top') {
   return { localStorage, sessionStorage, listeners };
 }
 
-function createTestDesktopStore(options: {
-  boundUserId?: string | null;
-  isPreviewMode?: boolean;
-}) {
+function createTestDesktopStore(options: { boundUserId?: string | null; isPreviewMode?: boolean }) {
   const refs: DesktopRuntimeRefs = {
     stashedAuthenticatedRemote: null,
     stashedCloudSyncIntent: false,
@@ -261,7 +258,11 @@ describe('Audit P0/P1/P2 frontend regressions', () => {
     await new Promise((resolve) => setTimeout(resolve, 25));
     unsubNormal();
 
-    assert.equal(localStore.has(key), false, 'standalone pending key should be removed after apply');
+    assert.equal(
+      localStore.has(key),
+      false,
+      'standalone pending key should be removed after apply',
+    );
     assert.equal(
       localStore.has(EXT_STORAGE_KEYS.PENDING_ADDS),
       false,

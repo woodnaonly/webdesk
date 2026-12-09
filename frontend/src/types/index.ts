@@ -300,7 +300,9 @@ export function isDesktopFolderItem(
 }
 
 export function isDesktopLinkItem(item: DesktopItem | null | undefined): item is LinkDesktopItem {
-  return Boolean(item && item.type === 'link' && typeof item.url === 'string' && item.url.length > 0);
+  return Boolean(
+    item && item.type === 'link' && typeof item.url === 'string' && item.url.length > 0,
+  );
 }
 
 export function isDesktopActionItem(

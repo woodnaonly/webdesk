@@ -135,7 +135,14 @@ function sanitizeWeatherCoords(
   const rec = raw as Record<string, unknown>;
   const lat = typeof rec.lat === 'number' ? rec.lat : Number(rec.lat);
   const lon = typeof rec.lon === 'number' ? rec.lon : Number(rec.lon);
-  if (!Number.isFinite(lat) || !Number.isFinite(lon) || lat < -90 || lat > 90 || lon < -180 || lon > 180) {
+  if (
+    !Number.isFinite(lat) ||
+    !Number.isFinite(lon) ||
+    lat < -90 ||
+    lat > 90 ||
+    lon < -180 ||
+    lon > 180
+  ) {
     return fallback;
   }
   return { lat, lon };
@@ -165,23 +172,27 @@ export function normalizeDesktopItemMetadata(item: DesktopItem): DesktopItem {
     icon: safeIcon,
     iconText: typeof item.iconText === 'string' ? item.iconText : undefined,
     description: typeof item.description === 'string' ? item.description : undefined,
-    widgetType:
-      typeof item.widgetType === 'string' ? toWidgetType(item.widgetType) : undefined,
+    widgetType: typeof item.widgetType === 'string' ? toWidgetType(item.widgetType) : undefined,
     action: typeof item.action === 'string' ? toSystemAction(item.action) : undefined,
     bgColor: safeBgColor,
     config: sanitizePlainRecord(item.config),
     shell: sanitizeTileShell(item.shell),
     children: Array.isArray(item.children)
       ? item.children
-          .filter((child): child is DesktopItem => Boolean(child && typeof child === 'object' && !Array.isArray(child)))
+          .filter(
+            (child): child is DesktopItem =>
+              Boolean(child && typeof child === 'object' && !Array.isArray(child)) &&
+              (child.type !== 'link' ||
+                (typeof child.url === 'string' && Boolean(sanitizeHttpUrl(child.url, false)))),
+          )
           .map(normalizeDesktopItemMetadata)
       : undefined,
   };
 }
 
 export function normalizeDesktopPages(pages: DesktopPage[]): DesktopPage[] {
-  const validPages = pages.filter(
-    (p): p is DesktopPage => Boolean(p && typeof p === 'object' && !Array.isArray(p)),
+  const validPages = pages.filter((p): p is DesktopPage =>
+    Boolean(p && typeof p === 'object' && !Array.isArray(p)),
   );
   const cleaned = validPages.map((page, idx) => ({
     ...page,
@@ -332,8 +343,7 @@ export function sanitizeSearchBarSettings(
     showSuggestions: toBoolean(src.showSuggestions, fallback.showSuggestions),
     enableTranslate: toBoolean(src.enableTranslate, fallback.enableTranslate),
     autoClearInput: toBoolean(src.autoClearInput, fallback.autoClearInput),
-    placeholder:
-      typeof src.placeholder === 'string' ? src.placeholder : fallback.placeholder,
+    placeholder: typeof src.placeholder === 'string' ? src.placeholder : fallback.placeholder,
     ...(preferredTranslateEngine !== undefined ? { preferredTranslateEngine } : {}),
     ...(typeof src.localSearchFirst === 'boolean'
       ? { localSearchFirst: src.localSearchFirst }
@@ -517,7 +527,9 @@ export function sanitizeUserSettingsNumbers(
   };
 }
 
-export function sanitizePomodoroNumbers(pomodoro: Partial<PomodoroState> | undefined): PomodoroState {
+export function sanitizePomodoroNumbers(
+  pomodoro: Partial<PomodoroState> | undefined,
+): PomodoroState {
   const src = pomodoro && typeof pomodoro === 'object' ? pomodoro : {};
   const dailyHistory = sanitizeDailyHistory(src.dailyHistory);
   return {
@@ -536,9 +548,7 @@ export function sanitizeDesktopConfigNumbers(config: DesktopConfig): DesktopConf
     ? normalizeDesktopPagesCached(config.pages)
     : defaults.pages;
   const dock = Array.isArray(config.dock)
-    ? config.dock
-        .map((d) => sanitizeDockItemRuntime(d))
-        .filter((d): d is DockItem => d !== null)
+    ? config.dock.map((d) => sanitizeDockItemRuntime(d)).filter((d): d is DockItem => d !== null)
     : defaults.dock;
 
   return {
@@ -549,8 +559,7 @@ export function sanitizeDesktopConfigNumbers(config: DesktopConfig): DesktopConf
     widgetData: {
       ...config.widgetData,
       weatherCity:
-        typeof config.widgetData?.weatherCity === 'string' &&
-        config.widgetData.weatherCity.trim()
+        typeof config.widgetData?.weatherCity === 'string' && config.widgetData.weatherCity.trim()
           ? config.widgetData.weatherCity.trim()
           : defaults.widgetData.weatherCity,
       weatherCoords: sanitizeWeatherCoords(
@@ -582,7 +591,9 @@ export function mergeWithDefaults(
   }
 
   const rawSettingsInput =
-    candidate.settings && typeof candidate.settings === 'object' && !Array.isArray(candidate.settings)
+    candidate.settings &&
+    typeof candidate.settings === 'object' &&
+    !Array.isArray(candidate.settings)
       ? candidate.settings
       : undefined;
 
@@ -616,7 +627,9 @@ export function mergeWithDefaults(
     : defaults.widgetData.notes;
 
   const mergedNotes = rawNotesSource
-    .filter((note): note is NoteItem => Boolean(note && typeof note === 'object' && !Array.isArray(note)))
+    .filter((note): note is NoteItem =>
+      Boolean(note && typeof note === 'object' && !Array.isArray(note)),
+    )
     .map((note) => {
       const legacyTheme = typeof note.id === 'string' ? legacyColors[note.id] : undefined;
       return sanitizeNoteItem({
@@ -632,9 +645,7 @@ export function mergeWithDefaults(
   const mergedPages = normalizedPages.length > 0 ? normalizedPages : defaults.pages;
 
   const mergedDock: DockItem[] = Array.isArray(candidate.dock)
-    ? candidate.dock
-        .map((d) => sanitizeDockItemRuntime(d))
-        .filter((d): d is DockItem => d !== null)
+    ? candidate.dock.map((d) => sanitizeDockItemRuntime(d)).filter((d): d is DockItem => d !== null)
     : defaults.dock;
 
   const validEngines: SearchEngine[] = Array.isArray(candidate.searchEngines)

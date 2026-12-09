@@ -5,7 +5,6 @@ import { useIdbAssetUrl } from '@/hooks/useIdbAssetUrl';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import { isSafeColorOrGradient } from '@/utils/tileStyleSafety';
 import { resolveAssetUrl } from '@/utils/extensionBridge';
-import { applyWallpaperCssTokens } from '@/utils/themeTokens';
 import { escapeCssUrl, isIdbAssetUrl, sanitizeHttpUrl } from '@/utils/urlSafety';
 import {
   cacheRemoteWallpaperFrame,
@@ -13,8 +12,7 @@ import {
   getTinyWallpaperPoster,
 } from '@/utils/wallpaperCache';
 
-const DEFAULT_FALLBACK_GRADIENT =
-  'linear-gradient(135deg, #1d2671 0%, #c33764 55%, #f2994a 100%)';
+const DEFAULT_FALLBACK_GRADIENT = 'linear-gradient(135deg, #1d2671 0%, #c33764 55%, #f2994a 100%)';
 
 const BING_ROTATE_DATE_KEY = 'webdesk_last_bing_rotate_date';
 const HIGH_BLUR_SMALL_TEXTURE_THRESHOLD = 15;
@@ -66,9 +64,7 @@ export const WallpaperLayer: React.FC = () => {
 
   // Refresh tiny poster whenever wallpaper value or mode changes (e.g. account switch, reset, or new upload)
   useEffect(() => {
-    setTinyPoster(
-      isImageMode && rawResolvedUrl ? getTinyWallpaperPoster(rawResolvedUrl) : null,
-    );
+    setTinyPoster(isImageMode && rawResolvedUrl ? getTinyWallpaperPoster(rawResolvedUrl) : null);
   }, [isImageMode, rawResolvedUrl]);
 
   // Look up existing IndexedDB dual-resolution cache for remote wallpapers
@@ -102,20 +98,10 @@ export const WallpaperLayer: React.FC = () => {
   const resolvedIdbBlobUrl = useIdbAssetUrl(activeIdbHandle, preferSmallTexture);
 
   // Prefer resolved IndexedDB blob URL (supports dual-res smallBlob when blur >= 15); otherwise fall back to sanitized remote URL
-  const candidateUrl = directIsIdb
-    ? resolvedIdbBlobUrl
-    : resolvedIdbBlobUrl || rawResolvedUrl;
+  const candidateUrl = directIsIdb ? resolvedIdbBlobUrl : resolvedIdbBlobUrl || rawResolvedUrl;
 
   const targetImageUrl =
     isImageMode && candidateUrl ? sanitizeHttpUrl(candidateUrl, true) || null : null;
-
-  // Sync CSS variables directly so sliders update smoothly in real time
-  useEffect(() => {
-    applyWallpaperCssTokens({
-      blur: wallpaper.blur,
-      maskOpacity: wallpaper.maskOpacity,
-    });
-  }, [wallpaper.blur, wallpaper.maskOpacity]);
 
   // Preload image wallpaper & asynchronously cache remote frame into IndexedDB dual-res store
   useEffect(() => {
@@ -197,9 +183,7 @@ export const WallpaperLayer: React.FC = () => {
   }, [wallpaper.autoRotateBing, wallpaper.type, wallpaper.value, setWallpaper]);
 
   const isImageReady =
-    Boolean(targetImageUrl) &&
-    loadedUrl === targetImageUrl &&
-    failedUrl !== targetImageUrl;
+    Boolean(targetImageUrl) && loadedUrl === targetImageUrl && failedUrl !== targetImageUrl;
   const safeCssImageUrl = isImageReady && targetImageUrl ? escapeCssUrl(targetImageUrl) : '';
   const safeTinyPosterCssUrl = isImageMode && tinyPoster ? escapeCssUrl(tinyPoster) : '';
 
@@ -226,10 +210,7 @@ export const WallpaperLayer: React.FC = () => {
   return (
     <div className="pointer-events-none fixed inset-0 -z-10 overflow-hidden select-none">
       {/* Static blurred wallpaper stage — filter & scale are composed purely via CSS variables in index.css */}
-      <div
-        className="wallpaper-blur"
-        data-has-blur={hasBlur ? '1' : '0'}
-      >
+      <div className="wallpaper-blur" data-has-blur={hasBlur ? '1' : '0'}>
         {/* Base solid / gradient / 0ms tiny poster backdrop */}
         <div
           className="absolute inset-0 transition-[background] duration-500 ease-out"

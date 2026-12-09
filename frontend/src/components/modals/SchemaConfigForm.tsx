@@ -1,4 +1,5 @@
 import type React from 'react';
+import { useId } from 'react';
 import { RotateCcw, Check } from 'lucide-react';
 import type { ConfigFieldSchema } from '@/registry/widgetRegistry';
 import { MacColorPicker, MacSlider, MacSwitch } from './ModalShell';
@@ -46,6 +47,8 @@ export const SchemaConfigForm: React.FC<SchemaConfigFormProps> = ({
   emptyText = '该组件暂无独立配置项',
   className = '',
 }) => {
+  const formIdPrefix = useId();
+
   if (schema.length === 0) {
     return (
       <div
@@ -76,6 +79,7 @@ export const SchemaConfigForm: React.FC<SchemaConfigFormProps> = ({
 
   const renderFieldControl = (field: ConfigFieldSchema) => {
     const rawValue = values[field.key] !== undefined ? values[field.key] : field.defaultValue;
+    const controlId = `${formIdPrefix}-${field.key}`;
 
     switch (field.type) {
       case 'boolean': {
@@ -106,7 +110,10 @@ export const SchemaConfigForm: React.FC<SchemaConfigFormProps> = ({
         return (
           <div className="space-y-1.5">
             <div className="flex items-center justify-between gap-2">
-              <label className="text-xs font-medium text-[var(--mac-text-primary)]">
+              <label
+                htmlFor={controlId}
+                className="text-xs font-medium text-[var(--mac-text-primary)]"
+              >
                 {field.label}
               </label>
               {isFieldModified(values[field.key], field.defaultValue) && (
@@ -120,6 +127,7 @@ export const SchemaConfigForm: React.FC<SchemaConfigFormProps> = ({
               )}
             </div>
             <input
+              id={controlId}
               type="text"
               value={textVal}
               placeholder={field.placeholder}
@@ -148,12 +156,23 @@ export const SchemaConfigForm: React.FC<SchemaConfigFormProps> = ({
         const step = field.step ?? 1;
         const isRatioSlider = min >= 0 && max <= 1 && step < 1;
 
+        const useSlider = field.min !== undefined && field.max !== undefined;
+
         return (
           <div className="space-y-1.5">
             <div className="flex items-center justify-between gap-2">
-              <label className="text-xs font-medium text-[var(--mac-text-primary)]">
-                {field.label}
-              </label>
+              {useSlider ? (
+                <span className="text-xs font-medium text-[var(--mac-text-primary)]">
+                  {field.label}
+                </span>
+              ) : (
+                <label
+                  htmlFor={controlId}
+                  className="text-xs font-medium text-[var(--mac-text-primary)]"
+                >
+                  {field.label}
+                </label>
+              )}
               {isFieldModified(values[field.key], field.defaultValue) && (
                 <button
                   type="button"
@@ -164,12 +183,13 @@ export const SchemaConfigForm: React.FC<SchemaConfigFormProps> = ({
                 </button>
               )}
             </div>
-            {field.min !== undefined && field.max !== undefined ? (
+            {useSlider ? (
               <MacSlider
                 value={numVal}
                 min={min}
                 max={max}
                 step={step}
+                ariaLabel={field.label}
                 formatValue={
                   isRatioSlider
                     ? (v) => `${Math.round(v * 100)}%`
@@ -179,6 +199,7 @@ export const SchemaConfigForm: React.FC<SchemaConfigFormProps> = ({
               />
             ) : (
               <input
+                id={controlId}
                 type="number"
                 value={numVal}
                 min={field.min}
@@ -212,11 +233,20 @@ export const SchemaConfigForm: React.FC<SchemaConfigFormProps> = ({
 
         return (
           <div className="space-y-1.5">
-            <label className="block text-xs font-medium text-[var(--mac-text-primary)]">
-              {field.label}
-            </label>
             {useSegmentedPills ? (
-              <div className="grid grid-cols-3 gap-1.5">
+              <span className="block text-xs font-medium text-[var(--mac-text-primary)]">
+                {field.label}
+              </span>
+            ) : (
+              <label
+                htmlFor={controlId}
+                className="block text-xs font-medium text-[var(--mac-text-primary)]"
+              >
+                {field.label}
+              </label>
+            )}
+            {useSegmentedPills ? (
+              <div role="group" aria-label={field.label} className="grid grid-cols-3 gap-1.5">
                 {options.map((opt) => {
                   const active = String(currentVal) === String(opt.value);
                   return (
@@ -237,6 +267,7 @@ export const SchemaConfigForm: React.FC<SchemaConfigFormProps> = ({
               </div>
             ) : (
               <select
+                id={controlId}
                 value={String(currentVal)}
                 onChange={(e) => {
                   const matched = options.find((o) => String(o.value) === e.target.value);
@@ -287,14 +318,14 @@ export const SchemaConfigForm: React.FC<SchemaConfigFormProps> = ({
         return (
           <div className="space-y-1.5">
             <div className="flex items-center justify-between gap-2">
-              <label className="text-xs font-medium text-[var(--mac-text-primary)]">
+              <span className="text-xs font-medium text-[var(--mac-text-primary)]">
                 {field.label}
-              </label>
+              </span>
               <span className="text-[11px] text-[var(--mac-text-secondary)]">
                 已选 {selectedArr.length} 项
               </span>
             </div>
-            <div className="flex flex-wrap gap-1.5">
+            <div role="group" aria-label={field.label} className="flex flex-wrap gap-1.5">
               {options.map((opt) => {
                 const active = selectedSet.has(String(opt.value));
                 return (
@@ -329,9 +360,9 @@ export const SchemaConfigForm: React.FC<SchemaConfigFormProps> = ({
         return (
           <div className="space-y-1.5">
             <div className="flex items-center justify-between gap-2">
-              <label className="text-xs font-medium text-[var(--mac-text-primary)]">
+              <span className="text-xs font-medium text-[var(--mac-text-primary)]">
                 {field.label}
-              </label>
+              </span>
               {allowsEmpty && colorVal && (
                 <button
                   type="button"
@@ -345,6 +376,7 @@ export const SchemaConfigForm: React.FC<SchemaConfigFormProps> = ({
             <MacColorPicker
               value={colorVal}
               swatches={SCHEMA_COLOR_SWATCHES}
+              ariaLabel={field.label}
               onChange={(color) => onChange({ [field.key]: color })}
             />
             {field.description && (
@@ -361,7 +393,10 @@ export const SchemaConfigForm: React.FC<SchemaConfigFormProps> = ({
         return (
           <div className="space-y-1.5">
             <div className="flex items-center justify-between gap-2">
-              <label className="text-xs font-medium text-[var(--mac-text-primary)]">
+              <label
+                htmlFor={controlId}
+                className="text-xs font-medium text-[var(--mac-text-primary)]"
+              >
                 {field.label}
               </label>
               {isFieldModified(values[field.key], field.defaultValue) && (
@@ -375,6 +410,7 @@ export const SchemaConfigForm: React.FC<SchemaConfigFormProps> = ({
               )}
             </div>
             <input
+              id={controlId}
               type="date"
               value={dateVal}
               onChange={(e) => onChange({ [field.key]: e.target.value })}

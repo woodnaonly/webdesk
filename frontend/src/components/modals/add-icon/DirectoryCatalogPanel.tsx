@@ -32,19 +32,13 @@ export const DirectoryCatalogPanel: React.FC<DirectoryCatalogPanelProps> = ({
 }) => {
   const trimmedKeyword = keyword.trim();
 
-  const {
-    visibleItems,
-    totalCount,
-    visibleCount,
-    hasMore,
-    loadMore,
-    sentinelRef,
-  } = useProgressiveList(links, {
-    threshold: 60,
-    initialCount: 60,
-    batchSize: 60,
-    resetKey: `${selectedCategory}:${selectedRole}:${trimmedKeyword}`,
-  });
+  const { visibleItems, totalCount, visibleCount, hasMore, loadMore, sentinelRef } =
+    useProgressiveList(links, {
+      threshold: 60,
+      initialCount: 60,
+      batchSize: 60,
+      resetKey: `${selectedCategory}:${selectedRole}:${trimmedKeyword}`,
+    });
 
   return (
     <div className="space-y-4">
@@ -77,9 +71,7 @@ export const DirectoryCatalogPanel: React.FC<DirectoryCatalogPanelProps> = ({
         </div>
       ) : links.length === 0 ? (
         <div className="py-16 text-center space-y-2">
-          <div className="text-sm font-medium text-[var(--mac-text-primary)]">
-            未找到匹配的站点
-          </div>
+          <div className="text-sm font-medium text-[var(--mac-text-primary)]">未找到匹配的站点</div>
           <div className="text-xs text-[var(--mac-text-secondary)]">
             试试其他关键词，或切换到「自定义图标」手动添加任意网站
           </div>
@@ -90,10 +82,7 @@ export const DirectoryCatalogPanel: React.FC<DirectoryCatalogPanelProps> = ({
             {visibleItems.map((link) => {
               const isAdded = Boolean(addedIds[link.id] || existingUrls.has(link.url));
               return (
-                <div
-                  key={link.id}
-                  className="nav-card-lift bg-mac p-3 flex items-center gap-3"
-                >
+                <div key={link.id} className="nav-card-lift bg-mac p-3 flex items-center gap-3">
                   <FaviconBadge
                     src={link.icon || getFaviconUrl(link.url)}
                     name={link.name}

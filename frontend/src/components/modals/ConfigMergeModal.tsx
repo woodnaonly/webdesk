@@ -99,7 +99,8 @@ export const ConfigMergeModal: React.FC = () => {
             同步您的云端桌面配置
           </h2>
           <p className="text-xs text-[var(--mac-text-secondary)]">
-            检测到本地访客配置与云端快照（更新于 {formatDateTime(pendingMerge.remoteUpdatedAt)}）均存在自定义修改
+            检测到本地访客配置与云端快照（更新于 {formatDateTime(pendingMerge.remoteUpdatedAt)}
+            ）均存在自定义修改
           </p>
         </div>
       </div>

@@ -78,7 +78,7 @@ export interface DesktopStoreState {
     preserveCloudDirty?: boolean;
     purgeAccountData?: boolean;
   }) => void;
-  flushLocalPersistence: () => void;
+  flushLocalPersistence: () => boolean;
   setCloudSyncEnabled: (enabled: boolean) => void;
   setConfigVersion: (version: number) => void;
   syncNow: () => Promise<void>;

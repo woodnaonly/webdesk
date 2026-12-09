@@ -148,7 +148,8 @@ export const TileIconVisual: React.FC<TileIconVisualProps> = memo(
     const resolvedIconUrl = useIdbAssetUrl(rawIcon);
 
     const primarySrc = resolvedIconUrl ? sanitizeHttpUrl(resolvedIconUrl, true) : '';
-    const faviconSrc = !primarySrc && !isPendingIdb && url ? sanitizeHttpUrl(getFaviconUrl(url), true) : '';
+    const faviconSrc =
+      !primarySrc && !isPendingIdb && url ? sanitizeHttpUrl(getFaviconUrl(url), true) : '';
     const sourceKey = `${primarySrc}|${rawIcon}|${url ?? ''}`;
 
     const [imgState, setImgState] = useState<{

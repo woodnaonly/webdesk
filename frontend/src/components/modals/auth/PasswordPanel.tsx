@@ -70,9 +70,7 @@ export const PasswordPanel: React.FC<PasswordPanelProps> = ({
   return (
     <div className="space-y-3">
       <form onSubmit={(e) => void handleSubmit(e)} className="bg-mac p-4 space-y-3">
-        <div className="text-xs font-semibold text-[var(--mac-text-primary)]">
-          修改密码
-        </div>
+        <div className="text-xs font-semibold text-[var(--mac-text-primary)]">修改密码</div>
         <input
           type="password"
           value={currentPassword}

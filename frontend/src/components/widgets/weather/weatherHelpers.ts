@@ -1,13 +1,5 @@
 import type React from 'react';
-import {
-  Cloud,
-  CloudFog,
-  CloudLightning,
-  CloudRain,
-  CloudSnow,
-  CloudSun,
-  Sun,
-} from 'lucide-react';
+import { Cloud, CloudFog, CloudLightning, CloudRain, CloudSnow, CloudSun, Sun } from 'lucide-react';
 import type { WeatherCityCandidate } from '@/types';
 
 export const POPULAR_CITIES: readonly WeatherCityCandidate[] = [
@@ -111,7 +103,6 @@ export function matchLocalPopularCities(query: string): WeatherCityCandidate[] {
   if (!clean) return [];
   return POPULAR_CITIES.filter(
     (c) =>
-      c.name.toLowerCase().includes(clean) ||
-      (c.admin1?.toLowerCase().includes(clean) ?? false),
+      c.name.toLowerCase().includes(clean) || (c.admin1?.toLowerCase().includes(clean) ?? false),
   );
 }

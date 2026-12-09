@@ -57,7 +57,8 @@ pub(crate) fn normalize_css_for_security_scan(css: &str) -> Result<String, Strin
     while i < len {
         let ch = chars[i];
 
-        // 1. Strip block comments `/* ... */` outside strings (defeats `u/**/rl(...)` & `@/**/import`)
+        // 1. Strip block comments `/* ... */` outside strings (defeats `u/**/rl(...)` & `@/**/import`);
+        //    fail-closed on unclosed `/*` comments.
         if ch == '/' && i + 1 < len && chars[i + 1] == '*' {
             i += 2;
             while i + 1 < len && !(chars[i] == '*' && chars[i + 1] == '/') {
@@ -66,7 +67,7 @@ pub(crate) fn normalize_css_for_security_scan(css: &str) -> Result<String, Strin
             if i + 1 < len {
                 i += 2;
             } else {
-                break;
+                return Err("自定义 CSS 包含未闭合的注释（/*）".to_string());
             }
             continue;
         }

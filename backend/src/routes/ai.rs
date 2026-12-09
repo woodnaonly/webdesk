@@ -1,4 +1,7 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{atomic::Ordering, Arc},
+    time::Duration,
+};
 
 use axum::{
     body::Body,
@@ -8,14 +11,13 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use chrono::Utc;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
 use crate::{
-    crypto,
+    crypto, db,
     error::{AppError, AppJson, AppResult},
     middleware::{
         auth::{AuthUser, OptionalAuthUser},
@@ -27,13 +29,15 @@ use crate::{
 
 mod helpers;
 use helpers::{
-    extract_upstream_error_message, is_local_host, read_response_bytes_capped, same_url_origin,
-    validate_ai_base_url, validate_ai_chat_messages, AiMessage,
+    extract_upstream_error_message, is_allowed_local_host, read_response_bytes_capped,
+    same_url_origin, validate_ai_base_url, validate_ai_chat_messages, AiMessage,
+    MAX_AI_API_KEY_BYTES,
 };
 pub use helpers::{normalize_chat_completions_url, redact_ai_secrets};
 
 const DEFAULT_AI_BASE_URL: &str = "https://api.openai.com/v1";
 const DEFAULT_AI_MODEL: &str = "gpt-4o-mini";
+const AI_SETTINGS_WRITE_RATE_LIMIT_PER_MIN: usize = 60;
 const AI_FIRST_RESPONSE_TIMEOUT_SECS: u64 = 60;
 const AI_NON_STREAM_TIMEOUT_SECS: u64 = 120;
 const AI_ERROR_BODY_TIMEOUT_SECS: u64 = 15;
@@ -106,6 +110,21 @@ async fn update_ai_settings(
     auth: AuthUser,
     AppJson(req): AppJson<UpdateAiSettingsRequest>,
 ) -> AppResult<Json<ApiResponse<AiCloudSettings>>> {
+    if !state.write_rate_limiter.check_and_record(
+        &format!("ai_settings_write:user:{}", auth.user_id),
+        Duration::from_secs(60),
+        AI_SETTINGS_WRITE_RATE_LIMIT_PER_MIN,
+    ) {
+        tracing::warn!(
+            event = "ai.settings.rate_limited",
+            user_id = %auth.user_id,
+            "AI settings write rate limit exceeded (429)"
+        );
+        return Err(AppError::TooManyRequests(
+            "AI 配置修改过于频繁，请稍后再试".to_string(),
+        ));
+    }
+
     let base_url = req.base_url.trim().to_string();
     let base_url = if base_url.is_empty() {
         DEFAULT_AI_BASE_URL.to_string()
@@ -116,6 +135,7 @@ async fn update_ai_settings(
         &base_url,
         state.config.ai_allow_local_base_url,
         &state.config.ai_allowed_local_ports,
+        &state.config.ai_allowed_local_hosts,
     )?;
 
     let model = req.model.trim().to_string();
@@ -128,18 +148,28 @@ async fn update_ai_settings(
         ));
     }
 
+    let submitted_key = req
+        .api_key
+        .map(|raw| Zeroizing::new(raw.trim().to_string()))
+        .filter(|s| !s.is_empty());
+    if let Some(ref key) = submitted_key {
+        if key.len() > MAX_AI_API_KEY_BYTES {
+            return Err(AppError::BadRequest(format!(
+                "API Key 长度不能超过 {MAX_AI_API_KEY_BYTES} 字节"
+            )));
+        }
+    }
+
     let provided_key_encrypted = if req.sync_enabled {
-        req.api_key
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        submitted_key
+            .as_ref()
             .map(|raw_key| {
                 let (ciphertext, nonce) = crypto::encrypt_secret_with_aad(
-                    raw_key,
+                    raw_key.as_str(),
                     &state.config.encryption_key,
                     auth.user_id.as_bytes(),
                 )?;
-                let masked = crypto::mask_api_key(raw_key);
+                let masked = crypto::mask_api_key(raw_key.as_str());
                 Ok::<_, AppError>((ciphertext, nonce, masked))
             })
             .transpose()?
@@ -205,7 +235,7 @@ async fn update_ai_settings(
         (None, None, None)
     };
 
-    let updated_at = Utc::now().to_rfc3339();
+    let updated_at = db::utc_now_rfc3339();
     let sync_flag: i64 = if req.sync_enabled { 1 } else { 0 };
 
     sqlx::query(
@@ -285,6 +315,21 @@ async fn delete_ai_settings(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
 ) -> AppResult<Json<ApiResponse<DeletedResponse>>> {
+    if !state.write_rate_limiter.check_and_record(
+        &format!("ai_settings_write:user:{}", auth.user_id),
+        Duration::from_secs(60),
+        AI_SETTINGS_WRITE_RATE_LIMIT_PER_MIN,
+    ) {
+        tracing::warn!(
+            event = "ai.settings.delete.rate_limited",
+            user_id = %auth.user_id,
+            "AI settings delete rate limit exceeded (429)"
+        );
+        return Err(AppError::TooManyRequests(
+            "AI 配置操作过于频繁，请稍后再试".to_string(),
+        ));
+    }
+
     let result = sqlx::query("DELETE FROM ai_user_settings WHERE user_id = ?1")
         .bind(&auth.user_id)
         .execute(&state.db)
@@ -435,12 +480,34 @@ async fn ai_chat_proxy(
             }
         }
 
-        let decrypted_key = crypto::decrypt_secret_with_aad_zeroizing(
+        let (decrypted_key, needs_reencrypt) = crypto::decrypt_secret_with_aad_fallback_zeroizing(
             &enc,
             &nonce,
             &state.config.encryption_key,
+            state.config.encryption_key_previous.as_deref(),
             user.user_id.as_bytes(),
         )?;
+
+        // Transparently upgrade legacy v1 or previous-key ciphertext to current v2 AAD encryption
+        if needs_reencrypt {
+            if let Ok((new_ct, new_nonce)) = crypto::encrypt_secret_with_aad(
+                decrypted_key.as_str(),
+                &state.config.encryption_key,
+                user.user_id.as_bytes(),
+            ) {
+                let upgraded_at = db::utc_now_rfc3339();
+                let _ = sqlx::query(
+                    "UPDATE ai_user_settings SET api_key_encrypted = ?1, api_key_nonce = ?2, updated_at = ?3 WHERE user_id = ?4 AND api_key_encrypted = ?5",
+                )
+                .bind(&new_ct)
+                .bind(&new_nonce)
+                .bind(&upgraded_at)
+                .bind(&user.user_id)
+                .bind(&enc)
+                .execute(&state.db)
+                .await;
+            }
+        }
 
         let resolved_model = req
             .model
@@ -476,6 +543,11 @@ async fn ai_chat_proxy(
                 .unwrap_or("")
                 .to_string(),
         );
+        if resolved_key.len() > MAX_AI_API_KEY_BYTES {
+            return Err(AppError::BadRequest(format!(
+                "API Key 长度不能超过 {MAX_AI_API_KEY_BYTES} 字节"
+            )));
+        }
 
         (resolved_base_url, resolved_key, resolved_model)
     };
@@ -484,9 +556,10 @@ async fn ai_chat_proxy(
         &base_url,
         state.config.ai_allow_local_base_url,
         &state.config.ai_allowed_local_ports,
+        &state.config.ai_allowed_local_hosts,
     )?;
     let endpoint = normalize_chat_completions_url(&parsed_base)?;
-    let is_local = is_local_host(&parsed_base);
+    let is_local = is_allowed_local_host(&parsed_base, &state.config.ai_allowed_local_hosts);
 
     if model.chars().count() > 256 {
         return Err(AppError::BadRequest(
@@ -643,7 +716,8 @@ async fn ai_chat_proxy(
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_ascii_lowercase();
-        if !upstream_ct.contains("text/event-stream") && !upstream_ct.contains("application/json") {
+        let upstream_is_json = upstream_ct.contains("application/json");
+        if !upstream_ct.contains("text/event-stream") && !upstream_is_json {
             return Err(AppError::BadGateway(format!(
                 "AI upstream unexpected stream Content-Type '{upstream_ct}' ({endpoint})"
             )));
@@ -657,6 +731,12 @@ async fn ai_chat_proxy(
             }
         }
 
+        state
+            .metrics
+            .ai_streams_started
+            .fetch_add(1, Ordering::Relaxed);
+        let metrics = Arc::clone(&state.metrics);
+        let endpoint_for_log = endpoint.clone();
         let stream_deadline =
             tokio::time::Instant::now() + Duration::from_secs(AI_STREAM_MAX_DURATION_SECS);
         let idle_timeout = Duration::from_secs(AI_STREAM_CHUNK_IDLE_TIMEOUT_SECS);
@@ -669,20 +749,48 @@ async fn ai_chat_proxy(
                 0usize,
                 stream_deadline,
                 false,
+                metrics,
+                endpoint_for_log,
             ),
-            move |(mut inner, permit, mut cumulative_bytes, deadline, terminated)| async move {
+            move |(
+                mut inner,
+                mut permit,
+                mut cumulative_bytes,
+                deadline,
+                terminated,
+                metrics,
+                endpoint_log,
+            )| async move {
                 if terminated {
+                    drop(permit.take());
                     return None;
                 }
 
                 let now = tokio::time::Instant::now();
                 if now >= deadline {
+                    drop(permit.take());
+                    metrics.ai_stream_errors.fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!(
+                        event = "ai.chat.stream_terminated",
+                        reason = "max_duration_exceeded",
+                        endpoint = %endpoint_log,
+                        cumulative_bytes,
+                        "AI stream exceeded max total duration (600s)"
+                    );
                     return Some((
                         Err(std::io::Error::new(
                             std::io::ErrorKind::TimedOut,
                             "AI stream exceeded max total duration (600s)",
                         )),
-                        (inner, permit, cumulative_bytes, deadline, true),
+                        (
+                            inner,
+                            permit,
+                            cumulative_bytes,
+                            deadline,
+                            true,
+                            metrics,
+                            endpoint_log,
+                        ),
                     ));
                 }
 
@@ -691,33 +799,102 @@ async fn ai_chat_proxy(
                     Ok(Some(Ok(bytes))) => {
                         cumulative_bytes = cumulative_bytes.saturating_add(bytes.len());
                         if cumulative_bytes > MAX_AI_STREAM_BYTES {
+                            drop(permit.take());
+                            metrics.ai_stream_errors.fetch_add(1, Ordering::Relaxed);
+                            tracing::warn!(
+                                event = "ai.chat.stream_terminated",
+                                reason = "max_bytes_exceeded",
+                                endpoint = %endpoint_log,
+                                cumulative_bytes,
+                                limit_bytes = MAX_AI_STREAM_BYTES,
+                                "AI stream exceeded maximum cumulative byte limit (8MB)"
+                            );
                             return Some((
                                 Err(std::io::Error::new(
                                     std::io::ErrorKind::InvalidData,
                                     "AI stream exceeded maximum cumulative byte limit (8MB)",
                                 )),
-                                (inner, permit, cumulative_bytes, deadline, true),
+                                (
+                                    inner,
+                                    permit,
+                                    cumulative_bytes,
+                                    deadline,
+                                    true,
+                                    metrics,
+                                    endpoint_log,
+                                ),
                             ));
                         }
                         Some((
                             Ok(bytes),
-                            (inner, permit, cumulative_bytes, deadline, false),
+                            (
+                                inner,
+                                permit,
+                                cumulative_bytes,
+                                deadline,
+                                false,
+                                metrics,
+                                endpoint_log,
+                            ),
                         ))
                     }
-                    Ok(Some(Err(err))) => Some((
-                        Err(std::io::Error::other(redact_ai_secrets(&err.to_string()))),
-                        (inner, permit, cumulative_bytes, deadline, true),
-                    )),
-                    Ok(None) => None,
+                    Ok(Some(Err(err))) => {
+                        drop(permit.take());
+                        metrics.ai_stream_errors.fetch_add(1, Ordering::Relaxed);
+                        let safe_err = redact_ai_secrets(&err.to_string());
+                        tracing::warn!(
+                            event = "ai.chat.stream_terminated",
+                            reason = "upstream_chunk_error",
+                            endpoint = %endpoint_log,
+                            error = %safe_err,
+                            "AI upstream stream aborted with error"
+                        );
+                        Some((
+                            Err(std::io::Error::other(safe_err)),
+                            (
+                                inner,
+                                permit,
+                                cumulative_bytes,
+                                deadline,
+                                true,
+                                metrics,
+                                endpoint_log,
+                            ),
+                        ))
+                    }
+                    Ok(None) => {
+                        drop(permit.take());
+                        None
+                    }
                     Err(_elapsed) => {
-                        let msg = if tokio::time::Instant::now() >= deadline {
-                            "AI stream exceeded max total duration (600s)"
+                        drop(permit.take());
+                        metrics.ai_stream_errors.fetch_add(1, Ordering::Relaxed);
+                        let (reason, msg) = if tokio::time::Instant::now() >= deadline {
+                            (
+                                "max_duration_exceeded",
+                                "AI stream exceeded max total duration (600s)",
+                            )
                         } else {
-                            "AI stream chunk idle timeout (60s)"
+                            ("chunk_idle_timeout", "AI stream chunk idle timeout (60s)")
                         };
+                        tracing::warn!(
+                            event = "ai.chat.stream_terminated",
+                            reason,
+                            endpoint = %endpoint_log,
+                            cumulative_bytes,
+                            "{msg}"
+                        );
                         Some((
                             Err(std::io::Error::new(std::io::ErrorKind::TimedOut, msg)),
-                            (inner, permit, cumulative_bytes, deadline, true),
+                            (
+                                inner,
+                                permit,
+                                cumulative_bytes,
+                                deadline,
+                                true,
+                                metrics,
+                                endpoint_log,
+                            ),
                         ))
                     }
                 }
@@ -728,7 +905,11 @@ async fn ai_chat_proxy(
         *response.status_mut() = StatusCode::OK;
         response.headers_mut().insert(
             header::CONTENT_TYPE,
-            HeaderValue::from_static("text/event-stream; charset=utf-8"),
+            if upstream_is_json {
+                HeaderValue::from_static("application/json; charset=utf-8")
+            } else {
+                HeaderValue::from_static("text/event-stream; charset=utf-8")
+            },
         );
         response
             .headers_mut()

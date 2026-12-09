@@ -126,9 +126,7 @@ export const ProfilePanel: React.FC<ProfilePanelProps> = ({
           <div className="text-sm font-bold text-[var(--mac-text-primary)] truncate">
             {user.nickname || user.username}
           </div>
-          <div className="text-xs text-[var(--mac-text-secondary)] truncate">
-            @{user.username}
-          </div>
+          <div className="text-xs text-[var(--mac-text-secondary)] truncate">@{user.username}</div>
           <div className="text-[11px] text-[var(--mac-text-secondary)] mt-0.5 flex items-center gap-1">
             <ShieldCheck className="w-3.5 h-3.5 text-emerald-500" />
             注册于 {formatDateTime(user.createdAt)}
@@ -149,9 +147,7 @@ export const ProfilePanel: React.FC<ProfilePanelProps> = ({
           />
         </div>
         <div className="space-y-1">
-          <label className="text-xs font-medium text-[var(--mac-text-primary)]">
-            电子邮箱
-          </label>
+          <label className="text-xs font-medium text-[var(--mac-text-primary)]">电子邮箱</label>
           <input
             type="email"
             value={editEmail}

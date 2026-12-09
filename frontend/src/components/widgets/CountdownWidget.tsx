@@ -14,14 +14,7 @@ export interface CountdownWidgetProps {
   height: number;
 }
 
-const ACCENT_SWATCHES = [
-  '#0ea5e9',
-  '#f43f5e',
-  '#f97316',
-  '#10b981',
-  '#8b5cf6',
-  '#eab308',
-] as const;
+const ACCENT_SWATCHES = ['#0ea5e9', '#f43f5e', '#f97316', '#10b981', '#8b5cf6', '#eab308'] as const;
 
 const HEX_COLOR_RE = /^#[0-9a-fA-F]{3,8}$/;
 
@@ -202,8 +195,7 @@ export const CountdownWidget: React.FC<CountdownWidgetProps> = ({ item }) => {
       : getDefaultNextNewYear();
   const repeatYearly = Boolean(item.config?.repeatYearly);
   const isLunar = Boolean(item.config?.isLunar || item.config?.calendarType === 'lunar');
-  const isAnniversaryMode =
-    item.config?.mode === 'anniversary' || item.config?.countUp === true;
+  const isAnniversaryMode = item.config?.mode === 'anniversary' || item.config?.countUp === true;
   const accentColor = sanitizeAccentColor(item.config?.accentColor);
 
   const [now, setNow] = useState(() => new Date());
@@ -211,14 +203,7 @@ export const CountdownWidget: React.FC<CountdownWidgetProps> = ({ item }) => {
   const cardRef = useRef<HTMLDivElement | null>(null);
 
   const details = useMemo(
-    () =>
-      computeCountdownDetails(
-        now,
-        targetDateStr,
-        isLunar,
-        repeatYearly,
-        isAnniversaryMode,
-      ),
+    () => computeCountdownDetails(now, targetDateStr, isLunar, repeatYearly, isAnniversaryMode),
     [now, targetDateStr, isLunar, repeatYearly, isAnniversaryMode],
   );
 
@@ -525,12 +510,16 @@ export const CountdownWidget: React.FC<CountdownWidgetProps> = ({ item }) => {
         onPointerDown={stopPointer}
         onClick={() => setPopoverOpen(true)}
         className={`w-full h-full flex ${
-          isWide ? 'flex-row items-center justify-between px-5 py-3.5' : 'flex-col justify-between p-3'
+          isWide
+            ? 'flex-row items-center justify-between px-5 py-3.5'
+            : 'flex-col justify-between p-3'
         } text-white select-none hover:brightness-106 transition cursor-pointer`}
         style={cardStyle}
         title="点击配置倒数日 / 纪念日"
       >
-        <div className={isWide ? 'space-y-1.5 max-w-[55%]' : 'flex items-center justify-between gap-1'}>
+        <div
+          className={isWide ? 'space-y-1.5 max-w-[55%]' : 'flex items-center justify-between gap-1'}
+        >
           <div className="flex items-center gap-1.5 min-w-0">
             {details.isPast ? (
               <CalendarHeart className="w-4 h-4 shrink-0" />

@@ -95,37 +95,40 @@ export const CustomUploadPanel: React.FC<CustomUploadPanelProps> = ({
   const [quotaExpanded, setQuotaExpanded] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
-  const loadCloudUploads = useCallback(async (signal?: AbortSignal) => {
-    if (!isAuthenticated) return;
-    setQuotaLoading(true);
-    try {
-      const res = await uploadApi.listUploads({ signal });
-      if (signal?.aborted) return;
-      if (res && Array.isArray(res.items)) {
-        setCloudQuota({
-          items: res.items,
-          usedBytes: Number.isFinite(res.usedBytes) ? Math.max(0, res.usedBytes) : 0,
-          quotaBytes:
-            Number.isFinite(res.quotaBytes) && res.quotaBytes > 0
-              ? res.quotaBytes
-              : 100 * 1024 * 1024,
-        });
-        setQuotaAvailable(true);
-      } else {
+  const loadCloudUploads = useCallback(
+    async (signal?: AbortSignal) => {
+      if (!isAuthenticated) return;
+      setQuotaLoading(true);
+      try {
+        const res = await uploadApi.listUploads({ signal });
+        if (signal?.aborted) return;
+        if (res && Array.isArray(res.items)) {
+          setCloudQuota({
+            items: res.items,
+            usedBytes: Number.isFinite(res.usedBytes) ? Math.max(0, res.usedBytes) : 0,
+            quotaBytes:
+              Number.isFinite(res.quotaBytes) && res.quotaBytes > 0
+                ? res.quotaBytes
+                : 100 * 1024 * 1024,
+          });
+          setQuotaAvailable(true);
+        } else {
+          setQuotaAvailable(false);
+        }
+      } catch (err) {
+        if (signal?.aborted || (err as { name?: string })?.name === 'AbortError') {
+          return;
+        }
+        // Graceful silent degradation when connected to an older backend without GET /api/v1/uploads
         setQuotaAvailable(false);
+      } finally {
+        if (!signal?.aborted) {
+          setQuotaLoading(false);
+        }
       }
-    } catch (err) {
-      if (signal?.aborted || (err as { name?: string })?.name === 'AbortError') {
-        return;
-      }
-      // Graceful silent degradation when connected to an older backend without GET /api/v1/uploads
-      setQuotaAvailable(false);
-    } finally {
-      if (!signal?.aborted) {
-        setQuotaLoading(false);
-      }
-    }
-  }, [isAuthenticated]);
+    },
+    [isAuthenticated],
+  );
 
   useEffect(() => {
     if (!isAuthenticated) {
@@ -173,12 +176,8 @@ export const CustomUploadPanel: React.FC<CustomUploadPanelProps> = ({
     false,
   );
   const isPendingIdbResolve = isIdbAssetUrl(trimmedCustom) && !resolvedCustomPreviewUrl;
-  const safeCustomPreviewSrc = trimmedCustom
-    ? sanitizeHttpUrl(resolvedCustomPreviewUrl, true)
-    : '';
-  const isValidCustomCandidate = Boolean(
-    safeCustomPreviewSrc || isIdbAssetUrl(trimmedCustom),
-  );
+  const safeCustomPreviewSrc = trimmedCustom ? sanitizeHttpUrl(resolvedCustomPreviewUrl, true) : '';
+  const isValidCustomCandidate = Boolean(safeCustomPreviewSrc || isIdbAssetUrl(trimmedCustom));
 
   const processSelectedWallpaperFile = async (file: File) => {
     if (!file.type.startsWith('image/')) {
@@ -358,9 +357,7 @@ export const CustomUploadPanel: React.FC<CustomUploadPanelProps> = ({
             <>
               <Loader2 className="w-7 h-7 text-[#1890ff] animate-spin" />
               <div className="text-xs font-medium text-[var(--mac-text-primary)]">
-                {isAuthenticated
-                  ? '正在上传高清壁纸...'
-                  : '正在解码并生成本地双分辨率高清缓存...'}
+                {isAuthenticated ? '正在上传高清壁纸...' : '正在解码并生成本地双分辨率高清缓存...'}
               </div>
             </>
           ) : (
@@ -401,7 +398,8 @@ export const CustomUploadPanel: React.FC<CustomUploadPanelProps> = ({
 
             <div className="flex items-center gap-2">
               <span className="text-xs font-medium tabular-nums text-[var(--mac-text-secondary)]">
-                {formatStorageSize(cloudQuota.usedBytes)} / {formatStorageSize(cloudQuota.quotaBytes)}
+                {formatStorageSize(cloudQuota.usedBytes)} /{' '}
+                {formatStorageSize(cloudQuota.quotaBytes)}
               </span>
               <button
                 type="button"
@@ -411,7 +409,9 @@ export const CustomUploadPanel: React.FC<CustomUploadPanelProps> = ({
                 aria-label="刷新云端配额"
                 className="p-1.5 rounded-lg bg-white/70 dark:bg-white/10 border border-[var(--mac-card-border)] hover:border-[#1890ff] text-[var(--mac-text-secondary)] hover:text-[var(--mac-text-primary)] transition cursor-pointer disabled:opacity-50"
               >
-                <RefreshCw className={`w-3.5 h-3.5 ${quotaLoading ? 'animate-spin text-[#1890ff]' : ''}`} />
+                <RefreshCw
+                  className={`w-3.5 h-3.5 ${quotaLoading ? 'animate-spin text-[#1890ff]' : ''}`}
+                />
               </button>
               <button
                 type="button"
@@ -435,11 +435,7 @@ export const CustomUploadPanel: React.FC<CustomUploadPanelProps> = ({
                 ? Math.min(100, Math.max(0, (cloudQuota.usedBytes / cloudQuota.quotaBytes) * 100))
                 : 0;
             const barColor =
-              ratio >= 90
-                ? 'bg-rose-500'
-                : ratio >= 75
-                  ? 'bg-amber-500'
-                  : 'bg-[#1890ff]';
+              ratio >= 90 ? 'bg-rose-500' : ratio >= 75 ? 'bg-amber-500' : 'bg-[#1890ff]';
             return (
               <div className="space-y-1">
                 <div className="h-2 w-full overflow-hidden rounded-full bg-black/8 dark:bg-white/12">
@@ -454,7 +450,8 @@ export const CustomUploadPanel: React.FC<CustomUploadPanelProps> = ({
                     {ratio >= 90 ? ' · 空间即将耗尽，可展开删除不常用历史素材' : ''}
                   </span>
                   <span>
-                    剩余可用 {formatStorageSize(Math.max(0, cloudQuota.quotaBytes - cloudQuota.usedBytes))}
+                    剩余可用{' '}
+                    {formatStorageSize(Math.max(0, cloudQuota.quotaBytes - cloudQuota.usedBytes))}
                   </span>
                 </div>
               </div>
@@ -474,8 +471,7 @@ export const CustomUploadPanel: React.FC<CustomUploadPanelProps> = ({
                     const resolvedUrl = resolveAssetUrl(asset.url);
                     const safeSrc = sanitizeHttpUrl(resolvedUrl, true);
                     const isCurrentWp =
-                      currentWallpaperValue === asset.url ||
-                      currentWallpaperValue === resolvedUrl;
+                      currentWallpaperValue === asset.url || currentWallpaperValue === resolvedUrl;
                     const displayTitle = asset.originalName || asset.filename || '上传图片';
                     const isDeleting = deletingId === asset.id;
 

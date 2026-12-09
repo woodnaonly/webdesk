@@ -179,8 +179,14 @@ export const IconifyPicker: React.FC<IconifyPickerProps> = ({
   const [rasterizingId, setRasterizingId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [showBgPicker, setShowBgPicker] = useState(false);
+  const [retryCount, setRetryCount] = useState(0);
 
+  const selectedIdRef = useRef<string>(selectedId);
   const rasterAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    selectedIdRef.current = selectedId;
+  }, [selectedId]);
 
   // Sync when editing target switches
   useEffect(() => {
@@ -207,6 +213,9 @@ export const IconifyPicker: React.FC<IconifyPickerProps> = ({
       setSearching(false);
       return;
     }
+    // Reference retryCount so clicking Retry always re-triggers the search effect
+    const currentRetryAttempt = retryCount;
+    if (currentRetryAttempt < 0) return;
 
     const controller = new AbortController();
     const timer = window.setTimeout(async () => {
@@ -225,9 +234,14 @@ export const IconifyPicker: React.FC<IconifyPickerProps> = ({
             )
           : [];
         // Keep currently selected icon visible at front if user already had one
+        const activeSelectedId = selectedIdRef.current;
         setIcons(() => {
-          if (selectedId && parseIconifyId(selectedId) && !validIcons.includes(selectedId)) {
-            return [selectedId, ...validIcons.slice(0, 35)];
+          if (
+            activeSelectedId &&
+            parseIconifyId(activeSelectedId) &&
+            !validIcons.includes(activeSelectedId)
+          ) {
+            return [activeSelectedId, ...validIcons.slice(0, 35)];
           }
           return validIcons;
         });
@@ -245,7 +259,7 @@ export const IconifyPicker: React.FC<IconifyPickerProps> = ({
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [query, selectedId]);
+  }, [query, retryCount]);
 
   const applyIconAndColor = useCallback(
     async (targetIconId: string, targetColor: string) => {
@@ -369,9 +383,7 @@ export const IconifyPicker: React.FC<IconifyPickerProps> = ({
 
         {showBgPicker && onPreviewBgColorChange && (
           <div className="pt-1.5 space-y-1">
-            <span className="text-[11px] text-[var(--mac-text-secondary)]">
-              圆角背景底色预览
-            </span>
+            <span className="text-[11px] text-[var(--mac-text-secondary)]">圆角背景底色预览</span>
             <MacColorPicker
               value={previewBgColor}
               swatches={CUSTOM_ICON_BG_SWATCHES}
@@ -388,7 +400,7 @@ export const IconifyPicker: React.FC<IconifyPickerProps> = ({
           {query.trim() && (
             <button
               type="button"
-              onClick={() => setQuery((q) => q.trim())}
+              onClick={() => setRetryCount((c) => c + 1)}
               className="inline-flex items-center gap-1 underline cursor-pointer shrink-0"
             >
               <RefreshCw className="w-3 h-3" />

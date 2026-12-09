@@ -44,6 +44,7 @@ import {
   recordActionFeedbackBadgeTimestamp,
   resolveHostPermissionTarget,
   sanitizeBookmarkFaviconUrl,
+  sanitizeIconCandidateUrl,
   syncActionBadgeForCount,
   validateAndNormalizeWebUrl,
   validateServerUrlInput,
@@ -123,11 +124,17 @@ describe('@webdesk/shared P0: pendingQueue self-healing, error propagation & run
             const incomingKeys = Object.keys(items);
             const projectedSize = new Set([...store.keys(), ...incomingKeys]).size;
             if (projectedSize > maxItemsQuota) {
-              (globalThis as unknown as { chrome: { runtime: { lastError?: { message: string } } } })
-                .chrome.runtime.lastError = { message: 'QUOTA_BYTES quota exceeded' };
+              (
+                globalThis as unknown as {
+                  chrome: { runtime: { lastError?: { message: string } } };
+                }
+              ).chrome.runtime.lastError = { message: 'QUOTA_BYTES quota exceeded' };
               cb();
-              (globalThis as unknown as { chrome: { runtime: { lastError?: { message: string } } } })
-                .chrome.runtime.lastError = undefined;
+              (
+                globalThis as unknown as {
+                  chrome: { runtime: { lastError?: { message: string } } };
+                }
+              ).chrome.runtime.lastError = undefined;
               return;
             }
             for (const [k, v] of Object.entries(items)) {
@@ -285,10 +292,7 @@ describe('@webdesk/shared P1: urlSecurity IPv6 canonicalization, loopback detect
       normalizeServerBaseUrl('https://webdesk.dyos.top/api?foo=bar#sec'),
       'https://webdesk.dyos.top',
     );
-    assert.equal(
-      normalizeServerBaseUrl('https://example.com/api/v1/'),
-      'https://example.com',
-    );
+    assert.equal(normalizeServerBaseUrl('https://example.com/api/v1/'), 'https://example.com');
     assert.equal(
       normalizeServerBaseUrl('https://example.com/sub/api/?foo=1'),
       'https://example.com/sub',
@@ -297,10 +301,7 @@ describe('@webdesk/shared P1: urlSecurity IPv6 canonicalization, loopback detect
       normalizeServerBaseUrl('https://example.com/webdesk/api/v1/?x=1#y'),
       'https://example.com/webdesk',
     );
-    assert.equal(
-      normalizeServerBaseUrl('http://[::1]:3000/api/v1/'),
-      'http://[::1]:3000',
-    );
+    assert.equal(normalizeServerBaseUrl('http://[::1]:3000/api/v1/'), 'http://[::1]:3000');
     assert.equal(normalizeServerBaseUrl('javascript:alert(1)'), '');
     assert.equal(normalizeServerBaseUrl('not-a-url'), '');
 
@@ -311,12 +312,22 @@ describe('@webdesk/shared P1: urlSecurity IPv6 canonicalization, loopback detect
     assert.equal(validateAndNormalizeWebUrl('javascript:alert(1)'), null);
 
     assert.equal(extractWebHostname('https://www.github.com/org'), 'github.com');
-    assert.equal(deriveFaviconFromUrl('http://example.com/page'), 'https://example.com/favicon.ico');
+    assert.equal(
+      deriveFaviconFromUrl('http://example.com/page'),
+      'https://example.com/favicon.ico',
+    );
     assert.equal(deriveFaviconFromUrl('http://[::1]:3000/page'), 'http://[::1]:3000/favicon.ico');
     assert.equal(
       sanitizeBookmarkFaviconUrl('data:image/svg+xml;base64,PHN2Zz4=', 'https://github.com'),
       'https://github.com/favicon.ico',
     );
+    // Relative path allowlist strictly permits /uploads/ only and blocks /api/, backslashes, and %2e traversal
+    assert.equal(sanitizeIconCandidateUrl('/uploads/icons/a.png'), '/uploads/icons/a.png');
+    assert.equal(sanitizeIconCandidateUrl('/api/v1/user/me'), '');
+    assert.equal(sanitizeIconCandidateUrl('/uploads/..\\secret.png'), '');
+    assert.equal(sanitizeIconCandidateUrl('/uploads/foo\\bar.png'), '');
+    assert.equal(sanitizeIconCandidateUrl('/uploads/%2e%2e/secret.png'), '');
+    assert.equal(sanitizeIconCandidateUrl('/uploads/%2E/secret.png'), '');
   });
 });
 
@@ -368,7 +379,11 @@ describe('@webdesk/shared P2: contracts, JWT preflight & palettes', () => {
     assert.equal(DIRECTORY_FALLBACK_COLORS.length, 12);
     assert.equal(pickFallbackColor(''), ICON_FALLBACK_COLORS[0]);
     assert.equal(pickFallbackColor('', DIRECTORY_FALLBACK_COLORS), DIRECTORY_FALLBACK_COLORS[0]);
-    assert.ok(DIRECTORY_FALLBACK_COLORS.includes(pickFallbackColor('github.com', DIRECTORY_FALLBACK_COLORS)));
+    assert.ok(
+      DIRECTORY_FALLBACK_COLORS.includes(
+        pickFallbackColor('github.com', DIRECTORY_FALLBACK_COLORS),
+      ),
+    );
   });
 
   it('normalizes extension auth storage modes and supports dual-mode chrome.storage.session helpers', async () => {
@@ -722,7 +737,10 @@ describe('@webdesk/shared P3: lock ordering, dedup counting, getByPrefix fallbac
       },
     };
 
-    assert.equal(await chromePermissionsCall('contains', { origins: ['https://example.com/*'] }), true);
+    assert.equal(
+      await chromePermissionsCall('contains', { origins: ['https://example.com/*'] }),
+      true,
+    );
     assert.equal(formatPendingBadgeText(120), '99+');
 
     const syncRes = syncActionBadgeForCount(2, false);

@@ -18,7 +18,7 @@ pub(crate) use cities::{match_builtin_cities, normalize_city_query};
 pub(crate) use upstream::build_fallback_weather;
 pub use upstream::map_wmo_code;
 
-use cities::{clean_display_city_name, find_nearest_builtin_city, popular_builtin_cities};
+use cities::{clean_display_city_name, popular_builtin_cities};
 use upstream::{fetch_open_meteo_forecast, fetch_open_meteo_geocoding, reverse_geocode_coords};
 
 const WEATHER_CACHE_TTL_SECS: i64 = 30 * 60;
@@ -211,20 +211,13 @@ async fn resolve_weather_location(
     requested_city: Option<&str>,
 ) -> AppResult<(String, String, f64, f64)> {
     match valid_coords {
-        Some((r_lat, r_lon)) => match requested_city {
-            Some(c) => {
-                let cleaned = clean_display_city_name(c);
-                let country = find_nearest_builtin_city(r_lat, r_lon)
-                    .map(|(_, country)| country)
-                    .unwrap_or_else(|| "中国".to_string());
-                Ok((cleaned, country, r_lat, r_lon))
-            }
-            None => {
-                let (name, country) =
-                    reverse_geocode_coords(&state.http_client, r_lat, r_lon).await;
-                Ok((name, country, r_lat, r_lon))
-            }
-        },
+        Some((r_lat, r_lon)) => {
+            // Never persist caller-supplied `requested_city` into the shared coords cache;
+            // always resolve authoritative geocode / nearest-builtin city metadata and apply
+            // `apply_requested_city_override` only to the outgoing response.
+            let (name, country) = reverse_geocode_coords(&state.http_client, r_lat, r_lon).await;
+            Ok((name, country, r_lat, r_lon))
+        }
         None => {
             let query_city = requested_city.unwrap_or("北京");
             let candidates = search_city_candidates(state, query_city).await;
@@ -279,24 +272,24 @@ pub(crate) async fn get_weather(
         }
     }
 
-    if params.refresh.unwrap_or(false) {
-        let refresh_subject = match maybe_user.as_ref() {
-            Some(u) => format!("user:{}", u.user_id),
-            None => format!("ip:{}", client_ip.rate_key),
-        };
-        if !state.widget_rate_limiter.check_and_record(
-            &format!("widget_refresh:weather:{refresh_subject}"),
-            Duration::from_secs(60),
-            WEATHER_FORCE_REFRESH_RATE_LIMIT_PER_MIN,
-        ) {
-            tracing::warn!(
-                event = "widgets.weather.force_refresh_rate_limited",
-                subject = %refresh_subject,
-                "Weather force refresh rate limit exceeded (429)"
-            );
-            return Err(AppError::TooManyRequests(
-                "天气强制刷新过于频繁，请稍后再试".to_string(),
-            ));
+    let force_refresh = params.refresh.unwrap_or(false) && maybe_user.is_some();
+    if force_refresh {
+        if let Some(user) = maybe_user.as_ref() {
+            let refresh_subject = format!("user:{}", user.user_id);
+            if !state.widget_rate_limiter.check_and_record(
+                &format!("widget_refresh:weather:{refresh_subject}"),
+                Duration::from_secs(60),
+                WEATHER_FORCE_REFRESH_RATE_LIMIT_PER_MIN,
+            ) {
+                tracing::warn!(
+                    event = "widgets.weather.force_refresh_rate_limited",
+                    subject = %refresh_subject,
+                    "Weather force refresh rate limit exceeded (429)"
+                );
+                return Err(AppError::TooManyRequests(
+                    "天气强制刷新过于频繁，请稍后再试".to_string(),
+                ));
+            }
         }
     }
 
@@ -328,8 +321,6 @@ pub(crate) async fn get_weather(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| s.chars().take(64).collect::<String>());
-
-    let force_refresh = params.refresh.unwrap_or(false) && maybe_user.is_some();
 
     let cache_key = match valid_coords {
         Some((_, _, ref key)) => key.clone(),

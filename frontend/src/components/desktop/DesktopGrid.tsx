@@ -16,12 +16,13 @@ interface SortableTileWrapperProps {
   item: DesktopItem;
   pageIndex: number;
   isMergeTarget: boolean;
+  isEditMode: boolean;
   shortcutBadge?: number;
   maxCols: number;
 }
 
 const SortableTileWrapper: React.FC<SortableTileWrapperProps> = memo(
-  ({ item, pageIndex, isMergeTarget, shortcutBadge, maxCols }) => {
+  ({ item, pageIndex, isMergeTarget, isEditMode, shortcutBadge, maxCols }) => {
     const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
       id: `grid:${item.id}`,
       data: {
@@ -72,6 +73,36 @@ const SortableTileWrapper: React.FC<SortableTileWrapperProps> = memo(
     };
 
     const { role: _dndRole, tabIndex: dndTabIndex, ...restSortableAttributes } = attributes;
+    const isGroupWrapper = item.type === 'widget' || isEditMode;
+    const tileNode = (
+      <DesktopTile
+        item={item}
+        pageIndex={pageIndex}
+        isDragging={isDragging}
+        isMergeTarget={isMergeTarget}
+        shortcutBadge={shortcutBadge}
+        maxCols={maxCols}
+      />
+    );
+
+    if (isGroupWrapper) {
+      return (
+        <div
+          ref={setNodeRef}
+          data-sortable-tile="1"
+          style={style}
+          {...restSortableAttributes}
+          role="group"
+          tabIndex={dndTabIndex}
+          {...listeners}
+          aria-label={item.name}
+          onKeyDown={handleWrapperKeyDown}
+          className="relative flex items-start justify-center rounded-2xl outline-none focus-visible:ring-2 focus-visible:ring-[#1890ff] focus-visible:ring-offset-2 focus-visible:ring-offset-transparent hover:z-30"
+        >
+          {tileNode}
+        </div>
+      );
+    }
 
     return (
       <div
@@ -86,14 +117,7 @@ const SortableTileWrapper: React.FC<SortableTileWrapperProps> = memo(
         onKeyDown={handleWrapperKeyDown}
         className="relative flex items-start justify-center rounded-2xl outline-none focus-visible:ring-2 focus-visible:ring-[#1890ff] focus-visible:ring-offset-2 focus-visible:ring-offset-transparent hover:z-30"
       >
-        <DesktopTile
-          item={item}
-          pageIndex={pageIndex}
-          isDragging={isDragging}
-          isMergeTarget={isMergeTarget}
-          shortcutBadge={shortcutBadge}
-          maxCols={maxCols}
-        />
+        {tileNode}
       </div>
     );
   },
@@ -102,10 +126,19 @@ const SortableTileWrapper: React.FC<SortableTileWrapperProps> = memo(
 SortableTileWrapper.displayName = 'SortableTileWrapper';
 
 export const DesktopGrid: React.FC = () => {
-  const pages = useDesktopStore((s) => s.pages);
   const currentPage = useDesktopStore((s) => s.currentPage);
-  const iconSettings = useDesktopStore((s) => s.settings.icon);
-  const layoutSettings = useDesktopStore((s) => s.settings.layout);
+  const pagesLength = useDesktopStore((s) => s.pages.length);
+  const page = useDesktopStore(
+    (s) => s.pages[Math.max(0, Math.min(s.currentPage, Math.max(0, s.pages.length - 1)))],
+  );
+  const iconSize = useDesktopStore((s) => s.settings.icon.size);
+  const iconGapX = useDesktopStore((s) => s.settings.icon.gapX);
+  const iconGapY = useDesktopStore((s) => s.settings.icon.gapY);
+  const iconMaxWidth = useDesktopStore((s) => s.settings.icon.maxWidth);
+  const iconShowName = useDesktopStore((s) => s.settings.icon.showName);
+  const iconNameFontSize = useDesktopStore((s) => s.settings.icon.nameFontSize);
+  const layoutMode = useDesktopStore((s) => s.settings.layout.mode);
+  const scrollSwitchPage = useDesktopStore((s) => s.settings.layout.scrollSwitchPage);
   const isEditMode = useDesktopStore((s) => s.isEditMode);
   const setEditMode = useDesktopStore((s) => s.setEditMode);
   const setCurrentPage = useDesktopStore((s) => s.setCurrentPage);
@@ -126,7 +159,7 @@ export const DesktopGrid: React.FC = () => {
   );
 
   useEffect(() => {
-    if (layoutSettings.mode === 'minimal') return;
+    if (layoutMode === 'minimal') return;
     const updateWidth = () => {
       const el = scrollContainerRef.current;
       if (el) {
@@ -154,10 +187,9 @@ export const DesktopGrid: React.FC = () => {
       observer?.disconnect();
       window.removeEventListener('resize', updateWidth);
     };
-  }, [layoutSettings.mode]);
+  }, [layoutMode]);
 
-  const safePageIndex = Math.max(0, Math.min(currentPage, Math.max(0, pages.length - 1)));
-  const page = pages[safePageIndex];
+  const safePageIndex = Math.max(0, Math.min(currentPage, Math.max(0, pagesLength - 1)));
   const items = page?.items ?? [];
 
   const progressive = useProgressiveList(items, {
@@ -202,10 +234,10 @@ export const DesktopGrid: React.FC = () => {
 
   // Responsive max column span protection so 4x2 tiles never overflow horizontally on < 400px screens
   const availableCols = useMemo(() => {
-    const effectiveWidth = Math.min(gridAvailableWidth, iconSettings.maxWidth);
-    const trackStep = Math.max(1, iconSettings.size + iconSettings.gapX);
-    return Math.max(1, Math.floor((effectiveWidth + iconSettings.gapX) / trackStep));
-  }, [gridAvailableWidth, iconSettings.maxWidth, iconSettings.size, iconSettings.gapX]);
+    const effectiveWidth = Math.min(gridAvailableWidth, iconMaxWidth);
+    const trackStep = Math.max(1, iconSize + iconGapX);
+    return Math.max(1, Math.floor((effectiveWidth + iconGapX) / trackStep));
+  }, [gridAvailableWidth, iconMaxWidth, iconSize, iconGapX]);
 
   const { setNodeRef: setGridStageDropRef } = useDroppable({
     id: 'zone:grid-stage',
@@ -225,7 +257,7 @@ export const DesktopGrid: React.FC = () => {
 
   // Optional mouse-wheel page switching (respects vertical scroll inside overflowed grid)
   const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
-    if (!layoutSettings.scrollSwitchPage || pages.length <= 1) return;
+    if (!scrollSwitchPage || pagesLength <= 1) return;
     const el = scrollContainerRef.current;
     const isHorizontalGesture = Math.abs(e.deltaX) > Math.abs(e.deltaY) && Math.abs(e.deltaX) > 24;
     const canScrollVertically = el ? el.scrollHeight > el.clientHeight + 6 : false;
@@ -245,7 +277,7 @@ export const DesktopGrid: React.FC = () => {
     if (now - wheelLockRef.current < 420) return;
     wheelLockRef.current = now;
 
-    if (delta > 0 && safePageIndex < pages.length - 1) {
+    if (delta > 0 && safePageIndex < pagesLength - 1) {
       setCurrentPage(safePageIndex + 1);
     } else if (delta < 0 && safePageIndex > 0) {
       setCurrentPage(safePageIndex - 1);
@@ -258,12 +290,12 @@ export const DesktopGrid: React.FC = () => {
   };
 
   const handleTouchEnd = (e: React.TouchEvent<HTMLDivElement>) => {
-    if (touchStartXRef.current === null || pages.length <= 1) return;
+    if (touchStartXRef.current === null || pagesLength <= 1) return;
     const endX = e.changedTouches[0]?.clientX ?? touchStartXRef.current;
     const diff = touchStartXRef.current - endX;
     touchStartXRef.current = null;
     if (Math.abs(diff) < 60) return;
-    if (diff > 0 && safePageIndex < pages.length - 1) {
+    if (diff > 0 && safePageIndex < pagesLength - 1) {
       setCurrentPage(safePageIndex + 1);
     } else if (diff < 0 && safePageIndex > 0) {
       setCurrentPage(safePageIndex - 1);
@@ -288,14 +320,10 @@ export const DesktopGrid: React.FC = () => {
     });
   };
 
-  const effectiveGapY = getEffectiveRowGap(
-    iconSettings.gapY,
-    iconSettings.showName,
-    iconSettings.nameFontSize,
-  );
+  const effectiveGapY = getEffectiveRowGap(iconGapY, iconShowName, iconNameFontSize);
 
   // Hidden gracefully in minimal mode
-  if (layoutSettings.mode === 'minimal') {
+  if (layoutMode === 'minimal') {
     return null;
   }
 
@@ -343,13 +371,13 @@ export const DesktopGrid: React.FC = () => {
             key={page?.id ?? safePageIndex}
             data-grid-canvas="1"
             data-suppress-sort={suppressSortTransform ? '1' : undefined}
-            className="mx-auto grid max-w-full justify-center transition-all duration-300 ease-out"
+            className="mx-auto grid max-w-full justify-center transition-opacity duration-300 ease-out"
             style={{
-              maxWidth: `${iconSettings.maxWidth}px`,
+              maxWidth: `${iconMaxWidth}px`,
               gridAutoFlow: 'dense',
-              gridTemplateColumns: `repeat(auto-fill, minmax(0, ${iconSettings.size}px))`,
-              gridAutoRows: `${iconSettings.size}px`,
-              columnGap: `${iconSettings.gapX}px`,
+              gridTemplateColumns: `repeat(auto-fill, minmax(0, ${iconSize}px))`,
+              gridAutoRows: `${iconSize}px`,
+              columnGap: `${iconGapX}px`,
               rowGap: `${effectiveGapY}px`,
             }}
           >
@@ -359,9 +387,8 @@ export const DesktopGrid: React.FC = () => {
                 item={item}
                 pageIndex={safePageIndex}
                 isMergeTarget={mergeTargetId === item.id}
-                shortcutBadge={
-                  altBadgesVisible && !openFolderId && idx < 9 ? idx + 1 : undefined
-                }
+                isEditMode={isEditMode}
+                shortcutBadge={altBadgesVisible && !openFolderId && idx < 9 ? idx + 1 : undefined}
                 maxCols={availableCols}
               />
             ))}

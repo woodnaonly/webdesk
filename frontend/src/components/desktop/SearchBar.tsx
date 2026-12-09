@@ -19,10 +19,7 @@ import { sanitizeHttpUrl } from '@/utils/urlSafety';
 import { triggerSystemAction } from './TileVisual';
 import { toast } from './ToastContainer';
 import { EngineIcon, EngineSwitcherDropdown } from './search/EngineSwitcherDropdown';
-import {
-  OmniSuggestionsDropdown,
-  SearchHistoryDropdown,
-} from './search/OmniSuggestionsDropdown';
+import { OmniSuggestionsDropdown, SearchHistoryDropdown } from './search/OmniSuggestionsDropdown';
 import { QuickTranslatePanel } from './search/QuickTranslatePanel';
 import { buildSearchUrl } from './search/searchHelpers';
 

@@ -31,11 +31,7 @@ function subscribeDomDarkState(onStoreChange: () => void): () => void {
  * keeping `auto` and `sunset` modes in sync with DOM class/data-theme mutations.
  */
 export function useResolvedDarkTheme(theme: LayoutSettings['theme']): boolean {
-  const domIsDark = useSyncExternalStore(
-    subscribeDomDarkState,
-    readDomDarkState,
-    () => false,
-  );
+  const domIsDark = useSyncExternalStore(subscribeDomDarkState, readDomDarkState, () => false);
 
   if (theme === 'dark') return true;
   if (theme === 'light') return false;

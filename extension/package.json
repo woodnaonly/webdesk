@@ -11,6 +11,7 @@
     "test": "node --experimental-strip-types --test \"tests/**/*.test.ts\"",
     "audit": "node scripts/verify-manifest.mjs --verify-dist",
     "build": "node scripts/generate-icons.mjs && tsc --noEmit && vite build",
+    "build:firefox": "node scripts/build-firefox.mjs",
     "pack": "pnpm run build && pnpm run audit && node scripts/pack-extension.mjs",
     "build:watch": "node scripts/generate-icons.mjs && vite build --watch"
   },

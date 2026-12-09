@@ -1,0 +1,13 @@
+{
+  "name": "WebDesk - 云桌面",
+  "short_name": "WebDesk",
+  "description": "极简、美观、自托管的新标签页与云桌面",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "theme_color": "#0f172a",
+  "background_color": "#0f172a",
+  "lang": "zh-CN",
+  "categories": ["productivity", "utilities"]
+}

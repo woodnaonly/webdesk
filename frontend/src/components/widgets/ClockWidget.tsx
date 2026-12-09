@@ -6,12 +6,7 @@ import { usePageVisibility } from '@/hooks/usePageVisibility';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
 import type { WeatherResponse } from '@/types';
-import {
-  formatClockTime,
-  formatLunarShort,
-  formatMonthDay,
-  formatWeekday,
-} from '@/utils/lunar';
+import { formatClockTime, formatLunarShort, formatMonthDay, formatWeekday } from '@/utils/lunar';
 import {
   createFallbackWeather,
   fetchSharedWeather,

@@ -137,10 +137,16 @@ export const ActionPopover: React.FC<ActionPopoverProps> = ({
 
     // Clamp strictly inside viewport bounds
     const clampedLeft = Math.round(
-      Math.min(Math.max(VIEWPORT_MARGIN, left), Math.max(VIEWPORT_MARGIN, vw - measuredW - VIEWPORT_MARGIN)),
+      Math.min(
+        Math.max(VIEWPORT_MARGIN, left),
+        Math.max(VIEWPORT_MARGIN, vw - measuredW - VIEWPORT_MARGIN),
+      ),
     );
     const clampedTop = Math.round(
-      Math.min(Math.max(VIEWPORT_MARGIN, top), Math.max(VIEWPORT_MARGIN, vh - measuredH - VIEWPORT_MARGIN)),
+      Math.min(
+        Math.max(VIEWPORT_MARGIN, top),
+        Math.max(VIEWPORT_MARGIN, vh - measuredH - VIEWPORT_MARGIN),
+      ),
     );
 
     // Exact affine fixed-point origin pointing straight back to the clicked widget center
@@ -192,11 +198,7 @@ export const ActionPopover: React.FC<ActionPopoverProps> = ({
     };
 
     const onViewportChange = (e: Event) => {
-      if (
-        e.type === 'scroll' &&
-        e.target instanceof Node &&
-        panelRef.current?.contains(e.target)
-      ) {
+      if (e.type === 'scroll' && e.target instanceof Node && panelRef.current?.contains(e.target)) {
         return;
       }
       scheduleRecompute();

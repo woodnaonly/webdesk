@@ -2,12 +2,7 @@ import type React from 'react';
 import { Pin, Plus, StickyNote, Trash2, X } from 'lucide-react';
 import type { NoteItem, NoteThemeId } from '@/types';
 import { ActionPopover } from '../ActionPopover';
-import {
-  formatShortTime,
-  NOTE_THEMES,
-  type NoteTheme,
-  resolveNoteThemeId,
-} from './notesHelpers';
+import { formatShortTime, NOTE_THEMES, type NoteTheme, resolveNoteThemeId } from './notesHelpers';
 import { NotesThemeSwatches } from './NotesThemeSwatches';
 
 interface NotesEditorPopoverProps {

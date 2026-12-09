@@ -1,6 +1,11 @@
 use std::{sync::Arc, time::Duration};
 
-use axum::{extract::State, routing::get, Json, Router};
+use axum::{
+    extract::State,
+    http::{header, HeaderMap, HeaderValue},
+    routing::get,
+    Json, Router,
+};
 use serde::Deserialize;
 use sqlx::{QueryBuilder, Sqlite};
 use url::Url;
@@ -37,6 +42,7 @@ const CHECK_EMBED_CACHE_TTL_SECS: i64 = 24 * 3600;
 const CHECK_EMBED_ERR_CACHE_TTL_SECS: i64 = 5 * 60;
 const MAX_DIRECTORY_PAGE: i64 = 10_000;
 const MAX_QUERY_LEN_CHARS: usize = 128;
+const MAX_PROXY_URL_LEN: usize = 2048;
 const DIRECTORY_LINKS_RATE_LIMIT_PER_MIN: usize = 120;
 
 pub fn router() -> Router<Arc<AppState>> {
@@ -50,7 +56,7 @@ pub fn router() -> Router<Arc<AppState>> {
 
 async fn get_categories(
     State(state): State<Arc<AppState>>,
-) -> AppResult<Json<ApiResponse<DirectoryCategoriesResponse>>> {
+) -> AppResult<(HeaderMap, Json<ApiResponse<DirectoryCategoriesResponse>>)> {
     let rows: Vec<DirectoryCategoryRow> = sqlx::query_as(
         r#"
         SELECT id, name, kind, icon, sort_order
@@ -82,10 +88,16 @@ async fn get_categories(
         }
     }
 
-    Ok(ApiResponse::ok(DirectoryCategoriesResponse {
-        categories,
-        roles,
-    }))
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=300"),
+    );
+
+    Ok((
+        headers,
+        ApiResponse::ok(DirectoryCategoriesResponse { categories, roles }),
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -324,6 +336,11 @@ async fn fetch_icon(
     if raw_url.is_empty() {
         return Err(AppError::BadRequest("url 参数不能为空".to_string()));
     }
+    if raw_url.len() > MAX_PROXY_URL_LEN {
+        return Err(AppError::BadRequest(format!(
+            "url 长度不能超过 {MAX_PROXY_URL_LEN} 字节"
+        )));
+    }
 
     let mut parsed = Url::parse(raw_url)
         .map_err(|_| AppError::BadRequest("无效的 URL，仅支持 http:// 或 https://".to_string()))?;
@@ -442,6 +459,11 @@ async fn check_embed(
     let raw_url = params.url.trim();
     if raw_url.is_empty() {
         return Err(AppError::BadRequest("url 参数不能为空".to_string()));
+    }
+    if raw_url.len() > MAX_PROXY_URL_LEN {
+        return Err(AppError::BadRequest(format!(
+            "url 长度不能超过 {MAX_PROXY_URL_LEN} 字节"
+        )));
     }
 
     let mut parsed = Url::parse(raw_url)

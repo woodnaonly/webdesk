@@ -70,9 +70,7 @@ function getDefaultSessionStorage(): StorageLike | null {
   return window.sessionStorage;
 }
 
-export function normalizeBoundUserId(
-  userId: BoundUserId | null | undefined,
-): BoundUserId | null {
+export function normalizeBoundUserId(userId: BoundUserId | null | undefined): BoundUserId | null {
   if (typeof userId === 'number') {
     return Number.isFinite(userId) ? userId : null;
   }
@@ -140,9 +138,7 @@ export function sanitizeStoredAiConfig(raw: unknown, defaults: LocalAiConfig): L
       : defaults.baseUrl;
   const apiKey = typeof record.apiKey === 'string' ? record.apiKey : defaults.apiKey;
   const model =
-    typeof record.model === 'string' && record.model.trim()
-      ? record.model.trim()
-      : defaults.model;
+    typeof record.model === 'string' && record.model.trim() ? record.model.trim() : defaults.model;
   const syncEnabled =
     typeof record.syncEnabled === 'boolean' ? record.syncEnabled : defaults.syncEnabled;
   const systemPrompt =
@@ -627,9 +623,7 @@ export function readAccountScopedRawConfig(
   }
 }
 
-export function readGuestDirtyFlag(
-  storage: StorageLike | null = getDefaultStorage(),
-): boolean {
+export function readGuestDirtyFlag(storage: StorageLike | null = getDefaultStorage()): boolean {
   if (!storage) return false;
   try {
     return storage.getItem(GUEST_DIRTY_STORAGE_KEY) === '1';
@@ -638,9 +632,7 @@ export function readGuestDirtyFlag(
   }
 }
 
-export function removeGuestDirtyFlag(
-  storage: StorageLike | null = getDefaultStorage(),
-): void {
+export function removeGuestDirtyFlag(storage: StorageLike | null = getDefaultStorage()): void {
   if (!storage) return;
   try {
     storage.removeItem(GUEST_DIRTY_STORAGE_KEY);

@@ -27,9 +27,7 @@ export const WidgetCenterPanel: React.FC<WidgetCenterPanelProps> = ({
   if (widgets.length === 0) {
     return (
       <div className="py-16 text-center space-y-2">
-        <div className="text-sm font-medium text-[var(--mac-text-primary)]">
-          未找到匹配的小组件
-        </div>
+        <div className="text-sm font-medium text-[var(--mac-text-primary)]">未找到匹配的小组件</div>
         <div className="text-xs text-[var(--mac-text-secondary)]">
           试试清空搜索词或切换左侧小组件分类
         </div>
@@ -48,10 +46,7 @@ export const WidgetCenterPanel: React.FC<WidgetCenterPanelProps> = ({
         const singleLockedOnCurrent = !entry.allowMultiple && currentPageCount > 0;
 
         return (
-          <div
-            key={entry.type}
-            className="bg-mac p-4 flex flex-col justify-between gap-3.5"
-          >
+          <div key={entry.type} className="bg-mac p-4 flex flex-col justify-between gap-3.5">
             <div className="flex items-start gap-3.5">
               <div
                 className="w-13 h-13 rounded-2xl text-white flex items-center justify-center shadow-md shrink-0"
@@ -83,9 +78,7 @@ export const WidgetCenterPanel: React.FC<WidgetCenterPanelProps> = ({
 
             <div className="flex flex-wrap items-center justify-between gap-2 pt-2.5 border-t border-[var(--mac-divider)]">
               <div className="flex flex-wrap items-center gap-1">
-                <span className="text-[11px] text-[var(--mac-text-secondary)] mr-0.5">
-                  尺寸:
-                </span>
+                <span className="text-[11px] text-[var(--mac-text-secondary)] mr-0.5">尺寸:</span>
                 {entry.supportedSizes.map((sz) => (
                   <button
                     key={sz}

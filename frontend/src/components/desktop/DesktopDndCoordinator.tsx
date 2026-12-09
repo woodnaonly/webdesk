@@ -1,11 +1,5 @@
 import type React from 'react';
-import {
-  createContext,
-  useCallback,
-  useContext,
-  useMemo,
-  useRef,
-} from 'react';
+import { createContext, useCallback, useContext, useMemo, useRef } from 'react';
 import {
   DndContext,
   DragOverlay,
@@ -132,7 +126,10 @@ export const DesktopDndCoordinator: React.FC<{ children: React.ReactNode }> = ({
   );
 
   const collisionDetection = useMemo(
-    () => createDesktopCollisionDetection(() => folderPanelElRef.current?.getBoundingClientRect() ?? null),
+    () =>
+      createDesktopCollisionDetection(
+        () => folderPanelElRef.current?.getBoundingClientRect() ?? null,
+      ),
     [],
   );
 

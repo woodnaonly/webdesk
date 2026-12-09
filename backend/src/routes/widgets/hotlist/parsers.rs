@@ -18,11 +18,7 @@ pub(crate) async fn fetch_from_daily_hot_api(
     let parsed_base = url::Url::parse(base_url).ok()?;
     net_guard::validate_admin_configured_service_url(&parsed_base, true).ok()?;
 
-    let client = if net_guard::is_loopback_url_target(&parsed_base) {
-        &state.daily_hot_http_client
-    } else {
-        &state.http_client
-    };
+    let client = &state.daily_hot_http_client;
 
     let base_clean = base_url.trim_end_matches('/');
     for route in meta.daily_hot_routes {
@@ -730,5 +726,207 @@ fn truncate_clean_text(s: &str, max_chars: usize) -> String {
         format!("{prefix}…")
     } else {
         prefix
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parse_v2ex_hot_handles_normal_and_missing_url_items() {
+        let payload = json!([
+            {
+                "id": 1001,
+                "title": "Rust 异步运行时选型讨论",
+                "url": "https://www.v2ex.com/t/1001",
+                "replies": 88,
+                "node": { "title": "程序员" },
+                "content": "  Tokio   vs   smol   性能对比  "
+            },
+            {
+                "id": 1002,
+                "title": "无显式 URL 回退测试",
+                "url": "javascript:alert(1)",
+                "replies": 12
+            },
+            {
+                "id": 1003,
+                "title": "   "
+            }
+        ]);
+        let items = parse_v2ex_hot(&payload);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].id, "1001");
+        assert_eq!(items[0].url, "https://www.v2ex.com/t/1001");
+        assert_eq!(items[0].hot.as_deref(), Some("88 回复"));
+        assert_eq!(
+            items[0].desc.as_deref(),
+            Some("程序员 · Tokio vs smol 性能对比")
+        );
+        assert_eq!(items[1].url, "https://www.v2ex.com/t/1002");
+        assert_eq!(items[1].hot.as_deref(), Some("12 回复"));
+        assert!(parse_v2ex_hot(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn parse_bilibili_hot_formats_views_and_fallbacks() {
+        let payload = json!({
+            "data": {
+                "list": [
+                    {
+                        "bvid": "BV1xx411c7mD",
+                        "title": "硬核自制机械臂",
+                        "short_link_v2": "https://b23.tv/abc123",
+                        "stat": { "view": 1_520_000 },
+                        "owner": { "name": "稚晖君" },
+                        "desc": "从零设计开源机械臂"
+                    },
+                    {
+                        "aid": 987654,
+                        "title": "纯 AV 号视频",
+                        "stat": { "view": 850 },
+                        "owner": { "name": "UP主B" },
+                        "desc": "-"
+                    }
+                ]
+            }
+        });
+        let items = parse_bilibili_hot(&payload);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].id, "BV1xx411c7mD");
+        assert_eq!(items[0].url, "https://b23.tv/abc123");
+        assert_eq!(items[0].hot.as_deref(), Some("152.0万播放"));
+        assert_eq!(
+            items[0].desc.as_deref(),
+            Some("UP: 稚晖君 · 从零设计开源机械臂")
+        );
+        assert_eq!(items[1].id, "987654");
+        assert_eq!(items[1].url, "https://www.bilibili.com/video/av987654");
+        assert_eq!(items[1].hot.as_deref(), Some("850播放"));
+        assert_eq!(items[1].desc.as_deref(), Some("UP: UP主B"));
+    }
+
+    #[test]
+    fn parse_juejin_hot_extracts_nested_content_and_counter() {
+        let payload = json!({
+            "data": [
+                {
+                    "content": {
+                        "content_id": "7300112233",
+                        "title": "深入理解 Axum 中间件",
+                        "brief": "完整剖析 Tower Layer 与 Service"
+                    },
+                    "content_counter": { "hot_rank": 45600 },
+                    "author": { "name": "掘金作者" }
+                },
+                {
+                    "article_id": "7300999999",
+                    "title": "扁平结构回退文章",
+                    "content_counter": { "view": 990 },
+                    "author": { "name": "备用作者" }
+                }
+            ]
+        });
+        let items = parse_juejin_hot(&payload);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].id, "7300112233");
+        assert_eq!(items[0].url, "https://juejin.cn/post/7300112233");
+        assert_eq!(items[0].hot.as_deref(), Some("4.6万 热度"));
+        assert_eq!(
+            items[0].desc.as_deref(),
+            Some("完整剖析 Tower Layer 与 Service")
+        );
+        assert_eq!(items[1].url, "https://juejin.cn/post/7300999999");
+        assert_eq!(items[1].desc.as_deref(), Some("备用作者"));
+    }
+
+    #[test]
+    fn parse_sspai_hot_formats_likes_and_summary() {
+        let payload = json!({
+            "data": [
+                {
+                    "id": 88421,
+                    "title": "高效能桌面整理指南",
+                    "like_count": 315,
+                    "summary": "  打造极简数字工作台  "
+                },
+                {
+                    "id": 88422,
+                    "title": "无摘要文章"
+                }
+            ]
+        });
+        let items = parse_sspai_hot(&payload);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].url, "https://sspai.com/post/88421");
+        assert_eq!(items[0].hot.as_deref(), Some("315 赞"));
+        assert_eq!(items[0].desc.as_deref(), Some("打造极简数字工作台"));
+        assert_eq!(items[1].hot, None);
+        assert_eq!(items[1].desc, None);
+    }
+
+    #[test]
+    fn parse_weibo_hot_skips_ads_and_encodes_search_query() {
+        let payload = json!({
+            "data": {
+                "realtime": [
+                    {
+                        "is_ad": 1,
+                        "word": "商业广告词条",
+                        "num": 999999
+                    },
+                    {
+                        "mid": "5001",
+                        "note": "空间站最新画面",
+                        "word": "空间站 最新画面",
+                        "num": 2_450_000,
+                        "label_name": "沸"
+                    }
+                ]
+            }
+        });
+        let items = parse_weibo_hot(&payload);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "5001");
+        assert_eq!(items[0].title, "空间站最新画面");
+        assert!(items[0].url.starts_with("https://s.weibo.com/weibo?q=%23"));
+        assert!(items[0].url.contains("%20"));
+        assert_eq!(items[0].hot.as_deref(), Some("245.0万"));
+        assert_eq!(items[0].desc.as_deref(), Some("沸"));
+    }
+
+    #[test]
+    fn parse_zhihu_hot_normalizes_question_urls_and_detail_text() {
+        let payload = json!({
+            "data": [
+                {
+                    "id": "card-1",
+                    "detail_text": "1280 万热度",
+                    "target": {
+                        "id": 654321,
+                        "title": "如何评价 Rust 2026 的发展？",
+                        "excerpt": "内存安全与高性能并存"
+                    }
+                },
+                {
+                    "id": "card-2",
+                    "detail_text": "320 万热度",
+                    "target": {
+                        "id": "non-numeric-id",
+                        "title": "API URL 重写测试",
+                        "url": "https://api.zhihu.com/questions/998877"
+                    }
+                }
+            ]
+        });
+        let items = parse_zhihu_hot(&payload);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].id, "654321");
+        assert_eq!(items[0].url, "https://www.zhihu.com/question/654321");
+        assert_eq!(items[0].hot.as_deref(), Some("1280 万热度"));
+        assert_eq!(items[0].desc.as_deref(), Some("内存安全与高性能并存"));
+        assert_eq!(items[1].url, "https://www.zhihu.com/question/998877");
     }
 }

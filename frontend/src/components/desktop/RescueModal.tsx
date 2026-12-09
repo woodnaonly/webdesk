@@ -1,14 +1,7 @@
 import type React from 'react';
-import { useRef } from 'react';
-import {
-  Download,
-  Gauge,
-  LifeBuoy,
-  LogOut,
-  ShieldOff,
-  Type,
-  X,
-} from 'lucide-react';
+import { useEffect, useRef } from 'react';
+import { Download, Gauge, LifeBuoy, LogOut, ShieldOff, Type, X } from 'lucide-react';
+import { useModalStackLayer } from '@/components/modals/modalStack';
 import { useFocusTrap } from '@/components/modals/useFocusTrap';
 import {
   GUEST_CONFIG_STORAGE_KEY,
@@ -46,8 +39,22 @@ export const RescueModal: React.FC = () => {
   const exitPreviewMode = useDesktopStore((s) => s.exitPreviewMode);
   const getDesktopConfig = useDesktopStore((s) => s.getDesktopConfig);
   const dialogRef = useRef<HTMLDivElement>(null);
+  const isTopModal = useModalStackLayer(rescueModalOpen);
 
-  useFocusTrap(dialogRef, rescueModalOpen);
+  useFocusTrap(dialogRef, rescueModalOpen && isTopModal);
+
+  useEffect(() => {
+    if (!rescueModalOpen || !isTopModal) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !e.defaultPrevented) {
+        e.preventDefault();
+        e.stopPropagation();
+        setRescueModalOpen(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [rescueModalOpen, isTopModal, setRescueModalOpen]);
 
   if (!rescueModalOpen) return null;
 
@@ -164,7 +171,11 @@ export const RescueModal: React.FC = () => {
             <div>
               <h2 className="text-base font-semibold text-white">WebDesk 紧急自救舱</h2>
               <p className="text-xs text-zinc-400">
-                快捷键 <kbd className="rounded bg-white/10 px-1.5 py-0.5 text-[11px]">Ctrl/Cmd + Shift + ?</kbd> 随时唤起
+                快捷键{' '}
+                <kbd className="rounded bg-white/10 px-1.5 py-0.5 text-[11px]">
+                  Ctrl/Cmd + Shift + ?
+                </kbd>{' '}
+                随时唤起
               </p>
             </div>
           </div>
@@ -179,7 +190,8 @@ export const RescueModal: React.FC = () => {
         </div>
 
         <p className="mt-3 text-xs leading-relaxed text-zinc-300">
-          当自定义 CSS 导致界面遮挡错位、字体加载异常或处于特殊预览/编辑状态时，可通过以下自救操作一键恢复，且不会丢失您的书签与便签数据。
+          当自定义 CSS
+          导致界面遮挡错位、字体加载异常或处于特殊预览/编辑状态时，可通过以下自救操作一键恢复，且不会丢失您的书签与便签数据。
         </p>
 
         <div className="mt-4 space-y-2.5">

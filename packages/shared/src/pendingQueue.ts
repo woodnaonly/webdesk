@@ -67,10 +67,7 @@ export interface PendingExtensionBookmark {
 
 interface MinimalNavigatorWithLocks {
   locks?: {
-    request?: (
-      name: string,
-      callback: () => Promise<void>,
-    ) => Promise<unknown>;
+    request?: (name: string, callback: () => Promise<void>) => Promise<unknown>;
   };
 }
 
@@ -99,9 +96,7 @@ export function withPendingQueueLock(task: () => Promise<void>): Promise<void> {
   return next;
 }
 
-export function isValidPendingExtensionBookmark(
-  entry: unknown,
-): entry is PendingExtensionBookmark {
+export function isValidPendingExtensionBookmark(entry: unknown): entry is PendingExtensionBookmark {
   if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false;
   const candidate = entry as Record<string, unknown>;
 
@@ -190,9 +185,7 @@ export async function enqueuePendingBookmark(
     }
 
     if (existingValid.length >= cap) {
-      existingValid.sort(
-        (a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id),
-      );
+      existingValid.sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
       const overflowCount = existingValid.length - cap + 1;
       for (let i = 0; i < overflowCount; i += 1) {
         keysToEvict.push(existingValid[i].key);

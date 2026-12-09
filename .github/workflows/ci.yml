@@ -13,9 +13,13 @@ on:
 permissions:
   contents: read
 
+# Security note: Third-party GitHub Actions below use major/patch tags for readability.
+# In production forks, consider pinning all `uses:` references to full 40-char commit SHAs
+# and keeping them updated automatically via Renovate or Dependabot (`github-actions`).
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   backend:
@@ -25,11 +29,16 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install pinned Rust toolchain (aligned with rust-toolchain.toml & Dockerfile)
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.99.0
-          components: rustfmt, clippy
+      - name: Install pinned Rust toolchain (via rust-toolchain.toml, aligned with Dockerfile)
+        env:
+          RUST_TOOLCHAIN: '1.99.0'
+        run: |
+          set -euo pipefail
+          rustup show active-toolchain
+          rustc --version | grep -F "${RUST_TOOLCHAIN}"
+          cargo --version
+          rustfmt --version
+          cargo clippy --version
 
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
@@ -48,8 +57,8 @@ jobs:
         working-directory: backend
         run: cargo test --locked
 
-      - name: Run Cargo dependency security audit (advisory check)
-        continue-on-error: true
+      - name: Run Cargo dependency security audit (strict on scheduled runs, advisory on PR/push)
+        continue-on-error: ${{ github.event_name != 'schedule' }}
         uses: rustsec/audit-check@v2.0.0
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
@@ -86,8 +95,11 @@ jobs:
       - name: Run Biome lint gate
         run: pnpm lint:biome
 
-      - name: Audit production npm dependencies (advisory check)
-        continue-on-error: true
+      - name: Run Biome formatting check
+        run: pnpm format:check
+
+      - name: Audit production npm dependencies (strict on scheduled runs, advisory on PR/push)
+        continue-on-error: ${{ github.event_name != 'schedule' }}
         run: pnpm audit --prod --audit-level=high --registry=https://registry.npmjs.org
 
       - name: Run TypeScript typecheck (shared, app, tests & extension)
@@ -113,25 +125,44 @@ jobs:
           if-no-files-found: error
 
   windows-scripts:
-    name: Cross-Platform Ops Scripts Gate (Windows)
+    name: Cross-Platform Ops Scripts & JS Tests Gate (Windows)
     runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
         with:
           node-version: 22
+          cache: 'pnpm'
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
 
       - name: Run cross-platform script unit tests on Windows
-        run: node --test scripts/tests/scripts.test.mjs
+        run: pnpm test:scripts
 
       - name: Verify UTF-8 / LF / toolchain / catalog parity on Windows
-        run: node scripts/lint-check.mjs
+        run: pnpm lint:web
+
+      - name: Verify boot presets parity on Windows
+        run: pnpm check:presets
 
       - name: Verify cross-language shared constants parity on Windows
-        run: node scripts/check-shared-constants.mjs --check
+        run: pnpm check:constants
+
+      - name: Audit Chrome MV3 manifest on Windows
+        run: pnpm audit:manifest
+
+      - name: Run shared, frontend & extension unit tests on Windows
+        run: |
+          pnpm test:shared
+          pnpm test:frontend
+          pnpm test:extension
 
   docker-check:
     name: Docker Compose, Trivy Scan & Runtime Smoke Gate

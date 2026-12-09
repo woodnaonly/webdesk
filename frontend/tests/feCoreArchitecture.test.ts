@@ -182,8 +182,8 @@ describe('1. bootPresets.ts <-> docs/presets.json strict parity & lazy chunk bou
     assert.deepEqual(createDefaultDock(), sourcePresets.defaultDock);
     assert.deepEqual(
       DEFAULT_DESKTOP_PAGES,
-      (sourcePresets.defaultDesktopPages as Parameters<typeof normalizePresetPage>[0][]).map(
-        (p) => normalizePresetPage(p),
+      (sourcePresets.defaultDesktopPages as Parameters<typeof normalizePresetPage>[0][]).map((p) =>
+        normalizePresetPage(p),
       ),
     );
 
@@ -234,8 +234,7 @@ describe('2. Web Cookie mode 401 session expiration & @webdesk/shared runtime en
     });
 
     // 1) apiRequest JSON 401 triggers session expiration even with null memory token
-    globalThis.fetch = async () =>
-      jsonResponse(401, { code: 401, message: 'Cookie 会话已过期' });
+    globalThis.fetch = async () => jsonResponse(401, { code: 401, message: 'Cookie 会话已过期' });
 
     await assert.rejects(
       () => apiRequest('/config'),
@@ -249,8 +248,7 @@ describe('2. Web Cookie mode 401 session expiration & @webdesk/shared runtime en
 
     // 3) apiUpload 401 in authenticated Web Cookie mode triggers session expiration
     authenticated = true;
-    globalThis.fetch = async () =>
-      jsonResponse(401, { code: 401, message: '上传鉴权失效' });
+    globalThis.fetch = async () => jsonResponse(401, { code: 401, message: '上传鉴权失效' });
     const form = new FormData();
     form.append('purpose', 'wallpaper');
     await assert.rejects(() => apiUpload('/upload', form));
@@ -259,8 +257,7 @@ describe('2. Web Cookie mode 401 session expiration & @webdesk/shared runtime en
 
     // 4) aiApi.streamChat 401 in authenticated Web Cookie mode triggers session expiration
     authenticated = true;
-    globalThis.fetch = async () =>
-      jsonResponse(401, { code: 401, message: 'AI 会话过期' });
+    globalThis.fetch = async () => jsonResponse(401, { code: 401, message: 'AI 会话过期' });
     const streamErrors: Error[] = [];
     await aiApi.streamChat(
       { model: 'gpt-4o-mini', messages: [{ role: 'user', content: 'hi' }], useCloudKey: true },
@@ -274,8 +271,7 @@ describe('2. Web Cookie mode 401 session expiration & @webdesk/shared runtime en
 
     // 5) Auth flow endpoints (/auth/login) returning 401 wrong password must NEVER trigger session expiry
     authenticated = true;
-    globalThis.fetch = async () =>
-      jsonResponse(401, { code: 401, message: '账号或密码错误' });
+    globalThis.fetch = async () => jsonResponse(401, { code: 401, message: '账号或密码错误' });
     await assert.rejects(() => apiRequest('/auth/login', { method: 'POST', body: {} }));
     assert.equal(expiredMessages.length, 3);
   });
@@ -613,7 +609,13 @@ describe('5. Session-only AI API Key isolation, DesktopItem type guards & modula
       true,
     );
     assert.equal(
-      isDesktopActionItem({ id: 's-1', type: 'system', name: '设置', size: '1x1', action: 'settings' }),
+      isDesktopActionItem({
+        id: 's-1',
+        type: 'system',
+        name: '设置',
+        size: '1x1',
+        action: 'settings',
+      }),
       true,
     );
 

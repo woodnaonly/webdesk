@@ -2,15 +2,16 @@ use std::{sync::Arc, time::Duration};
 
 use axum::{
     extract::{Path, State},
+    http::{header, HeaderMap, HeaderValue},
     routing::{delete, get},
     Json, Router,
 };
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
 use crate::{
+    db,
     error::{AppError, AppJson, AppQuery, AppResult},
     infra::TieredCache,
     middleware::auth::AuthUser,
@@ -25,7 +26,9 @@ const BING_CACHE_KEY: &str = "wallpapers:bing:zh-CN";
 const BING_CACHE_TTL_SECS: i64 = 6 * 3600;
 const BING_TIMEOUT_SECS: u64 = 5;
 const MAX_FAVORITE_TITLE_CHARS: usize = 200;
+const MAX_WALLPAPER_CATEGORY_CHARS: usize = 64;
 const MAX_WALLPAPER_FAVORITES_PER_USER: i64 = 1000;
+const WALLPAPER_FAV_WRITE_RATE_LIMIT_PER_MIN: usize = 60;
 
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
@@ -110,7 +113,7 @@ struct WallpaperListResponse {
 async fn get_wallpapers(
     State(state): State<Arc<AppState>>,
     AppQuery(params): AppQuery<WallpaperListQuery>,
-) -> AppResult<Json<ApiResponse<WallpaperListResponse>>> {
+) -> AppResult<(HeaderMap, Json<ApiResponse<WallpaperListResponse>>)> {
     let raw_cat = params
         .category
         .as_deref()
@@ -118,15 +121,30 @@ async fn get_wallpapers(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "curated".to_string());
 
+    if raw_cat.chars().count() > MAX_WALLPAPER_CATEGORY_CHARS {
+        return Err(AppError::BadRequest(format!(
+            "壁纸分类参数长度不能超过 {MAX_WALLPAPER_CATEGORY_CHARS} 个字符"
+        )));
+    }
+
     let category = match raw_cat.as_str() {
         "scenic" => "scenery".to_string(),
         other => other.to_string(),
     };
 
+    let mut headers = HeaderMap::new();
     if category == "bing" {
         let items = fetch_bing_wallpapers_with_fallback(&state).await?;
-        return Ok(ApiResponse::ok(WallpaperListResponse { category, items }));
+        return Ok((
+            headers,
+            ApiResponse::ok(WallpaperListResponse { category, items }),
+        ));
     }
+
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=300"),
+    );
 
     let rows: Vec<WallpaperRow> = if category == "all" {
         sqlx::query_as(
@@ -153,7 +171,10 @@ async fn get_wallpapers(
     };
 
     let items: Vec<WallpaperItem> = rows.into_iter().map(WallpaperItem::from).collect();
-    Ok(ApiResponse::ok(WallpaperListResponse { category, items }))
+    Ok((
+        headers,
+        ApiResponse::ok(WallpaperListResponse { category, items }),
+    ))
 }
 
 async fn fetch_bing_wallpapers_with_fallback(state: &AppState) -> AppResult<Vec<WallpaperItem>> {
@@ -312,6 +333,21 @@ async fn add_favorite(
     auth: AuthUser,
     AppJson(req): AppJson<AddWallpaperFavoriteRequest>,
 ) -> AppResult<Json<ApiResponse<WallpaperFavorite>>> {
+    if !state.write_rate_limiter.check_and_record(
+        &format!("wallpaper_fav_write:user:{}", auth.user_id),
+        Duration::from_secs(60),
+        WALLPAPER_FAV_WRITE_RATE_LIMIT_PER_MIN,
+    ) {
+        tracing::warn!(
+            event = "wallpapers.favorites.rate_limited",
+            user_id = %auth.user_id,
+            "Wallpaper favorite write rate limit exceeded (429)"
+        );
+        return Err(AppError::TooManyRequests(
+            "壁纸收藏操作过于频繁，请稍后再试".to_string(),
+        ));
+    }
+
     let url = req.url.trim().to_string();
     if url.is_empty() {
         return Err(AppError::BadRequest("壁纸 url 不能为空".to_string()));
@@ -350,7 +386,7 @@ async fn add_favorite(
     }
 
     let id = Uuid::new_v4().to_string();
-    let created_at = Utc::now().to_rfc3339();
+    let created_at = db::utc_now_rfc3339();
 
     let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
 
@@ -408,6 +444,21 @@ async fn delete_favorite(
     auth: AuthUser,
     Path(id): Path<String>,
 ) -> AppResult<Json<ApiResponse<DeleteIdResponse>>> {
+    if !state.write_rate_limiter.check_and_record(
+        &format!("wallpaper_fav_write:user:{}", auth.user_id),
+        Duration::from_secs(60),
+        WALLPAPER_FAV_WRITE_RATE_LIMIT_PER_MIN,
+    ) {
+        tracing::warn!(
+            event = "wallpapers.favorites.delete.rate_limited",
+            user_id = %auth.user_id,
+            "Wallpaper favorite delete rate limit exceeded (429)"
+        );
+        return Err(AppError::TooManyRequests(
+            "壁纸收藏操作过于频繁，请稍后再试".to_string(),
+        ));
+    }
+
     let result = sqlx::query(
         "DELETE FROM wallpaper_favorites WHERE (id = ?1 OR wallpaper_id = ?1) AND user_id = ?2",
     )

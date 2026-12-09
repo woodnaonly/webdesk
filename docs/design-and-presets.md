@@ -10,25 +10,19 @@
 ## 1. 全局设计令牌（Design Tokens）
 
 ### 1.1 CSS 自定义变量（`:root`）与布局宽度基线
-与 `frontend/src/index.css` 1:1 严格对齐的标准设计令牌：
+与 `frontend/src/index.css` 1:1 严格对齐的标准设计令牌（浅色基线、深色覆写与暖琥珀日落主题覆写）：
 
 ```css
 :root {
   /* 主题与交互色 */
-  --p-c: #1890ff;                      /* 主品牌蓝（按钮/高亮/选中态） */
-  --p-c-hover: #1677ff;                /* 交互悬浮蓝 */
-  --p-c-accent: #2874f5;               /* 右键菜单布局尺寸选中蓝 */
+  --p-c: #1890ff;                      /* 主品牌蓝（按钮/高亮/选中态；日落模式覆写为 #d97706 / #f59e0b） */
 
   /* 毛玻璃与透明层（浅色模式） */
-  --alpha-c: rgba(255, 255, 255, 0.5); /* 浅色毛玻璃通用底色 */
-  --ctx-menu-c: rgba(0, 0, 0, 0.4);    /* 深色浮层底色 */
   --glass-modal-bg: rgba(255, 255, 255, 0.62);
   --glass-folder-bg: rgba(255, 255, 255, 0.3);
-  --glass-dock-bg: rgba(255, 255, 255, 0.4);
-  --dock-bg-rgb: 255, 255, 255;        /* Dock 动态透明度基底 RGB（深色切换为 24, 24, 27） */
-  --dock-border-alpha: 0.22;           /* Dock 边框透明度（深色切换为 0.14） */
+  --dock-bg-rgb: 255, 255, 255;        /* Dock 动态透明度基底 RGB（深色 24, 24, 27；日落 255, 244, 230 / 36, 24, 18） */
+  --dock-border-alpha: 0.22;           /* Dock 边框透明度（深色 0.14；日落 0.28 / 0.2） */
   --glass-search-suggest-bg: rgba(255, 255, 255, 0.68);
-  --glass-dark-popover: rgba(12, 12, 12, 0.72);
   --glass-widget-bg: rgba(255, 255, 255, 0.22);
   --glass-widget-border: rgba(255, 255, 255, 0.22);
 
@@ -36,24 +30,17 @@
   --mac-window-content-bg: #eeeeec;    /* 设置/添加图标/壁纸右侧主内容区底色 */
   --mac-card-bg: #e6e6e3;              /* .bg-mac 设置分组卡片底色 */
   --mac-card-border: #d9d9d6;          /* .bg-mac 卡片 1px 描边 */
-  --mac-dialog-alt-bg: #eaeae8;        /* 轻量弹窗底色（如改昵称） */
-  --mac-form-bg: #f5f5f6;              /* 自定义图标表单底色 */
+  --mac-form-bg: #f5f5f6;              /* 自定义图标与弹窗表单底色 */
   --mac-sidebar-active: rgba(255, 255, 255, 0.75); /* 侧边栏选中态底色 */
   --mac-text-primary: #1f2937;
   --mac-text-secondary: #6b7280;
   --mac-divider: rgba(0, 0, 0, 0.08);
 
-  /* 弹窗尺寸基线 */
-  --icon-dialog-height: 657px;
-  --icon-dialog-width: 1124px;
-
   /* 动态壁纸、搜索景深与分页指示器变量（默认值与 presets.json 一致，运行时由 store 同步） */
-  --font-color: 255 255 255;
-  --bg-color: 111 114 185;
   --bg-filter: 4px;                    /* 壁纸默认模糊半径 4px（范围 0px ~ 30px） */
   --bg-mask: 0.16;                     /* 壁纸默认遮罩暗度 0.16（范围 0 ~ 0.8） */
-  --search-focus-blur: 0px;            /* 搜索框聚焦景深附加模糊半径（聚焦时动态抬升） */
-  --search-focus-mask: 0;              /* 搜索框聚焦景深附加暗度遮罩（聚焦时动态抬升） */
+  --search-focus-blur: 0px;            /* 搜索框聚焦景深附加模糊半径（聚焦时抬升至 10px，.potato 模式禁用） */
+  --search-focus-mask: 0;              /* 搜索框聚焦景深附加暗度遮罩（聚焦时抬升至 0.12，.potato 模式禁用） */
   --dots-bottom: 86px;                 /* 分页圆点距底部默认高度（dock.iconSize 50 + 36 = 86px） */
   /* --custom-font-family: 运行时由 layout.customFontFamily 注入的自定义字体栈覆盖变量 */
 }
@@ -80,11 +67,14 @@
 | 自定义图标预设底色（8色 + 透明） | `rgb(20,236,243)`, `#4D4DFF`, `#F04006`, `#A93400`, `#3AAB75`, `#00CAFC`, `#F0DC82`, `#F57918`, `transparent` | 自定义图标编辑器快捷底色预设球 |
 
 ### 1.3 多主题模式（Theme: `light` / `dark` / `auto` / `sunset`）
-WebDesk 支持 `settings.layout.theme = 'light' | 'dark' | 'auto' | 'sunset'` 四档视觉主题：
-- **浅色模式（`light`）**：窗口左侧侧边栏 `rgba(255,255,255,0.6)` + `blur(20px)`，右侧主面板 `#EEEEEC`，卡片 `#E6E6E3` + `1px solid #D9D9D6`，文字 `#374151`。
-- **深色模式（`dark`）**：窗口左侧侧边栏 `rgba(28,28,30,0.72)` + `blur(24px)`，右侧主面板 `#1C1C1E`，卡片 `rgba(44,44,46,0.9)` + `1px solid rgba(255,255,255,0.1)`，文字 `#F3F4F6`；Dock / 文件夹 / 搜索栏切为深色玻璃 `rgba(24,24,27,0.55)` + `1px solid rgba(255,255,255,0.12)`。
+WebDesk 支持 `settings.layout.theme = 'light' | 'dark' | 'auto' | 'sunset'` 四档视觉主题（并均适配 `.potato` 低性能软件渲染覆写）：
+- **浅色模式（`light`）**：窗口左侧侧边栏 `rgba(255,255,255,0.62)` + `blur(20px)`，右侧主面板 `#EEEEEC`，卡片 `#E6E6E3` + `1px solid #D9D9D6`，表单 `#F5F5F6`，文字 `#1F2937` / `#6B7280`。
+- **深色模式（`dark`，`html.dark, [data-theme="dark"]`）**：窗口左侧侧边栏 `rgba(28,28,30,0.76)` + `blur(20px)`，右侧主面板 `#1C1C1E`，卡片 `rgba(44,44,46,0.92)` + `1px solid rgba(255,255,255,0.1)`，表单 `#2C2C2E`，文字 `#F3F4F6` / `#9CA3AF`；Dock / 文件夹 / 搜索联想切为深色玻璃（`--dock-bg-rgb: 24, 24, 27`，`--glass-widget-bg: rgba(20, 24, 38, 0.48)`）并启用 `color-scheme: dark`。
 - **跟随系统（`auto`）**：实时监听系统 `prefers-color-scheme: dark` 媒体查询，在浅色与深色材质间无感自动切换。
-- **日落模式（`sunset`）**：融合暮光暖琥珀与晚霞玫紫的沉浸式微暗毛玻璃主题——窗口与浮层注入暖金/暮紫渐变微光（如暖棕黑底板配琥珀色高光描边 `rgba(251, 146, 60, 0.22)` 与柔和暖白文字），在夜间低眩光阅读与温暖氛围感之间取得平衡。
+- **日落模式（`sunset`）**：始终挂载 `data-theme="sunset"` 并结合天文/季节日出日落时间（`resolveSunsetIsDark()`）自动联动 `html.dark` 在暖金日间与深琥珀暮夜双态间平滑过渡：
+  - **日间暖金（`[data-theme="sunset"]`）**：主强调色 `--p-c: #d97706`，窗口与卡片采用暖奶油米金材质（`--mac-window-content-bg: #faf3ea`、`--mac-card-bg: #f3e8da`、`--mac-card-border: #e5d4be`、`--mac-form-bg: #fffaf3`、`--mac-text-primary: #3b2416`、`--mac-text-secondary: #856046`），搭配暖琥珀玻璃浮层（`--glass-modal-bg: rgba(255, 248, 238, 0.72)`、`--dock-bg-rgb: 255, 244, 230`、`--glass-widget-border: rgba(253, 186, 116, 0.32)`）。
+  - **日落后深琥珀（`html.dark[data-theme="sunset"]`）**：主强调色 `--p-c: #f59e0b`，窗口与卡片切换为深焙棕褐暖暗材质（`--mac-window-content-bg: #1e1612`、`--mac-card-bg: rgba(46, 33, 26, 0.94)`、`--mac-card-border: rgba(251, 191, 36, 0.16)`、`--mac-form-bg: #2c1f18`、`--mac-text-primary: #fef3e7`、`--mac-text-secondary: #cbb29a`），搭配暗琥珀玻璃与暖金描边（`--glass-modal-bg: rgba(38, 26, 20, 0.8)`、`--dock-bg-rgb: 36, 24, 18`、`--glass-widget-border: rgba(251, 191, 36, 0.22)`）。
+  - **省电模式兼容**：在低性能设备 `.potato` 模式下，`html.potato[data-theme="sunset"]` 与 `html.dark.potato[data-theme="sunset"]` 自动提升玻璃底色不透明度并关闭高耗能滤镜。
 
 ---
 

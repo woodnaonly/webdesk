@@ -23,15 +23,22 @@ describe('urlSafety security sanitizers', () => {
       );
     });
 
-    it('permits /uploads/, /api/ and raster base64 data:image/* only when allowRelativeOrDataImage is true', () => {
+    it('permits /uploads/ and raster base64 data:image/* only when allowRelativeOrDataImage is true and blocks /api/ relative paths', () => {
       assert.equal(sanitizeHttpUrl('/uploads/wallpapers/1.webp', false), '');
-      assert.equal(sanitizeHttpUrl('/uploads/wallpapers/1.webp', true), '/uploads/wallpapers/1.webp');
-      assert.equal(sanitizeHttpUrl('/api/v1/wallpapers/proxy?id=1', true), '/api/v1/wallpapers/proxy?id=1');
+      assert.equal(
+        sanitizeHttpUrl('/uploads/wallpapers/1.webp', true),
+        '/uploads/wallpapers/1.webp',
+      );
+      assert.equal(sanitizeHttpUrl('/api/v1/wallpapers/proxy?id=1', true), '');
+      assert.equal(sanitizeHttpUrl('/api/v1/user/me', true), '');
 
       assert.equal(sanitizeHttpUrl(SAMPLE_PNG_DATA_URI, false), '');
       assert.equal(sanitizeHttpUrl(SAMPLE_PNG_DATA_URI, true), SAMPLE_PNG_DATA_URI);
       assert.equal(
-        sanitizeHttpUrl('data:image/webp;base64,UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA=', true),
+        sanitizeHttpUrl(
+          'data:image/webp;base64,UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA=',
+          true,
+        ),
         'data:image/webp;base64,UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA=',
       );
     });
@@ -48,6 +55,10 @@ describe('urlSafety security sanitizers', () => {
         'file:///C:/Windows/System32/drivers/etc/hosts',
         '//evil.example.com/uploads/payload.png',
         '/uploads/../etc/passwd',
+        '/uploads/%2e%2e/secret.png',
+        '/uploads/%2E%2E/secret.png',
+        '/uploads/a\\b.png',
+        '/api/v1/config',
         'https://example.com/bad\u0000path',
         'https://example.com/bad\nheader',
         '',
@@ -103,7 +114,10 @@ describe('urlSafety security sanitizers', () => {
         'allow-scripts allow-forms allow-popups',
       );
 
-      assert.equal(isSameOriginPreviewUrl('https://developer.mozilla.org/zh-CN/', hostOrigin), false);
+      assert.equal(
+        isSameOriginPreviewUrl('https://developer.mozilla.org/zh-CN/', hostOrigin),
+        false,
+      );
       assert.equal(
         resolveIframeSandboxAttr('https://developer.mozilla.org/zh-CN/', hostOrigin),
         'allow-scripts allow-same-origin allow-forms allow-popups',

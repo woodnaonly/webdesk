@@ -86,9 +86,7 @@ export function createPagesSlice(
         const targetPage = state.pages[targetIdx];
         if (targetPage.pinned) {
           return {
-            pages: state.pages.map((p) =>
-              p.id === pageId ? { ...p, pinned: undefined } : p,
-            ),
+            pages: state.pages.map((p) => (p.id === pageId ? { ...p, pinned: undefined } : p)),
           };
         }
 

@@ -20,20 +20,14 @@ export const OpenModePanel: React.FC = () => {
   return (
     <div className="space-y-4">
       <CardGroup title="链接打开行为">
-        <Row
-          label="新标签页打开桌面图标"
-          desc="点击桌面网站图标或 Dock 快捷方式时在新标签页打开"
-        >
+        <Row label="新标签页打开桌面图标" desc="点击桌面网站图标或 Dock 快捷方式时在新标签页打开">
           <MacSwitch
             checked={openMode.iconOpenInNewTab}
             onChange={(val) => updateSettings({ openMode: { iconOpenInNewTab: val } })}
             ariaLabel="新标签页打开桌面图标"
           />
         </Row>
-        <Row
-          label="新标签页打开搜索结果"
-          desc="在主搜索框按下回车搜索时在新标签页展示搜索结果"
-        >
+        <Row label="新标签页打开搜索结果" desc="在主搜索框按下回车搜索时在新标签页展示搜索结果">
           <MacSwitch
             checked={openMode.searchOpenInNewTab}
             onChange={(val) => updateSettings({ openMode: { searchOpenInNewTab: val } })}

@@ -1,15 +1,21 @@
 import type React from 'react';
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { useDroppable } from '@dnd-kit/core';
 import { Pin, Plus } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
-import type { DesktopPage } from '@/types';
 import { useActiveDrag, useDesktopOverlayDnd } from './DesktopDndCoordinator';
 import { toast } from './ToastContainer';
 
+interface PageDotMeta {
+  id: string;
+  name: string;
+  pinned: boolean;
+}
+
 interface DroppablePageDotProps {
-  page: DesktopPage;
+  page: PageDotMeta;
   index: number;
   isActive: boolean;
   isDropArmed: boolean;
@@ -95,9 +101,22 @@ const DroppablePageDot: React.FC<DroppablePageDotProps> = ({
 };
 
 export const PageDots: React.FC = () => {
-  const pages = useDesktopStore((s) => s.pages);
+  const pageTokens = useDesktopStore(
+    useShallow((s) =>
+      s.pages.map((p) => `${p.id}\u0000${p.name}\u0000${p.pinned === true ? '1' : '0'}`),
+    ),
+  );
+  const pages = useMemo<PageDotMeta[]>(
+    () =>
+      pageTokens.map((token) => {
+        const [id, name, pinnedFlag] = token.split('\u0000');
+        return { id, name, pinned: pinnedFlag === '1' };
+      }),
+    [pageTokens],
+  );
   const currentPage = useDesktopStore((s) => s.currentPage);
-  const layout = useDesktopStore((s) => s.settings.layout);
+  const layoutMode = useDesktopStore((s) => s.settings.layout.mode);
+  const showPageIndicator = useDesktopStore((s) => s.settings.layout.showPageIndicator);
   const setCurrentPage = useDesktopStore((s) => s.setCurrentPage);
   const addPage = useDesktopStore((s) => s.addPage);
   const openContextMenu = useModalStore((s) => s.openContextMenu);
@@ -105,12 +124,11 @@ export const PageDots: React.FC = () => {
   const activeDrag = useActiveDrag();
   const { hoveredPageDotIndex } = useDesktopOverlayDnd();
 
-  if (layout.mode === 'minimal' || !layout.showPageIndicator) {
+  if (layoutMode === 'minimal' || !showPageIndicator) {
     return null;
   }
 
-  const isDraggingTile =
-    activeDrag?.zone === 'grid' || activeDrag?.zone === 'folder-item';
+  const isDraggingTile = activeDrag?.zone === 'grid' || activeDrag?.zone === 'folder-item';
 
   const handleAddPage = () => {
     const idx = addPage();

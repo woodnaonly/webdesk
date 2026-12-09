@@ -28,9 +28,7 @@ export const SystemToolsPanel: React.FC<SystemToolsPanelProps> = ({
         <div className="text-sm font-medium text-[var(--mac-text-primary)]">
           未找到匹配的系统入口或工具
         </div>
-        <div className="text-xs text-[var(--mac-text-secondary)]">
-          请尝试其他关键词搜索
-        </div>
+        <div className="text-xs text-[var(--mac-text-secondary)]">请尝试其他关键词搜索</div>
       </div>
     );
   }
@@ -55,10 +53,7 @@ export const SystemToolsPanel: React.FC<SystemToolsPanelProps> = ({
                 const justAddedDock = Boolean(addedIds[`tool-dock-${tool.id}`]);
 
                 return (
-                  <div
-                    key={tool.id}
-                    className="bg-mac p-4 flex flex-col justify-between gap-3.5"
-                  >
+                  <div key={tool.id} className="bg-mac p-4 flex flex-col justify-between gap-3.5">
                     <div className="flex items-start gap-3.5">
                       <div
                         className="w-12 h-12 rounded-2xl text-white flex items-center justify-center shadow-md shrink-0"

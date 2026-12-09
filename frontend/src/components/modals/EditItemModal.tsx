@@ -1,28 +1,12 @@
 import type React from 'react';
 import { useCallback, useMemo, useState } from 'react';
-import {
-  Blocks,
-  Folder,
-  Pencil,
-  RotateCcw,
-  Trash2,
-  Wrench,
-  X,
-} from 'lucide-react';
-import {
-  SHELL_CONFIG_SCHEMA,
-  getWidgetRegistryEntry,
-} from '@/registry/widgetRegistry';
+import { Blocks, Folder, Pencil, RotateCcw, Trash2, Wrench, X } from 'lucide-react';
+import { SHELL_CONFIG_SCHEMA, getWidgetRegistryEntry } from '@/registry/widgetRegistry';
 import { useAuthStore } from '@/store/useAuthStore';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore, type EditingItemTarget } from '@/store/useModalStore';
 import type { DesktopItem, ItemSize, TileShellStyle } from '@/types';
-import {
-  ITEM_SIZES,
-  getFallbackColor,
-  getFallbackIconText,
-  normalizeUrl,
-} from '@/utils/layout';
+import { ITEM_SIZES, getFallbackColor, getFallbackIconText, normalizeUrl } from '@/utils/layout';
 import { MacCloseButton, ModalShell } from './ModalShell';
 import { SchemaConfigForm } from './SchemaConfigForm';
 import {
@@ -329,9 +313,7 @@ const EditItemModalForm: React.FC<EditItemModalFormProps> = ({
               <div className="rounded-2xl p-4 bg-gradient-to-br from-slate-800 via-indigo-950 to-slate-900 flex items-center justify-between gap-4">
                 <div
                   className={`flex-1 p-3.5 transition-all flex items-center gap-3 ${
-                    previewShellFrameless
-                      ? ''
-                      : 'border border-white/25 shadow-lg'
+                    previewShellFrameless ? '' : 'border border-white/25 shadow-lg'
                   } ${previewShellGlass && !previewShellFrameless ? 'backdrop-blur-md' : ''}`}
                   style={{
                     borderRadius: `${previewShellRadius}px`,
@@ -350,11 +332,7 @@ const EditItemModalForm: React.FC<EditItemModalFormProps> = ({
                         'linear-gradient(135deg, #38bdf8 0%, #2563eb 100%)',
                     }}
                   >
-                    {isFolder ? (
-                      <Folder className="w-5 h-5" />
-                    ) : (
-                      <Blocks className="w-5 h-5" />
-                    )}
+                    {isFolder ? <Folder className="w-5 h-5" /> : <Blocks className="w-5 h-5" />}
                   </div>
                   <div className="min-w-0 flex-1 text-white">
                     <div className="text-sm font-semibold truncate">
@@ -513,9 +491,7 @@ const EditItemModalForm: React.FC<EditItemModalFormProps> = ({
                 schema={widgetEntry?.configSchema ?? []}
                 values={configState}
                 onChange={(patch) => setConfigState((prev) => ({ ...prev, ...patch }))}
-                onResetDefaults={() =>
-                  setConfigState({ ...(widgetEntry?.defaultConfig ?? {}) })
-                }
+                onResetDefaults={() => setConfigState({ ...(widgetEntry?.defaultConfig ?? {}) })}
                 emptyText="该小组件开箱即用，无需额外实例参数配置"
               />
             ) : isFolder ? (

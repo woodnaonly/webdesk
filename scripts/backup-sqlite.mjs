@@ -9,7 +9,6 @@
  * than `--keep-days` (default: 14).
  */
 
-import { once } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
@@ -19,7 +18,7 @@ import zlib from 'node:zlib';
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(scriptDir, '..');
 
-const BACKUP_FILE_PATTERN = /^webdesk-(?:db|full)-\d{8}-\d{6}\.(?:db|tar\.gz)$/;
+const BACKUP_FILE_PATTERN = /^webdesk-(?:db|full)-\d{8}-\d{6}(?:-[0-9A-Za-z_-]+)?\.(?:db|tar\.gz)$/;
 const DEFAULT_KEEP_DAYS = 14;
 export const TAR_FILE_MODE = 0o644;
 
@@ -167,6 +166,26 @@ export function formatTimestamp(date = new Date()) {
   );
 }
 
+/**
+ * Resolves unique `.db` / `.tar.gz` output paths in `outDir` so rapid same-second backups
+ * never overwrite or collide with an existing backup artifact.
+ */
+export function resolveUniqueBackupPaths(outDir, stamp) {
+  for (let seq = 0; seq < 1000; seq += 1) {
+    const suffix = seq === 0 ? '' : `-${String(seq).padStart(3, '0')}`;
+    const snapshotDbPath = path.join(outDir, `webdesk-db-${stamp}${suffix}.db`);
+    const archivePath = path.join(outDir, `webdesk-full-${stamp}${suffix}.tar.gz`);
+    if (!fs.existsSync(snapshotDbPath) && !fs.existsSync(archivePath)) {
+      return { snapshotDbPath, archivePath };
+    }
+  }
+  const fallbackSuffix = `-${process.pid}-${Date.now() % 100000}`;
+  return {
+    snapshotDbPath: path.join(outDir, `webdesk-db-${stamp}${fallbackSuffix}.db`),
+    archivePath: path.join(outDir, `webdesk-full-${stamp}${fallbackSuffix}.tar.gz`),
+  };
+}
+
 function formatBytes(bytes) {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
@@ -249,7 +268,7 @@ function formatPaxRecord(key, value) {
   }
 }
 
-async function writeChunk(stream, buf, getPipeError) {
+export async function writeChunk(stream, buf, getPipeError, pipePromise = null) {
   const pipeErr = getPipeError?.();
   if (pipeErr) {
     throw pipeErr;
@@ -258,7 +277,52 @@ async function writeChunk(stream, buf, getPipeError) {
     throw new Error('Archive output stream closed unexpectedly');
   }
   if (!stream.write(buf)) {
-    await once(stream, 'drain');
+    await new Promise((resolve, reject) => {
+      let settled = false;
+      const cleanup = () => {
+        stream.off('drain', onDrain);
+        stream.off('close', onClose);
+        stream.off('error', onError);
+      };
+      const finish = (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (err) {
+          reject(err);
+        } else {
+          resolve();
+        }
+      };
+      const onDrain = () => finish(null);
+      const onClose = () =>
+        finish(getPipeError?.() ?? new Error('Archive output stream closed unexpectedly'));
+      const onError = (err) => finish(getPipeError?.() ?? err);
+
+      if (stream.destroyed || stream.writableEnded) {
+        finish(getPipeError?.() ?? new Error('Archive output stream closed unexpectedly'));
+        return;
+      }
+
+      stream.once('drain', onDrain);
+      stream.once('close', onClose);
+      stream.once('error', onError);
+
+      if (pipePromise) {
+        pipePromise.then(
+          () => finish(getPipeError?.() ?? null),
+          (err) => finish(getPipeError?.() ?? err),
+        );
+      }
+    });
+
+    const postPipeErr = getPipeError?.();
+    if (postPipeErr) {
+      throw postPipeErr;
+    }
+    if (stream.destroyed || stream.writableEnded) {
+      throw new Error('Archive output stream closed unexpectedly');
+    }
   }
 }
 
@@ -268,6 +332,7 @@ async function appendTarEntry(
   sourceBufferOrFilePath,
   mtimeMs,
   getPipeError,
+  pipePromise,
 ) {
   const isBuffer = Buffer.isBuffer(sourceBufferOrFilePath);
   let fd = null;
@@ -311,11 +376,11 @@ async function appendTarEntry(
         typeflag: 'x',
         mode: TAR_FILE_MODE,
       });
-      await writeChunk(gzipStream, paxHeader, getPipeError);
-      await writeChunk(gzipStream, paxPayload, getPipeError);
+      await writeChunk(gzipStream, paxHeader, getPipeError, pipePromise);
+      await writeChunk(gzipStream, paxPayload, getPipeError, pipePromise);
       const paxRem = paxPayload.length % 512;
       if (paxRem > 0) {
-        await writeChunk(gzipStream, Buffer.alloc(512 - paxRem, 0), getPipeError);
+        await writeChunk(gzipStream, Buffer.alloc(512 - paxRem, 0), getPipeError, pipePromise);
       }
       shortName = Buffer.from(archivePath, 'utf8').subarray(0, 99).toString('ascii');
     }
@@ -327,11 +392,11 @@ async function appendTarEntry(
       typeflag: '0',
       mode: TAR_FILE_MODE,
     });
-    await writeChunk(gzipStream, entryHeader, getPipeError);
+    await writeChunk(gzipStream, entryHeader, getPipeError, pipePromise);
 
     if (isBuffer) {
       if (size > 0) {
-        await writeChunk(gzipStream, sourceBufferOrFilePath, getPipeError);
+        await writeChunk(gzipStream, sourceBufferOrFilePath, getPipeError, pipePromise);
       }
     } else if (size > 0) {
       const fileStream = fs.createReadStream('', {
@@ -343,7 +408,7 @@ async function appendTarEntry(
       let bytesWritten = 0;
       for await (const chunk of fileStream) {
         bytesWritten += chunk.length;
-        await writeChunk(gzipStream, chunk, getPipeError);
+        await writeChunk(gzipStream, chunk, getPipeError, pipePromise);
       }
       if (bytesWritten !== size) {
         throw new Error(
@@ -357,7 +422,7 @@ async function appendTarEntry(
 
     const remainder = size % 512;
     if (remainder > 0) {
-      await writeChunk(gzipStream, Buffer.alloc(512 - remainder, 0), getPipeError);
+      await writeChunk(gzipStream, Buffer.alloc(512 - remainder, 0), getPipeError, pipePromise);
     }
   } catch (err) {
     if (fd !== null) {
@@ -392,7 +457,14 @@ export async function createFullTarGzArchive({
 
   try {
     const dbStat = fs.statSync(snapshotDbPath);
-    await appendTarEntry(gzipStream, 'webdesk.db', snapshotDbPath, dbStat.mtimeMs, getPipeError);
+    await appendTarEntry(
+      gzipStream,
+      'webdesk.db',
+      snapshotDbPath,
+      dbStat.mtimeMs,
+      getPipeError,
+      pipePromise,
+    );
 
     const uploadFiles = uploadFilesOverride ?? collectRegularFiles(uploadsDir);
     let archivedUploadsCount = 0;
@@ -405,6 +477,7 @@ export async function createFullTarGzArchive({
           file.absPath,
           st.mtimeMs,
           getPipeError,
+          pipePromise,
         );
         archivedUploadsCount += 1;
       } catch (err) {
@@ -431,10 +504,17 @@ export async function createFullTarGzArchive({
       )}\n`,
       'utf8',
     );
-    await appendTarEntry(gzipStream, 'backup-meta.json', metaJson, Date.now(), getPipeError);
+    await appendTarEntry(
+      gzipStream,
+      'backup-meta.json',
+      metaJson,
+      Date.now(),
+      getPipeError,
+      pipePromise,
+    );
 
     // End-of-archive marker: two 512-byte zero blocks
-    await writeChunk(gzipStream, Buffer.alloc(1024, 0), getPipeError);
+    await writeChunk(gzipStream, Buffer.alloc(1024, 0), getPipeError, pipePromise);
     gzipStream.end();
     await pipePromise;
     if (pipeError) {
@@ -585,7 +665,7 @@ async function main() {
 
   const now = new Date();
   const stamp = formatTimestamp(now);
-  const snapshotDbPath = path.join(opts.outDir, `webdesk-db-${stamp}.db`);
+  const { snapshotDbPath, archivePath } = resolveUniqueBackupPaths(opts.outDir, stamp);
 
   await createOnlineSqliteSnapshot(opts.dbPath, snapshotDbPath);
   const snapStat = fs.statSync(snapshotDbPath);
@@ -594,7 +674,6 @@ async function main() {
   );
 
   if (opts.includeUploads) {
-    const archivePath = path.join(opts.outDir, `webdesk-full-${stamp}.tar.gz`);
     const uploadCount = await createFullTarGzArchive({
       outTarGzPath: archivePath,
       snapshotDbPath,
@@ -622,8 +701,7 @@ async function main() {
 }
 
 const isDirectExecution =
-  process.argv[1] &&
-  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+  process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 
 if (isDirectExecution) {
   main().catch((err) => {

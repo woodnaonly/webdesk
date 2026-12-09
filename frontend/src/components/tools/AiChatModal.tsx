@@ -190,6 +190,7 @@ export const AiChatModal: React.FC<AiChatModalProps> = ({ onClose }) => {
               }}
               className="p-1.5 rounded-lg hover:bg-black/8 dark:hover:bg-white/10 transition cursor-pointer"
               title="新建对话"
+              aria-label="新建对话"
             >
               <MessageSquarePlus className="w-4 h-4" />
             </button>
@@ -211,58 +212,54 @@ export const AiChatModal: React.FC<AiChatModalProps> = ({ onClose }) => {
           </div>
 
           {/* Sessions List */}
-          <div className="flex-1 overflow-y-auto mac-scrollbar px-2 pb-2 space-y-1">
+          <ul
+            aria-label="历史对话列表"
+            className="flex-1 overflow-y-auto mac-scrollbar px-2 pb-2 space-y-1 list-none m-0"
+          >
             {sessions.map((session) => {
               const isActive = session.id === activeSession?.id;
+              const sessionTitle = session.title || '新对话';
               return (
-                <div
+                <li
                   key={session.id}
-                  role="button"
-                  tabIndex={0}
-                  aria-pressed={isActive}
-                  onClick={() => {
-                    selectSession(session.id);
-                    setSettingsOpen(false);
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.target !== e.currentTarget) return;
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault();
-                      selectSession(session.id);
-                      setSettingsOpen(false);
-                    }
-                  }}
-                  className={`group flex items-center gap-2 px-2.5 py-2 rounded-xl cursor-pointer transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1890ff] ${
+                  className={`group flex items-center gap-1 rounded-xl pr-1.5 transition ${
                     isActive
                       ? 'bg-[var(--mac-sidebar-active)] font-medium shadow-2xs'
                       : 'hover:bg-black/5 dark:hover:bg-white/8 text-[var(--mac-text-secondary)]'
                   }`}
                 >
-                  <MessageSquare className="w-3.5 h-3.5 shrink-0 opacity-70" />
-                  <div className="flex-1 min-w-0">
-                    <div className="text-xs truncate text-[var(--mac-text-primary)]">
-                      {session.title || '新对话'}
-                    </div>
-                    <div className="text-[10px] text-[var(--mac-text-secondary)]">
-                      {session.messages.length} 条消息
-                    </div>
-                  </div>
                   <button
                     type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      deleteSession(session.id);
+                    aria-current={isActive ? 'true' : undefined}
+                    onClick={() => {
+                      selectSession(session.id);
+                      setSettingsOpen(false);
                     }}
+                    className="flex flex-1 min-w-0 items-center gap-2 px-2.5 py-2 text-left rounded-xl cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#1890ff]"
+                  >
+                    <MessageSquare className="w-3.5 h-3.5 shrink-0 opacity-70" />
+                    <span className="flex-1 min-w-0">
+                      <span className="block text-xs truncate text-[var(--mac-text-primary)]">
+                        {sessionTitle}
+                      </span>
+                      <span className="block text-[10px] text-[var(--mac-text-secondary)]">
+                        {session.messages.length} 条消息
+                      </span>
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => deleteSession(session.id)}
                     className="opacity-0 group-hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 p-1 rounded hover:bg-rose-500/15 hover:text-rose-500 transition cursor-pointer shrink-0"
                     title="删除对话"
-                    aria-label={`删除对话 ${session.title || '新对话'}`}
+                    aria-label={`删除对话 ${sessionTitle}`}
                   >
                     <Trash2 className="w-3 h-3" />
                   </button>
-                </div>
+                </li>
               );
             })}
-          </div>
+          </ul>
 
           {/* Sidebar Footer: Model & Settings Status */}
           <div className="p-2.5 border-t border-[var(--mac-divider)] space-y-1.5 shrink-0">
@@ -448,7 +445,12 @@ export const AiChatModal: React.FC<AiChatModalProps> = ({ onClose }) => {
                         打开设置
                       </button>
                     )}
-                    <button type="button" onClick={clearError} className="cursor-pointer">
+                    <button
+                      type="button"
+                      onClick={clearError}
+                      aria-label="关闭错误提示"
+                      className="cursor-pointer"
+                    >
                       <X className="w-3.5 h-3.5" />
                     </button>
                   </div>

@@ -1,6 +1,7 @@
 use std::{
     path::Path,
     sync::{Arc, OnceLock},
+    time::Duration,
 };
 
 use axum::{
@@ -9,13 +10,12 @@ use axum::{
     routing::{get, post, put},
     Json, Router,
 };
-use chrono::Utc;
 use regex::Regex;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::{
-    crypto,
+    crypto, db,
     error::{AppError, AppJson, AppResult},
     middleware::{
         auth::{build_auth_cookie_header, build_logout_cookie_header, AuthUser, OptionalAuthUser},
@@ -27,6 +27,9 @@ use crate::{
         UpdatedResponse, UserProfile, UserRow, ARGON2_ACQUIRE_TIMEOUT,
     },
 };
+
+const PROFILE_WRITE_RATE_LIMIT_PER_MIN: usize = 60;
+const LOGOUT_WRITE_RATE_LIMIT_PER_MIN: usize = 60;
 
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
@@ -229,7 +232,7 @@ async fn register(
     )
     .await?;
     let id = Uuid::new_v4().to_string();
-    let now = Utc::now().to_rfc3339();
+    let now = db::utc_now_rfc3339();
 
     let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
 
@@ -328,10 +331,10 @@ async fn login(
         ));
     }
 
-    if !state
+    let Some(attempt_guard) = state
         .auth_rate_limiter
-        .check_login_ip_and_account(&client_ip.rate_key, account)
-    {
+        .try_reserve_login_attempt(&client_ip.rate_key, account)
+    else {
         tracing::warn!(
             event = "auth.login.rate_limited",
             account_hash = %account_log_fingerprint(account),
@@ -342,7 +345,7 @@ async fn login(
         return Err(AppError::TooManyRequests(
             "登录失败次数过多，请稍后再试".to_string(),
         ));
-    }
+    };
 
     let user: Option<UserRow> = sqlx::query_as(
         r#"
@@ -368,11 +371,10 @@ async fn login(
             )
             .await
             {
+                // Transient Argon2 semaphore saturation: drop `attempt_guard` to roll back reservation.
                 return Err(err);
             }
-            state
-                .auth_rate_limiter
-                .record_login_ip_and_account_failure(&client_ip.rate_key, account);
+            attempt_guard.commit_failure();
             tracing::warn!(
                 event = "auth.login.failed",
                 account_hash = %account_log_fingerprint(account),
@@ -393,9 +395,7 @@ async fn login(
     )
     .await?;
     if !valid {
-        state
-            .auth_rate_limiter
-            .record_login_ip_and_account_failure(&client_ip.rate_key, account);
+        attempt_guard.commit_failure();
         tracing::warn!(
             event = "auth.login.failed",
             user_id = %user.id,
@@ -407,9 +407,7 @@ async fn login(
         return Err(AppError::Unauthorized("用户名或密码错误".to_string()));
     }
 
-    state
-        .auth_rate_limiter
-        .clear_login_account_failures(&client_ip.rate_key, account);
+    attempt_guard.commit_success();
 
     let token = crypto::sign_jwt_with_version(
         &user.id,
@@ -441,10 +439,30 @@ async fn login(
 
 async fn logout(
     State(state): State<Arc<AppState>>,
+    client_ip: ClientIp,
     OptionalAuthUser(maybe_user): OptionalAuthUser,
 ) -> AppResult<(HeaderMap, Json<ApiResponse<LogoutResponse>>)> {
+    let rate_key = match maybe_user.as_ref() {
+        Some(u) => format!("logout:user:{}", u.user_id),
+        None => format!("logout:ip:{}", client_ip.rate_key),
+    };
+    if !state.write_rate_limiter.check_and_record(
+        &rate_key,
+        Duration::from_secs(60),
+        LOGOUT_WRITE_RATE_LIMIT_PER_MIN,
+    ) {
+        tracing::warn!(
+            event = "auth.logout.rate_limited",
+            subject = %rate_key,
+            "Logout rate limit exceeded (429)"
+        );
+        return Err(AppError::TooManyRequests(
+            "登出请求过于频繁，请稍后再试".to_string(),
+        ));
+    }
+
     if let Some(auth_user) = maybe_user {
-        let now = Utc::now().to_rfc3339();
+        let now = db::utc_now_rfc3339();
         let new_token_version: Option<i64> = sqlx::query_scalar(
             "UPDATE users SET token_version = token_version + 1, updated_at = ?1 WHERE id = ?2 RETURNING token_version",
         )
@@ -508,10 +526,10 @@ async fn delete_me(
     auth: AuthUser,
     AppJson(req): AppJson<DeleteAccountRequest>,
 ) -> AppResult<(HeaderMap, Json<ApiResponse<DeleteAccountResponse>>)> {
-    if !state
+    let Some(attempt_guard) = state
         .auth_rate_limiter
-        .check_password_change_allowed(&auth.user_id, &client_ip.rate_key)
-    {
+        .try_reserve_password_attempt(&auth.user_id, &client_ip.rate_key)
+    else {
         tracing::warn!(
             event = "auth.delete_account.rate_limited",
             user_id = %auth.user_id,
@@ -522,9 +540,10 @@ async fn delete_me(
         return Err(AppError::TooManyRequests(
             "密码验证尝试次数过多，请稍后再试".to_string(),
         ));
-    }
+    };
 
     if req.current_password.is_empty() || req.current_password.len() > MAX_PASSWORD_BYTES {
+        attempt_guard.commit_failure();
         return Err(AppError::BadRequest("当前密码不正确".to_string()));
     }
 
@@ -549,9 +568,7 @@ async fn delete_me(
     )
     .await?;
     if !valid {
-        state
-            .auth_rate_limiter
-            .record_password_change_failure(&user.id, &client_ip.rate_key);
+        attempt_guard.commit_failure();
         tracing::warn!(
             event = "auth.delete_account.failed",
             user_id = %user.id,
@@ -562,6 +579,8 @@ async fn delete_me(
         );
         return Err(AppError::BadRequest("当前密码不正确".to_string()));
     }
+
+    attempt_guard.commit_success();
 
     let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
 
@@ -656,6 +675,21 @@ async fn update_profile(
     auth: AuthUser,
     AppJson(req): AppJson<UpdateProfileRequest>,
 ) -> AppResult<Json<ApiResponse<UserProfile>>> {
+    if !state.write_rate_limiter.check_and_record(
+        &format!("profile_write:user:{}", auth.user_id),
+        Duration::from_secs(60),
+        PROFILE_WRITE_RATE_LIMIT_PER_MIN,
+    ) {
+        tracing::warn!(
+            event = "auth.profile_update.rate_limited",
+            user_id = %auth.user_id,
+            "Profile update rate limit exceeded (429)"
+        );
+        return Err(AppError::TooManyRequests(
+            "资料修改过于频繁，请稍后再试".to_string(),
+        ));
+    }
+
     let validated_nickname = match req.nickname {
         Some(nick) => {
             let trimmed = nick.trim();
@@ -716,7 +750,7 @@ async fn update_profile(
         user.avatar = avatar_opt;
     }
 
-    let now = Utc::now().to_rfc3339();
+    let now = db::utc_now_rfc3339();
     user.updated_at = now.clone();
 
     let update_res = sqlx::query(
@@ -756,10 +790,10 @@ async fn update_password(
     auth: AuthUser,
     AppJson(req): AppJson<UpdatePasswordRequest>,
 ) -> AppResult<(HeaderMap, Json<ApiResponse<UpdatedResponse>>)> {
-    if !state
+    let Some(attempt_guard) = state
         .auth_rate_limiter
-        .check_password_change_allowed(&auth.user_id, &client_ip.rate_key)
-    {
+        .try_reserve_password_attempt(&auth.user_id, &client_ip.rate_key)
+    else {
         tracing::warn!(
             event = "auth.password_change.rate_limited",
             user_id = %auth.user_id,
@@ -770,9 +804,10 @@ async fn update_password(
         return Err(AppError::TooManyRequests(
             "密码修改尝试次数过多，请稍后再试".to_string(),
         ));
-    }
+    };
 
     if req.current_password.is_empty() || req.current_password.len() > MAX_PASSWORD_BYTES {
+        attempt_guard.commit_failure();
         return Err(AppError::BadRequest("当前密码不正确".to_string()));
     }
     validate_password(&req.new_password)?;
@@ -798,9 +833,7 @@ async fn update_password(
     )
     .await?;
     if !valid {
-        state
-            .auth_rate_limiter
-            .record_password_change_failure(&user.id, &client_ip.rate_key);
+        attempt_guard.commit_failure();
         tracing::warn!(
             event = "auth.password_change.failed",
             user_id = %user.id,
@@ -812,13 +845,15 @@ async fn update_password(
         return Err(AppError::BadRequest("当前密码不正确".to_string()));
     }
 
+    attempt_guard.commit_success();
+
     let new_hash = crypto::hash_password_with_semaphore(
         req.new_password,
         Arc::clone(&state.argon2_semaphore),
         ARGON2_ACQUIRE_TIMEOUT,
     )
     .await?;
-    let now = Utc::now().to_rfc3339();
+    let now = db::utc_now_rfc3339();
 
     let new_token_version: i64 = sqlx::query_scalar(
         "UPDATE users SET password_hash = ?1, token_version = token_version + 1, updated_at = ?2 WHERE id = ?3 RETURNING token_version",

@@ -1,5 +1,5 @@
 import type React from 'react';
-import { useEffect, useState } from 'react';
+import { useEffect, useId, useState } from 'react';
 import {
   CheckCircle2,
   Code2,
@@ -15,7 +15,11 @@ import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
 import type { PotatoModePref } from '@/types';
 import { MAX_CUSTOM_CSS_LENGTH, sanitizeCustomCss } from '@/utils/cssSafety';
-import { detectAvailableLocalFonts, type DetectedFontOption } from '@/utils/fontLoader';
+import {
+  detectAvailableLocalFonts,
+  validateCustomFontUrl,
+  type DetectedFontOption,
+} from '@/utils/fontLoader';
 import { detectSoftwareRenderer } from '@/utils/potatoMode';
 import { MacColorPicker, MacSwitch } from '../ModalShell';
 import { CardGroup, Row, SliderRow } from './SettingsShared';
@@ -133,10 +137,7 @@ export const IconSettingsPanel: React.FC = () => {
       </CardGroup>
 
       <CardGroup title="图标名称">
-        <Row
-          label="显示图标名称"
-          desc="在桌面 1×1 图标与文件夹下方显示名称，关闭时悬停显示气泡"
-        >
+        <Row label="显示图标名称" desc="在桌面 1×1 图标与文件夹下方显示名称，关闭时悬停显示气泡">
           <MacSwitch
             checked={icon.showName}
             onChange={(val) => updateSettings({ icon: { showName: val } })}
@@ -178,8 +179,22 @@ export const LayoutSettingsPanel: React.FC = () => {
   const showAdvanced = Boolean(layout.showAdvancedSettings);
   const [detectedFonts, setDetectedFonts] = useState<DetectedFontOption[]>([]);
   const [isSoftwareGpu, setIsSoftwareGpu] = useState(false);
+  const [fontUrlDraft, setFontUrlDraft] = useState<string>(() => layout.customFontUrl ?? '');
+  const [fontUrlFeedback, setFontUrlFeedback] = useState<{
+    tone: 'error' | 'success';
+    text: string;
+  } | null>(null);
   const [cssDraft, setCssDraft] = useState<string>(() => layout.customCss ?? '');
   const [cssSavedHint, setCssSavedHint] = useState<string | null>(null);
+
+  const fontFamilyInputId = useId();
+  const fontUrlInputId = useId();
+  const customCssTextareaId = useId();
+
+  useEffect(() => {
+    setFontUrlDraft(layout.customFontUrl ?? '');
+    setFontUrlFeedback(null);
+  }, [layout.customFontUrl]);
 
   useEffect(() => {
     setCssDraft(layout.customCss ?? '');
@@ -191,6 +206,36 @@ export const LayoutSettingsPanel: React.FC = () => {
     setDetectedFonts(detectAvailableLocalFonts(false));
     setIsSoftwareGpu(detectSoftwareRenderer(false));
   }, [showAdvanced]);
+
+  const handleCommitFontUrl = (rawInput: string) => {
+    const trimmed = rawInput.trim();
+    const validation = validateCustomFontUrl(trimmed);
+    if (!validation.ok) {
+      setFontUrlFeedback({
+        tone: 'error',
+        text: '仅支持安全的 https:// 字体直链（.woff2/.woff/.ttf/.otf）或受信任字体 CDN 样式表（如 Google Fonts、Bunny Fonts、jsDelivr @fontsource）',
+      });
+      return;
+    }
+
+    if (validation.kind === 'empty') {
+      const hadUrl = Boolean(layout.customFontUrl?.trim());
+      updateSettings({ layout: { customFontUrl: undefined } });
+      setFontUrlDraft('');
+      setFontUrlFeedback(hadUrl ? { tone: 'success', text: '已清空自定义 WebFont 地址' } : null);
+      return;
+    }
+
+    updateSettings({ layout: { customFontUrl: validation.normalizedUrl } });
+    setFontUrlDraft(validation.normalizedUrl);
+    setFontUrlFeedback({
+      tone: 'success',
+      text:
+        validation.kind === 'direct'
+          ? '已应用直链 WebFont 字体文件'
+          : '已应用受信任字体 CDN 样式表',
+    });
+  };
 
   const handleApplyCustomCss = (rawInput: string) => {
     const trimmed = rawInput.trim();
@@ -237,8 +282,9 @@ export const LayoutSettingsPanel: React.FC = () => {
     const currentPotato = layout.potatoMode ?? 'auto';
     const currentFontFamily = layout.customFontFamily ?? '';
     const currentFontUrl = layout.customFontUrl ?? '';
-    const isHttpsFontUrlValid =
-      !currentFontUrl.trim() || /^https:\/\/\S+/i.test(currentFontUrl.trim());
+    const fontUrlValidation = validateCustomFontUrl(fontUrlDraft);
+    const hasFontUrlDraftError = fontUrlDraft.trim().length > 0 && !fontUrlValidation.ok;
+    const isFontUrlDirty = fontUrlDraft.trim() !== currentFontUrl.trim();
 
     return (
       <div className="space-y-4">
@@ -303,14 +349,16 @@ export const LayoutSettingsPanel: React.FC = () => {
                 <RefreshCw className="w-3 h-3" />
                 重新嗅探本机字体
               </button>
-              {(currentFontFamily || currentFontUrl) && (
+              {(currentFontFamily || currentFontUrl || fontUrlDraft.trim()) && (
                 <button
                   type="button"
-                  onClick={() =>
+                  onClick={() => {
                     updateSettings({
                       layout: { customFontFamily: undefined, customFontUrl: undefined },
-                    })
-                  }
+                    });
+                    setFontUrlDraft('');
+                    setFontUrlFeedback(null);
+                  }}
                   className="text-[11px] text-amber-600 dark:text-amber-300 hover:underline cursor-pointer"
                 >
                   恢复系统默认
@@ -328,11 +376,13 @@ export const LayoutSettingsPanel: React.FC = () => {
               <div className="flex flex-wrap gap-1.5">
                 <button
                   type="button"
-                  onClick={() =>
+                  onClick={() => {
                     updateSettings({
                       layout: { customFontFamily: undefined, customFontUrl: undefined },
-                    })
-                  }
+                    });
+                    setFontUrlDraft('');
+                    setFontUrlFeedback(null);
+                  }}
                   className={`px-2.5 py-1 rounded-lg text-xs font-medium border transition-colors cursor-pointer ${
                     !currentFontFamily && !currentFontUrl
                       ? 'bg-[#1890ff] text-white border-[#1890ff]'
@@ -381,10 +431,14 @@ export const LayoutSettingsPanel: React.FC = () => {
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
               <div className="space-y-1">
-                <label className="text-xs font-medium text-[var(--mac-text-primary)]">
+                <label
+                  htmlFor={fontFamilyInputId}
+                  className="text-xs font-medium text-[var(--mac-text-primary)]"
+                >
                   自定义 Font-Family 名称
                 </label>
                 <input
+                  id={fontFamilyInputId}
                   type="text"
                   value={currentFontFamily}
                   onChange={(e) =>
@@ -397,27 +451,65 @@ export const LayoutSettingsPanel: React.FC = () => {
                 />
               </div>
               <div className="space-y-1">
-                <label className="text-xs font-medium text-[var(--mac-text-primary)]">
+                <label
+                  htmlFor={fontUrlInputId}
+                  className="text-xs font-medium text-[var(--mac-text-primary)]"
+                >
                   HTTPS WebFont 样式表或 .woff2 地址（可选）
                 </label>
-                <input
-                  type="url"
-                  value={currentFontUrl}
-                  onChange={(e) =>
-                    updateSettings({
-                      layout: { customFontUrl: e.target.value || undefined },
-                    })
-                  }
-                  placeholder="https://.../font.woff2 或 Google Fonts CSS"
-                  className={`w-full px-3 py-1.5 rounded-lg text-xs bg-white/80 dark:bg-white/10 border text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[#1890ff]/50 ${
-                    isHttpsFontUrlValid ? 'border-[var(--mac-card-border)]' : 'border-red-500'
-                  }`}
-                />
-                {!isHttpsFontUrlValid && (
-                  <div className="text-[10px] text-red-500">
-                    仅允许安全的 https:// 字体资源地址
+                <div className="flex items-center gap-1.5">
+                  <input
+                    id={fontUrlInputId}
+                    type="url"
+                    value={fontUrlDraft}
+                    onChange={(e) => {
+                      setFontUrlDraft(e.target.value);
+                      setFontUrlFeedback(null);
+                    }}
+                    onBlur={() => {
+                      if (isFontUrlDirty) {
+                        handleCommitFontUrl(fontUrlDraft);
+                      }
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        handleCommitFontUrl(fontUrlDraft);
+                      }
+                    }}
+                    placeholder="https://.../font.woff2 或 Google Fonts CSS"
+                    aria-invalid={hasFontUrlDraftError || fontUrlFeedback?.tone === 'error'}
+                    className={`flex-1 min-w-0 px-3 py-1.5 rounded-lg text-xs bg-white/80 dark:bg-white/10 border text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[#1890ff]/50 ${
+                      hasFontUrlDraftError || fontUrlFeedback?.tone === 'error'
+                        ? 'border-red-500'
+                        : 'border-[var(--mac-card-border)]'
+                    }`}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => handleCommitFontUrl(fontUrlDraft)}
+                    disabled={!isFontUrlDirty && !fontUrlDraft.trim()}
+                    className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-[#1890ff] hover:bg-[#1677ff] disabled:opacity-45 text-white shrink-0 cursor-pointer disabled:cursor-not-allowed"
+                  >
+                    应用
+                  </button>
+                </div>
+                {fontUrlFeedback ? (
+                  <div
+                    className={`text-[10px] leading-snug ${
+                      fontUrlFeedback.tone === 'error'
+                        ? 'text-red-500'
+                        : 'text-emerald-600 dark:text-emerald-300'
+                    }`}
+                  >
+                    {fontUrlFeedback.text}
                   </div>
-                )}
+                ) : hasFontUrlDraftError ? (
+                  <div className="text-[10px] leading-snug text-amber-600 dark:text-amber-300">
+                    请输入完整的 https:// 字体直链或受信任字体 CDN
+                    样式表地址，失焦或点击「应用」生效
+                  </div>
+                ) : null}
               </div>
             </div>
           </div>
@@ -450,7 +542,11 @@ export const LayoutSettingsPanel: React.FC = () => {
               </button>
             </div>
 
+            <label htmlFor={customCssTextareaId} className="sr-only">
+              自定义桌面 CSS 编辑器
+            </label>
             <textarea
+              id={customCssTextareaId}
               value={cssDraft}
               onChange={(e) => {
                 setCssDraft(e.target.value);

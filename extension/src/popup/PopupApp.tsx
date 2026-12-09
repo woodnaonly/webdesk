@@ -1,4 +1,13 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  DEFAULT_OFFICIAL_SERVER_URL,
+  EXTENSION_STORAGE_KEYS,
+  enqueuePendingBookmark,
+  getChromeGlobal,
+  ICON_FALLBACK_COLORS,
+  type PendingExtensionBookmark,
+  pickFallbackColor,
+  QUOTA_LIMITS,
+} from '@webdesk/shared';
 import {
   Check,
   CheckCircle2,
@@ -15,26 +24,20 @@ import {
   Sparkles,
   User,
 } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { type ServerConnectionTestResult, testServerConnection } from '@/api/client';
 import {
-  DEFAULT_OFFICIAL_SERVER_URL,
-  EXTENSION_STORAGE_KEYS,
-  ICON_FALLBACK_COLORS,
-  QUOTA_LIMITS,
-  enqueuePendingBookmark,
-  getChromeGlobal,
-  pickFallbackColor,
-  type PendingExtensionBookmark,
-} from '@webdesk/shared';
-import {
-  normalizeServerBaseUrl,
-  type ExtensionMetaPage,
   type ExtensionMetadata,
+  type ExtensionMetaPage,
+  hasExtensionHostPermission,
+  isDefaultPermittedServer,
+  normalizeServerBaseUrl,
+  readExtensionAuthTokenAndMode,
 } from '@/utils/extensionBridge';
-import { readExtensionAuthTokenAndMode } from '@/utils/extensionBridge/authAndServer';
 import { getFallbackIconText } from '@/utils/layout';
 import { sanitizeHttpUrl } from '@/utils/urlSafety';
-import { testServerConnection, type ServerConnectionTestResult } from '@/api/client';
 import {
+  type AuthTokenState,
   createExtensionBookmarkId,
   getCachedPopupServerHealth,
   hasActiveWebDeskNewTab,
@@ -43,22 +46,20 @@ import {
   openOrFocusWebDeskTab,
   setCachedPopupServerHealth,
   syncPendingQueueActionBadge,
-  type AuthTokenState,
 } from '../shared/extensionUx.ts';
 import {
-  MAX_FAVICON_URL_LENGTH,
+  type PopupSelectableSize,
+  type PopupTargetType,
+  validatePopupBookmarkForm,
+} from '../shared/formValidation.ts';
+import {
   deriveFaviconFromUrl,
   extractWebHostname,
+  MAX_FAVICON_URL_LENGTH,
   sanitizeBookmarkFaviconUrl,
   validateAndNormalizeWebUrl,
   validateCustomFaviconUrl,
 } from '../shared/urlUtils.ts';
-
-import {
-  validatePopupBookmarkForm,
-  type PopupSelectableSize,
-  type PopupTargetType,
-} from '../shared/formValidation.ts';
 
 type TargetType = PopupTargetType;
 type SelectableSize = PopupSelectableSize;
@@ -109,6 +110,7 @@ export default function PopupApp() {
   const [authToken, setAuthToken] = useState<string | null>(null);
   const [meta, setMeta] = useState<ExtensionMetadata | null>(null);
   const [health, setHealth] = useState<ServerConnectionTestResult | null>(null);
+  const [hostPermissionMissing, setHostPermissionMissing] = useState(false);
   const [checkingHealth, setCheckingHealth] = useState(true);
   const [nonWebTabNotice, setNonWebTabNotice] = useState(false);
 
@@ -133,13 +135,21 @@ export default function PopupApp() {
     [pages, selectedPageId],
   );
 
-  const foldersInCurrentPage = useMemo(
-    () => currentPage?.folders ?? [],
-    [currentPage],
-  );
+  const foldersInCurrentPage = useMemo(() => currentPage?.folders ?? [], [currentPage]);
 
   const pingBackend = useCallback(
     async (targetUrl: string, options?: { forceRefresh?: boolean }) => {
+      if (!isDefaultPermittedServer(targetUrl)) {
+        const hasPerm = await hasExtensionHostPermission(targetUrl);
+        if (!hasPerm) {
+          setHostPermissionMissing(true);
+          setHealth(null);
+          setCheckingHealth(false);
+          return;
+        }
+      }
+      setHostPermissionMissing(false);
+
       if (!options?.forceRefresh) {
         const cached = await getCachedPopupServerHealth<ServerConnectionTestResult>(targetUrl);
         if (cached) {
@@ -171,10 +181,7 @@ export default function PopupApp() {
       if (api?.storage?.local) {
         try {
           const [data, authSnapshot] = await Promise.all([
-            api.storage.local.get([
-              EXTENSION_STORAGE_KEYS.META,
-              EXTENSION_STORAGE_KEYS.SERVER_URL,
-            ]),
+            api.storage.local.get([EXTENSION_STORAGE_KEYS.META, EXTENSION_STORAGE_KEYS.SERVER_URL]),
             readExtensionAuthTokenAndMode(),
           ]);
           if (!active) return;
@@ -261,7 +268,7 @@ export default function PopupApp() {
     () =>
       isFaviconManuallyEdited
         ? validateCustomFaviconUrl(favicon)
-        : ({ ok: true as const, sanitized: '' }),
+        : { ok: true as const, sanitized: '' },
     [favicon, isFaviconManuallyEdited],
   );
 
@@ -344,7 +351,7 @@ export default function PopupApp() {
             ? `${currentPage?.name ?? '桌面'} / ${
                 foldersInCurrentPage.find((f) => f.id === selectedFolderId)?.name ?? '文件夹'
               }`
-            : currentPage?.name ?? '桌面主页';
+            : (currentPage?.name ?? '桌面主页');
 
       setAddedInfo({
         title: validated.finalTitle,
@@ -361,16 +368,14 @@ export default function PopupApp() {
   };
 
   const userDisplay =
-    authState === 'valid'
-      ? meta?.user?.nickname || meta?.user?.username || '已登录用户'
-      : null;
+    authState === 'valid' ? meta?.user?.nickname || meta?.user?.username || '已登录用户' : null;
 
   return (
-    <div className="w-[360px] p-3 text-slate-100 select-none">
+    <div className="w-[360px] p-3 ext-text-primary select-none">
       {/* Main Frosted Glass Container */}
       <div className="ext-glass-panel rounded-2xl overflow-hidden">
         {/* Header */}
-        <header className="px-3.5 py-3 border-b border-white/10 flex items-center justify-between gap-2 bg-white/[0.03]">
+        <header className="px-3.5 py-3 border-b ext-border-subtle flex items-center justify-between gap-2 bg-white/[0.03]">
           <div className="flex items-center gap-2.5 min-w-0">
             <img
               src="./icons/icon-32.png"
@@ -378,33 +383,45 @@ export default function PopupApp() {
               className="w-7 h-7 rounded-lg shadow-md shrink-0"
             />
             <div className="min-w-0">
-              <div className="text-[13px] font-semibold tracking-tight text-white leading-tight truncate">
+              <div className="text-[13px] font-semibold tracking-tight ext-text-primary leading-tight truncate">
                 WebDesk 云桌面
               </div>
-              <button
-                type="button"
-                onClick={() => void pingBackend(serverUrl, { forceRefresh: true })}
-                title={`Rust 后端: ${serverUrl}${health?.version ? ` (v${health.version})` : ''}\n点击重新检测`}
-                className="mt-0.5 flex items-center gap-1.5 text-[11px] text-slate-300/85 hover:text-white transition-colors cursor-pointer"
-              >
-                <span
-                  className={`inline-block w-1.5 h-1.5 rounded-full ${
-                    checkingHealth
-                      ? 'bg-sky-400 animate-pulse'
+              {hostPermissionMissing ? (
+                <button
+                  type="button"
+                  onClick={handleOpenOptions}
+                  title={`自定义后端 ${serverUrl} 尚未获得扩展域名访问权限，点击打开设置页完成授权`}
+                  className="mt-0.5 flex items-center gap-1.5 text-[11px] text-amber-300 hover:text-amber-200 transition-colors cursor-pointer"
+                >
+                  <span className="inline-block w-1.5 h-1.5 rounded-full bg-amber-400" />
+                  <span className="truncate">未授权域名 · 前往设置授权</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => void pingBackend(serverUrl, { forceRefresh: true })}
+                  title={`Rust 后端: ${serverUrl}${health?.version ? ` (v${health.version})` : ''}\n点击重新检测`}
+                  className="mt-0.5 flex items-center gap-1.5 text-[11px] ext-text-secondary hover:opacity-100 opacity-85 transition-opacity cursor-pointer"
+                >
+                  <span
+                    className={`inline-block w-1.5 h-1.5 rounded-full ${
+                      checkingHealth
+                        ? 'bg-sky-400 animate-pulse'
+                        : health?.ok
+                          ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.8)]'
+                          : 'bg-rose-400'
+                    }`}
+                  />
+                  <span className="truncate">
+                    {checkingHealth
+                      ? '检测后端中...'
                       : health?.ok
-                        ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.8)]'
-                        : 'bg-rose-400'
-                  }`}
-                />
-                <span className="truncate">
-                  {checkingHealth
-                    ? '检测后端中...'
-                    : health?.ok
-                      ? `后端在线 · ${health.latencyMs}ms`
-                      : '后端离线（本地队列可用）'}
-                </span>
-                {!checkingHealth && <RefreshCw className="w-2.5 h-2.5 opacity-60 shrink-0" />}
-              </button>
+                        ? `后端在线 · ${health.latencyMs}ms`
+                        : '后端离线（本地队列可用）'}
+                  </span>
+                  {!checkingHealth && <RefreshCw className="w-2.5 h-2.5 opacity-60 shrink-0" />}
+                </button>
+              )}
             </div>
           </div>
 
@@ -447,11 +464,11 @@ export default function PopupApp() {
             <div className="w-12 h-12 mx-auto rounded-2xl bg-emerald-500/20 border border-emerald-400/35 flex items-center justify-center text-emerald-300 shadow-[0_0_24px_rgba(16,185,129,0.28)]">
               <CheckCircle2 className="w-6 h-6" />
             </div>
-            <h2 className="mt-3 text-[15px] font-semibold text-white">已添加到云桌面</h2>
-            <p className="mt-1 text-xs text-slate-300 truncate px-2">
+            <h2 className="mt-3 text-[15px] font-semibold ext-text-primary">已添加到云桌面</h2>
+            <p className="mt-1 text-xs ext-text-secondary truncate px-2">
               「{addedInfo.title}」→ {addedInfo.targetLabel}
             </p>
-            <div className="mt-3 px-3 py-2 rounded-xl bg-white/[0.06] border border-white/10 text-[11px] text-slate-300 leading-relaxed">
+            <div className="mt-3 px-3 py-2 rounded-xl ext-glass-card text-[11px] ext-text-secondary leading-relaxed">
               {addedInfo.liveSynced
                 ? '已实时推送到打开的 WebDesk 新标签页'
                 : '已加入待同步队列，打开 WebDesk 新标签页将自动落盘'}
@@ -509,8 +526,10 @@ export default function PopupApp() {
                 )}
               </div>
               <div className="min-w-0 flex-1">
-                <div className="text-[13px] font-medium text-white truncate">{previewTitle}</div>
-                <div className="mt-0.5 text-[11px] text-slate-400 truncate flex items-center gap-1">
+                <div className="text-[13px] font-medium ext-text-primary truncate">
+                  {previewTitle}
+                </div>
+                <div className="mt-0.5 text-[11px] ext-text-muted truncate flex items-center gap-1">
                   <Globe className="w-3 h-3 shrink-0 opacity-75" />
                   <span className="truncate">{url.trim() || '请填写要收藏的网址'}</span>
                 </div>
@@ -527,7 +546,7 @@ export default function PopupApp() {
             {/* Title, URL & Optional Custom Icon Inputs */}
             <div className="space-y-2">
               <div>
-                <label className="block text-[11px] text-slate-300/90 mb-1">网站名称</label>
+                <label className="block text-[11px] ext-text-secondary mb-1">网站名称</label>
                 <input
                   type="text"
                   value={title}
@@ -539,7 +558,7 @@ export default function PopupApp() {
               </div>
               <div>
                 <div className="flex items-center justify-between mb-1">
-                  <label className="block text-[11px] text-slate-300/90">网页地址</label>
+                  <label className="block text-[11px] ext-text-secondary">网页地址</label>
                   <button
                     type="button"
                     onClick={() => setShowCustomIconInput((prev) => !prev)}
@@ -619,7 +638,7 @@ export default function PopupApp() {
 
             {/* Target Type Segmented Control */}
             <div>
-              <label className="block text-[11px] text-slate-300/90 mb-1">收藏位置</label>
+              <label className="block text-[11px] ext-text-secondary mb-1">收藏位置</label>
               <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-slate-950/50 border border-white/10">
                 {(
                   [
@@ -654,9 +673,11 @@ export default function PopupApp() {
 
             {/* Page & Folder Dropdowns */}
             {targetType !== 'dock' && (
-              <div className={`grid gap-2 ${targetType === 'folder' ? 'grid-cols-2' : 'grid-cols-1'}`}>
+              <div
+                className={`grid gap-2 ${targetType === 'folder' ? 'grid-cols-2' : 'grid-cols-1'}`}
+              >
                 <div>
-                  <label className="block text-[11px] text-slate-300/90 mb-1">目标页面</label>
+                  <label className="block text-[11px] ext-text-secondary mb-1">目标页面</label>
                   <select
                     value={currentPage?.id ?? ''}
                     onChange={(e) => setSelectedPageId(e.target.value)}
@@ -672,7 +693,7 @@ export default function PopupApp() {
 
                 {targetType === 'folder' && (
                   <div>
-                    <label className="block text-[11px] text-slate-300/90 mb-1">目标文件夹</label>
+                    <label className="block text-[11px] ext-text-secondary mb-1">目标文件夹</label>
                     {foldersInCurrentPage.length > 0 ? (
                       <select
                         value={selectedFolderId}
@@ -699,7 +720,7 @@ export default function PopupApp() {
             <div className="space-y-2">
               {targetType === 'page' && (
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-[11px] text-slate-300/90">图标尺寸</span>
+                  <span className="text-[11px] ext-text-secondary">图标尺寸</span>
                   <div className="flex items-center gap-1">
                     {SIZE_OPTIONS.map((opt) => {
                       const active = size === opt.value;
@@ -724,8 +745,8 @@ export default function PopupApp() {
 
               <div>
                 <div className="flex items-center justify-between mb-1.5">
-                  <span className="text-[11px] text-slate-300/90">图标底色</span>
-                  <span className="text-[10px] font-mono text-slate-400 uppercase">{bgColor}</span>
+                  <span className="text-[11px] ext-text-secondary">图标底色</span>
+                  <span className="text-[10px] font-mono ext-text-muted uppercase">{bgColor}</span>
                 </div>
                 <div className="flex items-center justify-between gap-1">
                   {ICON_FALLBACK_COLORS.map((swatch) => {
@@ -760,7 +781,9 @@ export default function PopupApp() {
             {/* Primary Submit CTA */}
             <button
               type="submit"
-              disabled={submitting || (targetType === 'folder' && foldersInCurrentPage.length === 0)}
+              disabled={
+                submitting || (targetType === 'folder' && foldersInCurrentPage.length === 0)
+              }
               className="w-full h-9.5 rounded-xl bg-gradient-to-r from-blue-500 via-indigo-500 to-violet-500 hover:from-blue-400 hover:via-indigo-400 hover:to-violet-400 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-semibold flex items-center justify-center gap-1.5 shadow-lg shadow-blue-600/25 transition-all cursor-pointer"
             >
               {submitting ? (
@@ -779,21 +802,21 @@ export default function PopupApp() {
         )}
 
         {/* Footer Quick Actions */}
-        <footer className="px-3.5 py-2.5 border-t border-white/10 bg-black/15 flex items-center justify-between gap-2">
+        <footer className="px-3.5 py-2.5 border-t ext-border-subtle bg-black/10 flex items-center justify-between gap-2">
           <button
             type="button"
             onClick={handleOpenWebDesk}
-            className="flex-1 h-7.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-[11px] text-slate-200 hover:text-white flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+            className="flex-1 h-7.5 rounded-lg ext-btn-subtle text-[11px] flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
           >
-            <ExternalLink className="w-3.5 h-3.5 text-sky-300" />
+            <ExternalLink className="w-3.5 h-3.5 text-sky-400" />
             <span>打开云桌面</span>
           </button>
           <button
             type="button"
             onClick={handleOpenOptions}
-            className="flex-1 h-7.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-[11px] text-slate-200 hover:text-white flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+            className="flex-1 h-7.5 rounded-lg ext-btn-subtle text-[11px] flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
           >
-            <Settings className="w-3.5 h-3.5 text-violet-300" />
+            <Settings className="w-3.5 h-3.5 text-violet-400" />
             <span>服务器设置</span>
           </button>
         </footer>

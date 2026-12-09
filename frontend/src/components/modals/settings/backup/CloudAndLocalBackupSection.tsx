@@ -15,11 +15,7 @@ import { useAuthStore } from '@/store/useAuthStore';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
 import type { BackupRecord } from '@/types';
-import {
-  downloadTextFile,
-  exportConfigToJson,
-  parseConfigFromJson,
-} from '@/utils/bookmarks';
+import { downloadTextFile, exportConfigToJson, parseConfigFromJson } from '@/utils/bookmarks';
 import { formatBytes, formatDateTime } from '../../ModalShell';
 import { CardGroup } from '../SettingsShared';
 

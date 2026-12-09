@@ -387,7 +387,7 @@
           </ul>
           上述请求仅传输完成对应单次功能所必需的参数，<strong>不会在后台静默采集或上报您的网页浏览历史</strong>。
         </li>
-        <li><strong>可选账号云同步（仅登录后启用）</strong>：仅当您主动注册并登录 WebDesk 账号后，您的桌面布局配置、手动或自动备份快照、自定义上传的图标/壁纸资源，以及您明确选择由云端加密托管的配置（例如选择云端加密保存的 AI API Key，服务端采用强加密存储且不在接口响应中回传明文密钥），才会通过 HTTPS 加密通道传输并存储于您所连接的服务器。当您在扩展设置中切换至不同域名的服务器时，原服务器的登录令牌会自动从本地清除以保障凭证隔离安全。</li>
+        <li><strong>可选账号云同步（仅登录后启用）</strong>：仅当您主动注册并登录 WebDesk 账号后，您的桌面布局配置、手动或自动备份快照、自定义上传的图标/壁纸资源，以及您明确选择由云端加密托管的配置（例如选择云端加密保存的 AI API Key，服务端采用强加密存储且不在接口响应中回传明文密钥），才会通过 HTTPS 加密通道传输并存储于您所连接的服务器。扩展同时提供<strong>登录令牌存储模式</strong>选项：默认持久化于本机 <code>chrome.storage.local</code>（跨重启免重复登录），您也可随时在「扩展设置」或桌面账号设置中切换为<strong>仅本次会话（<code>chrome.storage.session</code>）</strong>模式，使登录令牌仅驻留于浏览器内存会话，在关闭浏览器后自动销毁并同步清理本机账号隐私缓存。当您在扩展设置中切换至不同域名的服务器时，原服务器的登录令牌会自动从本地清除以保障凭证隔离安全。</li>
         <li><strong>快捷收藏、本地书签与扩展管理</strong>：当您点击工具栏弹窗或右键菜单收藏当前网页时，扩展仅读取该当前页面的标题、URL 与图标写入本地收藏队列；「Chrome 书签导入导出」与「内置扩展管理」仅在您点击对应功能并同意浏览器可选权限弹窗后才在本地执行，不会静默读取或上传您的全部浏览器书签与扩展列表。</li>
       </ul>
 
@@ -407,7 +407,7 @@
                 <code>storage</code><br />
                 <span class="perm-tag">默认必需</span>
               </td>
-              <td>在浏览器本地安全保存桌面多页图标布局、文件夹、待办事项、便签、待同步收藏队列、服务端地址及壁纸外观偏好。</td>
+              <td>在浏览器本地安全保存桌面多页图标布局、文件夹、待办事项、便签、待同步收藏队列、服务端地址及壁纸外观偏好（<code>chrome.storage.local</code>），并在您选择「仅本次会话」登录模式时将登录令牌仅临时保存于浏览器内存会话区（<code>chrome.storage.session</code>，关闭浏览器即自动清除）。</td>
             </tr>
             <tr>
               <td>
@@ -480,7 +480,7 @@
         您始终对自己的本地数据与云端同步数据拥有完整控制权：
       </p>
       <ul>
-        <li><strong>本地数据清除</strong>：您可随时在 WebDesk 桌面内编辑、删除任意快捷方式、文件夹、待办、便签或重置本地桌面配置；从 Chrome 中移除本扩展时，浏览器将自动彻底清除扩展的 <code>chrome.storage.local</code> 本地存储数据。</li>
+        <li><strong>本地数据清除</strong>：您可随时在 WebDesk 桌面内编辑、删除任意快捷方式、文件夹、待办、便签或重置本地桌面配置；若启用「仅本次会话（<code>chrome.storage.session</code>）」登录模式，关闭浏览器后登录凭证与关联隐私缓存将自动销毁；从 Chrome 中移除本扩展时，浏览器将自动彻底清除扩展的 <code>chrome.storage.local</code> 与 <code>chrome.storage.session</code> 本地存储数据。</li>
         <li><strong>可选权限撤回</strong>：您可随时在浏览器的扩展详情页（<code>chrome://extensions/</code>）或站点权限设置中撤回已授予的可选权限或自定义服务器域名权限。</li>
         <li><strong>云同步数据管理与自助注销账号</strong>：如您登录并启用了账号云同步，可在云桌面备份管理中随时删除历史备份快照、在扩展设置中一键清除登录凭证，或随时在账号设置中通过校验当前密码调用自助注销接口（<code>DELETE /api/v1/user/me</code>）立即永久注销账号并清除云端存储的桌面配置、备份快照、壁纸收藏、加密 AI 配置及关联上传文件；如遇账号异常无法登录，也可发送邮件至下方联系邮箱申请人工协助删除。</li>
       </ul>
@@ -536,7 +536,7 @@
           </ul>
           Only the minimal parameters required to fulfill each user-triggered action are sent. <strong>WebDesk never silently records or uploads your general browsing history.</strong>
         </li>
-        <li><strong>Optional Account Cloud Sync (Sign-In Required):</strong> Only after you voluntarily register or sign in to a WebDesk account are your desktop configuration, backup snapshots, uploaded custom wallpapers/icons, and settings you explicitly choose to host in encrypted cloud storage (such as cloud-encrypted AI API keys, stored encrypted at rest and never returned in plaintext) transmitted over HTTPS to your connected server. Switching to a different server domain in Extension Options automatically clears your previous auth token locally to isolate credentials.</li>
+        <li><strong>Optional Account Cloud Sync (Sign-In Required):</strong> Only after you voluntarily register or sign in to a WebDesk account are your desktop configuration, backup snapshots, uploaded custom wallpapers/icons, and settings you explicitly choose to host in encrypted cloud storage (such as cloud-encrypted AI API keys, stored encrypted at rest and never returned in plaintext) transmitted over HTTPS to your connected server. WebDesk also provides an optional <strong>session-only token storage mode</strong>: auth tokens are persisted in <code>chrome.storage.local</code> by default, or you can switch to <code>chrome.storage.session</code> in Extension Options / Account Settings so tokens live strictly in browser session memory and are automatically cleared (along with account-scoped privacy caches) when the browser closes. Switching to a different server domain in Extension Options automatically clears your previous auth token locally to isolate credentials.</li>
         <li><strong>Quick Bookmarking, Bookmarks Import &amp; Extension Manager:</strong> Clicking the toolbar popup or context menu reads only the active page/link title, URL, and favicon into your local queue. Reading Chrome bookmarks or managing installed extensions runs locally on your device and only after you click the corresponding feature and approve Chrome's optional permission prompt.</li>
       </ul>
 
@@ -556,7 +556,7 @@
                 <code>storage</code><br />
                 <span class="perm-tag">Required</span>
               </td>
-              <td>Persists desktop pages, folders, notes, to-dos, pending bookmark queue, server URL, and visual settings locally in <code>chrome.storage.local</code>.</td>
+              <td>Persists desktop pages, folders, notes, to-dos, pending bookmark queue, server URL, and visual settings locally in <code>chrome.storage.local</code>, and optionally stores auth tokens in memory-only <code>chrome.storage.session</code> when session-only login mode is enabled.</td>
             </tr>
             <tr>
               <td>
@@ -629,7 +629,7 @@
         You retain full control over both your local and cloud-synced data at all times:
       </p>
       <ul>
-        <li><strong>Local Data:</strong> Edit or delete individual tiles, folders, notes, or to-dos, or reset your workspace inside WebDesk. Uninstalling the extension from Chrome automatically deletes all local <code>chrome.storage.local</code> data.</li>
+        <li><strong>Local Data:</strong> Edit or delete individual tiles, folders, notes, or to-dos, or reset your workspace inside WebDesk. When session-only login mode (<code>chrome.storage.session</code>) is enabled, your auth token and account-scoped local privacy caches are automatically purged upon browser exit. Uninstalling the extension from Chrome automatically deletes all local <code>chrome.storage.local</code> and <code>chrome.storage.session</code> data.</li>
         <li><strong>Revoking Optional Permissions:</strong> You can revoke granted optional permissions or custom host permissions anytime in <code>chrome://extensions/</code>.</li>
         <li><strong>Cloud Data &amp; Self-Service Account Deletion:</strong> If you signed in to cloud sync, you can delete backup snapshots inside WebDesk, clear login credentials in Extension Options, or permanently delete your account and all cloud-stored workspace configs, backups, wallpaper favorites, encrypted AI settings, and associated uploads directly via the self-service deletion endpoint (<code>DELETE /api/v1/user/me</code>, verified with your current password). You may also email us at the address below if you need manual assistance deleting your data.</li>
       </ul>

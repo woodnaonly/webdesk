@@ -1,19 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type {
-  DragEndEvent,
-  DragMoveEvent,
-  DragOverEvent,
-  DragStartEvent,
-} from '@dnd-kit/core';
+import type { DragEndEvent, DragMoveEvent, DragOverEvent, DragStartEvent } from '@dnd-kit/core';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
 import type { DesktopItem } from '@/types';
 import { toast } from '../ToastContainer';
 import { getActivatorCoords } from '../WidgetDragPreview';
-import {
-  FOLDER_PANEL_OUTSIDE_MARGIN_PX,
-  isPointOutsideBounds,
-} from './collisionDetection';
+import { FOLDER_PANEL_OUTSIDE_MARGIN_PX, isPointOutsideBounds } from './collisionDetection';
 import {
   PAGE_DOT_HOVER_DELIVER_MS,
   computePointerWithDelta,

@@ -1,16 +1,5 @@
-import { createDefaultDesktopConfig } from '../data/defaultPresets.ts';
-import type {
-  DesktopConfig,
-  DesktopItem,
-  DesktopPage,
-  DockItem,
-  NoteItem,
-  PotatoModePref,
-  SearchEngine,
-  ThemeMode,
-  TranslateEngine,
-} from '../types/index.ts';
-import { sanitizeCustomCss } from './cssSafety.ts';
+import { mergeWithDefaults } from '../store/desktop/configSanitizer.ts';
+import type { DesktopConfig, DesktopItem, DesktopPage } from '../types/index.ts';
 import {
   createId,
   getFallbackColor,
@@ -18,15 +7,6 @@ import {
   getFaviconUrl,
   normalizeUrl,
 } from './layout.ts';
-import {
-  isSafeColorOrGradient,
-  normalizePinnedPages,
-  sanitizeDailyHistory,
-  sanitizeNoteItem,
-  sanitizePlainRecord,
-  sanitizeTileShell,
-  sanitizeTodoItems,
-} from './tileStyleSafety.ts';
 import { sanitizeHttpUrl } from './urlSafety.ts';
 
 export * from './tileStyleSafety.ts';
@@ -58,10 +38,7 @@ function decodeHtmlEntities(raw: string): string {
 }
 
 function extractHtmlAttr(attrChunk: string, attrName: string): string | undefined {
-  const re = new RegExp(
-    `(?:^|\\s)${attrName}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'>/]+))`,
-    'i',
-  );
+  const re = new RegExp(`(?:^|\\s)${attrName}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'>/]+))`, 'i');
   const match = re.exec(attrChunk);
   if (!match) return undefined;
   const rawVal = match[1] ?? match[2] ?? match[3] ?? '';
@@ -138,9 +115,7 @@ export function parseNetscapeBookmarks(html: string): DesktopItem[] {
 
   const result: DesktopItem[] = [];
 
-  const createLinkItem = (
-    node: Extract<RawBookmarkNode, { kind: 'link' }>,
-  ): DesktopItem | null => {
+  const createLinkItem = (node: Extract<RawBookmarkNode, { kind: 'link' }>): DesktopItem | null => {
     const href = node.href.trim();
     if (!href || !/^https?:\/\//i.test(href)) return null;
     const url = sanitizeHttpUrl(normalizeUrl(href));
@@ -274,269 +249,25 @@ export function exportConfigToJson(config: DesktopConfig): string {
   );
 }
 
-function sanitizeImportedItem(item: DesktopItem): DesktopItem | null {
-  if (!item || typeof item !== 'object') return null;
-  const safeUrl = item.url !== undefined ? sanitizeHttpUrl(item.url, false) : undefined;
-  if (item.type === 'link' && !safeUrl) {
-    return null;
-  }
-  const safeIcon = item.icon !== undefined ? sanitizeHttpUrl(item.icon, true) : undefined;
-  const safeBgColor =
-    typeof item.bgColor === 'string' && isSafeColorOrGradient(item.bgColor)
-      ? item.bgColor.trim()
-      : undefined;
-  const safeChildren = Array.isArray(item.children)
-    ? item.children
-        .map((child) => sanitizeImportedItem(child))
-        .filter((child): child is DesktopItem => child !== null)
-    : undefined;
-
-  return {
-    ...item,
-    url: safeUrl || undefined,
-    icon: safeIcon || undefined,
-    bgColor: safeBgColor,
-    children: safeChildren,
-    config: sanitizePlainRecord(item.config),
-    shell: sanitizeTileShell(item.shell),
-  };
-}
-
-function sanitizeImportedDockItem(item: DockItem): DockItem | null {
-  if (!item || typeof item !== 'object') return null;
-  const safeUrl = item.url !== undefined ? sanitizeHttpUrl(item.url, false) : undefined;
-  if (item.type === 'link' && !safeUrl) {
-    return null;
-  }
-  const safeIcon = item.icon !== undefined ? sanitizeHttpUrl(item.icon, true) : undefined;
-  const safeBgColor =
-    typeof item.bgColor === 'string' && isSafeColorOrGradient(item.bgColor)
-      ? item.bgColor.trim()
-      : undefined;
-  return {
-    ...item,
-    url: safeUrl || undefined,
-    icon: safeIcon || undefined,
-    bgColor: safeBgColor,
-  };
-}
-
-function sanitizeImportedSearchEngine(engine: SearchEngine): SearchEngine | null {
-  if (!engine || typeof engine !== 'object' || typeof engine.url !== 'string') return null;
-  const probeUrl = engine.url.trim().replace(/\{query\}/g, 'webdesk');
-  if (!sanitizeHttpUrl(probeUrl, false)) {
-    return null;
-  }
-  const safeIcon = engine.icon !== undefined ? sanitizeHttpUrl(engine.icon, true) : undefined;
-  return {
-    ...engine,
-    url: engine.url.trim(),
-    icon: safeIcon || undefined,
-  };
-}
-
-function sanitizeTranslateEngine(val: unknown): TranslateEngine | undefined {
-  if (val === 'google' || val === 'mymemory' || val === 'baidu' || val === 'deepl') {
-    return val;
-  }
-  return undefined;
-}
-
-function sanitizeThemeMode(val: unknown, fallback: ThemeMode): ThemeMode {
-  if (val === 'light' || val === 'dark' || val === 'auto' || val === 'sunset') {
-    return val;
-  }
-  return fallback;
-}
-
-function sanitizePotatoPref(val: unknown): PotatoModePref | undefined {
-  if (val === 'auto' || val === 'on' || val === 'off') {
-    return val;
-  }
-  return undefined;
-}
-
-function sanitizeHttpsOnlyUrl(val: unknown): string | undefined {
-  if (typeof val !== 'string' || !val.trim()) return undefined;
-  const safe = sanitizeHttpUrl(val, false);
-  return safe.startsWith('https://') ? safe : undefined;
-}
-
 /**
  * Safely parse and merge an imported JSON backup into a valid DesktopConfig.
- * Preserves all extended slots (`extra`, `page.pinned`, `item.config`, `item.shell`,
- * `NoteItem.theme`, `PomodoroState.dailyHistory`, and all extended `settings` fields)
- * while strictly sanitizing URLs, colors, and custom CSS.
+ * Unwraps `{ schema, config }` envelopes and delegates all field clamping and
+ * sanitization to `mergeWithDefaults` as the single source of truth.
  */
 export function parseConfigFromJson(jsonText: string): DesktopConfig {
-  const raw = JSON.parse(jsonText) as Record<string, unknown>;
-  const candidate = (
-    raw && typeof raw === 'object' && 'config' in raw && raw.config && typeof raw.config === 'object'
-      ? raw.config
-      : raw
-  ) as Partial<DesktopConfig>;
+  const raw: unknown = JSON.parse(jsonText);
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('无效的配置文件格式');
+  }
 
-  const defaults = createDefaultDesktopConfig();
+  const record = raw as Record<string, unknown>;
+  const candidate = 'config' in record && record.config !== undefined ? record.config : record;
+
   if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) {
     throw new Error('无效的配置文件格式');
   }
 
-  const rawPages: DesktopPage[] =
-    Array.isArray(candidate.pages) && candidate.pages.length > 0
-      ? candidate.pages.map((page, idx) => ({
-          id: typeof page?.id === 'string' && page.id ? page.id : `page-${idx + 1}`,
-          name: typeof page?.name === 'string' && page.name ? page.name : `第 ${idx + 1} 页`,
-          pinned: page?.pinned === true ? true : undefined,
-          items: Array.isArray(page?.items)
-            ? page.items
-                .map((it) => sanitizeImportedItem(it))
-                .filter((it): it is DesktopItem => it !== null)
-            : [],
-        }))
-      : defaults.pages;
-
-  const sanitizedPages = normalizePinnedPages(rawPages);
-
-  const sanitizedDock: DockItem[] = Array.isArray(candidate.dock)
-    ? candidate.dock
-        .map((it) => sanitizeImportedDockItem(it))
-        .filter((it): it is DockItem => it !== null)
-    : defaults.dock;
-
-  const parsedEngines = Array.isArray(candidate.searchEngines)
-    ? candidate.searchEngines
-        .map((eng) => sanitizeImportedSearchEngine(eng))
-        .filter((eng): eng is SearchEngine => eng !== null)
-    : [];
-  const sanitizedSearchEngines =
-    parsedEngines.length > 0 ? parsedEngines : defaults.searchEngines;
-
-  const mergedWallpaper = {
-    ...defaults.settings.wallpaper,
-    ...(candidate.settings?.wallpaper ?? {}),
-  };
-  if (mergedWallpaper.type === 'solid' || mergedWallpaper.type === 'gradient') {
-    if (!isSafeColorOrGradient(mergedWallpaper.value)) {
-      mergedWallpaper.value = defaults.settings.wallpaper.value;
-      mergedWallpaper.type = defaults.settings.wallpaper.type;
-    }
-    if (mergedWallpaper.thumbnail && !isSafeColorOrGradient(mergedWallpaper.thumbnail)) {
-      mergedWallpaper.thumbnail = sanitizeHttpUrl(mergedWallpaper.thumbnail, true) || undefined;
-    }
-  } else {
-    const safeWallpaperUrl = sanitizeHttpUrl(mergedWallpaper.value, true);
-    if (safeWallpaperUrl) {
-      mergedWallpaper.value = safeWallpaperUrl;
-    } else {
-      mergedWallpaper.value = defaults.settings.wallpaper.value;
-    }
-    if (mergedWallpaper.thumbnail !== undefined) {
-      mergedWallpaper.thumbnail = sanitizeHttpUrl(mergedWallpaper.thumbnail, true) || undefined;
-    }
-  }
-
-  const sanitizedFavorites = Array.isArray(candidate.favoriteWallpapers)
-    ? candidate.favoriteWallpapers.filter((entry): entry is string => {
-        if (typeof entry !== 'string') return false;
-        const trimmed = entry.trim();
-        if (!trimmed) return false;
-        if (/^[a-zA-Z0-9_-]+$/.test(trimmed)) return true;
-        return Boolean(sanitizeHttpUrl(trimmed, true));
-      })
-    : [];
-
-  const rawSearchBar = candidate.settings?.searchBar;
-  const rawClock = candidate.settings?.clock;
-  const rawLayout = candidate.settings?.layout;
-
-  const sanitizedCustomCss =
-    typeof rawLayout?.customCss === 'string' && rawLayout.customCss.trim()
-      ? sanitizeCustomCss(rawLayout.customCss)
-      : undefined;
-
-  const sanitizedFontFamily =
-    typeof rawLayout?.customFontFamily === 'string'
-      ? rawLayout.customFontFamily.replace(/[\u0000-\u001F\u007F"';{}<>\\]/g, '').trim() ||
-        undefined
-      : undefined;
-
-  const sanitizedNotes: NoteItem[] = Array.isArray(candidate.widgetData?.notes)
-    ? candidate.widgetData.notes
-        .map((n) => sanitizeNoteItem(n))
-        .filter((n): n is NoteItem => n !== null)
-    : defaults.widgetData.notes;
-
-  const sanitizedExtra = sanitizePlainRecord(candidate.extra);
-
-  return {
-    pages: sanitizedPages,
-    dock: sanitizedDock,
-    searchEngines: sanitizedSearchEngines,
-    activeEngineId:
-      typeof candidate.activeEngineId === 'string' && candidate.activeEngineId
-        ? candidate.activeEngineId
-        : defaults.activeEngineId,
-    searchHistory: Array.isArray(candidate.searchHistory)
-      ? candidate.searchHistory.filter((q): q is string => typeof q === 'string')
-      : [],
-    settings: {
-      openMode: { ...defaults.settings.openMode, ...(candidate.settings?.openMode ?? {}) },
-      searchBar: {
-        ...defaults.settings.searchBar,
-        ...(rawSearchBar ?? {}),
-        preferredTranslateEngine: sanitizeTranslateEngine(rawSearchBar?.preferredTranslateEngine),
-        localSearchFirst:
-          typeof rawSearchBar?.localSearchFirst === 'boolean'
-            ? rawSearchBar.localSearchFirst
-            : defaults.settings.searchBar.localSearchFirst,
-      },
-      dock: { ...defaults.settings.dock, ...(candidate.settings?.dock ?? {}) },
-      icon: { ...defaults.settings.icon, ...(candidate.settings?.icon ?? {}) },
-      clock: {
-        ...defaults.settings.clock,
-        ...(rawClock ?? {}),
-        showGreeting:
-          typeof rawClock?.showGreeting === 'boolean'
-            ? rawClock.showGreeting
-            : defaults.settings.clock.showGreeting,
-        greetingName:
-          typeof rawClock?.greetingName === 'string'
-            ? rawClock.greetingName.trim().slice(0, 64)
-            : defaults.settings.clock.greetingName,
-        showNaturalWeather:
-          typeof rawClock?.showNaturalWeather === 'boolean'
-            ? rawClock.showNaturalWeather
-            : defaults.settings.clock.showNaturalWeather,
-      },
-      wallpaper: mergedWallpaper,
-      layout: {
-        ...defaults.settings.layout,
-        ...(rawLayout ?? {}),
-        theme: sanitizeThemeMode(rawLayout?.theme, defaults.settings.layout.theme),
-        showAdvancedSettings:
-          typeof rawLayout?.showAdvancedSettings === 'boolean'
-            ? rawLayout.showAdvancedSettings
-            : undefined,
-        potatoMode: sanitizePotatoPref(rawLayout?.potatoMode),
-        customFontFamily: sanitizedFontFamily,
-        customFontUrl: sanitizeHttpsOnlyUrl(rawLayout?.customFontUrl),
-        customCss: sanitizedCustomCss || undefined,
-      },
-    },
-    favoriteWallpapers: sanitizedFavorites,
-    widgetData: {
-      todos: sanitizeTodoItems(candidate.widgetData?.todos, defaults.widgetData.todos),
-      notes: sanitizedNotes,
-      weatherCity: candidate.widgetData?.weatherCity || defaults.widgetData.weatherCity,
-      weatherCoords: candidate.widgetData?.weatherCoords ?? defaults.widgetData.weatherCoords,
-      pomodoro: {
-        ...defaults.widgetData.pomodoro,
-        ...(candidate.widgetData?.pomodoro ?? {}),
-        dailyHistory: sanitizeDailyHistory(candidate.widgetData?.pomodoro?.dailyHistory),
-      },
-    },
-    ...(sanitizedExtra ? { extra: sanitizedExtra } : {}),
-  };
+  return mergeWithDefaults(candidate as Partial<DesktopConfig>);
 }
 
 export function downloadTextFile(

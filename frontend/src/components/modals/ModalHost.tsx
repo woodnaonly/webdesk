@@ -90,9 +90,7 @@ export const ModalHost: React.FC = () => {
           <SettingsModal
             open
             onClose={closeModal}
-            initialTab={
-              activeModal === 'backup' || activeModal === 'share' ? 'backup' : undefined
-            }
+            initialTab={activeModal === 'backup' || activeModal === 'share' ? 'backup' : undefined}
           />
         )}
         {activeModal === 'wallpaper' && <WallpaperModal open onClose={closeModal} />}

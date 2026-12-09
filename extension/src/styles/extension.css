@@ -3,9 +3,72 @@
 
 :root {
   color-scheme: dark;
-  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text",
-    "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto,
-    "Helvetica Neue", Arial, sans-serif;
+  font-family:
+    -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+
+  /* Semantic Theme Tokens (Dark Default) */
+  --ext-text-primary: #f8fafc;
+  --ext-text-secondary: #cbd5e1;
+  --ext-text-muted: #94a3b8;
+  --ext-border: rgba(255, 255, 255, 0.14);
+  --ext-border-subtle: rgba(255, 255, 255, 0.1);
+  --ext-panel-bg: rgba(255, 255, 255, 0.08);
+  --ext-panel-shadow: 0 12px 32px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.12);
+  --ext-card-bg: rgba(255, 255, 255, 0.06);
+  --ext-subtle-bg: rgba(255, 255, 255, 0.08);
+  --ext-subtle-bg-hover: rgba(255, 255, 255, 0.14);
+  --ext-input-bg: rgba(15, 23, 42, 0.52);
+  --ext-input-focus-bg: rgba(15, 23, 42, 0.72);
+  --ext-input-focus-border: rgba(96, 165, 250, 0.85);
+  --ext-input-focus-ring: rgba(59, 130, 246, 0.24);
+  --ext-placeholder: rgba(148, 163, 184, 0.65);
+  --ext-select-bg: rgba(15, 23, 42, 0.65);
+  --ext-option-bg: #111827;
+  --ext-scrollbar-thumb: rgba(148, 163, 184, 0.35);
+  --ext-popup-bg:
+    radial-gradient(circle at 12% 8%, rgba(56, 189, 248, 0.28), transparent 46%),
+    radial-gradient(circle at 92% 92%, rgba(139, 92, 246, 0.32), transparent 52%),
+    linear-gradient(155deg, #0b1120 0%, #111827 52%, #171530 100%);
+  --ext-options-bg:
+    radial-gradient(circle at 18% 12%, rgba(56, 189, 248, 0.2), transparent 40%),
+    radial-gradient(circle at 86% 20%, rgba(139, 92, 246, 0.24), transparent 45%),
+    radial-gradient(circle at 50% 95%, rgba(37, 99, 235, 0.16), transparent 50%),
+    linear-gradient(160deg, #090d1a 0%, #0f172a 55%, #15142b 100%);
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    color-scheme: light;
+
+    --ext-text-primary: #0f172a;
+    --ext-text-secondary: #334155;
+    --ext-text-muted: #475569;
+    --ext-border: rgba(15, 23, 42, 0.14);
+    --ext-border-subtle: rgba(15, 23, 42, 0.1);
+    --ext-panel-bg: rgba(255, 255, 255, 0.8);
+    --ext-panel-shadow: 0 12px 32px rgba(15, 23, 42, 0.1), inset 0 1px 0 rgba(255, 255, 255, 0.85);
+    --ext-card-bg: rgba(255, 255, 255, 0.72);
+    --ext-subtle-bg: rgba(15, 23, 42, 0.05);
+    --ext-subtle-bg-hover: rgba(15, 23, 42, 0.1);
+    --ext-input-bg: rgba(255, 255, 255, 0.92);
+    --ext-input-focus-bg: #ffffff;
+    --ext-input-focus-border: rgba(37, 99, 235, 0.8);
+    --ext-input-focus-ring: rgba(59, 130, 246, 0.2);
+    --ext-placeholder: rgba(100, 116, 139, 0.75);
+    --ext-select-bg: rgba(255, 255, 255, 0.92);
+    --ext-option-bg: #ffffff;
+    --ext-scrollbar-thumb: rgba(100, 116, 139, 0.4);
+    --ext-popup-bg:
+      radial-gradient(circle at 12% 8%, rgba(56, 189, 248, 0.22), transparent 46%),
+      radial-gradient(circle at 92% 92%, rgba(139, 92, 246, 0.18), transparent 52%),
+      linear-gradient(155deg, #f1f5f9 0%, #e2e8f0 52%, #eef2ff 100%);
+    --ext-options-bg:
+      radial-gradient(circle at 18% 12%, rgba(56, 189, 248, 0.18), transparent 40%),
+      radial-gradient(circle at 86% 20%, rgba(139, 92, 246, 0.16), transparent 45%),
+      radial-gradient(circle at 50% 95%, rgba(37, 99, 235, 0.12), transparent 50%),
+      linear-gradient(160deg, #f8fafc 0%, #eef2ff 55%, #f1f5f9 100%);
+  }
 }
 
 .ext-popup-body {
@@ -13,11 +76,8 @@
   min-height: 460px;
   margin: 0;
   padding: 0;
-  background:
-    radial-gradient(circle at 12% 8%, rgba(56, 189, 248, 0.28), transparent 46%),
-    radial-gradient(circle at 92% 92%, rgba(139, 92, 246, 0.32), transparent 52%),
-    linear-gradient(155deg, #0b1120 0%, #111827 52%, #171530 100%);
-  color: #f8fafc;
+  background: var(--ext-popup-bg);
+  color: var(--ext-text-primary);
   overflow-x: hidden;
   -webkit-font-smoothing: antialiased;
 }
@@ -26,70 +86,97 @@
   min-height: 100vh;
   margin: 0;
   padding: 0;
-  background:
-    radial-gradient(circle at 18% 12%, rgba(56, 189, 248, 0.2), transparent 40%),
-    radial-gradient(circle at 86% 20%, rgba(139, 92, 246, 0.24), transparent 45%),
-    radial-gradient(circle at 50% 95%, rgba(37, 99, 235, 0.16), transparent 50%),
-    linear-gradient(160deg, #090d1a 0%, #0f172a 55%, #15142b 100%);
-  color: #f8fafc;
+  background: var(--ext-options-bg);
+  color: var(--ext-text-primary);
   -webkit-font-smoothing: antialiased;
 }
 
+.ext-text-primary {
+  color: var(--ext-text-primary);
+}
+
+.ext-text-secondary {
+  color: var(--ext-text-secondary);
+}
+
+.ext-text-muted {
+  color: var(--ext-text-muted);
+}
+
+.ext-border {
+  border-color: var(--ext-border);
+}
+
+.ext-border-subtle {
+  border-color: var(--ext-border-subtle);
+}
+
+.ext-btn-subtle {
+  background: var(--ext-subtle-bg);
+  border: 1px solid var(--ext-border);
+  color: var(--ext-text-primary);
+}
+
+.ext-btn-subtle:hover {
+  background: var(--ext-subtle-bg-hover);
+}
+
 .ext-glass-panel {
-  background: rgba(255, 255, 255, 0.08);
+  background: var(--ext-panel-bg);
   backdrop-filter: blur(20px);
   -webkit-backdrop-filter: blur(20px);
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  box-shadow:
-    0 12px 32px rgba(0, 0, 0, 0.28),
-    inset 0 1px 0 rgba(255, 255, 255, 0.12);
+  border: 1px solid var(--ext-border);
+  box-shadow: var(--ext-panel-shadow);
 }
 
 .ext-glass-card {
-  background: rgba(255, 255, 255, 0.06);
+  background: var(--ext-card-bg);
   backdrop-filter: blur(14px);
   -webkit-backdrop-filter: blur(14px);
-  border: 1px solid rgba(255, 255, 255, 0.11);
+  border: 1px solid var(--ext-border-subtle);
 }
 
 .ext-input {
-  background: rgba(15, 23, 42, 0.52);
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  color: #f8fafc;
-  transition: border-color 150ms ease, box-shadow 150ms ease, background-color 150ms ease;
+  background: var(--ext-input-bg);
+  border: 1px solid var(--ext-border);
+  color: var(--ext-text-primary);
+  transition:
+    border-color 150ms ease,
+    box-shadow 150ms ease,
+    background-color 150ms ease;
 }
 
 .ext-input:focus {
   outline: none;
-  border-color: rgba(96, 165, 250, 0.85);
-  background: rgba(15, 23, 42, 0.72);
-  box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.24);
+  border-color: var(--ext-input-focus-border);
+  background: var(--ext-input-focus-bg);
+  box-shadow: 0 0 0 3px var(--ext-input-focus-ring);
 }
 
 .ext-input::placeholder {
-  color: rgba(148, 163, 184, 0.65);
+  color: var(--ext-placeholder);
 }
 
 .ext-select {
-  background-color: rgba(15, 23, 42, 0.65);
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  color: #f8fafc;
+  background-color: var(--ext-select-bg);
+  border: 1px solid var(--ext-border);
+  color: var(--ext-text-primary);
 }
 
 .ext-select:focus {
   outline: none;
-  border-color: rgba(96, 165, 250, 0.85);
-  box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.24);
+  border-color: var(--ext-input-focus-border);
+  box-shadow: 0 0 0 3px var(--ext-input-focus-ring);
 }
 
 .ext-select option {
-  background-color: #111827;
-  color: #f8fafc;
+  background-color: var(--ext-option-bg);
+  color: var(--ext-text-primary);
 }
 
 .ext-scrollbar {
   scrollbar-width: thin;
-  scrollbar-color: rgba(148, 163, 184, 0.35) transparent;
+  scrollbar-color: var(--ext-scrollbar-thumb) transparent;
 }
 
 .ext-scrollbar::-webkit-scrollbar {
@@ -102,7 +189,7 @@
 }
 
 .ext-scrollbar::-webkit-scrollbar-thumb {
-  background-color: rgba(148, 163, 184, 0.35);
+  background-color: var(--ext-scrollbar-thumb);
   border-radius: 9999px;
 }
 
@@ -119,109 +206,6 @@
 
 .animate-ext-pop {
   animation: ext-pop-in 180ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
-}
-
-@media (prefers-color-scheme: light) {
-  :root {
-    color-scheme: light;
-  }
-
-  .ext-popup-body {
-    background:
-      radial-gradient(circle at 12% 8%, rgba(56, 189, 248, 0.22), transparent 46%),
-      radial-gradient(circle at 92% 92%, rgba(139, 92, 246, 0.18), transparent 52%),
-      linear-gradient(155deg, #f1f5f9 0%, #e2e8f0 52%, #eef2ff 100%);
-    color: #0f172a;
-  }
-
-  .ext-options-body {
-    background:
-      radial-gradient(circle at 18% 12%, rgba(56, 189, 248, 0.18), transparent 40%),
-      radial-gradient(circle at 86% 20%, rgba(139, 92, 246, 0.16), transparent 45%),
-      radial-gradient(circle at 50% 95%, rgba(37, 99, 235, 0.12), transparent 50%),
-      linear-gradient(160deg, #f8fafc 0%, #eef2ff 55%, #f1f5f9 100%);
-    color: #0f172a;
-  }
-
-  .ext-glass-panel {
-    background: rgba(255, 255, 255, 0.78);
-    border: 1px solid rgba(15, 23, 42, 0.12);
-    box-shadow:
-      0 12px 32px rgba(15, 23, 42, 0.1),
-      inset 0 1px 0 rgba(255, 255, 255, 0.85);
-  }
-
-  .ext-glass-card {
-    background: rgba(255, 255, 255, 0.68);
-    border: 1px solid rgba(15, 23, 42, 0.1);
-  }
-
-  .ext-input {
-    background: rgba(255, 255, 255, 0.9);
-    border: 1px solid rgba(15, 23, 42, 0.16);
-    color: #0f172a;
-  }
-
-  .ext-input:focus {
-    border-color: rgba(37, 99, 235, 0.8);
-    background: #ffffff;
-    box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.2);
-  }
-
-  .ext-input::placeholder {
-    color: rgba(100, 116, 139, 0.75);
-  }
-
-  .ext-select {
-    background-color: rgba(255, 255, 255, 0.92);
-    border: 1px solid rgba(15, 23, 42, 0.16);
-    color: #0f172a;
-  }
-
-  .ext-select option {
-    background-color: #ffffff;
-    color: #0f172a;
-  }
-
-  .ext-scrollbar {
-    scrollbar-color: rgba(100, 116, 139, 0.4) transparent;
-  }
-
-  .ext-scrollbar::-webkit-scrollbar-thumb {
-    background-color: rgba(100, 116, 139, 0.4);
-  }
-
-  .ext-glass-panel h1,
-  .ext-glass-panel h2,
-  .ext-glass-card .text-white,
-  .ext-glass-panel header .text-white {
-    color: #0f172a;
-  }
-
-  .ext-popup-body .text-slate-100,
-  .ext-options-body .text-slate-100 {
-    color: #0f172a;
-  }
-
-  .ext-glass-panel .text-slate-200 {
-    color: #1e293b;
-  }
-
-  .ext-glass-panel .text-slate-300,
-  .ext-glass-panel .text-slate-300\/85,
-  .ext-glass-panel .text-slate-300\/90 {
-    color: #334155;
-  }
-
-  .ext-glass-panel .text-slate-400 {
-    color: #475569;
-  }
-
-  .ext-glass-panel .border-white\/10,
-  .ext-glass-panel .border-white\/12,
-  .ext-glass-panel .border-white\/14 {
-    border-color: rgba(15, 23, 42, 0.12);
-  }
 }
 
 @media (prefers-reduced-motion: reduce) {

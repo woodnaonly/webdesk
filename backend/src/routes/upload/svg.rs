@@ -330,6 +330,11 @@ pub fn validate_safe_svg(bytes: &[u8]) -> AppResult<()> {
         }
 
         // Opening or self-closing tag `<name ...>`
+        if in_style_element {
+            return Err(AppError::UnprocessableEntity(
+                "SVG <style> 标签内禁止嵌套任何子元素".to_string(),
+            ));
+        }
         i += 1; // skip '<'
         let name_start = i;
         while i < len && is_xml_name_char(b[i]) {
@@ -423,6 +428,11 @@ pub fn validate_safe_svg(bytes: &[u8]) -> AppResult<()> {
             i += 1;
             let val_start = i;
             while i < len && b[i] != quote {
+                if b[i] == b'<' {
+                    return Err(AppError::UnprocessableEntity(
+                        "SVG 文件属性值不能包含未转义的 '<' 字符".to_string(),
+                    ));
+                }
                 i += 1;
             }
             if i >= len {

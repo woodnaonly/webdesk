@@ -1,4 +1,4 @@
-use std::future::Future;
+use std::{future::Future, sync::atomic::Ordering};
 
 use serde::{de::DeserializeOwned, Serialize};
 
@@ -55,8 +55,20 @@ impl<'a> TieredCache<'a> {
     where
         T: DeserializeOwned,
     {
-        let val = self.state.mem_cache_get(key).await?;
-        T::deserialize(val.as_ref()).ok()
+        if let Some(val) = self.state.mem_cache_get(key).await {
+            if let Ok(parsed) = T::deserialize(val.as_ref()) {
+                self.state
+                    .metrics
+                    .cache_l1_hits
+                    .fetch_add(1, Ordering::Relaxed);
+                return Some(parsed);
+            }
+        }
+        self.state
+            .metrics
+            .cache_l1_misses
+            .fetch_add(1, Ordering::Relaxed);
+        None
     }
 
     /// Write a value into L1 memory cache only.
@@ -72,7 +84,7 @@ impl<'a> TieredCache<'a> {
     }
 
     /// Read from L1 memory cache, falling back to L2 SQLite (`read_db`) when enabled
-    /// and backfilling L1 with the remaining TTL (clamped to `MAX_MEMORY_CACHE_TTL_SECS`).
+    /// and backfilling L1 directly from the parsed JSON value (avoiding re-serialization).
     pub async fn get<T>(&self, key: &str) -> Option<T>
     where
         T: DeserializeOwned + Serialize,
@@ -86,13 +98,26 @@ impl<'a> TieredCache<'a> {
         }
 
         if let Some((raw, remaining_ttl)) = db::cache_get_with_ttl(&self.state.read_db, key).await {
-            if let Ok(parsed) = serde_json::from_str::<T>(&raw) {
-                let mem_ttl = (remaining_ttl.min(MAX_MEMORY_CACHE_TTL_SECS as u64) as i64).max(1);
-                self.set_mem(key, &parsed, mem_ttl).await;
-                return Some(parsed);
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Ok(parsed) = T::deserialize(&val) {
+                    self.state
+                        .metrics
+                        .cache_l2_hits
+                        .fetch_add(1, Ordering::Relaxed);
+                    let mem_ttl =
+                        (remaining_ttl.min(MAX_MEMORY_CACHE_TTL_SECS as u64) as i64).max(1);
+                    self.state
+                        .mem_cache_set(key.to_string(), val, mem_ttl)
+                        .await;
+                    return Some(parsed);
+                }
             }
         }
 
+        self.state
+            .metrics
+            .cache_l2_misses
+            .fetch_add(1, Ordering::Relaxed);
         None
     }
 
@@ -110,17 +135,23 @@ impl<'a> TieredCache<'a> {
         serde_json::from_str::<T>(&stale_raw).ok()
     }
 
-    /// Write a value into L2 SQLite (when enabled, with `db_ttl_secs`) and L1 memory (with `mem_ttl_secs`).
+    /// Write a value into L2 SQLite (when enabled, with `db_ttl_secs`) and L1 memory (with `mem_ttl_secs`),
+    /// converting `T` into `serde_json::Value` once to avoid double struct serialization.
     pub async fn set<T>(&self, key: &str, value: &T, db_ttl_secs: i64, mem_ttl_secs: i64)
     where
         T: Serialize,
     {
+        let Ok(val) = serde_json::to_value(value) else {
+            return;
+        };
         if self.mode == CacheTierMode::MemoryAndSqlite {
-            if let Ok(raw) = serde_json::to_string(value) {
+            if let Ok(raw) = serde_json::to_string(&val) {
                 let _ = db::cache_set(&self.state.db, key, &raw, db_ttl_secs).await;
             }
         }
-        self.set_mem(key, value, mem_ttl_secs).await;
+        self.state
+            .mem_cache_set(key.to_string(), val, mem_ttl_secs)
+            .await;
     }
 
     /// Coalesced lookup with Singleflight using default options (`force_refresh = false`, `stale_if_error = false`).

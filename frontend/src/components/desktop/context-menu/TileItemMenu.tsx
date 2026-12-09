@@ -18,12 +18,7 @@ import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
 import type { DesktopItem } from '@/types';
 import { ITEM_SIZES, openUrl } from '@/utils/layout';
-import {
-  MenuButton,
-  MenuDivider,
-  MoveToPageSubmenu,
-  SizeSelectorSection,
-} from './MenuPrimitives';
+import { MenuButton, MenuDivider, MoveToPageSubmenu, SizeSelectorSection } from './MenuPrimitives';
 
 export interface TileItemContextMenuProps {
   item: DesktopItem;
@@ -266,8 +261,7 @@ export const TileItemContextMenu: React.FC<TileItemContextMenuProps> = ({
           icon={<ExternalLink className="h-4 w-4" />}
           label="打开工具"
           onClick={() => {
-            const toolId =
-              typeof item.config?.toolId === 'string' ? item.config.toolId : undefined;
+            const toolId = typeof item.config?.toolId === 'string' ? item.config.toolId : undefined;
             triggerSystemAction(item.action, toolId);
             closeContextMenu();
           }}

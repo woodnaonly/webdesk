@@ -44,18 +44,12 @@ export interface ApiErrorResponse {
 
 export type ApiEnvelope<T> = ApiResponse<T> | ApiErrorResponse;
 
-export function isApiSuccessEnvelope<T = unknown>(
-  payload: unknown,
-): payload is ApiResponse<T> {
+export function isApiSuccessEnvelope<T = unknown>(payload: unknown): payload is ApiResponse<T> {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
     return false;
   }
   const record = payload as Record<string, unknown>;
-  return (
-    record.code === API_SUCCESS_CODE &&
-    typeof record.message === 'string' &&
-    'data' in record
-  );
+  return record.code === API_SUCCESS_CODE && typeof record.message === 'string' && 'data' in record;
 }
 
 export function isApiErrorEnvelope(payload: unknown): payload is ApiErrorResponse {

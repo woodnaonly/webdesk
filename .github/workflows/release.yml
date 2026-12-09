@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+# Security note: Third-party GitHub Actions below use major/patch tags for readability.
+# In production forks, consider pinning all `uses:` references to full 40-char commit SHAs
+# and keeping them updated automatically via Renovate or Dependabot (`github-actions`).
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
@@ -20,7 +24,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Verify Git tag matches workspace package.json version
+      - name: Verify Git tag matches workspace package.json & MV3 manifest version
         run: |
           set -euo pipefail
           TAG_VERSION="${GITHUB_REF_NAME#v}"
@@ -29,13 +33,34 @@ jobs:
             echo "ERROR: Git tag ${GITHUB_REF_NAME} (v${TAG_VERSION}) does not match package.json version (${PKG_VERSION})" >&2
             exit 1
           fi
-          echo "Verified release version: ${PKG_VERSION}"
+          BASE_NUMERIC_VERSION="${TAG_VERSION%%-*}"
+          MANIFEST_VERSION="$(node -p "require('./extension/public/manifest.json').version")"
+          MANIFEST_VERSION_NAME="$(node -p "require('./extension/public/manifest.json').version_name ?? ''")"
+          if [ "${MANIFEST_VERSION}" != "${BASE_NUMERIC_VERSION}" ]; then
+            echo "ERROR: extension/public/manifest.json version (${MANIFEST_VERSION}) must match numeric base version (${BASE_NUMERIC_VERSION}) of tag ${GITHUB_REF_NAME}" >&2
+            exit 1
+          fi
+          if [[ "${TAG_VERSION}" == *-* ]]; then
+            if [ "${MANIFEST_VERSION_NAME}" != "${TAG_VERSION}" ]; then
+              echo "ERROR: Prerelease tag ${GITHUB_REF_NAME} requires extension/public/manifest.json version_name (${MANIFEST_VERSION_NAME}) to equal ${TAG_VERSION}" >&2
+              exit 1
+            fi
+          elif [ -n "${MANIFEST_VERSION_NAME}" ] && [ "${MANIFEST_VERSION_NAME}" != "${TAG_VERSION}" ]; then
+            echo "ERROR: Stable tag ${GITHUB_REF_NAME} requires extension/public/manifest.json version_name to be omitted or equal to ${TAG_VERSION} (got ${MANIFEST_VERSION_NAME})" >&2
+            exit 1
+          fi
+          echo "Verified release version: ${PKG_VERSION} (MV3 manifest version=${MANIFEST_VERSION}${MANIFEST_VERSION_NAME:+, version_name=${MANIFEST_VERSION_NAME}})"
 
-      - name: Install pinned Rust toolchain (aligned with rust-toolchain.toml & Dockerfile)
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.99.0
-          components: rustfmt, clippy
+      - name: Install pinned Rust toolchain (via rust-toolchain.toml, aligned with Dockerfile)
+        env:
+          RUST_TOOLCHAIN: '1.99.0'
+        run: |
+          set -euo pipefail
+          rustup show active-toolchain
+          rustc --version | grep -F "${RUST_TOOLCHAIN}"
+          cargo --version
+          rustfmt --version
+          cargo clippy --version
 
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
@@ -67,12 +92,13 @@ jobs:
       - name: Install workspace dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Run presets, constants, lint, Biome, typecheck, unit tests & frontend build
+      - name: Run presets, constants, lint, Biome, format, typecheck, unit tests & frontend build
         run: |
           pnpm check:presets
           pnpm check:constants
           pnpm lint:web
           pnpm lint:biome
+          pnpm format:check
           pnpm typecheck
           pnpm test:shared
           pnpm test:scripts
@@ -158,7 +184,46 @@ jobs:
           vuln-type: 'os,library'
           severity: 'HIGH,CRITICAL'
 
-      - name: Push verified ${{ matrix.platform }} image by digest to GHCR
+      - name: Run ${{ matrix.platform }} runtime container startup & health smoke test
+        run: |
+          set -euo pipefail
+          SMOKE_DATA_DIR="${RUNNER_TEMP}/webdesk-release-smoke-${{ matrix.arch_slug }}"
+          mkdir -p "${SMOKE_DATA_DIR}"
+          docker run -d \
+            --name webdesk-release-smoke \
+            --read-only \
+            --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+            --cap-drop ALL \
+            --cap-add CHOWN \
+            --cap-add SETUID \
+            --cap-add SETGID \
+            --security-opt no-new-privileges:true \
+            --health-interval=2s \
+            --health-timeout=5s \
+            --health-start-period=2s \
+            --health-retries=5 \
+            -v "${SMOKE_DATA_DIR}:/app/data" \
+            -p 127.0.0.1:3000:3000 \
+            -e JWT_SECRET="release-smoke-jwt-secret-at-least-32-bytes-long-01" \
+            -e AI_ENCRYPTION_KEY="release-smoke-ai-encryption-key-distinct-32-bytes" \
+            -e COOKIE_SECURE="false" \
+            webdesk:release-scan-${{ matrix.arch_slug }}
+          trap 'docker inspect --format="{{json .State.Health}}" webdesk-release-smoke || true; docker logs webdesk-release-smoke || true; docker rm -f webdesk-release-smoke >/dev/null 2>&1 || true' EXIT
+          for attempt in $(seq 1 30); do
+            STATUS="$(docker inspect --format='{{.State.Health.Status}}' webdesk-release-smoke)"
+            if [ "${STATUS}" = "healthy" ]; then
+              curl -fsS http://127.0.0.1:3000/api/v1/health
+              echo ""
+              curl -fsS "http://127.0.0.1:3000/" >/dev/null
+              echo "Release runtime smoke test passed on attempt ${attempt}."
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "ERROR: Release runtime container failed to become healthy" >&2
+          exit 1
+
+      - name: Push verified ${{ matrix.platform }} runtime image by digest to GHCR (with provenance & SBOM)
         id: build_push
         uses: docker/build-push-action@v6
         with:
@@ -166,20 +231,92 @@ jobs:
           target: runtime
           platforms: ${{ matrix.platform }}
           labels: ${{ steps.meta.outputs.labels }}
+          provenance: true
+          sbom: true
           outputs: type=image,name=ghcr.io/${{ github.repository }},push-by-digest=true,name-canonical=true,push=true
           cache-from: type=gha,scope=release-docker-${{ matrix.arch_slug }}
 
-      - name: Export image digest artifact
-        run: |
-          mkdir -p /tmp/digests
-          DIGEST="${{ steps.build_push.outputs.digest }}"
-          touch "/tmp/digests/${DIGEST#sha256:}"
+      - name: Build native ${{ matrix.platform }} runtime-rootless image for smoke verification
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: runtime-rootless
+          platforms: ${{ matrix.platform }}
+          load: true
+          tags: webdesk:release-scan-rootless-${{ matrix.arch_slug }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=release-docker-${{ matrix.arch_slug }}
 
-      - name: Upload image digest artifact
+      - name: Run ${{ matrix.platform }} runtime-rootless container startup & health smoke test
+        run: |
+          set -euo pipefail
+          NONROOT_DATA_DIR="${RUNNER_TEMP}/webdesk-release-rootless-${{ matrix.arch_slug }}"
+          mkdir -p "${NONROOT_DATA_DIR}/uploads" "${NONROOT_DATA_DIR}/.uploads_tmp"
+          sudo chown -R 1000:1000 "${NONROOT_DATA_DIR}"
+          docker run -d \
+            --name webdesk-release-rootless-smoke \
+            --read-only \
+            --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+            --cap-drop ALL \
+            --security-opt no-new-privileges:true \
+            --health-interval=2s \
+            --health-timeout=5s \
+            --health-start-period=2s \
+            --health-retries=5 \
+            -v "${NONROOT_DATA_DIR}:/app/data" \
+            -p 127.0.0.1:3001:3000 \
+            -e JWT_SECRET="release-smoke-jwt-secret-at-least-32-bytes-long-01" \
+            -e AI_ENCRYPTION_KEY="release-smoke-ai-encryption-key-distinct-32-bytes" \
+            -e COOKIE_SECURE="false" \
+            webdesk:release-scan-rootless-${{ matrix.arch_slug }}
+          trap 'docker inspect --format="{{json .State.Health}}" webdesk-release-rootless-smoke || true; docker logs webdesk-release-rootless-smoke || true; docker rm -f webdesk-release-rootless-smoke >/dev/null 2>&1 || true' EXIT
+          for attempt in $(seq 1 30); do
+            STATUS="$(docker inspect --format='{{.State.Health.Status}}' webdesk-release-rootless-smoke)"
+            if [ "${STATUS}" = "healthy" ]; then
+              curl -fsS http://127.0.0.1:3001/api/v1/health
+              echo ""
+              echo "Release runtime-rootless smoke test passed on attempt ${attempt}."
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "ERROR: Release runtime-rootless container failed to become healthy" >&2
+          exit 1
+
+      - name: Push verified ${{ matrix.platform }} runtime-rootless image by digest to GHCR (with provenance & SBOM)
+        id: build_push_rootless
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: runtime-rootless
+          platforms: ${{ matrix.platform }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: true
+          sbom: true
+          outputs: type=image,name=ghcr.io/${{ github.repository }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=release-docker-${{ matrix.arch_slug }}
+
+      - name: Export image digest artifacts
+        run: |
+          mkdir -p /tmp/digests-runtime /tmp/digests-rootless
+          DIGEST="${{ steps.build_push.outputs.digest }}"
+          ROOTLESS_DIGEST="${{ steps.build_push_rootless.outputs.digest }}"
+          touch "/tmp/digests-runtime/${DIGEST#sha256:}"
+          touch "/tmp/digests-rootless/${ROOTLESS_DIGEST#sha256:}"
+
+      - name: Upload runtime image digest artifact
         uses: actions/upload-artifact@v4
         with:
-          name: docker-digest-${{ matrix.arch_slug }}
-          path: /tmp/digests/*
+          name: docker-digest-runtime-${{ matrix.arch_slug }}
+          path: /tmp/digests-runtime/*
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload runtime-rootless image digest artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: docker-digest-rootless-${{ matrix.arch_slug }}
+          path: /tmp/digests-rootless/*
           if-no-files-found: error
           retention-days: 1
 
@@ -228,11 +365,18 @@ jobs:
             echo "is_latest=${IS_LATEST}"
           } >> "${GITHUB_OUTPUT}"
 
-      - name: Download per-arch image digests
+      - name: Download per-arch runtime image digests
         uses: actions/download-artifact@v4
         with:
-          path: /tmp/digests
-          pattern: docker-digest-*
+          path: /tmp/digests-runtime
+          pattern: docker-digest-runtime-*
+          merge-multiple: true
+
+      - name: Download per-arch runtime-rootless image digests
+        uses: actions/download-artifact@v4
+        with:
+          path: /tmp/digests-rootless
+          pattern: docker-digest-rootless-*
           merge-multiple: true
 
       - name: Set up Docker Buildx
@@ -257,7 +401,7 @@ jobs:
             type=semver,pattern={{major}}.{{minor}},enable=${{ steps.release_policy.outputs.is_stable }}
             type=raw,value=latest,enable=${{ steps.release_policy.outputs.is_latest }}
 
-      - name: Create and push merged multi-arch manifest list
+      - name: Create and push merged multi-arch manifest lists (runtime & rootless)
         env:
           IMAGE_NAME: ghcr.io/${{ github.repository }}
           TAGS: ${{ steps.meta.outputs.tags }}
@@ -265,22 +409,37 @@ jobs:
           set -euo pipefail
           IMAGE_LOWER="$(printf '%s' "${IMAGE_NAME}" | tr '[:upper:]' '[:lower:]')"
           TAG_ARGS=()
+          ROOTLESS_TAG_ARGS=()
           while IFS= read -r tag; do
-            [ -n "${tag}" ] && TAG_ARGS+=(-t "${tag}")
+            if [ -n "${tag}" ]; then
+              TAG_ARGS+=(-t "${tag}")
+              ROOTLESS_TAG_ARGS+=(-t "${tag}-rootless")
+            fi
           done <<< "${TAGS}"
 
-          DIGEST_SOURCES=()
-          for file in /tmp/digests/*; do
-            [ -e "${file}" ] && DIGEST_SOURCES+=("${IMAGE_LOWER}@sha256:$(basename "${file}")")
+          RUNTIME_DIGESTS=()
+          for file in /tmp/digests-runtime/*; do
+            [ -e "${file}" ] && RUNTIME_DIGESTS+=("${IMAGE_LOWER}@sha256:$(basename "${file}")")
           done
-
-          if [ "${#DIGEST_SOURCES[@]}" -lt 2 ]; then
-            echo "ERROR: Expected at least 2 architecture digests, found ${#DIGEST_SOURCES[@]}" >&2
+          if [ "${#RUNTIME_DIGESTS[@]}" -lt 2 ]; then
+            echo "ERROR: Expected at least 2 runtime architecture digests, found ${#RUNTIME_DIGESTS[@]}" >&2
             exit 1
           fi
 
-          docker buildx imagetools create "${TAG_ARGS[@]}" "${DIGEST_SOURCES[@]}"
+          ROOTLESS_DIGESTS=()
+          for file in /tmp/digests-rootless/*; do
+            [ -e "${file}" ] && ROOTLESS_DIGESTS+=("${IMAGE_LOWER}@sha256:$(basename "${file}")")
+          done
+          if [ "${#ROOTLESS_DIGESTS[@]}" -lt 2 ]; then
+            echo "ERROR: Expected at least 2 runtime-rootless architecture digests, found ${#ROOTLESS_DIGESTS[@]}" >&2
+            exit 1
+          fi
+
+          docker buildx imagetools create "${TAG_ARGS[@]}" "${RUNTIME_DIGESTS[@]}"
           docker buildx imagetools inspect "${IMAGE_LOWER}:${GITHUB_REF_NAME#v}"
+
+          docker buildx imagetools create "${ROOTLESS_TAG_ARGS[@]}" "${ROOTLESS_DIGESTS[@]}"
+          docker buildx imagetools inspect "${IMAGE_LOWER}:${GITHUB_REF_NAME#v}-rootless"
 
   github-release:
     name: Publish GitHub Release & Attach Extension ZIP

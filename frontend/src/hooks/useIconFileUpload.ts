@@ -69,8 +69,7 @@ export function useIconFileUpload({
       onNotice(null);
 
       try {
-        const isSvg =
-          file.type === 'image/svg+xml' || file.name.toLowerCase().endsWith('.svg');
+        const isSvg = file.type === 'image/svg+xml' || file.name.toLowerCase().endsWith('.svg');
 
         if (!isAuthenticated || isSvg || file.size > LOCAL_ICON_INLINE_THRESHOLD_BYTES) {
           // Guest or SVG or >6KB: rasterize & store safely via saveLocalIconToIdb (<=6KB inline DataURI, >6KB idb://icon-*)

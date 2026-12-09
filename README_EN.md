@@ -68,10 +68,10 @@ The default `docker-compose.yml` pulls the official multi-architecture GHCR imag
 node scripts/init-env.mjs
 
 # Common presets:
-# - Behind a same-host reverse proxy (sets BIND_HOST=127.0.0.1):
-node scripts/init-env.mjs --bind-loopback
-# - Local / LAN pure HTTP testing (sets COOKIE_SECURE=false):
-node scripts/init-env.mjs --http-local
+# - Behind a same-host reverse proxy (sets BIND_HOST=127.0.0.1 and production CORS_ORIGINS):
+node scripts/init-env.mjs --bind-loopback --origin=https://desk.example.com
+# - Local / LAN pure HTTP testing on a custom port (sets COOKIE_SECURE=false & syncs PORT / CORS_ORIGINS):
+node scripts/init-env.mjs --http-local --port=8080
 ```
 
 Without Node.js on the host, copy `.env.example` to `.env` and populate `JWT_SECRET` and `AI_ENCRYPTION_KEY` with two distinct `openssl rand -hex 32` values.
@@ -97,11 +97,13 @@ docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 
 ### Optional: Strictly Rootless Target (Kubernetes / Zero Capabilities)
 
-`Dockerfile` ships a `runtime-rootless` target ending with `USER 1000:1000`, and `docker-entrypoint.sh` automatically runs `test -r -w -x` preflight checks with clear remediation guidance when started as non-root:
+`Dockerfile` keeps the `runtime` stage (`setpriv` privilege drop) as the final default stage so plain `docker build .` works seamlessly with default host volumes, while providing a named `runtime-rootless` stage (`USER 1000:1000`) and publishing matching `-rootless` multi-arch tags to GHCR (e.g. `ghcr.io/woodnaonly/webdesk:latest-rootless`). `docker-entrypoint.sh` automatically runs `test -r -w -x` preflight checks with clear remediation guidance when started as non-root:
 
 ```bash
 mkdir -p ./data/uploads ./data/.uploads_tmp
 chown -R 1000:1000 ./data
+# Pull prebuilt GHCR rootless image via WEBDESK_IMAGE=ghcr.io/woodnaonly/webdesk:latest-rootless
+# Or build locally from source:
 DOCKER_TARGET=runtime-rootless docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 ```
 
@@ -116,11 +118,13 @@ DOCKER_TARGET=runtime-rootless docker compose -f docker-compose.yml -f docker-co
 | `PORT` | `3000` | No | Published host port (container listens on `3000`) |
 | `MEM_LIMIT` | `512m` | No | Container memory limit |
 | `WEBDESK_ENV` | `production` | Rec. | Enables strict production secret enforcement and blocks `DEV_MODE=true` |
-| `JWT_SECRET` | *(empty)* | **Yes** | HS256 JWT signing secret (>= 32 bytes, distinct from `AI_ENCRYPTION_KEY`) |
-| `AI_ENCRYPTION_KEY` | *(empty)* | **Yes** | AES-256-GCM master key for cloud AI API keys (>= 32 bytes, distinct from `JWT_SECRET`) |
+| `JWT_SECRET` | *(empty)* | **Yes** | HS256 JWT signing secret (>= 32 bytes, distinct from `AI_ENCRYPTION_KEY`; also supports `JWT_SECRET_FILE`) |
+| `JWT_SECRET_FILE` / `JWT_SECRET_PREVIOUS` | *(empty)* | No | Docker Secrets file path (`*_FILE`) and previous key (`*_PREVIOUS` / `*_PREVIOUS_FILE`) for zero-downtime key rotation |
+| `AI_ENCRYPTION_KEY` | *(empty)* | **Yes** | AES-256-GCM master key for cloud AI API keys (>= 32 bytes, distinct from `JWT_SECRET`; also supports `AI_ENCRYPTION_KEY_FILE`) |
+| `AI_ENCRYPTION_KEY_FILE` / `AI_ENCRYPTION_KEY_PREVIOUS` | *(empty)* | No | Docker Secrets file path and previous key (old/v1 ciphertext transparently upgrades on next access) |
 | `JWT_EXPIRES_DAYS` | `7` | No | JWT session lifetime in days (`1..=365`) |
 | `COOKIE_SECURE` | `true` | Rec. | Keep `true` under HTTPS; set `false` for plain HTTP local testing |
-| `CORS_ORIGINS` | `http://localhost:3000,http://127.0.0.1:3000` | Rec. | Comma-separated allowed Web origins (wildcard `*` forbidden) |
+| `CORS_ORIGINS` | `http://localhost:3000,http://127.0.0.1:3000` | Rec. | Allowed Web origins for CORS & Cookie CSRF (wildcard `*` forbidden; strict same-origin is allowed automatically) |
 | `ALLOWED_EXTENSION_IDS` | `gcjapfhfjkajhphodmbapdfgafoodajg` | No | Comma-separated allowed browser extension IDs |
 | `ALLOW_REGISTRATION` | `true` | No | Toggle public sign-ups; set `false` after creating your personal account |
 | `MAX_USERS` | *(unlimited)* | No | Optional hard cap on total registered users (e.g. `1` for single-user hosting) |
@@ -130,15 +134,39 @@ DOCKER_TARGET=runtime-rootless docker compose -f docker-compose.yml -f docker-co
 | `UPLOAD_RATE_LIMIT_PER_MIN` | `20` | No | Sliding-window upload requests per minute |
 | `ARGON2_MAX_CONCURRENCY` | `6` | No | Max concurrent Argon2id hash/verify tasks (`1..=64`) |
 | `AI_REQUIRE_AUTH_FOR_PROXY` | `true` | Rec. | Require authentication for `POST /api/v1/ai/chat` |
-| `AI_CHAT_RATE_LIMIT_PER_MIN` | `30` | No | Per-IP AI chat requests per minute |
+| `AI_CHAT_RATE_LIMIT_PER_MIN` | `30` | No | AI chat requests per minute (per-user when signed in, per-IP when anonymous) |
 | `AI_MAX_CONCURRENT_STREAMS` | `32` | No | Global concurrent AI proxy requests (streaming & non-streaming) |
 | `DIRECTORY_PROXY_RATE_LIMIT_PER_MIN` | `60` | No | Per-IP icon fetch & embed-check requests per minute |
-| `DAILY_HOT_API_URL` | *(empty)* | No | Optional external `DailyHotApi` endpoint (falls back to native Rust fetchers) |
-| `AI_ALLOW_LOCAL_BASE_URL` | `false` | No | Allow AI proxy to reach loopback/LAN model hosts (keep `false` on public servers) |
+| `DAILY_HOT_API_URL` | *(empty)* | No | Optional external `DailyHotApi` endpoint (allows Docker/private containers like `http://dailyhot:6688`, still blocks cloud metadata IPs; falls back to native Rust fetchers) |
+| `AI_ALLOW_LOCAL_BASE_URL` | `false` | No | Allow AI proxy `http://` access to loopback / allowlisted LAN hosts (public hosts require `https://`; keep `false` on public servers) |
 | `AI_ALLOWED_LOCAL_PORTS` | `11434,1234` | No | Allowed local ports when `AI_ALLOW_LOCAL_BASE_URL=true` (Ollama / LM Studio) |
+| `AI_ALLOWED_LOCAL_HOSTS` | *(loopback only)* | No | Additional LAN/container hostnames or IPs allowed when `AI_ALLOW_LOCAL_BASE_URL=true` (e.g. `host.docker.internal,192.168.1.50`) |
 | `DATABASE_URL` | `sqlite:/app/data/webdesk.db?mode=rwc` | No | SQLite DSN (entrypoint dynamically derives data dir & DB prefix ownership) |
 | `UPLOAD_DIR` | `/app/data/uploads` | No | Upload directory (entrypoint also manages sibling `.<basename>_tmp` staging dir) |
 | `RUST_LOG` | `info` | No | Structured log filter (`trace \| debug \| info \| warn \| error`) |
+| `LOG_FORMAT` | `text` | No | Log format: `text` (default) or `json` (single-line structured JSON) |
+| `METRICS_TOKEN` | *(disabled)* | No | Optional token enabling Prometheus `/metrics` & `/api/v1/metrics` (`404` when unset) |
+
+### Built-in Rust Ops CLI & Docker Secrets
+
+You can run zero-dependency operational commands directly with the `webdesk-backend` binary inside the container (no host Node.js or `sqlite3` required):
+
+```bash
+# 1. Online consistent SQLite snapshot (VACUUM INTO; refuses to overwrite existing files)
+docker compose exec webdesk /app/webdesk-backend --backup /app/data/webdesk-backup.db
+
+# 2. Reset a user's password (Argon2id + increments token_version to revoke all active tokens)
+docker compose exec -e WEBDESK_NEW_PASSWORD='NewStrongPassword!' webdesk \
+  /app/webdesk-backend --reset-password alice
+
+# 3. Generate a .env file with high-entropy secrets (equivalent to node scripts/init-env.mjs)
+docker run --rm -v "$PWD:/out" ghcr.io/woodnaonly/webdesk:latest --init-env /out/.env
+
+# 4. Run the built-in healthcheck probe (exits 0 only on HTTP 200)
+docker compose exec webdesk /app/webdesk-backend --healthcheck
+```
+
+> **Docker Secrets & Key Rotation**: Set `JWT_SECRET_FILE` / `AI_ENCRYPTION_KEY_FILE` to read secrets from mounted files (e.g. `/run/secrets/jwt_secret`). To rotate keys without downtime, move the retiring keys to `JWT_SECRET_PREVIOUS` / `AI_ENCRYPTION_KEY_PREVIOUS` (or their `*_FILE` variants), set the new keys, and restart.
 
 ---
 
@@ -150,7 +178,8 @@ All reverse proxy configs should **disable buffering on `/api/v1/ai/chat`** for 
 
 ```nginx
 server {
-    listen 443 ssl http2;
+    listen 443 ssl;
+    http2 on;
     server_name desk.example.com;
 
     # ssl_certificate / ssl_certificate_key ...
@@ -167,12 +196,13 @@ server {
         proxy_buffering off;
         proxy_cache off;
         chunked_transfer_encoding on;
-        proxy_read_timeout 300s;
+        proxy_read_timeout 600s;
     }
 
     location = /api/v1/upload {
         client_max_body_size 12m;
         proxy_pass http://127.0.0.1:3000;
+        proxy_http_version 1.1;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -194,24 +224,37 @@ server {
 
 ```caddyfile
 desk.example.com {
-    encode zstd gzip
-
-    @upload path /api/v1/upload
-    request_body @upload {
-        max_size 12MB
-    }
+    # Exclude AI SSE stream from response compression to prevent chunk buffering
+    @not_ai not path /api/v1/ai/chat
+    encode @not_ai zstd gzip
 
     handle /api/v1/ai/chat {
+        request_body {
+            max_size 2MB
+        }
         reverse_proxy 127.0.0.1:3000 {
             flush_interval -1
             header_up X-Real-IP {remote_host}
             transport http {
-                response_header_timeout 300s
+                response_header_timeout 600s
+                read_timeout 600s
             }
         }
     }
 
+    handle /api/v1/upload {
+        request_body {
+            max_size 12MB
+        }
+        reverse_proxy 127.0.0.1:3000 {
+            header_up X-Real-IP {remote_host}
+        }
+    }
+
     handle {
+        request_body {
+            max_size 2MB
+        }
         reverse_proxy 127.0.0.1:3000 {
             header_up X-Real-IP {remote_host}
         }
@@ -220,6 +263,8 @@ desk.example.com {
 ```
 
 ### 3. Traefik v3 (Docker Labels)
+
+Append the following labels and proxy network in `docker-compose.override.yml`. **Make sure to set `TRUST_PROXY_HEADERS=true` and add your `traefik-public` Docker network CIDR to `TRUSTED_PROXIES`** in `.env` (for example `TRUSTED_PROXIES=127.0.0.1/32,::1/128,172.16.0.0/12`) so WebDesk trusts forwarded client IPs from Traefik:
 
 ```yaml
 services:
@@ -232,7 +277,7 @@ services:
       - "traefik.http.routers.webdesk.entrypoints=websecure"
       - "traefik.http.routers.webdesk.tls.certresolver=letsencrypt"
       - "traefik.http.services.webdesk.loadbalancer.server.port=3000"
-      - "traefik.http.services.webdesk.loadbalancer.responseforwarding.flushinterval=100ms"
+      - "traefik.http.services.webdesk.loadbalancer.responseforwarding.flushinterval=-1"
       - "traefik.http.middlewares.webdesk-buffering.buffering.maxRequestBodyBytes=12582912"
       - "traefik.http.routers.webdesk.middlewares=webdesk-buffering"
 
@@ -291,6 +336,8 @@ node scripts/restore-sqlite.mjs --archive=./backups/webdesk-full-YYYYMMDD-HHMMSS
 
 ### Linux / macOS Crontab
 
+> **Permissions Note**: The container runs as UID `1000` (`webdesk`), which owns `./data/webdesk.db` and its `-wal`/`-shm` sidecars. Run the backup cron under **UID `1000`** whenever possible so file ownership stays aligned and SQLite does not create root-owned sidecars; if you must run as `root`, verify `./data` permissions or invoke the container's built-in `--backup` CLI instead.
+
 ```cron
 # Daily at 03:15 — hot backup with 14-day retention
 15 3 * * * cd /opt/webdesk && /usr/bin/node scripts/backup-sqlite.mjs --db=./data/webdesk.db --out-dir=./backups --keep-days=14 >> /var/log/webdesk-backup.log 2>&1
@@ -333,7 +380,7 @@ pnpm dev
 pnpm dev -- --with-extension
 ```
 
-On Windows, `scripts/dev-all.mjs` automatically detects `%USERPROFILE%\.cargo\bin` and injects it into child `PATH` without Node 22 `DEP0190` warnings; on POSIX, it spawns detached process groups and guarantees clean teardown with a 5-second `SIGKILL` fallback.
+On Windows, `scripts/dev-all.mjs` and `scripts/run-cargo.mjs` automatically detect `%USERPROFILE%\.cargo\bin` and inject it into child `PATH` without Node 22 `DEP0190` warnings; on POSIX, `dev-all.mjs` spawns detached process groups and guarantees clean teardown with a 5-second `SIGKILL` fallback.
 
 ### Common Workspace Commands
 
@@ -349,6 +396,16 @@ On Windows, `scripts/dev-all.mjs` automatically detects `%USERPROFILE%\.cargo\bi
 | `pnpm typecheck` / `pnpm test` / `pnpm build` | Full monorepo typecheck, unit/integration tests (`--locked`), and builds |
 | `pnpm pack:extension` | Build, audit MV3 manifest/CSP/dist, and produce a deterministic extension ZIP |
 | `pnpm check` | **Full quality gate**: presets, constants, rustfmt, lint, typecheck, tests, build, and extension audit |
+
+---
+
+## Loading the Chrome / Edge Extension
+
+```bash
+pnpm pack:extension
+```
+
+The unpacked extension bundle is emitted to `extension/dist/`, and the deterministic Chrome Web Store ZIP archive is emitted to `extension/release/webdesk-extension-v<version>.zip`. Open `chrome://extensions/` or `edge://extensions/`, enable **Developer mode**, click **Load unpacked**, and select `extension/dist/`.
 
 ---
 

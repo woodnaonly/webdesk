@@ -51,12 +51,7 @@ export function createItemsAndFoldersSlice(
       set((state) => {
         const page = state.pages[pageIndex];
         if (!page) return state;
-        const nextItems = computeMergedFolderPageItems(
-          page.items,
-          sourceId,
-          targetId,
-          folderName,
-        );
+        const nextItems = computeMergedFolderPageItems(page.items, sourceId, targetId, folderName);
         if (!nextItems) return state;
         didMerge = true;
         const pages = state.pages.map((p, idx) =>
@@ -166,9 +161,7 @@ export function createItemsAndFoldersSlice(
                   targetItem.id !== item.id
                 ) {
                   const hadChild = state.pages.some((p) =>
-                    p.items.some(
-                      (orig) => orig.id === item.id && (orig.children?.length ?? 0) > 0,
-                    ),
+                    p.items.some((orig) => orig.id === item.id && (orig.children?.length ?? 0) > 0),
                   );
                   if (hadChild) {
                     destroyedFolders.add(item.id);
@@ -233,19 +226,14 @@ export function createItemsAndFoldersSlice(
         persistAndScheduleSync();
       },
 
-      moveItemToPage: (
-        itemId: string,
-        pageOrFromIndex: number,
-        maybeToPageIndex?: number,
-      ) => {
+      moveItemToPage: (itemId: string, pageOrFromIndex: number, maybeToPageIndex?: number) => {
         const destroyedFolders = new Set<string>();
 
         set((state) => {
           let fromPageIndex = -1;
           let sourceFolderId: string | null = null;
           let movingItem: DesktopItem | null = null;
-          const toPageIndex =
-            maybeToPageIndex !== undefined ? maybeToPageIndex : pageOrFromIndex;
+          const toPageIndex = maybeToPageIndex !== undefined ? maybeToPageIndex : pageOrFromIndex;
 
           if (toPageIndex < 0 || toPageIndex >= state.pages.length) {
             return state;
@@ -320,12 +308,7 @@ export function createItemsAndFoldersSlice(
         performMergeItems(pageIndex, sourceId, targetId, folderName);
       },
 
-      mergeItemsToFolder: (
-        arg0: number | string,
-        arg1: string,
-        arg2?: string,
-        arg3?: string,
-      ) => {
+      mergeItemsToFolder: (arg0: number | string, arg1: string, arg2?: string, arg3?: string) => {
         if (typeof arg0 === 'number') {
           performMergeItems(arg0, arg1, arg2 ?? '', arg3 ?? '新建文件夹');
         } else {

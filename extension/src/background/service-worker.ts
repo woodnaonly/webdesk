@@ -9,11 +9,14 @@ void healStaleActionFeedbackBadge({
   hasActiveFeedbackTimer: () => controller.hasActiveFeedbackTimer(),
 });
 
-chrome.runtime.onInstalled.addListener(() => {
+// Self-heal missing context menus on cold SW wakeup when no persisted menu signature exists.
+void controller.ensureContextMenusOnWakeup().catch(() => undefined);
+
+chrome.runtime?.onInstalled?.addListener(() => {
   void controller.handleLifecycleInit();
 });
 
-chrome.runtime.onStartup.addListener(() => {
+chrome.runtime?.onStartup?.addListener(() => {
   void controller.handleLifecycleInit();
 });
 
@@ -21,10 +24,10 @@ chrome.storage?.onChanged?.addListener((changes, areaName) => {
   void controller.handleStorageChanged(changes, areaName);
 });
 
-chrome.contextMenus.onClicked.addListener((info, tab) => {
+chrome.contextMenus?.onClicked?.addListener((info, tab) => {
   void controller.handleContextMenuClick(info, tab);
 });
 
-chrome.commands.onCommand.addListener((command) => {
+chrome.commands?.onCommand?.addListener((command) => {
   void controller.handleCommand(command);
 });

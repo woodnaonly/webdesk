@@ -666,9 +666,7 @@ export const QuickTranslateWidget: React.FC<QuickTranslateWidgetProps> = ({ item
                   type="button"
                   onClick={() => openExternalEngine(eng)}
                   className={`hover:text-cyan-300 cursor-pointer ${
-                    activeEngine === eng
-                      ? 'text-cyan-300 font-medium'
-                      : ''
+                    activeEngine === eng ? 'text-cyan-300 font-medium' : ''
                   }`}
                   title={`用 ${TRANSLATE_ENGINE_LABELS[eng]} 打开`}
                 >

@@ -136,7 +136,8 @@ export class AppErrorBoundary extends React.Component<
             {this.state.confirmingReset ? (
               <div className="rounded-xl bg-rose-500/20 border border-rose-400/35 p-3 space-y-2">
                 <p className="text-xs text-rose-100 leading-relaxed">
-                  确认清空本地桌面缓存并刷新页面？（已登录账号的云端快照不会受影响；未登录建议先点击上方按钮下载备份 JSON）
+                  确认清空本地桌面缓存并刷新页面？（已登录账号的云端快照不会受影响；未登录建议先点击上方按钮下载备份
+                  JSON）
                 </p>
                 <div className="flex items-center justify-end gap-2">
                   <button

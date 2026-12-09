@@ -5,17 +5,24 @@
  * Packs `extension/dist/**` into `extension/release/webdesk-extension-v<version>.zip`
  * using POSIX paths and fixed UTC DOS timestamps (supporting `SOURCE_DATE_EPOCH`,
  * defaulting to `1980-01-01T00:00:00Z`) for bit-for-bit reproducible archives.
+ *
+ * Runs `verifyExtensionManifest({ verifyDist: true })` by default before zipping
+ * and enforces strict ZIP32 entry/offset/size bounds.
  */
 
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
+import { verifyExtensionManifest } from './verify-manifest.mjs';
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const defaultExtensionDir = path.resolve(scriptDir, '..');
 
 export const DEFAULT_DOS_EPOCH_UTC = new Date(Date.UTC(1980, 0, 1, 0, 0, 0));
+export const ZIP32_MAX_ENTRIES = 0xffff;
+export const ZIP32_MAX_UINT32 = 0xffffffff;
+export const ZIP32_MAX_NAME_BYTES = 0xffff;
 
 const IGNORED_BASENAMES = new Set(['.ds_store', 'thumbs.db', 'desktop.ini']);
 const STORE_ONLY_EXTENSIONS = new Set([
@@ -48,8 +55,7 @@ export function resolveZipDate(sourceDateEpoch = process.env.SOURCE_DATE_EPOCH) 
 }
 
 export function toDosDateTime(date) {
-  const clamped =
-    date.getTime() < DEFAULT_DOS_EPOCH_UTC.getTime() ? DEFAULT_DOS_EPOCH_UTC : date;
+  const clamped = date.getTime() < DEFAULT_DOS_EPOCH_UTC.getTime() ? DEFAULT_DOS_EPOCH_UTC : date;
   const year = Math.max(1980, Math.min(2107, clamped.getUTCFullYear()));
   const dosTime =
     ((clamped.getUTCHours() & 0x1f) << 11) |
@@ -69,6 +75,50 @@ export function shouldIgnoreDistFile(fileName) {
 
 export function shouldStoreUncompressed(filePath) {
   return STORE_ONLY_EXTENSIONS.has(path.extname(filePath).toLowerCase());
+}
+
+export function assertZip32Bounds({
+  entryCount,
+  localOffset,
+  centralDirSize,
+  nameByteLength,
+  compressedSize,
+  uncompressedSize,
+  entryName = '',
+  maxEntries = ZIP32_MAX_ENTRIES,
+  maxUint32 = ZIP32_MAX_UINT32,
+  maxNameBytes = ZIP32_MAX_NAME_BYTES,
+}) {
+  if (typeof entryCount === 'number' && entryCount > maxEntries) {
+    throw new Error(
+      `ZIP32 entry count limit exceeded: ${entryCount} > ${maxEntries} (ZIP64 required)`,
+    );
+  }
+  if (typeof nameByteLength === 'number' && nameByteLength > maxNameBytes) {
+    throw new Error(
+      `ZIP32 filename length limit exceeded for "${entryName}": ${nameByteLength} > ${maxNameBytes}`,
+    );
+  }
+  if (typeof uncompressedSize === 'number' && uncompressedSize > maxUint32) {
+    throw new Error(
+      `ZIP32 uncompressed size limit exceeded for "${entryName}": ${uncompressedSize} > ${maxUint32}`,
+    );
+  }
+  if (typeof compressedSize === 'number' && compressedSize > maxUint32) {
+    throw new Error(
+      `ZIP32 compressed size limit exceeded for "${entryName}": ${compressedSize} > ${maxUint32}`,
+    );
+  }
+  if (typeof localOffset === 'number' && localOffset > maxUint32) {
+    throw new Error(
+      `ZIP32 offset limit exceeded${entryName ? ` at "${entryName}"` : ''}: ${localOffset} > ${maxUint32}`,
+    );
+  }
+  if (typeof centralDirSize === 'number' && centralDirSize > maxUint32) {
+    throw new Error(
+      `ZIP32 central directory size limit exceeded: ${centralDirSize} > ${maxUint32}`,
+    );
+  }
 }
 
 function compareCodePoints(a, b) {
@@ -98,10 +148,12 @@ export function buildDeterministicZip(distDir, options = {}) {
     throw new Error(`Dist directory is empty: ${distDir}`);
   }
 
+  const maxEntries = options.maxEntries ?? ZIP32_MAX_ENTRIES;
+  const maxUint32 = options.maxUint32 ?? ZIP32_MAX_UINT32;
+  const maxNameBytes = options.maxNameBytes ?? ZIP32_MAX_NAME_BYTES;
+
   const zipDate =
-    options.date instanceof Date
-      ? options.date
-      : resolveZipDate(options.sourceDateEpoch);
+    options.date instanceof Date ? options.date : resolveZipDate(options.sourceDateEpoch);
   const { dosTime, dosDate } = toDosDateTime(zipDate);
 
   const entries = files
@@ -110,6 +162,13 @@ export function buildDeterministicZip(distDir, options = {}) {
       relPosix: path.relative(distDir, absFile).split(path.sep).join('/'),
     }))
     .sort((a, b) => compareCodePoints(a.relPosix, b.relPosix));
+
+  assertZip32Bounds({
+    entryCount: entries.length,
+    maxEntries,
+    maxUint32,
+    maxNameBytes,
+  });
 
   const localChunks = [];
   const centralChunks = [];
@@ -128,6 +187,17 @@ export function buildDeterministicZip(distDir, options = {}) {
         method = 8;
       }
     }
+
+    assertZip32Bounds({
+      entryName: relPosix,
+      localOffset,
+      nameByteLength: nameBuf.length,
+      compressedSize: payload.length,
+      uncompressedSize: rawData.length,
+      maxEntries,
+      maxUint32,
+      maxNameBytes,
+    });
 
     const localHeader = Buffer.alloc(30);
     localHeader.writeUInt32LE(0x04034b50, 0);
@@ -167,6 +237,15 @@ export function buildDeterministicZip(distDir, options = {}) {
   }
 
   const centralDirBuf = Buffer.concat(centralChunks);
+  assertZip32Bounds({
+    entryCount: entries.length,
+    localOffset,
+    centralDirSize: centralDirBuf.length,
+    maxEntries,
+    maxUint32,
+    maxNameBytes,
+  });
+
   const eocd = Buffer.alloc(22);
   eocd.writeUInt32LE(0x06054b50, 0);
   eocd.writeUInt16LE(0, 4);
@@ -191,13 +270,27 @@ export function packExtension(options = {}) {
   const distManifestPath = path.join(distDir, 'manifest.json');
 
   if (!fs.existsSync(distManifestPath)) {
-    throw new Error(
-      `Built manifest not found at ${distManifestPath}. Run build first.`,
-    );
+    throw new Error(`Built manifest not found at ${distManifestPath}. Run build first.`);
+  }
+
+  if (options.skipVerify !== true) {
+    const audit = verifyExtensionManifest({
+      extensionDir,
+      repoRootDir: options.repoRootDir,
+      distDir,
+      verifyDist: true,
+      expectedOfficialServerUrl: options.expectedOfficialServerUrl,
+    });
+    if (!audit.ok) {
+      throw new Error(
+        `Manifest/dist audit failed before packing:\n  - ${audit.errors.join('\n  - ')}`,
+      );
+    }
   }
 
   const manifest = JSON.parse(fs.readFileSync(distManifestPath, 'utf8'));
-  const version = String(manifest.version || '1.0.0').trim();
+  const rawVersion = String(manifest.version_name || manifest.version || '1.0.0').trim();
+  const version = rawVersion.replace(/[^0-9A-Za-z._+-]/g, '-');
   const releaseDir = options.releaseDir ?? path.join(extensionDir, 'release');
   fs.mkdirSync(releaseDir, { recursive: true });
   const outZipPath =
@@ -206,6 +299,9 @@ export function packExtension(options = {}) {
   const result = buildDeterministicZip(distDir, {
     date: options.date,
     sourceDateEpoch: options.sourceDateEpoch,
+    maxEntries: options.maxEntries,
+    maxUint32: options.maxUint32,
+    maxNameBytes: options.maxNameBytes,
   });
 
   fs.writeFileSync(outZipPath, result.buffer);
@@ -223,16 +319,13 @@ function runMain() {
       `[pack-extension] OK — Packed ${packed.entryNames.length} files into ${path.relative(process.cwd(), packed.outZipPath)} (${packed.buffer.length} bytes)`,
     );
   } catch (err) {
-    console.error(
-      `[pack-extension] ERROR: ${err instanceof Error ? err.message : String(err)}`,
-    );
+    console.error(`[pack-extension] ERROR: ${err instanceof Error ? err.message : String(err)}`);
     process.exit(1);
   }
 }
 
 const isDirectExecution =
-  process.argv[1] &&
-  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+  process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 
 if (isDirectExecution) {
   runMain();

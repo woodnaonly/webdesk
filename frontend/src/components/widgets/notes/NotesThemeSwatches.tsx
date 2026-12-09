@@ -28,9 +28,7 @@ export const NotesThemeSwatches: React.FC<NotesThemeSwatchesProps> = ({
             aria-label={`选择${t.label}主题色`}
             aria-pressed={isSelected}
             className={`${dotSizeClass} rounded-full border transition cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/80 ${
-              isSelected
-                ? 'border-white scale-110'
-                : 'border-white/35 opacity-75 hover:opacity-100'
+              isSelected ? 'border-white scale-110' : 'border-white/35 opacity-75 hover:opacity-100'
             }`}
             style={{ backgroundColor: t.swatch }}
           />

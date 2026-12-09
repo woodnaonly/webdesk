@@ -126,7 +126,19 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsCategoryEntry[] = [
     tabId: 'backup',
     title: '云备份、短码快传与主题分享',
     subtitle: '多端云同步、6 位短码免登录快传、JSON 导入导出与预设主题画廊',
-    keywords: ['备份', '恢复', '云同步', '分享', '短码', '快传', '预设主题', '导出', '导入', 'backup', 'share'],
+    keywords: [
+      '备份',
+      '恢复',
+      '云同步',
+      '分享',
+      '短码',
+      '快传',
+      '预设主题',
+      '导出',
+      '导入',
+      'backup',
+      'share',
+    ],
   },
   {
     tabId: 'reset',
@@ -368,7 +380,10 @@ export function buildFlatSearchIndex(
       // link / system / tool on desktop grid
       const domain = item.url ? extractDomain(item.url) : '';
       const subtitle =
-        item.description || domain || item.url || (item.type === 'link' ? '书签网站' : '桌面快捷功能');
+        item.description ||
+        domain ||
+        item.url ||
+        (item.type === 'link' ? '书签网站' : '桌面快捷功能');
       list.push({
         uid: `page-${pageIndex}-item-${item.id}`,
         kind: 'bookmark',
@@ -531,7 +546,11 @@ export function buildFlatSearchIndex(
   return list;
 }
 
-function scoreEntry(entry: IndexedOmniSearchItem, fullQueryLower: string, tokens: string[]): number {
+function scoreEntry(
+  entry: IndexedOmniSearchItem,
+  fullQueryLower: string,
+  tokens: string[],
+): number {
   for (const tok of tokens) {
     if (!entry.fullSearchLower.includes(tok)) {
       return -1;
@@ -620,7 +639,11 @@ export function useOmniSearch(query: string, maxResults = 6): OmniSearchResult {
 
     for (const { entry } of scored) {
       if (entry.action) {
-        if (seenToolActions.has(entry.action) && entry.kind === 'tool' && entry.pageIndex === undefined) {
+        if (
+          seenToolActions.has(entry.action) &&
+          entry.kind === 'tool' &&
+          entry.pageIndex === undefined
+        ) {
           continue;
         }
         seenToolActions.add(entry.action);

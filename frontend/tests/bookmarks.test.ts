@@ -199,11 +199,7 @@ describe('bookmarks Netscape HTML & JSON config import/export', () => {
             autoRotateBing: false,
           },
         },
-        favoriteWallpapers: [
-          'curated-01',
-          '/uploads/wall.webp',
-          'javascript:alert(1)',
-        ],
+        favoriteWallpapers: ['curated-01', '/uploads/wall.webp', 'javascript:alert(1)'],
       },
     });
 
@@ -249,7 +245,13 @@ describe('bookmarks Netscape HTML & JSON config import/export', () => {
       ['array-entry'],
       { id: 'empty-text', text: '   ', done: false },
       { id: 999, text: '  修复待办白屏  ', done: 'true', priority: 'invalid-prio', createdAt: '' },
-      { id: 'todo-valid', text: '正常高优任务', done: true, priority: 'high', createdAt: '2026-12-08T00:00:00Z' },
+      {
+        id: 'todo-valid',
+        text: '正常高优任务',
+        done: true,
+        priority: 'high',
+        createdAt: '2026-12-08T00:00:00Z',
+      },
     ];
 
     const cleaned = sanitizeTodoItems(dirtyTodos);

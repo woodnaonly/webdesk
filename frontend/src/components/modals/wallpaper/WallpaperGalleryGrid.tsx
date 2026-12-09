@@ -115,9 +115,7 @@ export const WallpaperImageGrid: React.FC<WallpaperImageGridProps> = ({
                 });
               }}
               className={`w-7 h-7 rounded-full backdrop-blur-md flex items-center justify-center transition-colors cursor-pointer ${
-                fav
-                  ? 'bg-rose-500 text-white'
-                  : 'bg-black/45 text-white hover:bg-rose-500/90'
+                fav ? 'bg-rose-500 text-white' : 'bg-black/45 text-white hover:bg-rose-500/90'
               }`}
             >
               <Heart className={`w-3.5 h-3.5 ${fav ? 'fill-current' : ''}`} />
@@ -309,9 +307,7 @@ export const FavoritesGalleryPanel: React.FC<FavoritesGalleryPanelProps> = ({
     ) : favorites.length === 0 ? (
       <div className="py-20 text-center space-y-2">
         <Heart className="w-10 h-10 mx-auto text-[var(--mac-text-secondary)]/40" />
-        <div className="text-sm font-medium text-[var(--mac-text-primary)]">
-          还没有收藏任何壁纸
-        </div>
+        <div className="text-sm font-medium text-[var(--mac-text-primary)]">还没有收藏任何壁纸</div>
         <div className="text-xs text-[var(--mac-text-secondary)]">
           在「必应壁纸」「精选壁纸」或上传本地壁纸后即可在此快速切换
         </div>
@@ -331,9 +327,7 @@ export const FavoritesGalleryPanel: React.FC<FavoritesGalleryPanelProps> = ({
               }`}
               style={isColor ? { background: fav.url } : { background: '#1e293b' }}
             >
-              {!isColor && (
-                <WallpaperThumbImg rawSrc={fav.thumbnail || fav.url} alt={fav.title} />
-              )}
+              {!isColor && <WallpaperThumbImg rawSrc={fav.thumbnail || fav.url} alt={fav.title} />}
               <button
                 type="button"
                 title="取消收藏"

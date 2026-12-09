@@ -46,9 +46,7 @@ function resolveZonedTime(
   showSeconds: boolean,
 ): ResolvedZonedTime {
   const safeTz =
-    !timezone || timezone === 'local'
-      ? Intl.DateTimeFormat().resolvedOptions().timeZone
-      : timezone;
+    !timezone || timezone === 'local' ? Intl.DateTimeFormat().resolvedOptions().timeZone : timezone;
 
   let year = now.getFullYear();
   let month = now.getMonth() + 1;
@@ -97,7 +95,13 @@ function resolveZonedTime(
   const targetDayUtc = Date.UTC(year, month - 1, day);
   const diffDays = Math.round((targetDayUtc - localDayUtc) / 86_400_000);
   const dayDiffLabel =
-    diffDays === 0 ? '今天' : diffDays === 1 ? '明天' : diffDays === -1 ? '昨天' : `${month}/${day}`;
+    diffDays === 0
+      ? '今天'
+      : diffDays === 1
+        ? '明天'
+        : diffDays === -1
+          ? '昨天'
+          : `${month}/${day}`;
 
   const dateLabel = `${month}月${day}日 ${weekdayShort}`.trim();
   const isDaytime = hour24 >= 6 && hour24 < 18;
@@ -135,7 +139,12 @@ const AnalogClockDial: React.FC<{
   const handColor = isDaytime ? '#0f172a' : '#f8fafc';
 
   return (
-    <svg width={sizePx} height={sizePx} viewBox={`0 0 ${sizePx} ${sizePx}`} className="shrink-0 drop-shadow-sm">
+    <svg
+      width={sizePx}
+      height={sizePx}
+      viewBox={`0 0 ${sizePx} ${sizePx}`}
+      className="shrink-0 drop-shadow-sm"
+    >
       <circle
         cx={cx}
         cy={cy}
@@ -219,15 +228,12 @@ export const WorldClockWidget: React.FC<WorldClockWidgetProps> = ({ item }) => {
   const defaultPresetLabel =
     PRESET_TIMEZONES.find((p) => p.tz === timezone)?.label ??
     (timezone === 'local' ? '本地时间' : timezone.split('/').pop()?.replace(/_/g, ' ') || '时钟');
-  const displayLabel = rawLabel && !(rawLabel === '本地时间' && timezone !== 'local')
-    ? rawLabel
-    : defaultPresetLabel;
+  const displayLabel =
+    rawLabel && !(rawLabel === '本地时间' && timezone !== 'local') ? rawLabel : defaultPresetLabel;
 
   const format24h = item.config?.format24h !== false;
   const dialStyle: DialStyle =
-    item.config?.dialStyle === 'analog' || item.config?.style === 'analog'
-      ? 'analog'
-      : 'digital';
+    item.config?.dialStyle === 'analog' || item.config?.style === 'analog' ? 'analog' : 'digital';
   const showSeconds =
     typeof item.config?.showSeconds === 'boolean'
       ? item.config.showSeconds
@@ -437,9 +443,7 @@ export const WorldClockWidget: React.FC<WorldClockWidgetProps> = ({ item }) => {
               <span className="text-white/50 shrink-0">· {zoned.dayDiffLabel}</span>
             </div>
             <div className="flex items-baseline gap-1 mt-0.5">
-              <span className="text-xl font-bold clock-tabular leading-none">
-                {zoned.timeText}
-              </span>
+              <span className="text-xl font-bold clock-tabular leading-none">{zoned.timeText}</span>
               {zoned.period && (
                 <span className="text-[10px] text-white/70 font-medium">{zoned.period}</span>
               )}
@@ -505,7 +509,9 @@ export const WorldClockWidget: React.FC<WorldClockWidgetProps> = ({ item }) => {
         onPointerDown={stopPointer}
         onClick={() => setPopoverOpen(true)}
         className={`w-full h-full flex ${
-          isWide ? 'flex-row items-center justify-around px-5' : 'flex-col items-center justify-between p-3'
+          isWide
+            ? 'flex-row items-center justify-around px-5'
+            : 'flex-col items-center justify-between p-3'
         } ${bgGradient} text-white select-none hover:brightness-108 transition cursor-pointer`}
         title="点击切换世界时钟城市与表盘样式"
       >
@@ -529,9 +535,7 @@ export const WorldClockWidget: React.FC<WorldClockWidgetProps> = ({ item }) => {
         ) : (
           <div className="flex items-baseline gap-1.5">
             <span
-              className={`font-bold clock-tabular leading-none ${
-                isWide ? 'text-4xl' : 'text-2xl'
-              }`}
+              className={`font-bold clock-tabular leading-none ${isWide ? 'text-4xl' : 'text-2xl'}`}
             >
               {zoned.timeText}
             </span>

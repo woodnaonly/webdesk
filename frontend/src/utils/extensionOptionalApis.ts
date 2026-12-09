@@ -84,11 +84,7 @@ interface OptionalChromeApis {
     getAll: (
       callback?: (result: ChromeManagementExtensionInfo[]) => void,
     ) => Promise<ChromeManagementExtensionInfo[]> | undefined;
-    setEnabled: (
-      id: string,
-      enabled: boolean,
-      callback?: () => void,
-    ) => Promise<void> | undefined;
+    setEnabled: (id: string, enabled: boolean, callback?: () => void) => Promise<void> | undefined;
     uninstall: (
       id: string,
       options?: { showConfirmDialog?: boolean },
@@ -109,9 +105,7 @@ function getOptionalChromeApis(): OptionalChromeApis | null {
  * Pure read-only check for optional extension permissions (`chrome.permissions.contains`).
  * Safe to call inside `useEffect` without consuming or requiring a user gesture.
  */
-export function hasExtensionPermission(
-  permission: 'bookmarks' | 'management',
-): Promise<boolean> {
+export function hasExtensionPermission(permission: 'bookmarks' | 'management'): Promise<boolean> {
   if (!isChromeExtension()) return Promise.resolve(false);
   const api = getOptionalChromeApis();
   if (!api?.permissions?.contains) {
@@ -163,10 +157,7 @@ function toDesktopLinkFromBookmark(node: ChromeBookmarkTreeNode): DesktopItem | 
   };
 }
 
-function collectBookmarkLinksRecursive(
-  nodes: ChromeBookmarkTreeNode[],
-  out: DesktopItem[],
-): void {
+function collectBookmarkLinksRecursive(nodes: ChromeBookmarkTreeNode[], out: DesktopItem[]): void {
   for (const node of nodes) {
     if (node.url) {
       const link = toDesktopLinkFromBookmark(node);

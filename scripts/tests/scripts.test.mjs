@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { Writable } from 'node:stream';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
@@ -14,16 +16,22 @@ import {
   createOnlineSqliteSnapshot,
   formatTimestamp,
   parseCliArgs as parseBackupArgs,
+  pruneExpiredBackups,
+  resolveUniqueBackupPaths,
+  writeChunk,
 } from '../backup-sqlite.mjs';
 import {
   SHARED_CONSTANT_SPECS,
   evalSafeIntExpr,
+  verifyPreloadStorageKeys,
+  verifyRuntimeDependencyParity,
   verifySharedConstants,
 } from '../check-shared-constants.mjs';
 import {
   buildChildEnv,
   buildServiceSpecs,
   parseCliArgs as parseDevAllArgs,
+  runServices,
   terminateChild,
 } from '../dev-all.mjs';
 import { initEnvFile, parseCliArgs as parseInitEnvArgs, renderEnvContent } from '../init-env.mjs';
@@ -38,8 +46,10 @@ import {
   applyRestore,
   checkActiveWalWrite,
   extractTarGzStream,
+  probeDatabaseExclusiveLock,
   verifyBackupArchive,
 } from '../restore-sqlite.mjs';
+import { buildCargoEnv, resolveCargoCommand, runCargo } from '../run-cargo.mjs';
 
 const testDir = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(testDir, '..', '..');
@@ -111,25 +121,47 @@ describe('lint-check.mjs: stripCommentsAndStrings & Rust toolchain parity', () =
     assert.match(stripped, /keepAfterRegex\(\)/);
   });
 
-  it('verifies 4-way Rust toolchain parity on repo and catches version drift', () => {
+  it('verifies 6-way Rust toolchain parity on repo (including README badges) and catches version drift', () => {
     const repoCheck = checkRustToolchainParity(rootDir);
     assert.equal(repoCheck.ok, true, repoCheck.errors.join('; '));
-    assert.equal(repoCheck.sources.length, 4);
+    assert.equal(repoCheck.sources.length, 6);
 
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'webdesk-rust-parity-'));
     try {
       fs.mkdirSync(path.join(tmpRoot, '.github', 'workflows'), { recursive: true });
-      fs.writeFileSync(path.join(tmpRoot, 'rust-toolchain.toml'), '[toolchain]\nchannel = "1.99.0"\n');
+      fs.writeFileSync(
+        path.join(tmpRoot, 'rust-toolchain.toml'),
+        '[toolchain]\nchannel = "1.99.0"\n',
+      );
       fs.writeFileSync(path.join(tmpRoot, 'Dockerfile'), 'ARG RUST_VERSION=1.98.0\n');
-      fs.writeFileSync(path.join(tmpRoot, '.github', 'workflows', 'ci.yml'), 'toolchain: 1.99.0\n');
+      fs.writeFileSync(
+        path.join(tmpRoot, '.github', 'workflows', 'ci.yml'),
+        "RUST_TOOLCHAIN: '1.99.0'\n",
+      );
       fs.writeFileSync(
         path.join(tmpRoot, '.github', 'workflows', 'release.yml'),
-        'toolchain: 1.99.0\n',
+        "RUST_TOOLCHAIN: '1.99.0'\n",
+      );
+      fs.writeFileSync(
+        path.join(tmpRoot, 'README.md'),
+        '[![Rust 1.99.0](https://img.shields.io/badge/Rust-1.99.0-CE422B)](rust-toolchain.toml)\n',
+      );
+      fs.writeFileSync(
+        path.join(tmpRoot, 'README_EN.md'),
+        '[![Rust 1.97.0](https://img.shields.io/badge/Rust-1.97.0-CE422B)](rust-toolchain.toml)\n',
       );
 
       const drift = checkRustToolchainParity(tmpRoot);
       assert.equal(drift.ok, false);
-      assert.match(drift.errors[0], /Dockerfile \(1\.98\.0\) !== rust-toolchain\.toml \(1\.99\.0\)/);
+      assert.equal(drift.errors.length, 2);
+      assert.match(
+        drift.errors[0],
+        /Dockerfile \(1\.98\.0\) !== rust-toolchain\.toml \(1\.99\.0\)/,
+      );
+      assert.match(
+        drift.errors[1],
+        /README_EN\.md \(1\.97\.0\) !== rust-toolchain\.toml \(1\.99\.0\)/,
+      );
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
@@ -425,6 +457,143 @@ describe('backup-sqlite.mjs & restore-sqlite.mjs: online WAL hot backup flow', (
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
+
+  it('prevents ENOSPC backpressure deadlock in writeChunk and avoids same-second filename collisions', async () => {
+    // Simulate a Writable stream that applies backpressure (write returns false) and then fails with ENOSPC
+    let pipeError = null;
+    const enospc = Object.assign(new Error('no space left on device'), { code: 'ENOSPC' });
+    const fakeStream = new Writable({
+      highWaterMark: 16,
+      write(_chunk, _enc, cb) {
+        setTimeout(() => {
+          pipeError = enospc;
+          fakeStream.destroy(enospc);
+          cb(enospc);
+        }, 15);
+      },
+    });
+    fakeStream.on('error', () => {});
+
+    const pipePromise = new Promise((resolve) => {
+      fakeStream.once('close', () => resolve());
+    });
+
+    await assert.rejects(
+      () => writeChunk(fakeStream, Buffer.alloc(64, 0x41), () => pipeError, pipePromise),
+      /no space left on device/,
+    );
+
+    // Verify collision-safe same-second backup path generation and retention pattern matching
+    const tmpOut = fs.mkdtempSync(path.join(os.tmpdir(), 'webdesk-backup-collision-'));
+    try {
+      const stamp = '20261209-010203';
+      const first = resolveUniqueBackupPaths(tmpOut, stamp);
+      assert.equal(path.basename(first.archivePath), `webdesk-full-${stamp}.tar.gz`);
+      fs.writeFileSync(first.archivePath, 'first');
+
+      const second = resolveUniqueBackupPaths(tmpOut, stamp);
+      assert.equal(path.basename(second.archivePath), `webdesk-full-${stamp}-001.tar.gz`);
+      fs.writeFileSync(second.archivePath, 'second');
+
+      const oldTime = new Date(Date.now() - 20 * 24 * 60 * 60 * 1000);
+      fs.utimesSync(first.archivePath, oldTime, oldTime);
+      fs.utimesSync(second.archivePath, oldTime, oldTime);
+      const pruned = pruneExpiredBackups(tmpOut, 14, false);
+      assert.equal(pruned.length, 2);
+    } finally {
+      fs.rmSync(tmpOut, { recursive: true, force: true });
+    }
+  });
+
+  it('detects live SQLite locks even with aged WAL and rolls back webdesk.db when uploads swap fails', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'webdesk-restore-rollback-'));
+    try {
+      const srcDir = path.join(tmpRoot, 'src');
+      const srcUploads = path.join(srcDir, 'uploads');
+      const backupsDir = path.join(tmpRoot, 'backups');
+      fs.mkdirSync(srcUploads, { recursive: true });
+      fs.mkdirSync(backupsDir, { recursive: true });
+
+      const srcDbPath = path.join(srcDir, 'webdesk.db');
+      const srcDb = new DatabaseSync(srcDbPath);
+      try {
+        srcDb.exec("CREATE TABLE t (v TEXT); INSERT INTO t VALUES ('restored-value');");
+      } finally {
+        srcDb.close();
+      }
+      fs.writeFileSync(path.join(srcUploads, 'a.txt'), 'upload-a');
+
+      const snapPath = path.join(backupsDir, 'snap.db');
+      await createOnlineSqliteSnapshot(srcDbPath, snapPath);
+      const archivePath = path.join(backupsDir, 'webdesk-full-20261209-000000.tar.gz');
+      await createFullTarGzArchive({
+        outTarGzPath: archivePath,
+        snapshotDbPath: snapPath,
+        uploadsDir: srcUploads,
+        timestampIso: '2026-12-09T00:00:00.000Z',
+      });
+
+      // 1. Live SQLite connection lock detection even when WAL mtime is older than 5s
+      const liveTargetDir = path.join(tmpRoot, 'live-target');
+      fs.mkdirSync(liveTargetDir, { recursive: true });
+      const liveDbPath = path.join(liveTargetDir, 'webdesk.db');
+      const liveDb = new DatabaseSync(liveDbPath);
+      try {
+        liveDb.exec(
+          "PRAGMA journal_mode = WAL; CREATE TABLE t (v TEXT); INSERT INTO t VALUES ('live');",
+        );
+        const liveWalPath = `${liveDbPath}-wal`;
+        if (fs.existsSync(liveWalPath)) {
+          const aged = new Date(Date.now() - 60_000);
+          fs.utimesSync(liveWalPath, aged, aged);
+        }
+        const lockProbe = await probeDatabaseExclusiveLock(liveDbPath);
+        assert.equal(lockProbe.locked, true);
+
+        const verifiedForLock = await verifyBackupArchive(archivePath, { keepStagingDir: true });
+        await assert.rejects(
+          () => applyRestore(verifiedForLock, archivePath, liveTargetDir, true),
+          /active SQLite database lock detected/,
+        );
+      } finally {
+        liveDb.close();
+      }
+
+      // 2. Rollback webdesk.db when uploads/ replacement throws
+      const rollbackDir = path.join(tmpRoot, 'rollback-target');
+      fs.mkdirSync(rollbackDir, { recursive: true });
+      const origDbPath = path.join(rollbackDir, 'webdesk.db');
+      const origDb = new DatabaseSync(origDbPath);
+      try {
+        origDb.exec("CREATE TABLE t (v TEXT); INSERT INTO t VALUES ('original-value');");
+      } finally {
+        origDb.close();
+      }
+
+      const verifiedForRollback = await verifyBackupArchive(archivePath, { keepStagingDir: true });
+      await assert.rejects(
+        () =>
+          applyRestore(verifiedForRollback, archivePath, rollbackDir, true, {
+            replaceUploadsFn: () => {
+              throw new Error('simulated uploads swap EPERM');
+            },
+          }),
+        /simulated uploads swap EPERM/,
+      );
+
+      // Verify webdesk.db was rolled back intact and no temp rollback file remains
+      const afterDb = new DatabaseSync(origDbPath, { readOnly: true });
+      const row = afterDb.prepare('SELECT v FROM t').get();
+      afterDb.close();
+      assert.equal(row.v, 'original-value');
+      assert.equal(
+        fs.readdirSync(rollbackDir).some((f) => f.startsWith('.webdesk.db.pre-restore-')),
+        false,
+      );
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('init-env.mjs: cross-platform .env & secret initializer', () => {
@@ -485,6 +654,48 @@ describe('init-env.mjs: cross-platform .env & secret initializer', () => {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
+
+  it('supports --port and --origin flags and keeps PORT and CORS_ORIGINS synchronized', () => {
+    const portOnlyOpts = parseInitEnvArgs(['--port=8080', '--http-local']);
+    assert.equal(portOnlyOpts.port, 8080);
+    assert.equal(portOnlyOpts.origin, null);
+
+    const template = [
+      'PORT=3000',
+      'JWT_SECRET=',
+      'AI_ENCRYPTION_KEY=',
+      'CORS_ORIGINS=http://localhost:3000,http://127.0.0.1:3000',
+    ].join('\n');
+
+    const portSynced = renderEnvContent(template, { port: 8080 });
+    assert.match(portSynced.content, /^PORT=8080$/m);
+    assert.match(
+      portSynced.content,
+      /^CORS_ORIGINS=http:\/\/localhost:8080,http:\/\/127\.0\.0\.1:8080$/m,
+    );
+
+    const originOpts = parseInitEnvArgs([
+      '--port=3001',
+      '--origin=https://desk.example.com/',
+      '--bind-loopback',
+    ]);
+    assert.equal(originOpts.port, 3001);
+    assert.equal(originOpts.origin, 'https://desk.example.com');
+
+    const originRendered = renderEnvContent(template, {
+      port: originOpts.port,
+      origin: originOpts.origin,
+    });
+    assert.match(originRendered.content, /^PORT=3001$/m);
+    assert.match(originRendered.content, /^CORS_ORIGINS=https:\/\/desk\.example\.com$/m);
+
+    assert.throws(() => parseInitEnvArgs(['--port=70000']), /Invalid --port/);
+    assert.throws(() => parseInitEnvArgs(['--origin=*']), /wildcard origins are forbidden/);
+    assert.throws(
+      () => parseInitEnvArgs(['--origin=ftp://example.com']),
+      /only http:\/\/ and https:\/\//,
+    );
+  });
 });
 
 describe('dev-all.mjs: cross-platform dev runner helpers', () => {
@@ -506,7 +717,10 @@ describe('dev-all.mjs: cross-platform dev runner helpers', () => {
       winSpecs.map((s) => s.name),
       ['backend', 'frontend', 'extension'],
     );
-    assert.equal(winSpecs.every((s) => s.shell === false), true);
+    assert.equal(
+      winSpecs.every((s) => s.shell === false),
+      true,
+    );
     assert.equal(winSpecs[0].command, 'cargo.exe');
     assert.equal(winSpecs[0].cwd, path.join('C:\\repo', 'backend'));
     assert.equal(winSpecs[1].command, 'C:\\Windows\\System32\\cmd.exe');
@@ -542,26 +756,115 @@ describe('dev-all.mjs: cross-platform dev runner helpers', () => {
     assert.equal(deduped.Path, 'C:\\Users\\tester\\.cargo\\bin;C:\\Windows\\System32');
 
     const killed = [];
-    terminateChild(
-      { pid: 4321, exitCode: null, signalCode: null, kill: () => {} },
-      'SIGTERM',
-      {
-        platform: 'linux',
-        killFn: (pid, sig) => killed.push([pid, sig]),
-      },
-    );
+    terminateChild({ pid: 4321, exitCode: null, signalCode: null, kill: () => {} }, 'SIGTERM', {
+      platform: 'linux',
+      killFn: (pid, sig) => killed.push([pid, sig]),
+    });
     assert.deepEqual(killed, [[-4321, 'SIGTERM']]);
 
     const spawned = [];
-    terminateChild(
-      { pid: 9876, exitCode: null, signalCode: null, kill: () => {} },
-      'SIGINT',
+    let attachedErrorHandler = false;
+    terminateChild({ pid: 9876, exitCode: null, signalCode: null, kill: () => {} }, 'SIGINT', {
+      platform: 'win32',
+      spawnFn: (cmd, args) => {
+        spawned.push([cmd, args]);
+        const emitter = new EventEmitter();
+        const origOn = emitter.on.bind(emitter);
+        emitter.on = (ev, fn) => {
+          if (ev === 'error') attachedErrorHandler = true;
+          return origOn(ev, fn);
+        };
+        return emitter;
+      },
+    });
+    assert.deepEqual(spawned, [['taskkill', ['/pid', '9876', '/T', '/F']]]);
+    assert.equal(attachedErrorHandler, true);
+  });
+
+  it('exits with non-zero code on child ENOENT instead of silently exiting 0', async () => {
+    const stderrChunks = [];
+    const stdoutChunks = [];
+    const exitCode = await runServices(
+      [
+        {
+          name: 'backend',
+          color: '',
+          command: 'definitely-nonexistent-webdesk-binary-xyz',
+          args: [],
+          cwd: rootDir,
+        },
+      ],
       {
-        platform: 'win32',
-        spawnFn: (cmd, args) => spawned.push([cmd, args]),
+        registerSignals: false,
+        useColor: false,
+        stdout: { write: (s) => stdoutChunks.push(s) },
+        stderr: { write: (s) => stderrChunks.push(s) },
+        spawnFn: () => {
+          const fakeChild = new EventEmitter();
+          fakeChild.stdout = null;
+          fakeChild.stderr = null;
+          fakeChild.exitCode = null;
+          fakeChild.signalCode = null;
+          fakeChild.kill = () => {};
+          queueMicrotask(() => {
+            fakeChild.emit('error', Object.assign(new Error('spawn ENOENT'), { code: 'ENOENT' }));
+          });
+          return fakeChild;
+        },
       },
     );
-    assert.deepEqual(spawned, [['taskkill', ['/pid', '9876', '/T', '/F']]]);
+
+    assert.equal(exitCode, 1);
+    assert.match(stderrChunks.join(''), /Failed to start/);
+    // Reset process.exitCode modified by runServices during test
+    process.exitCode = 0;
+  });
+});
+
+describe('run-cargo.mjs: cross-platform cargo auto-discovery', () => {
+  it('resolves cargo from %USERPROFILE%\\.cargo\\bin on Windows and $CARGO_HOME/bin on POSIX', async () => {
+    const winCmd = resolveCargoCommand(
+      { USERPROFILE: 'C:\\Users\\dev' },
+      {
+        platform: 'win32',
+        existsSync: (p) => p === 'C:\\Users\\dev\\.cargo\\bin\\cargo.exe',
+      },
+    );
+    assert.equal(winCmd, 'C:\\Users\\dev\\.cargo\\bin\\cargo.exe');
+
+    const winEnv = buildCargoEnv(
+      { Path: 'C:\\Windows\\System32', USERPROFILE: 'C:\\Users\\dev' },
+      {
+        platform: 'win32',
+        existsSync: (p) => p === 'C:\\Users\\dev\\.cargo\\bin',
+      },
+    );
+    assert.equal(winEnv.Path, 'C:\\Users\\dev\\.cargo\\bin;C:\\Windows\\System32');
+
+    const posixCmd = resolveCargoCommand(
+      { CARGO_HOME: '/opt/cargo', HOME: '/home/dev' },
+      {
+        platform: 'linux',
+        existsSync: (p) => p === '/opt/cargo/bin/cargo',
+      },
+    );
+    assert.equal(posixCmd, '/opt/cargo/bin/cargo');
+
+    const missingResult = await runCargo(['--version'], {
+      platform: 'linux',
+      existsSync: () => false,
+      spawnFn: () => {
+        const fakeChild = new EventEmitter();
+        queueMicrotask(() => {
+          fakeChild.emit(
+            'error',
+            Object.assign(new Error('spawn cargo ENOENT'), { code: 'ENOENT' }),
+          );
+        });
+        return fakeChild;
+      },
+    });
+    assert.equal(missingResult.code, 1);
   });
 });
 
@@ -578,6 +881,69 @@ describe('check-shared-constants.mjs & pnpm catalog parser', () => {
     const repoResult = verifySharedConstants(rootDir);
     assert.equal(repoResult.ok, true, repoResult.errors.join('; '));
     assert.equal(repoResult.verified.length, SHARED_CONSTANT_SPECS.length);
+
+    const preloadRepo = verifyPreloadStorageKeys(rootDir);
+    assert.equal(preloadRepo.ok, true, preloadRepo.errors.join('; '));
+
+    const runtimeDepsRepo = verifyRuntimeDependencyParity(rootDir);
+    assert.equal(runtimeDepsRepo.ok, true, runtimeDepsRepo.errors.join('; '));
+  });
+
+  it('detects extension/public/preload.js storage key drift and frontend/extension runtime dependency drift', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'webdesk-preload-deps-drift-'));
+    try {
+      fs.mkdirSync(path.join(tmpRoot, 'packages', 'shared', 'src'), { recursive: true });
+      fs.mkdirSync(path.join(tmpRoot, 'extension', 'public'), { recursive: true });
+      fs.mkdirSync(path.join(tmpRoot, 'frontend'), { recursive: true });
+
+      fs.writeFileSync(
+        path.join(tmpRoot, 'packages', 'shared', 'src', 'constants.ts'),
+        [
+          'export const WEB_STORAGE_KEYS = {',
+          "  BOUND_USER_ID: 'webdesk_bound_user_id_v1',",
+          "  USER_CONFIG_PREFIX: 'webdesk_user_config_v1:',",
+          "  AI_SESSIONS_USER_PREFIX: 'webdesk_ai_sessions_v1:',",
+          "  AI_CONFIG_USER_PREFIX: 'webdesk_ai_config_v1:',",
+          '} as const;',
+          'export const EXTENSION_STORAGE_KEYS = {',
+          "  SERVER_URL: 'webdesk_server_url',",
+          "  AUTH_TOKEN: 'webdesk_auth_token',",
+          "  AUTH_STORAGE_MODE: 'webdesk_auth_storage_mode',",
+          '} as const;',
+        ].join('\n'),
+        'utf8',
+      );
+      fs.writeFileSync(
+        path.join(tmpRoot, 'extension', 'public', 'preload.js'),
+        [
+          "var PRELOAD_LOCAL_KEYS = ['webdesk_server_url', 'wrong_token_key', 'webdesk_auth_storage_mode'];",
+          "var PRELOAD_SESSION_KEYS = ['webdesk_auth_token'];",
+          "var BOUND_USER_ID_KEY = 'webdesk_bound_user_id_v1';",
+          "var SESSION_PRIVACY_PREFIXES = ['webdesk_user_config_v1:', 'webdesk_ai_sessions_v1:', 'webdesk_ai_config_v1:'];",
+        ].join('\n'),
+        'utf8',
+      );
+      fs.writeFileSync(
+        path.join(tmpRoot, 'frontend', 'package.json'),
+        JSON.stringify({ dependencies: { react: 'catalog:', zustand: 'catalog:' } }),
+        'utf8',
+      );
+      fs.writeFileSync(
+        path.join(tmpRoot, 'extension', 'package.json'),
+        JSON.stringify({ dependencies: { react: 'catalog:' } }),
+        'utf8',
+      );
+
+      const preloadDrift = verifyPreloadStorageKeys(tmpRoot);
+      assert.equal(preloadDrift.ok, false);
+      assert.match(preloadDrift.errors[0], /PRELOAD_LOCAL_KEYS/);
+
+      const depsDrift = verifyRuntimeDependencyParity(tmpRoot);
+      assert.equal(depsDrift.ok, false);
+      assert.match(depsDrift.errors[0], /zustand/);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
   });
 
   it('scans packages/shared/src/constants.ts seamlessly and detects Rust constant drift', () => {

@@ -10,11 +10,12 @@
 ## 1. 全局约定
 
 ### 1.1 基础路径、编码与请求追踪
-- 所有 REST API 统一挂载在 `/api/v1` 前缀下。
+- 所有 REST API 统一挂载在 `/api/v1` 前缀下；当存在前端 SPA 构建产物（`FRONTEND_DIST_DIR/index.html`）时，未知的 `/api/v1/*` 路径仍由独立 API Fallback 统一返回 JSON `404`（`{ "code": 404, "message": "接口不存在" }`），绝不会误回退为 `index.html`。
 - 静态上传文件挂载在 `/uploads/{filename}`，并强制附加沙箱安全响应头：`Content-Security-Policy: default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox` 与 `X-Content-Type-Options: nosniff`。
+- 主站页面与 API 响应统一附加基线安全响应头（含 `Content-Security-Policy`、`Permissions-Policy`、`X-Content-Type-Options: nosniff`、`Referrer-Policy`）；SPA 静态托管采用分级缓存策略（`index.html` 使用 `Cache-Control: no-cache`，带内容哈希的 `/assets/*` 使用 `Cache-Control: public, max-age=31536000, immutable`）。
 - 字符编码统一为 **UTF-8（无 BOM）**；JSON 响应头为 `Content-Type: application/json; charset=utf-8`。
 - **请求追踪头（`x-request-id`）**：所有 HTTP 响应统一返回 `x-request-id` 响应头。若客户端请求头携带合法可见 ASCII `x-request-id`（长度 `1..=64`），后端原样复用并回传；否则自动生成 UUIDv4 并打入服务端结构化 `tracing` 日志 span。
-- 时间戳统一使用 ISO-8601 UTC 字符串（例如 `2026-12-07T09:00:00Z`）。
+- 时间戳统一使用固定宽度 ISO-8601 UTC 字符串（含毫秒，例如 `2026-12-07T09:00:00.000Z`）。
 - JSON 字段命名统一使用 **`camelCase`**；SQLite 表列名统一使用 **`snake_case`**。
 
 ### 1.2 统一响应信封（Envelope）与请求体限制
@@ -49,9 +50,12 @@
 | 409 | `409` | 资源冲突（用户名/邮箱已存在或乐观锁 `expectedVersion` 版本冲突） |
 | 413 | `413` | 请求体或上传文件超出大小限制（JSON > 1MB 或上传文件 > 10MB） |
 | 422 | `422` | 语义校验失败（如不支持的文件类型、Magic Bytes 不匹配或不安全 SVG） |
-| 429 | `429` | 请求过于频繁（触发登录/注册防爆破或公开/代理接口滑动窗口限流） |
+| 429 | `429` | 请求过于频繁（触发登录/注册防爆破或公开/写操作/代理接口滑动窗口限流，响应附带 `Retry-After: 60`） |
 | 500 | `500` | 服务器内部错误（客户端统一收到脱敏提示 `"服务器内部错误"`） |
 | 502 | `502` | 上游代理服务不可用（客户端统一收到脱敏提示 `"上游服务请求失败，请稍后重试"`） |
+| 503 | `503` | 服务降级或数据库忙超时（如 `/api/v1/health` 探测到磁盘/DB 不可写，或 SQLite 连接池/写锁超时并附带 `Retry-After: 5`） |
+
+> **限流作用域说明**：后端内置的分片滑动窗口限流器驻留在单实例进程内存中（适配 WebDesk 单实例 SQLite WAL 架构，零外部 Redis 依赖，重启后窗口清零）。如需多节点/边缘防护或更细粒度 WAF 策略，建议在前端反向代理（Nginx / Caddy / Traefik / Cloudflare）叠加边缘限流。
 
 ### 1.4 认证传输方式与 Token 版本吊销机制
 支持以下两种方式（后端中间件按顺序优先读取 `Authorization`，若无则读取 Cookie）：
@@ -69,6 +73,7 @@ JWT 使用 **HS256** 签名，Payload 结构包含与 `users.token_version` 绑�
 }
 ```
 - **服务端即时吊销机制（`users.token_version`）**：`AuthUser` 中间件每次鉴权时校验 JWT 中的 `ver` 是否严格等于数据库当前 `users.token_version`。当用户执行 **修改密码（`PUT /api/v1/user/password`）** 或在已登录状态下调用 **退出登录（`POST /api/v1/auth/logout`）** 时，后端原子执行 `token_version = token_version + 1`，此前签发的所有 Cookie 与 Bearer Token 立即失效。
+- **Cookie 状态变更 CSRF 校验**：当写请求通过 `HttpOnly` Cookie 认证（未携带 `Authorization: Bearer`）时，后端校验 `Origin` 头必须命中 `CORS_ORIGINS` / `ALLOWED_EXTENSION_IDS` 白名单，**或满足严格同源条件**（`Origin` 的 host+port 与请求 `Host` 头严格一致，且当请求携带 `Sec-Fetch-Site` 头时其值必须为 `same-origin`）。
 
 ### 1.5 环境变量（Backend）
 | 变量名 | 默认值 | 说明 |
@@ -81,11 +86,15 @@ JWT 使用 **HS256** 签名，Payload 结构包含与 `users.token_version` 绑�
 | `UPLOAD_DIR` | `data/uploads` | 上传图片保存目录（Docker 容器内默认为 `/app/data/uploads`；启动期 fail-fast 校验可写性，暂存文件写入同级 `.<basename>_tmp` 目录） |
 | `FRONTEND_DIST_DIR` | `../frontend/dist` | 前端构建产物目录（Docker 容器内为 `/app/frontend-dist`；存在 `index.html` 时自动挂载 SPA 静态服务与 History 回退） |
 | `PRESETS_PATH` | `../docs/presets.json` | 可选预置种子 JSON 覆盖路径；未设置或磁盘未找到时自动使用编译期 `include_str!` 内嵌的 `docs/presets.json` |
-| `JWT_SECRET` | 开发默认值（生产强制校验） | HS256 JWT 签名密钥；非回环 `HOST`、生产模式或 `TRUST_PROXY_HEADERS=true` 时必须为非默认值、长度 **>= 32 字节** 且不得与 `AI_ENCRYPTION_KEY` 相同 |
+| `JWT_SECRET` | 开发默认值（生产强制校验） | HS256 JWT 签名密钥；非回环 `HOST`、生产模式或 `TRUST_PROXY_HEADERS=true` 时必须为非默认值、长度 **>= 32 字节** 且不得与 `AI_ENCRYPTION_KEY` 相同（亦支持通过 `JWT_SECRET_FILE` 从 Docker Secrets 文件读取） |
+| `JWT_SECRET_FILE` | 空 | 可选 Docker Secrets 密钥文件路径；当 `JWT_SECRET` 未直接设置时自动读取并修剪首尾空白 |
+| `JWT_SECRET_PREVIOUS` | 空 | 可选上一代 JWT 密钥（亦支持 `JWT_SECRET_PREVIOUS_FILE`），用于密钥无停机轮换期间继续验签旧会话 Token |
 | `JWT_EXPIRES_DAYS` | `7` | Token 有效天数（合法范围 `1..=365`） |
-| `AI_ENCRYPTION_KEY` | 开发默认值（生产强制校验） | 经 SHA-256 派生 32 字节 AES-256-GCM 密钥（兼容别名 `ENCRYPTION_KEY`）；严格模式下同样必须为非默认值、长度 **>= 32 字节** 且不得与 `JWT_SECRET` 相同 |
+| `AI_ENCRYPTION_KEY` | 开发默认值（生产强制校验） | 经 SHA-256 派生 32 字节 AES-256-GCM 密钥（兼容别名 `ENCRYPTION_KEY`）；严格模式下同样必须为非默认值、长度 **>= 32 字节** 且不得与 `JWT_SECRET` 相同（亦支持通过 `AI_ENCRYPTION_KEY_FILE` 从 Docker Secrets 文件读取） |
+| `AI_ENCRYPTION_KEY_FILE` | 空 | 可选 Docker Secrets 密钥文件路径；当 `AI_ENCRYPTION_KEY` 未直接设置时自动读取 |
+| `AI_ENCRYPTION_KEY_PREVIOUS` | 空 | 可选上一代 AI 主密钥（亦支持 `AI_ENCRYPTION_KEY_PREVIOUS_FILE`），旧密文或 v1 密文在下次访问时自动解密并透明升级为新密钥 v2 AAD 密文 |
 | `COOKIE_SECURE` | `false` | HTTPS 部署时设为 `true`（Docker Compose 默认 `true`；本机或局域网纯 HTTP 测试 Compose 时需设为 `false`） |
-| `CORS_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173` | 允许跨域访问的 Web 来源白名单（英文逗号分隔，严禁包含 `*`） |
+| `CORS_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173` | 允许跨域访问的 Web 来源白名单，同时用于 Cookie 状态变更 CSRF 校验（英文逗号分隔，严禁包含 `*`；严格同源请求会自动放行） |
 | `ALLOWED_EXTENSION_IDS` | `gcjapfhfjkajhphodmbapdfgafoodajg` | 生产模式下允许跨域访问的 `chrome-extension://` / `moz-extension://` 扩展 ID 白名单（英文逗号分隔） |
 | `ALLOW_REGISTRATION` | `true` | 是否开放新用户注册；设为 `false` 时 `POST /api/v1/auth/register` 返回 HTTP `403`（适合个人私有自托管在建号后关闭注册） |
 | `MAX_USERS` | 空（不限制） | 可选最大注册用户数硬上限（正整数）；达到上限时 `POST /api/v1/auth/register` 返回 HTTP `403` |
@@ -95,13 +104,16 @@ JWT 使用 **HS256** 签名，Payload 结构包含与 `users.token_version` 绑�
 | `UPLOAD_RATE_LIMIT_PER_MIN` | `20` | 单用户/客户端每分钟调用 `POST /api/v1/upload` 文件上传接口的滑动窗口请求上限（默认 `20`，超限返回 HTTP `429`） |
 | `ARGON2_MAX_CONCURRENCY` | `6` | Argon2id 密码哈希与校验全局并发信号量上限（合法范围 `1..=64`，默认 `6`），避免高并发登录/注册请求导致 CPU 与内存抖动 |
 | `AI_REQUIRE_AUTH_FOR_PROXY` | 生产/严格模式 `true`（开发模式 `false`） | 是否要求携带有效登录凭证才能调用 `POST /api/v1/ai/chat` 代理接口；开启后未登录请求直接返回 HTTP `401`，防止公网匿名滥用代理并发与带宽 |
-| `AI_CHAT_RATE_LIMIT_PER_MIN` | `30` | 单客户端 IP 每分钟调用 `POST /api/v1/ai/chat` 对话代理接口的滑动窗口请求上限（超限返回 HTTP `429`） |
+| `AI_CHAT_RATE_LIMIT_PER_MIN` | `30` | `POST /api/v1/ai/chat` 每分钟滑动窗口请求上限（已登录按用户隔离计数，匿名按客户端 IP 计数；超限返回 HTTP `429`） |
 | `AI_MAX_CONCURRENT_STREAMS` | `32` | `POST /api/v1/ai/chat` 全局最大并发连接数上限（同时覆盖 `stream: true` 与 `stream: false`，超出立即无阻塞返回 HTTP `429`） |
 | `DIRECTORY_PROXY_RATE_LIMIT_PER_MIN` | `60` | 单客户端 IP 每分钟调用 `/api/v1/directory/fetch-icon` 与 `/api/v1/directory/check-embed` 站点探测接口的滑动窗口请求上限（超限返回 HTTP `429`） |
-| `AI_ALLOW_LOCAL_BASE_URL` | `false` | 是否允许 AI 代理请求本机/内网地址（默认 `false` 严格阻断内网探测防 SSRF；仅本机连接本地 Ollama / LM Studio 时按需设为 `true`） |
+| `AI_ALLOW_LOCAL_BASE_URL` | `false` | 是否允许 AI 代理通过 `http://` 访问本机回环或白名单内网地址（非本地公网地址强制要求 `https://`；公网部署务必保持 `false`） |
 | `AI_ALLOWED_LOCAL_PORTS` | `11434,1234` | 当 `AI_ALLOW_LOCAL_BASE_URL=true` 时允许访问的本机/内网目标端口白名单（英文逗号分隔，默认仅放行 Ollama `11434` 与 LM Studio `1234`） |
-| `DAILY_HOT_API_URL` | 空（未配置） | 可选外置 `DailyHotApi` 实例地址（例如 `http://localhost:6688`）；配置后 `/api/v1/widgets/hot` 优先请求该实例，未配置或上游不可达时自动回退至 Rust 原生各平台直连抓取 |
+| `AI_ALLOWED_LOCAL_HOSTS` | 空（仅回环） | 当 `AI_ALLOW_LOCAL_BASE_URL=true` 时额外放行的内网主机名或 IP 白名单（英文逗号分隔，例如 `host.docker.internal,192.168.1.50`） |
+| `DAILY_HOT_API_URL` | 空（未配置） | 可选外置 `DailyHotApi` 实例地址（例如 `http://dailyhot:6688`）；启动时校验，允许 Docker/私网容器通信，仍拦截链路本地/云元数据 IP（`169.254.0.0/16`、`fe80::/10`、`metadata.google.internal`、`0.0.0.0`）；未配置或不可达时自动回退 Rust 原生直连抓取 |
 | `RUST_LOG` | `info` | 服务端日志输出级别（`trace \| debug \| info \| warn \| error`，兼容 `tracing_subscriber::EnvFilter` 模块级过滤语法） |
+| `LOG_FORMAT` | `text` | 服务端日志输出格式：`text`（默认可读文本）或 `json`（单行结构化 JSON 日志） |
+| `METRICS_TOKEN` | 空（关闭） | 可选 Prometheus 文本指标端点鉴权令牌；留空时 `/metrics` 与 `/api/v1/metrics` 返回 HTTP `404`，配置后支持通过 `Authorization: Bearer <token>` 或 `X-Metrics-Token: <token>` 采集指标 |
 
 ---
 
@@ -330,18 +342,24 @@ export interface DesktopConfig {
 
 ## 3. REST API 接口规范
 
-### 3.0 健康检查
+### 3.0 健康检查与可选 Prometheus 指标
 - **`GET /api/v1/health`**（公开）
-- 响应 `data`（保持 HTTP `200` 向后兼容，并附带 SQLite 与上传目录可写性探测状态）：
+- 探测 SQLite 写入能力与上传目录写入能力（内部采用 10 秒单飞 TTL 缓存并在隔离暂存目录写入 `.write-probe-*`，防止高频探针引发 IOPS 放大）：
+  - 当 `dbWritable === true && uploadDirWritable === true` 时返回 **HTTP `200`**，`{ "code": 0, "data": { "status": "ok", ... }, "message": "ok" }`；
+  - 当任一探测失败（`!dbWritable || !uploadDirWritable`）时返回 **HTTP `503 Service Unavailable`**，`{ "code": 503, "data": { "status": "degraded", ... }, "message": "degraded" }`（内置 `--healthcheck` 探针亦严格要求 HTTP `200` 才判定容器健康）。
+- 正常响应 `data`（HTTP `200`）：
 ```json
 {
   "status": "ok",
   "version": "1.0.0",
-  "time": "2026-12-08T09:00:00Z",
+  "time": "2026-12-08T09:00:00.000Z",
   "dbWritable": true,
-  "uploadsWritable": true
+  "uploadDirWritable": true
 }
 ```
+- **`GET /metrics` / `GET /api/v1/metrics`**（可选，受 `METRICS_TOKEN` 门控）：
+  - 未配置 `METRICS_TOKEN` 时直接返回 HTTP `404`；
+  - 配置后需携带 `Authorization: Bearer <METRICS_TOKEN>` 或 `X-Metrics-Token: <METRICS_TOKEN>`（不匹配返回 HTTP `401`），返回 Prometheus 文本格式的请求、缓存、SQLite、AI 并发流与限流指标。
 
 ---
 
@@ -427,7 +445,7 @@ export interface DesktopConfig {
 }
 ```
 - 行为说明：
-  - 校验当前登录用户的 `currentPassword`（校验失败返回 HTTP `401`，并纳入认证失败防爆破限流）；
+  - 校验当前登录用户的 `currentPassword`（校验失败返回 HTTP `400`，并纳入认证失败防爆破限流与并发防 TOCTOU 保护）；
   - 校验通过后在数据库事务中删除 `users` 记录（外键 `ON DELETE CASCADE` 自动级联清除 `user_configs`、`config_backups`、`wallpaper_favorites`、`ai_user_settings`），并将该用户关联的 `uploads` 记录置空 `user_id = NULL`（或直接标记供孤儿上传物理回收任务清理磁盘文件）；
   - 同步清除 `webdesk_token` Cookie 并吊销当前会话缓存，使此前签发的全部 Token 立即失效。
 - 响应 `data`：`{ "deleted": true }`。
@@ -546,7 +564,7 @@ export interface DesktopConfig {
 
 ### 3.4 网址导航目录与预置（Directory & Presets）
 
-#### 1) 获取导航分类与职业标签 `GET /api/v1/directory/categories`（公开）
+#### 1) 获取导航分类与职业标签 `GET /api/v1/directory/categories`（公开，响应带 `Cache-Control: public, max-age=300`）
 - 返回 17 个一级导航分类 + 6 个职业子标签（推荐、产品经理、运营、设计师、编程、法律人）。
 - 响应 `data`：
 ```json
@@ -712,7 +730,7 @@ export interface DesktopConfig {
 }
 ```
 
-#### 2) 获取壁纸列表 `GET /api/v1/wallpapers/list?category=curated`（公开）
+#### 2) 获取壁纸列表 `GET /api/v1/wallpapers/list?category=curated`（公开，非 `bing` 预置分类带 `Cache-Control: public, max-age=300`）
 - Query 参数：`category`（默认 `curated`；传 `bing` 时后端代理必应每日壁纸 `HPImageArchive.aspx?format=js&idx=0&n=8&mkt=zh-CN` 并缓存 6 小时，离线时优雅回退精选壁纸；传 `solid` 返回纯色与渐变集合；传 `all` 返回全部预置壁纸）。
 - 响应 `data`：
 ```json
@@ -932,7 +950,7 @@ export interface DesktopConfig {
 }
 ```
   - 当 `useCloudKey: true` 时：强制校验用户已登录，从 `ai_user_settings` 读取并 AES-256-GCM 解密 `api_key_encrypted`，且**锁定使用云端已保存的 `baseUrl`（禁止请求体将 `baseUrl` 覆盖为不同 Origin 的第三方地址，防止云端密钥外泄）**。
-  - **SSRF 安全边界**：默认 `AI_ALLOW_LOCAL_BASE_URL=false` 时，自定义 `baseUrl` 仅允许 `https://` 且经过 `.no_proxy()` + DNS 解析级私网/回环/云元数据 IP 拦截、FQDN 尾点剥离、URL 凭据拦截并禁用跨主机重定向；仅在自托管显式开启 `AI_ALLOW_LOCAL_BASE_URL=true` 时允许连接本机 `http://localhost` / `127.0.0.1` 模型服务，且目标端口必须命中 `AI_ALLOWED_LOCAL_PORTS` 白名单（默认 `11434,1234`）。
+  - **SSRF 与传输安全边界**：所有非本地公网自定义 `baseUrl` **强制要求 `https://`**，并经过 `.no_proxy()` + DNS 解析级私网/回环/云元数据 IP 拦截、FQDN 尾点剥离、URL 凭据拦截并禁用跨主机重定向；仅在自托管显式开启 `AI_ALLOW_LOCAL_BASE_URL=true` 时允许通过 `http://` 访问本机回环（`localhost` / `127.0.0.1` / `::1`）或位于 `AI_ALLOWED_LOCAL_HOSTS` 白名单中的内网主机（如 `host.docker.internal` 或局域网模型服务器 IP），且目标端口必须命中 `AI_ALLOWED_LOCAL_PORTS` 白名单（默认 `11434,1234`）。
   - 后端转发至 `{baseUrl.trim_end_matches('/')}/chat/completions`（携带 `Authorization: Bearer {apiKey}`）。
 - 响应：
   - 当 `stream: true`（默认）：透传 SSE，响应头 `Content-Type: text/event-stream; charset=utf-8`，`Cache-Control: no-cache`，逐块转发 `data: {...}\n\n` 直至 `data: [DONE]\n\n`。
@@ -1034,7 +1052,7 @@ export interface DesktopConfig {
 - `0001_init`：初始化前 10 张基础业务表与基础索引；
 - `0002_users_token_version`：向下兼容历史库幂等补齐 `users.token_version` 列；
 - `0003_shares_and_indexes`：新增独立 `shares` 表（从 `cache_entries` 幂等迁移历史 `share:v1:%` 记录），补建 `idx_config_backups_user_source_created` 与上传配额覆盖索引 `idx_uploads_user_created_size`；
-- `0004_cache_and_index_cleanup`：补建 `idx_cache_entries_updated_at` 索引以加速缓存水位线淘汰，并移除已被 `idx_uploads_user_created_size` 完全覆盖的冗余索引 `idx_uploads_user`。
+- `0004_cache_and_index_cleanup`：补建 `idx_cache_entries_updated_at` 与 `idx_shares_created_at` 索引以加速缓存及分享表水位线淘汰，并移除已被 `idx_uploads_user_created_size` 完全覆盖的冗余索引 `idx_uploads_user`。
 
 ```sql
 -- 0. 数据库版本化迁移追踪表（由 db::run_migrations 幂等维护）
@@ -1187,6 +1205,8 @@ CREATE TABLE IF NOT EXISTS shares (
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_shares_expires ON shares(expires_at);
+-- 0004_cache_and_index_cleanup: 加速全局 10,000 行水位线淘汰查询
+CREATE INDEX IF NOT EXISTS idx_shares_created_at ON shares(created_at);
 ```
 
 ---

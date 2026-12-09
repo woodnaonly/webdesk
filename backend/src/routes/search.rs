@@ -1,10 +1,14 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 use axum::{
     extract::State,
     routing::{get, post},
     Json, Router,
 };
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -235,6 +239,21 @@ struct TranslateResponse {
     external_links: TranslateExternalLinks,
 }
 
+fn translate_lang_code_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9_-]{2,16}$").expect("valid translate lang regex"))
+}
+
+pub(crate) fn validate_translate_lang_code(code: &str, field_name: &str) -> AppResult<String> {
+    let trimmed = code.trim();
+    if !translate_lang_code_regex().is_match(trimmed) {
+        return Err(AppError::BadRequest(format!(
+            "翻译语言代码 {field_name} 格式无效（需为 2~16 位字母、数字、下划线或连字符）"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
 async fn translate_text(
     State(state): State<Arc<AppState>>,
     client_ip: ClientIp,
@@ -266,26 +285,20 @@ async fn translate_text(
     }
 
     let has_cjk = contains_cjk(&text);
-    let from = req
-        .from
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("auto")
-        .to_string();
-    let to = req
-        .to
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .unwrap_or_else(|| {
+    let from = match req.from.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw_from) => validate_translate_lang_code(raw_from, "from")?,
+        None => "auto".to_string(),
+    };
+    let to = match req.to.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw_to) => validate_translate_lang_code(raw_to, "to")?,
+        None => {
             if has_cjk {
                 "en".to_string()
             } else {
                 "zh-CN".to_string()
             }
-        });
+        }
+    };
     let provider = req
         .provider
         .as_deref()
@@ -509,13 +522,78 @@ fn build_translate_links(
     };
 
     TranslateExternalLinks {
-        baidu: format!("https://fanyi.baidu.com/#auto/{baidu_to}/{encoded}"),
+        baidu: format!(
+            "https://fanyi.baidu.com/#auto/{}/{encoded}",
+            encode_uri_component(baidu_to)
+        ),
         google: format!(
             "https://translate.google.com/?sl={}&tl={}&text={encoded}",
             encode_uri_component(from),
             encode_uri_component(to)
         ),
-        deepl: format!("https://www.deepl.com/translator#{deepl_from}/{deepl_to}/{encoded}"),
+        deepl: format!(
+            "https://www.deepl.com/translator#{}/{}/{encoded}",
+            encode_uri_component(deepl_from),
+            encode_uri_component(deepl_to)
+        ),
         youdao: "https://fanyi.youdao.com/".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_opensearch_suggestions_trims_filters_and_caps_at_10() {
+        let raw = r#"["rust", [" rust ", "", "axum", "tokio", "sqlx", "5", "6", "7", "8", "9", "10", "11", "12"]]"#;
+        let parsed = parse_opensearch_suggestions(raw);
+        assert_eq!(parsed.len(), 10);
+        assert_eq!(parsed[0], "rust");
+        assert_eq!(parsed[1], "axum");
+        assert!(parse_opensearch_suggestions("not-json").is_empty());
+        assert!(parse_opensearch_suggestions(r#"{"not":"array"}"#).is_empty());
+    }
+
+    #[test]
+    fn validate_translate_lang_code_enforces_strict_pattern() {
+        for valid in ["auto", "en", "zh-CN", "zh_Hans", "ja", "pt-BR"] {
+            assert_eq!(validate_translate_lang_code(valid, "from").unwrap(), valid);
+        }
+        for invalid in [
+            "",
+            "a",
+            "en&tl=fr",
+            "zh/../../etc",
+            "en?x=1",
+            "toolonglanguagecode123",
+            "zh cn",
+        ] {
+            assert!(
+                validate_translate_lang_code(invalid, "to").is_err(),
+                "expected invalid lang code {invalid:?} to fail"
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_mymemory_lang_and_external_links_encode_safely() {
+        assert_eq!(normalize_mymemory_lang("zh"), "zh-CN");
+        assert_eq!(normalize_mymemory_lang("ZH-HANT"), "zh-TW");
+        assert_eq!(normalize_mymemory_lang("en-US"), "en");
+        assert_eq!(normalize_mymemory_lang("jp"), "ja");
+        assert_eq!(normalize_mymemory_lang("kr"), "ko");
+        assert_eq!(normalize_mymemory_lang("it"), "it");
+
+        let links = build_translate_links("hello world & rust", "auto", "zh-CN", false);
+        assert!(links.baidu.starts_with("https://fanyi.baidu.com/#auto/zh/"));
+        assert!(links.baidu.contains("%26"));
+        assert!(links
+            .google
+            .starts_with("https://translate.google.com/?sl=auto&tl=zh-CN&text="));
+        assert!(links
+            .deepl
+            .starts_with("https://www.deepl.com/translator#en/zh/"));
+        assert_eq!(links.youdao, "https://fanyi.youdao.com/");
     }
 }

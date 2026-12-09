@@ -31,6 +31,49 @@ pub const MAX_CONCURRENT_ANON_AI_STREAMS: usize = 6;
 pub const MAX_CONCURRENT_ANON_AI_STREAMS_PER_IP: usize = 2;
 pub const ARGON2_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const MAX_SINGLEFLIGHT_LOCKS: usize = 4096;
+pub const HEALTH_PROBE_CACHE_TTL: Duration = Duration::from_secs(10);
+pub const SHUTDOWN_CLEANUP_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Lightweight zero-dependency atomic metrics counters for optional Prometheus `/metrics` export.
+#[derive(Debug, Default)]
+pub struct AppMetrics {
+    pub http_requests_total: AtomicU64,
+    pub http_requests_2xx: AtomicU64,
+    pub http_requests_3xx: AtomicU64,
+    pub http_requests_4xx: AtomicU64,
+    pub http_requests_5xx: AtomicU64,
+    pub http_rate_limited_total: AtomicU64,
+    pub cache_l1_hits: AtomicU64,
+    pub cache_l1_misses: AtomicU64,
+    pub cache_l2_hits: AtomicU64,
+    pub cache_l2_misses: AtomicU64,
+    pub ai_streams_started: AtomicU64,
+    pub ai_stream_errors: AtomicU64,
+}
+
+impl AppMetrics {
+    pub fn record_http_status(&self, status_code: u16) {
+        self.http_requests_total.fetch_add(1, Ordering::Relaxed);
+        match status_code {
+            200..=299 => {
+                self.http_requests_2xx.fetch_add(1, Ordering::Relaxed);
+            }
+            300..=399 => {
+                self.http_requests_3xx.fetch_add(1, Ordering::Relaxed);
+            }
+            400..=499 => {
+                self.http_requests_4xx.fetch_add(1, Ordering::Relaxed);
+                if status_code == 429 {
+                    self.http_rate_limited_total.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            500..=599 => {
+                self.http_requests_5xx.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+    }
+}
 
 const SINGLEFLIGHT_CLEANUP_THRESHOLD: usize = 256;
 // Kept in sync with `infra::rate_limit::MAX_REGISTERS_PER_WINDOW` (checked by contract_parity.rs).
@@ -167,6 +210,9 @@ pub struct AppState {
     pub ai_rate_limiter: ShardedRateLimiter,
     pub upload_rate_limiter: ShardedRateLimiter,
     pub write_rate_limiter: ShardedRateLimiter,
+    pub metrics: Arc<AppMetrics>,
+    pub started_at: Instant,
+    health_probe_cache: Mutex<Option<(Instant, bool)>>,
     shutdown_tx: watch::Sender<bool>,
     cleanup_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -192,8 +238,9 @@ impl AppState {
         let http_client = net_guard::build_general_http_client();
         let icon_http_client = net_guard::build_icon_http_client(5);
         let ai_http_client = net_guard::build_ai_http_client(false);
-        let ai_local_http_client = net_guard::build_ai_http_client(true);
-        let daily_hot_http_client = net_guard::build_ai_http_client(true);
+        let ai_local_http_client =
+            net_guard::build_ai_local_http_client(config.ai_allowed_local_hosts.clone());
+        let daily_hot_http_client = net_guard::build_daily_hot_http_client();
         let argon2_semaphore = Arc::new(Semaphore::new(config.argon2_max_concurrency.max(1)));
         let ai_stream_semaphore = Arc::new(Semaphore::new(config.max_concurrent_ai_streams.max(1)));
         let anon_ai_stream_semaphore =
@@ -226,6 +273,9 @@ impl AppState {
             ai_rate_limiter: ShardedRateLimiter::default(),
             upload_rate_limiter: ShardedRateLimiter::default(),
             write_rate_limiter: ShardedRateLimiter::default(),
+            metrics: Arc::new(AppMetrics::default()),
+            started_at: Instant::now(),
+            health_probe_cache: Mutex::new(None),
             shutdown_tx,
             cleanup_task: Mutex::new(None),
         }
@@ -239,11 +289,52 @@ impl AppState {
         *self.cleanup_task.lock().await = Some(handle);
     }
 
-    /// Gracefully stop background maintenance tasks before closing read and write SQLite pools in order.
+    /// Cached, serialized (singleflight) disk writability probe for `/api/v1/health`.
+    /// Probes the isolated upload temp directory (never writing probe files inside `ServeDir`'s `upload_dir`)
+    /// and caches the result for `HEALTH_PROBE_CACHE_TTL` (10s) to prevent unthrottled IOPS DoS.
+    pub async fn cached_upload_dir_writable(&self) -> bool {
+        let mut cache = self.health_probe_cache.lock().await;
+        let now = Instant::now();
+        if let Some((checked_at, writable)) = *cache {
+            if now.saturating_duration_since(checked_at) < HEALTH_PROBE_CACHE_TTL {
+                return writable;
+            }
+        }
+
+        let upload_dir = std::path::Path::new(&self.config.upload_dir);
+        let temp_dir = db::upload_temp_dir(upload_dir);
+        let upload_dir_ok = tokio::fs::metadata(upload_dir)
+            .await
+            .is_ok_and(|m| m.is_dir());
+        let writable = upload_dir_ok && crate::probe_dir_writable(&temp_dir).await.is_ok();
+        *cache = Some((Instant::now(), writable));
+        writable
+    }
+
+    pub async fn invalidate_health_probe_cache(&self) {
+        *self.health_probe_cache.lock().await = None;
+    }
+
+    /// Gracefully stop background maintenance tasks (with timeout guard), run `PRAGMA optimize`,
+    /// and close read and write SQLite pools in order.
     pub async fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
-        if let Some(handle) = self.cleanup_task.lock().await.take() {
-            let _ = handle.await;
+        if let Some(mut handle) = self.cleanup_task.lock().await.take() {
+            match tokio::time::timeout(SHUTDOWN_CLEANUP_JOIN_TIMEOUT, &mut handle).await {
+                Ok(_) => {}
+                Err(_) => {
+                    tracing::warn!(
+                        timeout_secs = SHUTDOWN_CLEANUP_JOIN_TIMEOUT.as_secs(),
+                        "Background cleanup task did not finish within shutdown timeout; aborting"
+                    );
+                    handle.abort();
+                }
+            }
+        }
+        if !self.db.is_closed() {
+            if let Err(err) = db::optimize_db(&self.db).await {
+                tracing::debug!(error = %err, "PRAGMA optimize during shutdown skipped");
+            }
         }
         self.read_db.close().await;
         self.db.close().await;
@@ -602,6 +693,9 @@ pub fn spawn_cache_cleanup_task(
                 Err(err) => {
                     tracing::warn!(error = %err, "Failed to cleanup orphaned upload files");
                 }
+            }
+            if let Err(err) = db::optimize_db(&state.db).await {
+                tracing::debug!(error = %err, "Periodic PRAGMA optimize failed");
             }
         }
     })

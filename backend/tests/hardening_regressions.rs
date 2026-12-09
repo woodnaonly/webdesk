@@ -251,9 +251,7 @@ async fn test_http_proxy_no_bypass_fqdn_trailing_dot_and_url_credentials_blocked
     assert!(validate_http_url_with_policy(&cred_loopback, true).is_err());
 
     // 2. SafeDnsResolver rejects trailing-dot FQDN hosts directly
-    let resolver = SafeDnsResolver {
-        allow_loopback: false,
-    };
+    let resolver = SafeDnsResolver::public_only();
     for host in [
         "localhost.",
         "sub.localhost.",

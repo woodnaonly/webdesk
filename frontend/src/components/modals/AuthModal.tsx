@@ -49,10 +49,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({ open, onClose }) => {
     onClose();
   }, [logout, onClose]);
 
-  const handleUploadAvatar = useCallback(
-    (file: File) => uploadApi.uploadImage(file, 'avatar'),
-    [],
-  );
+  const handleUploadAvatar = useCallback((file: File) => uploadApi.uploadImage(file, 'avatar'), []);
 
   const handleUpdatePassword = useCallback(
     async (payload: { currentPassword: string; newPassword: string }) => {

@@ -103,11 +103,31 @@ fn sanitize_shared_extra(extra: Option<Value>) -> Option<Value> {
     }
 }
 
-/// Server-side mandatory privacy stripping before persisting any shared `DesktopConfig`.
+fn is_safe_shared_upload_font_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with("/uploads/") || trimmed.len() <= "/uploads/".len() {
+        return false;
+    }
+    if trimmed.contains("..")
+        || trimmed.contains('\\')
+        || trimmed.to_ascii_lowercase().contains("%2e")
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    true
+}
+
+/// Server-side mandatory privacy & safety stripping before persisting any shared `DesktopConfig`.
 pub fn sanitize_shared_config(config: &mut DesktopConfig, include_notes_todos: bool) {
     config.search_history.clear();
     config.widget_data.weather_coords = None;
     config.extra = sanitize_shared_extra(config.extra.take());
+    if let Some(ref font_url) = config.settings.layout.custom_font_url {
+        if !is_safe_shared_upload_font_url(font_url) {
+            config.settings.layout.custom_font_url = None;
+        }
+    }
     if !include_notes_todos {
         config.widget_data.notes.clear();
         config.widget_data.todos.clear();
@@ -159,8 +179,8 @@ async fn create_share(
     }
 
     let now = Utc::now();
-    let now_str = now.to_rfc3339();
-    let expires_at = (now + ChronoDuration::seconds(ttl_secs)).to_rfc3339();
+    let now_str = db::format_utc_rfc3339(now);
+    let expires_at = db::format_utc_rfc3339(now + ChronoDuration::seconds(ttl_secs));
 
     for _ in 0..MAX_CODE_COLLISION_RETRIES {
         let code = generate_share_code();
@@ -227,7 +247,7 @@ async fn get_share(
         return Err(AppError::NotFound("分享码不存在或已过期".to_string()));
     }
 
-    let now_str = Utc::now().to_rfc3339();
+    let now_str = db::utc_now_rfc3339();
 
     let row: Option<(String, String)> = sqlx::query_as(
         "SELECT value_json, expires_at FROM shares WHERE code = ?1 AND expires_at > ?2",

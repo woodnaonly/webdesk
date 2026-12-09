@@ -100,11 +100,7 @@ export const SolidGradientPanel: React.FC<SolidGradientPanelProps> = ({
             <div
               key={item.id}
               onClick={() =>
-                onApply(
-                  item.type === 'gradient' ? 'gradient' : 'solid',
-                  item.url,
-                  item.url,
-                )
+                onApply(item.type === 'gradient' ? 'gradient' : 'solid', item.url, item.url)
               }
               className={`group relative aspect-[16/10] rounded-xl overflow-hidden cursor-pointer border-2 transition-all duration-200 hover:-translate-y-0.5 hover:shadow-md ${
                 active ? 'border-[#1890ff] ring-2 ring-[#1890ff]/35' : 'border-black/10'

@@ -22,8 +22,8 @@ use zeroize::Zeroizing;
 pub struct Claims {
     pub sub: String,
     pub username: String,
-    pub exp: usize,
-    pub iat: usize,
+    pub exp: u64,
+    pub iat: u64,
     #[serde(default)]
     pub ver: i64,
 }
@@ -132,8 +132,8 @@ pub fn sign_jwt_with_version(
     let claims = Claims {
         sub: user_id.to_string(),
         username: username.to_string(),
-        iat: now.timestamp() as usize,
-        exp: exp.timestamp() as usize,
+        iat: now.timestamp().max(0) as u64,
+        exp: exp.timestamp().max(0) as u64,
         ver: token_version,
     };
 
@@ -156,6 +156,24 @@ pub fn verify_jwt(token: &str, secret: &str) -> AppResult<Claims> {
     )
     .map(|data| data.claims)
     .map_err(|_| AppError::Unauthorized("未登录或登录已过期".to_string()))
+}
+
+/// Verify an HS256 JWT against `primary_secret`, falling back to `previous_secret` during key rotation.
+pub fn verify_jwt_with_fallback(
+    token: &str,
+    primary_secret: &str,
+    previous_secret: Option<&str>,
+) -> AppResult<Claims> {
+    match verify_jwt(token, primary_secret) {
+        Ok(claims) => Ok(claims),
+        Err(primary_err) => {
+            if let Some(prev) = previous_secret.filter(|p| !p.is_empty() && *p != primary_secret) {
+                verify_jwt(token, prev).or(Err(primary_err))
+            } else {
+                Err(primary_err)
+            }
+        }
+    }
 }
 
 const V2_SECRET_PREFIX: &str = "v2:";
@@ -320,6 +338,31 @@ pub fn decrypt_secret_with_aad_zeroizing(
     aad: &[u8],
 ) -> AppResult<Zeroizing<String>> {
     decrypt_secret_with_aad(ciphertext_b64, nonce_b64, encryption_key, aad).map(Zeroizing::new)
+}
+
+/// Decrypt a secret with primary key (and optional previous rotation key fallback).
+/// Returns `(plaintext, needs_reencrypt)` where `needs_reencrypt` is `true` if the ciphertext
+/// was legacy v1 (without `v2:` prefix) or was decrypted using `previous_key`.
+pub fn decrypt_secret_with_aad_fallback_zeroizing(
+    ciphertext_b64: &str,
+    nonce_b64: &str,
+    primary_key: &str,
+    previous_key: Option<&str>,
+    aad: &[u8],
+) -> AppResult<(Zeroizing<String>, bool)> {
+    let is_legacy_v1 = !ciphertext_b64.starts_with(V2_SECRET_PREFIX);
+    match decrypt_secret_with_aad_zeroizing(ciphertext_b64, nonce_b64, primary_key, aad) {
+        Ok(plain) => Ok((plain, is_legacy_v1)),
+        Err(primary_err) => {
+            if let Some(prev) = previous_key.filter(|p| !p.is_empty() && *p != primary_key) {
+                let plain = decrypt_secret_with_aad_zeroizing(ciphertext_b64, nonce_b64, prev, aad)
+                    .map_err(|_| primary_err)?;
+                Ok((plain, true))
+            } else {
+                Err(primary_err)
+            }
+        }
+    }
 }
 
 /// Produce a masked representation of an API key (e.g. `sk-****a1b2`) for safe display.

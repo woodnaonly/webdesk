@@ -1,10 +1,10 @@
 use std::{sync::Arc, time::Duration};
 
 use axum::{extract::State, Json};
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    db,
     error::{AppError, AppQuery, AppResult},
     infra::{tiered_cache::CacheLookupOptions, TieredCache},
     middleware::{auth::OptionalAuthUser, ClientIp},
@@ -137,29 +137,27 @@ pub(crate) async fn get_hot_list(
         ));
     }
 
-    if params.refresh.unwrap_or(false) {
-        let refresh_subject = match maybe_user.as_ref() {
-            Some(u) => format!("user:{}", u.user_id),
-            None => format!("ip:{}", client_ip.rate_key),
-        };
-        if !state.widget_rate_limiter.check_and_record(
-            &format!("widget_refresh:hot:{refresh_subject}"),
-            Duration::from_secs(60),
-            HOT_FORCE_REFRESH_RATE_LIMIT_PER_MIN,
-        ) {
-            tracing::warn!(
-                event = "widgets.hot.force_refresh_rate_limited",
-                subject = %refresh_subject,
-                "Hotlist force refresh rate limit exceeded (429)"
-            );
-            return Err(AppError::TooManyRequests(
-                "热榜强制刷新过于频繁，请稍后再试".to_string(),
-            ));
-        }
-    }
-
     let meta = resolve_hot_source(params.source.as_deref())?;
     let force_refresh = params.refresh.unwrap_or(false) && maybe_user.is_some();
+    if force_refresh {
+        if let Some(user) = maybe_user.as_ref() {
+            let refresh_subject = format!("user:{}", user.user_id);
+            if !state.widget_rate_limiter.check_and_record(
+                &format!("widget_refresh:hot:{refresh_subject}"),
+                Duration::from_secs(60),
+                HOT_FORCE_REFRESH_RATE_LIMIT_PER_MIN,
+            ) {
+                tracing::warn!(
+                    event = "widgets.hot.force_refresh_rate_limited",
+                    subject = %refresh_subject,
+                    "Hotlist force refresh rate limit exceeded (429)"
+                );
+                return Err(AppError::TooManyRequests(
+                    "热榜强制刷新过于频繁，请稍后再试".to_string(),
+                ));
+            }
+        }
+    }
     let cache_key = format!("hot:v1:{}", meta.id);
 
     let tiered = TieredCache::new(&state);
@@ -194,7 +192,7 @@ pub(crate) async fn get_hot_list(
                 let resp = HotListResponse {
                     source: meta.id.to_string(),
                     source_name: meta.name.to_string(),
-                    updated_at: Utc::now().to_rfc3339(),
+                    updated_at: db::utc_now_rfc3339(),
                     items,
                 };
                 Some((resp, HOT_DB_CACHE_TTL_SECS, HOT_MEM_CACHE_TTL_SECS))
@@ -205,7 +203,7 @@ pub(crate) async fn get_hot_list(
             // Cold-cache offline fallback: never panic or return 500
             source: meta.id.to_string(),
             source_name: meta.name.to_string(),
-            updated_at: Utc::now().to_rfc3339(),
+            updated_at: db::utc_now_rfc3339(),
             items: Vec::new(),
         });
 

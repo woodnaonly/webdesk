@@ -14,12 +14,12 @@ export const SAFE_DATA_IMAGE_RE =
 export const IDB_ASSET_URL_RE = /^idb:\/\/(?:wp|icon)-[a-zA-Z0-9_-]{6,64}$/;
 
 const CONTROL_CHARS_RE = /[\u0000-\u001F\u007F]/;
+const ENCODED_DOT_RE = /%2e/i;
 
 const IPV4_EXACT_RE =
   /^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/;
 
-const IPV4_LOOPBACK_RE =
-  /^127(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
+const IPV4_LOOPBACK_RE = /^127(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
 
 /**
  * WHATWG URL canonicalizes IPv4-mapped IPv6 loopback addresses (`[::ffff:127.0.0.0/104]`)
@@ -201,10 +201,7 @@ export function isLoopbackHostname(rawHostname: string): boolean {
 
   const normalizedIpv6 = normalizeIpv6LiteralHostname(host);
   if (normalizedIpv6 !== null) {
-    return (
-      normalizedIpv6 === '[::1]' ||
-      IPV4_MAPPED_IPV6_LOOPBACK_RE.test(normalizedIpv6)
-    );
+    return normalizedIpv6 === '[::1]' || IPV4_MAPPED_IPV6_LOOPBACK_RE.test(normalizedIpv6);
   }
 
   return false;
@@ -282,9 +279,7 @@ export function validateAndNormalizeWebUrl(rawInput: string): string | null {
     return null;
   }
 
-  const withoutScheme = hasExplicitHttpScheme
-    ? trimmed.replace(/^https?:\/\//i, '')
-    : trimmed;
+  const withoutScheme = hasExplicitHttpScheme ? trimmed.replace(/^https?:\/\//i, '') : trimmed;
   const hasExplicitContext =
     hasExplicitHttpScheme || parsed.port.length > 0 || withoutScheme.includes('/');
 
@@ -334,8 +329,8 @@ export function deriveFaviconFromUrl(rawInput: string): string {
 
 /**
  * Zero-DOM sanitizer for bookmark/tab icon URLs (aligned with `sanitizeHttpUrl(raw, true)` + `<= 4096` cap).
- * - Blocks `data:image/svg+xml`, `data:text/html`, `javascript:`, `chrome://`, and any string `> maxLength` chars.
- * - Allows `http(s)://`, `/uploads/...`, `/api/...`, `idb://...`, and raster `data:image/(png|jpeg|jpg|gif|webp|ico);base64,...` within `maxLength` chars.
+ * - Blocks `data:image/svg+xml`, `data:text/html`, `javascript:`, `chrome://`, `/api/...`, and any string `> maxLength` chars.
+ * - Allows `http(s)://`, `/uploads/...` (no traversal `..`, `%2e`, or `\\`), `idb://...`, and raster `data:image/(png|jpeg|jpg|gif|webp|ico);base64,...` within `maxLength` chars.
  */
 export function sanitizeIconCandidateUrl(
   rawIcon: string | undefined | null,
@@ -357,9 +352,11 @@ export function sanitizeIconCandidateUrl(
   }
 
   if (
-    (trimmed.startsWith('/uploads/') || trimmed.startsWith('/api/')) &&
+    trimmed.startsWith('/uploads/') &&
     !trimmed.startsWith('//') &&
-    !trimmed.includes('..')
+    !trimmed.includes('..') &&
+    !trimmed.includes('\\') &&
+    !ENCODED_DOT_RE.test(trimmed)
   ) {
     return trimmed;
   }

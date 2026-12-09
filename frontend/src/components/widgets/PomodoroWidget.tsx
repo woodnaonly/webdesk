@@ -1,14 +1,6 @@
 import type React from 'react';
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
-import {
-  BarChart3,
-  Pause,
-  Play,
-  RotateCcw,
-  Settings2,
-  Volume2,
-  VolumeX,
-} from 'lucide-react';
+import { BarChart3, Pause, Play, RotateCcw, Settings2, Volume2, VolumeX } from 'lucide-react';
 import { toast } from '@/components/desktop/ToastContainer';
 import { usePageVisibility } from '@/hooks/usePageVisibility';
 import { useDesktopStore } from '@/store/useDesktopStore';
@@ -31,10 +23,7 @@ import {
   formatSeconds,
   playCompletionChime,
 } from './pomodoro/pomodoroHelpers';
-import {
-  PomodoroProgressRing,
-  PomodoroStatsPopover,
-} from './pomodoro/PomodoroStatsPopover';
+import { PomodoroProgressRing, PomodoroStatsPopover } from './pomodoro/PomodoroStatsPopover';
 import {
   claimPomodoroDocumentTitle,
   releasePomodoroDocumentTitle,
@@ -162,16 +151,11 @@ export const PomodoroWidget: React.FC<PomodoroWidgetProps> = ({ item, width }) =
   const isRunning = runtime.isRunning;
   const totalSeconds = getDurationSeconds(mode);
   const clampedDisplaySec =
-    !isRunning && runtime.pausedRemainingSec > totalSeconds
-      ? totalSeconds
-      : secondsLeft;
+    !isRunning && runtime.pausedRemainingSec > totalSeconds ? totalSeconds : secondsLeft;
   const progress = totalSeconds > 0 ? 1 - clampedDisplaySec / totalSeconds : 0;
   const meta = MODE_META[mode];
 
-  const stats = useMemo(
-    () => computeHistoryStats(pomodoro.dailyHistory),
-    [pomodoro.dailyHistory],
-  );
+  const stats = useMemo(() => computeHistoryStats(pomodoro.dailyHistory), [pomodoro.dailyHistory]);
 
   const toggleMuted = () => {
     updateItem(item.id, {

@@ -118,37 +118,112 @@ pub fn classify_ssrf_or_dns_error(err: &reqwest::Error) -> Option<AppError> {
     None
 }
 
+/// DNS / IP security policy for [`SafeDnsResolver`].
+#[derive(Debug, Clone)]
+pub enum DnsPolicy {
+    /// Public internet hosts only (blocks loopback, RFC1918, ULA, link-local, cloud metadata, etc.).
+    PublicOnly,
+    /// Public hosts + loopback + explicitly admin-allowlisted local/LAN hostnames or IPs
+    /// (still blocks link-local, cloud metadata, unspecified, broadcast, multicast, NAT64, etc.).
+    AllowLocal { allowed_hosts: Vec<String> },
+    /// Admin-configured internal/container upstream service (e.g. `DAILY_HOT_API_URL`):
+    /// allows public, loopback, and private/container networks (RFC1918 / ULA / CGNAT / Docker DNS),
+    /// while STILL blocking link-local / cloud metadata (`169.254.0.0/16`, `fe80::/10`, `metadata.google.internal`),
+    /// unspecified (`0.0.0.0`, `::`), broadcast, multicast, and NAT64 translation prefixes.
+    AllowPrivateService,
+}
+
+pub fn normalize_host_for_policy(host: &str) -> String {
+    host.trim()
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
+pub fn is_metadata_hostname(host_lower: &str) -> bool {
+    matches!(
+        host_lower,
+        "metadata.google.internal" | "metadata.goog" | "metadata" | "instance-data"
+    ) || host_lower.ends_with(".metadata.google.internal")
+}
+
 /// Unified SSRF-safe DNS resolver for `reqwest::Client`.
 /// Resolves hostnames and validates **every** returned `IpAddr` at connection time,
 /// eliminating TOCTOU DNS rebinding attacks.
 #[derive(Debug, Clone)]
 pub struct SafeDnsResolver {
-    pub allow_loopback: bool,
+    pub policy: DnsPolicy,
+}
+
+impl SafeDnsResolver {
+    pub fn public_only() -> Self {
+        Self {
+            policy: DnsPolicy::PublicOnly,
+        }
+    }
+
+    pub fn allow_local(allowed_hosts: Vec<String>) -> Self {
+        Self {
+            policy: DnsPolicy::AllowLocal {
+                allowed_hosts: allowed_hosts
+                    .into_iter()
+                    .map(|h| normalize_host_for_policy(&h))
+                    .filter(|h| !h.is_empty())
+                    .collect(),
+            },
+        }
+    }
+
+    pub fn allow_private_service() -> Self {
+        Self {
+            policy: DnsPolicy::AllowPrivateService,
+        }
+    }
 }
 
 impl Resolve for SafeDnsResolver {
     fn resolve(&self, name: Name) -> Resolving {
         let host = name.as_str().trim_matches(['[', ']']).to_string();
-        let allow_loopback = self.allow_loopback;
+        let policy = self.policy.clone();
 
         Box::pin(async move {
-            let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
+            let host_lower = normalize_host_for_policy(&host);
 
-            if host_lower.is_empty()
-                || host_lower.ends_with(".local")
-                || host_lower.ends_with(".internal")
-                || host_lower == "metadata.google.internal"
-            {
+            if host_lower.is_empty() || is_metadata_hostname(&host_lower) {
                 return Err(
                     Box::new(SafeDnsError::DisallowedHost(host)) as Box<dyn StdError + Send + Sync>
                 );
             }
 
-            if !allow_loopback && (host_lower == "localhost" || host_lower.ends_with(".localhost"))
-            {
-                return Err(
-                    Box::new(SafeDnsError::DisallowedHost(host)) as Box<dyn StdError + Send + Sync>
-                );
+            let host_explicitly_allowed = match &policy {
+                DnsPolicy::AllowLocal { allowed_hosts } => {
+                    allowed_hosts.iter().any(|h| h == &host_lower)
+                }
+                _ => false,
+            };
+
+            match &policy {
+                DnsPolicy::PublicOnly => {
+                    if host_lower.ends_with(".local")
+                        || host_lower.ends_with(".internal")
+                        || host_lower == "localhost"
+                        || host_lower.ends_with(".localhost")
+                    {
+                        return Err(Box::new(SafeDnsError::DisallowedHost(host))
+                            as Box<dyn StdError + Send + Sync>);
+                    }
+                }
+                DnsPolicy::AllowLocal { .. } => {
+                    if !host_explicitly_allowed
+                        && (host_lower.ends_with(".local") || host_lower.ends_with(".internal"))
+                    {
+                        return Err(Box::new(SafeDnsError::DisallowedHost(host))
+                            as Box<dyn StdError + Send + Sync>);
+                    }
+                }
+                DnsPolicy::AllowPrivateService => {
+                    // Admin-configured container/LAN services may use Docker DNS names (e.g. `dailyhot`, `host.docker.internal`).
+                }
             }
 
             let lookup = tokio::time::timeout(
@@ -175,7 +250,18 @@ impl Resolve for SafeDnsResolver {
             }
 
             for addr in &addrs {
-                if is_disallowed_ip_with_policy(addr.ip(), allow_loopback) {
+                let disallowed = match &policy {
+                    DnsPolicy::PublicOnly => is_disallowed_ip_with_policy(addr.ip(), false),
+                    DnsPolicy::AllowLocal { .. } => {
+                        if host_explicitly_allowed {
+                            is_always_disallowed_ip(addr.ip())
+                        } else {
+                            is_disallowed_ip_with_policy(addr.ip(), true)
+                        }
+                    }
+                    DnsPolicy::AllowPrivateService => is_always_disallowed_ip(addr.ip()),
+                };
+                if disallowed {
                     return Err(Box::new(SafeDnsError::DisallowedIp(addr.ip()))
                         as Box<dyn StdError + Send + Sync>);
                 }
@@ -223,10 +309,106 @@ pub fn validate_http_url_with_policy(url: &Url, allow_loopback: bool) -> AppResu
 }
 
 /// Validate an administrator-configured upstream service URL (such as `DAILY_HOT_API_URL`),
-/// allowing loopback or public hosts on explicit custom service ports (e.g. `:6688`) while still
-/// rejecting private LAN, link-local, and cloud metadata addresses.
+/// allowing public, loopback (when `allow_loopback = true`), and private/container networks
+/// (Docker bridge / RFC1918 / ULA / CGNAT) on explicit custom service ports (e.g. `:6688`),
+/// while STILL rejecting link-local / cloud metadata addresses (`169.254.169.254`, `fe80::/10`,
+/// `metadata.google.internal`), unspecified (`0.0.0.0`, `::`), multicast, broadcast, and credentials.
 pub fn validate_admin_configured_service_url(url: &Url, allow_loopback: bool) -> AppResult<()> {
-    validate_http_url_internal(url, allow_loopback, true)
+    match url.scheme() {
+        "http" | "https" => {}
+        _ => {
+            return Err(AppError::BadRequest(
+                "仅支持 http:// 或 https:// 协议".to_string(),
+            ))
+        }
+    }
+
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(AppError::BadRequest(
+            "URL 禁止包含用户名或密码凭据".to_string(),
+        ));
+    }
+
+    let host = url
+        .host_str()
+        .ok_or_else(|| AppError::BadRequest("URL 缺少主机名".to_string()))?;
+    let host_lower = normalize_host_for_policy(host);
+    if host_lower.is_empty() {
+        return Err(AppError::BadRequest("URL 缺少主机名".to_string()));
+    }
+
+    if is_metadata_hostname(&host_lower) {
+        return Err(AppError::BadRequest(
+            "禁止访问云元数据或链路本地地址".to_string(),
+        ));
+    }
+
+    let is_loopback_name = host_lower == "localhost" || host_lower.ends_with(".localhost");
+    if !allow_loopback && is_loopback_name {
+        return Err(AppError::BadRequest("禁止访问内网或本地地址".to_string()));
+    }
+
+    if let Ok(ip) = host_lower.parse::<IpAddr>() {
+        if is_always_disallowed_ip(ip) || (!allow_loopback && is_loopback_ip(ip)) {
+            return Err(AppError::BadRequest(
+                "禁止访问云元数据或链路本地地址".to_string(),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+/// Validate a local or admin-allowlisted AI endpoint URL (loopback or in `allowed_hosts`).
+/// Allows both `http://` and `https://` and custom ports (port allowlisting is enforced by caller),
+/// while rejecting credentials, cloud metadata hosts, link-local, and always-disallowed IP ranges.
+pub fn validate_ai_local_http_url(url: &Url, allowed_hosts: &[String]) -> AppResult<()> {
+    match url.scheme() {
+        "http" | "https" => {}
+        _ => {
+            return Err(AppError::BadRequest(
+                "仅支持 http:// 或 https:// 协议".to_string(),
+            ))
+        }
+    }
+
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(AppError::BadRequest(
+            "URL 禁止包含用户名或密码凭据".to_string(),
+        ));
+    }
+
+    let host = url
+        .host_str()
+        .ok_or_else(|| AppError::BadRequest("URL 缺少主机名".to_string()))?;
+    let host_lower = normalize_host_for_policy(host);
+    if host_lower.is_empty() {
+        return Err(AppError::BadRequest("URL 缺少主机名".to_string()));
+    }
+
+    if is_metadata_hostname(&host_lower) {
+        return Err(AppError::BadRequest(
+            "禁止访问云元数据或链路本地地址".to_string(),
+        ));
+    }
+
+    let explicitly_allowed = allowed_hosts
+        .iter()
+        .any(|h| normalize_host_for_policy(h) == host_lower);
+    let is_loopback = is_loopback_url_target(url);
+    if !is_loopback && !explicitly_allowed {
+        return Err(AppError::BadRequest("禁止访问内网或本地地址".to_string()));
+    }
+
+    if let Ok(ip) = host_lower.parse::<IpAddr>() {
+        if is_always_disallowed_ip(ip) {
+            return Err(AppError::BadRequest(
+                "禁止访问云元数据或链路本地地址".to_string(),
+            ));
+        }
+    }
+
+    Ok(())
 }
 
 fn validate_http_url_internal(
@@ -292,6 +474,60 @@ fn validate_http_url_internal(
     }
 
     Ok(())
+}
+
+/// Returns `true` for IP addresses that are ALWAYS forbidden even for admin-configured
+/// internal/container services (link-local / cloud metadata `169.254.0.0/16` & `fe80::/10`,
+/// unspecified `0.0.0.0` / `::`, broadcast, multicast, reserved `0/8` & `240/4`, NAT64, discard).
+pub fn is_always_disallowed_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_always_disallowed_ipv4(v4),
+        IpAddr::V6(v6) => is_always_disallowed_ipv6(v6),
+    }
+}
+
+fn is_always_disallowed_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, ..] = ip.octets();
+    ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || a == 0
+        || a >= 240
+}
+
+fn is_always_disallowed_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_always_disallowed_ipv4(v4);
+    }
+
+    let segs = ip.segments();
+    if segs[0..6] == [0, 0, 0, 0, 0, 0] && !ip.is_unspecified() && !ip.is_loopback() {
+        let v4 = Ipv4Addr::new(
+            (segs[6] >> 8) as u8,
+            (segs[6] & 0xff) as u8,
+            (segs[7] >> 8) as u8,
+            (segs[7] & 0xff) as u8,
+        );
+        return is_always_disallowed_ipv4(v4);
+    }
+
+    let seg0 = segs[0];
+    let seg1 = segs[1];
+    ip.is_unspecified()
+        || ip.is_multicast()
+        // Link-Local fe80::/10
+        || (seg0 & 0xffc0) == 0xfe80
+        // Deprecated Site-Local fec0::/10
+        || (seg0 & 0xffc0) == 0xfec0
+        // Teredo 2001:0000::/32 & 6to4 2002::/16
+        || (seg0 == 0x2001 && seg1 == 0x0000)
+        || seg0 == 0x2002
+        // NAT64 Well-Known Prefix 64:ff9b::/96 & Local-Use 64:ff9b:1::/48
+        || (seg0 == 0x0064 && seg1 == 0xff9b && segs[2..6] == [0, 0, 0, 0])
+        || (seg0 == 0x0064 && seg1 == 0xff9b && segs[2] == 0x0001)
+        // Discard-Only Prefix 100::/64
+        || (seg0 == 0x0100 && segs[1..4] == [0, 0, 0])
 }
 
 pub fn is_disallowed_ip(ip: IpAddr) -> bool {
@@ -391,9 +627,7 @@ fn safe_redirect_policy(max_hops: usize) -> reqwest::redirect::Policy {
 pub fn build_general_http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .no_proxy()
-        .dns_resolver(Arc::new(SafeDnsResolver {
-            allow_loopback: false,
-        }))
+        .dns_resolver(Arc::new(SafeDnsResolver::public_only()))
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(30))
         .redirect(safe_redirect_policy(3))
@@ -406,9 +640,7 @@ pub fn build_general_http_client() -> reqwest::Client {
 pub fn build_icon_http_client(timeout_secs: u64) -> reqwest::Client {
     reqwest::Client::builder()
         .no_proxy()
-        .dns_resolver(Arc::new(SafeDnsResolver {
-            allow_loopback: false,
-        }))
+        .dns_resolver(Arc::new(SafeDnsResolver::public_only()))
         .connect_timeout(Duration::from_secs(4))
         .timeout(Duration::from_secs(timeout_secs))
         .redirect(safe_redirect_policy(3))
@@ -419,15 +651,47 @@ pub fn build_icon_http_client(timeout_secs: u64) -> reqwest::Client {
 
 /// Build the shared outbound HTTP client for `/ai/chat` (no automatic redirects, 15s connect timeout, 60s read timeout).
 pub fn build_ai_http_client(allow_loopback: bool) -> reqwest::Client {
+    let resolver = if allow_loopback {
+        SafeDnsResolver::allow_local(Vec::new())
+    } else {
+        SafeDnsResolver::public_only()
+    };
     reqwest::Client::builder()
         .no_proxy()
-        .dns_resolver(Arc::new(SafeDnsResolver { allow_loopback }))
+        .dns_resolver(Arc::new(resolver))
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(60))
         .redirect(reqwest::redirect::Policy::none())
         .user_agent(WEBDESK_USER_AGENT)
         .build()
         .expect("build AI safe reqwest client")
+}
+
+/// Build the local/LAN outbound HTTP client for `/ai/chat` honoring `AI_ALLOWED_LOCAL_HOSTS`.
+pub fn build_ai_local_http_client(allowed_hosts: Vec<String>) -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .dns_resolver(Arc::new(SafeDnsResolver::allow_local(allowed_hosts)))
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(60))
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent(WEBDESK_USER_AGENT)
+        .build()
+        .expect("build AI local safe reqwest client")
+}
+
+/// Build the outbound HTTP client for administrator-configured `DAILY_HOT_API_URL`,
+/// permitting private/container networks while still blocking link-local & cloud metadata IPs.
+pub fn build_daily_hot_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .dns_resolver(Arc::new(SafeDnsResolver::allow_private_service()))
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent(WEBDESK_USER_AGENT)
+        .build()
+        .expect("build daily hot service reqwest client")
 }
 
 #[cfg(test)]
@@ -560,7 +824,8 @@ mod tests {
         )
         .is_ok());
 
-        // Admin-configured service URL allows self-hosted public custom port (e.g. :6688) while blocking RFC1918
+        // Admin-configured service URL allows self-hosted public & Docker/LAN private networks (e.g. :6688)
+        // while STILL blocking link-local / cloud metadata addresses!
         assert!(validate_admin_configured_service_url(
             &Url::parse("https://hot.example.com:6688").unwrap(),
             true
@@ -570,7 +835,30 @@ mod tests {
             &Url::parse("http://192.168.1.10:6688").unwrap(),
             true
         )
-        .is_err());
+        .is_ok());
+        assert!(validate_admin_configured_service_url(
+            &Url::parse("http://dailyhot:6688").unwrap(),
+            true
+        )
+        .is_ok());
+        assert!(validate_admin_configured_service_url(
+            &Url::parse("http://172.18.0.5:6688").unwrap(),
+            true
+        )
+        .is_ok());
+        for metadata_url in [
+            "http://169.254.169.254/latest/meta-data/",
+            "http://169.254.169.254:6688/",
+            "http://[fe80::1]:6688/",
+            "http://metadata.google.internal/",
+            "http://0.0.0.0:6688/",
+        ] {
+            assert!(
+                validate_admin_configured_service_url(&Url::parse(metadata_url).unwrap(), true)
+                    .is_err(),
+                "expected admin service URL {metadata_url} to remain blocked"
+            );
+        }
 
         // Intranet IP on custom port still fails with intranet reason even when allow_loopback=true
         let lan_url = Url::parse("http://192.168.1.1:8080/").unwrap();

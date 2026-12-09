@@ -17,6 +17,7 @@ export const PreviewBanner: React.FC = () => {
   const previewError = useDesktopStore((s) => s.previewError);
   const previewCustomCssApproved = useDesktopStore((s) => s.previewCustomCssApproved);
   const customCss = useDesktopStore((s) => s.settings.layout.customCss);
+  const customFontUrl = useDesktopStore((s) => s.settings.layout.customFontUrl);
 
   const approvePreviewCustomCss = useDesktopStore((s) => s.approvePreviewCustomCss);
   const applyPreviewToMyDesktop = useDesktopStore((s) => s.applyPreviewToMyDesktop);
@@ -25,6 +26,20 @@ export const PreviewBanner: React.FC = () => {
   if (!isPreviewMode) return null;
 
   const hasCustomCss = Boolean(customCss && customCss.trim().length > 0);
+  const hasExternalFontUrl = Boolean(customFontUrl && customFontUrl.trim().length > 0);
+  const hasBlockedPreviewAssets = hasCustomCss || hasExternalFontUrl;
+  const approveButtonLabel =
+    hasCustomCss && hasExternalFontUrl
+      ? '启用自定义 CSS 与外链字体'
+      : hasExternalFontUrl
+        ? '启用此主题外链字体'
+        : '启用此主题自定义 CSS';
+  const approvedBadgeLabel =
+    hasCustomCss && hasExternalFontUrl
+      ? '自定义 CSS 与外链字体已启用'
+      : hasExternalFontUrl
+        ? '外链字体已启用'
+        : '自定义 CSS 已启用';
 
   return (
     <aside
@@ -63,22 +78,22 @@ export const PreviewBanner: React.FC = () => {
       </div>
 
       <div className="ml-auto flex flex-wrap items-center gap-1.5">
-        {hasCustomCss && !previewCustomCssApproved && (
+        {hasBlockedPreviewAssets && !previewCustomCssApproved && (
           <button
             type="button"
             onClick={approvePreviewCustomCss}
-            title="为防 UI 伪装钓鱼，沙箱默认拦截分享者的自定义 CSS；确认信任后可手动启用"
+            title="为防 UI 伪装钓鱼或外链追踪，沙箱默认拦截分享者的自定义 CSS 与外部 WebFont；确认信任后可手动启用"
             className="flex items-center gap-1 rounded-full border border-amber-400/45 bg-amber-500/20 px-2.5 py-1 text-[11px] font-medium text-amber-200 transition-colors hover:bg-amber-500/35"
           >
             <ShieldAlert className="h-3 w-3" />
-            <span>启用此主题自定义 CSS</span>
+            <span>{approveButtonLabel}</span>
           </button>
         )}
 
-        {hasCustomCss && previewCustomCssApproved && (
+        {hasBlockedPreviewAssets && previewCustomCssApproved && (
           <span className="flex items-center gap-1 rounded-full bg-emerald-500/20 px-2.5 py-1 text-[11px] font-medium text-emerald-200">
             <Code2 className="h-3 w-3" />
-            <span>自定义 CSS 已启用</span>
+            <span>{approvedBadgeLabel}</span>
           </span>
         )}
 

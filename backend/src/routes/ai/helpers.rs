@@ -7,11 +7,71 @@ use url::Url;
 
 use crate::{
     error::{AppError, AppResult},
-    net_guard::{is_loopback_url_target, validate_http_url_with_policy},
+    net_guard::{
+        is_loopback_url_target, normalize_host_for_policy, validate_ai_local_http_url,
+        validate_public_http_url,
+    },
 };
 
 pub(crate) const MAX_AI_CHAT_MESSAGES: usize = 100;
 pub(crate) const MAX_AI_MESSAGE_CONTENT_CHARS: usize = 128_000;
+pub(crate) const MAX_AI_API_KEY_BYTES: usize = 1024;
+const MAX_AI_NESTED_JSON_DEPTH: usize = 8;
+const MAX_AI_CONTENT_ARRAY_BYTES: usize = 512 * 1024;
+const MAX_AI_TOOL_CALLS_ITEMS: usize = 64;
+const MAX_AI_TOOL_CALLS_BYTES: usize = 256 * 1024;
+
+fn validate_json_depth_and_size(
+    root: &Value,
+    max_depth: usize,
+    max_bytes: usize,
+    field_label: &str,
+) -> AppResult<()> {
+    let mut stack = vec![(root, 1usize)];
+    let mut total_bytes = 0usize;
+
+    while let Some((node, depth)) = stack.pop() {
+        if depth > max_depth {
+            return Err(AppError::BadRequest(format!(
+                "{field_label} 嵌套层级不能超过 {max_depth} 层"
+            )));
+        }
+        let delta = match node {
+            Value::Null => 4,
+            Value::Bool(b) => {
+                if *b {
+                    4
+                } else {
+                    5
+                }
+            }
+            Value::Number(_) => 16,
+            Value::String(s) => s.len().saturating_add(2),
+            Value::Array(items) => {
+                for item in items {
+                    stack.push((item, depth + 1));
+                }
+                items.len().saturating_add(2)
+            }
+            Value::Object(map) => {
+                let mut overhead = 2usize;
+                for (k, v) in map {
+                    overhead = overhead.saturating_add(k.len().saturating_add(4));
+                    stack.push((v, depth + 1));
+                }
+                overhead
+            }
+        };
+        total_bytes = total_bytes.saturating_add(delta);
+        if total_bytes > max_bytes {
+            return Err(AppError::BadRequest(format!(
+                "{field_label} 内容体积超出允许上限"
+            )));
+        }
+    }
+
+    Ok(())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct AiMessage {
@@ -129,6 +189,12 @@ pub(crate) fn validate_ai_chat_messages(messages: &[AiMessage]) -> AppResult<()>
                             "单条多模态消息分片数量不能超过 64 个".to_string(),
                         ));
                     }
+                    validate_json_depth_and_size(
+                        content,
+                        MAX_AI_NESTED_JSON_DEPTH,
+                        MAX_AI_CONTENT_ARRAY_BYTES,
+                        "消息 content 数组",
+                    )?;
                     let mut total_chars = 0usize;
                     for part in parts {
                         if let Some(text) = part.get("text").and_then(|v| v.as_str()) {
@@ -154,11 +220,22 @@ pub(crate) fn validate_ai_chat_messages(messages: &[AiMessage]) -> AppResult<()>
         }
 
         if let Some(ref tool_calls) = msg.tool_calls {
-            if !tool_calls.is_array() {
+            let Some(arr) = tool_calls.as_array() else {
                 return Err(AppError::BadRequest(
                     "消息 tool_calls 字段必须为数组".to_string(),
                 ));
+            };
+            if arr.len() > MAX_AI_TOOL_CALLS_ITEMS {
+                return Err(AppError::BadRequest(format!(
+                    "单条消息 tool_calls 数量不能超过 {MAX_AI_TOOL_CALLS_ITEMS} 个"
+                )));
             }
+            validate_json_depth_and_size(
+                tool_calls,
+                MAX_AI_NESTED_JSON_DEPTH,
+                MAX_AI_TOOL_CALLS_BYTES,
+                "消息 tool_calls",
+            )?;
         }
         if let Some(ref tool_call_id) = msg.tool_call_id {
             if tool_call_id.len() > 256 {
@@ -171,10 +248,24 @@ pub(crate) fn validate_ai_chat_messages(messages: &[AiMessage]) -> AppResult<()>
     Ok(())
 }
 
+pub(crate) fn is_allowed_local_host(url: &Url, allowed_local_hosts: &[String]) -> bool {
+    if is_loopback_url_target(url) {
+        return true;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host_lower = normalize_host_for_policy(host);
+    allowed_local_hosts
+        .iter()
+        .any(|allowed| normalize_host_for_policy(allowed) == host_lower)
+}
+
 pub(crate) fn validate_ai_base_url(
     raw: &str,
     allow_local: bool,
     allowed_local_ports: &[u16],
+    allowed_local_hosts: &[String],
 ) -> AppResult<Url> {
     let parsed =
         Url::parse(raw).map_err(|_| AppError::BadRequest("无效的 AI Base URL".to_string()))?;
@@ -194,7 +285,7 @@ pub(crate) fn validate_ai_base_url(
         ));
     }
 
-    if is_local_host(&parsed) {
+    if is_allowed_local_host(&parsed, allowed_local_hosts) {
         if !allow_local {
             return Err(AppError::BadRequest(
                 "当前服务器禁止访问本机 AI 接口".to_string(),
@@ -206,14 +297,19 @@ pub(crate) fn validate_ai_base_url(
                 "本机 AI 端口 {port} 不在允许的白名单（AI_ALLOWED_LOCAL_PORTS）范围内"
             )));
         }
+        validate_ai_local_http_url(&parsed, allowed_local_hosts)?;
+        return Ok(parsed);
     }
 
-    validate_http_url_with_policy(&parsed, allow_local)?;
-    Ok(parsed)
-}
+    // Non-local (public internet) AI Base URL MUST enforce HTTPS to protect API keys & conversations in transit.
+    if parsed.scheme() != "https" {
+        return Err(AppError::BadRequest(
+            "公网 AI Base URL 必须使用 https:// 协议".to_string(),
+        ));
+    }
 
-pub(crate) fn is_local_host(url: &Url) -> bool {
-    is_loopback_url_target(url)
+    validate_public_http_url(&parsed)?;
+    Ok(parsed)
 }
 
 pub fn normalize_chat_completions_url(base: &Url) -> AppResult<String> {

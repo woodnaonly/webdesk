@@ -12,10 +12,7 @@ export interface CustomIconFormPanelProps {
   isAuthenticated: boolean;
   iconBorderRadius: number;
   currentPage: number;
-  onAddDesktopItem: (
-    item: Omit<DesktopItem, 'id'> & { id?: string },
-    pageIndex?: number,
-  ) => void;
+  onAddDesktopItem: (item: Omit<DesktopItem, 'id'> & { id?: string }, pageIndex?: number) => void;
   onAddDockItem: (item: Omit<DockItem, 'id'> & { id?: string }) => void;
 }
 

@@ -12,16 +12,14 @@ import {
   writePersistedBoundUserId,
 } from '../../../utils/accountStorage.ts';
 import { applyCustomCssToDom } from '../../../utils/cssSafety.ts';
+import { applyCustomFont } from '../../../utils/fontLoader.ts';
 import {
+  getAuthStorageMode,
   getAuthToken,
   isChromeExtension,
   syncExtensionMetadata,
 } from '../../../utils/extensionBridge.ts';
-import { getAuthStorageMode } from '../../../utils/extensionBridge/authAndServer.ts';
-import {
-  getFallbackColor,
-  getFallbackIconText,
-} from '../../../utils/layout.ts';
+import { getFallbackColor, getFallbackIconText } from '../../../utils/layout.ts';
 import { isSafeColorOrGradient } from '../../../utils/tileStyleSafety.ts';
 import {
   clearPreviewSessionConfig,
@@ -131,9 +129,7 @@ export function createSyncAndPreviewSlice(
 
     getDesktopConfig: () => extractConfig(get()),
 
-    flushLocalPersistence: () => {
-      flushLocalPersistence();
-    },
+    flushLocalPersistence: () => flushLocalPersistence(),
 
     setBoundUserId: (userId, options) => {
       const nextBound = normalizeBoundUserId(userId);
@@ -349,10 +345,8 @@ export function createSyncAndPreviewSlice(
         favoriteWallpapers: sanitized.favoriteWallpapers,
         widgetData: sanitized.widgetData,
         extra: sanitized.extra,
-        configVersion:
-          meta?.configVersion !== undefined ? meta.configVersion : state.configVersion,
-        lastSyncedAt:
-          meta?.lastSyncedAt !== undefined ? meta.lastSyncedAt : state.lastSyncedAt,
+        configVersion: meta?.configVersion !== undefined ? meta.configVersion : state.configVersion,
+        lastSyncedAt: meta?.lastSyncedAt !== undefined ? meta.lastSyncedAt : state.lastSyncedAt,
         isDirty: nextDirty,
         ...(!nextDirty && state.cloudSyncEnabled
           ? { syncStatus: 'synced' as const, syncError: null }
@@ -402,8 +396,7 @@ export function createSyncAndPreviewSlice(
           iconText,
           bgColor,
         });
-        flushLocalPersistence();
-        return true;
+        return flushLocalPersistence();
       }
 
       const pages = get().pages;
@@ -425,8 +418,7 @@ export function createSyncAndPreviewSlice(
             },
             folderPageIdx,
           );
-          flushLocalPersistence();
-          return true;
+          return flushLocalPersistence();
         }
       }
 
@@ -447,8 +439,7 @@ export function createSyncAndPreviewSlice(
         },
         resolvedPageIdx,
       );
-      flushLocalPersistence();
-      return true;
+      return flushLocalPersistence();
     },
 
     setEditMode: (enabled) => {
@@ -469,7 +460,9 @@ export function createSyncAndPreviewSlice(
 
     approvePreviewCustomCss: () => {
       set({ previewCustomCssApproved: true });
-      applyCustomCssToDom(get().settings.layout.customCss, true);
+      const layout = get().settings.layout;
+      applyCustomFont(layout.customFontFamily, layout.customFontUrl);
+      applyCustomCssToDom(layout.customCss, true);
     },
 
     applyPreviewToMyDesktop: () => {
@@ -495,6 +488,7 @@ export function createSyncAndPreviewSlice(
         cloudSyncEnabled: shouldEnableCloud,
       });
 
+      applyAllDomAppearanceEffects(get().settings, true);
       persistAndScheduleSync();
       flushLocalPersistence();
       refs.notifySuccess('已将该预览主题应用到您的桌面');
@@ -543,9 +537,7 @@ export function createSyncAndPreviewSlice(
           widgetData: realLocal.widgetData,
           extra: realLocal.extra,
           isDirty:
-            activeBoundUser !== null
-              ? isCloudConfigDirty(activeBoundUser)
-              : isGuestConfigDirty(),
+            activeBoundUser !== null ? isCloudConfigDirty(activeBoundUser) : isGuestConfigDirty(),
         });
       }
     },
@@ -563,7 +555,7 @@ export function createSyncAndPreviewSlice(
         'config' in rawConfig &&
         (rawConfig as { config?: unknown }).config &&
         typeof (rawConfig as { config?: unknown }).config === 'object'
-          ? ((rawConfig as { config: Partial<DesktopConfig> }).config)
+          ? (rawConfig as { config: Partial<DesktopConfig> }).config
           : rawConfig;
       const sanitized = mergeWithDefaults(rawCandidate);
       writePreviewSessionConfig(sanitized);

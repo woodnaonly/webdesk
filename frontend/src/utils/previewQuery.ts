@@ -29,43 +29,50 @@ export function matchPreviewPresetMeta(rawId: string): PreviewPresetMeta | null 
   const key = rawId.trim().toLowerCase();
   if (!key) return null;
   return (
-    PREVIEW_PRESET_META.find((preset) => preset.id === key || preset.aliases.includes(key)) ??
-    null
+    PREVIEW_PRESET_META.find((preset) => preset.id === key || preset.aliases.includes(key)) ?? null
   );
 }
 
 /**
- * Parse `?preview=<codeOrPresetId>` from `window.location.search` (or custom search string)
- * without eagerly bundling the 4 heavy sandbox preset payloads into the cold-boot chunk.
+ * Parse `?preview=<codeOrPresetId>` or `?share=<shareCode>` from `window.location.search`
+ * (or custom search string) without eagerly bundling the 4 heavy sandbox preset payloads
+ * into the cold-boot chunk.
  */
 export function parsePreviewQuery(search?: string): ParsedPreviewQuery | null {
   const rawSearch =
-    search !== undefined
-      ? search
-      : typeof window !== 'undefined'
-        ? window.location.search
-        : '';
+    search !== undefined ? search : typeof window !== 'undefined' ? window.location.search : '';
   if (!rawSearch) return null;
 
   try {
     const params = new URLSearchParams(rawSearch);
-    const rawVal = params.get('preview')?.trim() ?? '';
-    if (!rawVal) return null;
+    const rawPreview = params.get('preview')?.trim() ?? '';
+    if (rawPreview) {
+      const preset = matchPreviewPresetMeta(rawPreview);
+      if (preset) {
+        return {
+          raw: rawPreview,
+          kind: 'preset',
+          presetId: preset.id,
+          label: `预设主题 · ${preset.name}`,
+        };
+      }
 
-    const preset = matchPreviewPresetMeta(rawVal);
-    if (preset) {
-      return {
-        raw: rawVal,
-        kind: 'preset',
-        presetId: preset.id,
-        label: `预设主题 · ${preset.name}`,
-      };
+      if (/^[a-zA-Z0-9_-]{4,16}$/.test(rawPreview)) {
+        const code = rawPreview.toUpperCase();
+        return {
+          raw: rawPreview,
+          kind: 'share',
+          shareCode: code,
+          label: `分享桌面 · #${code}`,
+        };
+      }
     }
 
-    if (/^[a-zA-Z0-9_-]{4,16}$/.test(rawVal)) {
-      const code = rawVal.toUpperCase();
+    const rawShare = params.get('share')?.trim() ?? '';
+    if (rawShare && /^[a-zA-Z0-9_-]{4,16}$/.test(rawShare)) {
+      const code = rawShare.toUpperCase();
       return {
-        raw: rawVal,
+        raw: rawShare,
         kind: 'share',
         shareCode: code,
         label: `分享桌面 · #${code}`,
@@ -88,7 +95,10 @@ export function readPreviewSessionRawConfig(): Partial<DesktopConfig> | null {
     const parsed = JSON.parse(raw) as Record<string, unknown>;
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
     const candidate =
-      'config' in parsed && parsed.config && typeof parsed.config === 'object' && !Array.isArray(parsed.config)
+      'config' in parsed &&
+      parsed.config &&
+      typeof parsed.config === 'object' &&
+      !Array.isArray(parsed.config)
         ? (parsed.config as Partial<DesktopConfig>)
         : (parsed as Partial<DesktopConfig>);
     return candidate;
@@ -100,12 +110,14 @@ export function readPreviewSessionRawConfig(): Partial<DesktopConfig> | null {
 /**
  * Write isolated preview `DesktopConfig` to `sessionStorage['webdesk_preview_config_v1']`.
  */
-export function writePreviewSessionConfig(config: DesktopConfig): void {
-  if (typeof window === 'undefined') return;
+export function writePreviewSessionConfig(config: DesktopConfig): boolean {
+  if (typeof window === 'undefined') return false;
   try {
     window.sessionStorage.setItem(PREVIEW_SESSION_STORAGE_KEY, JSON.stringify(config));
+    return true;
   } catch {
     // Ignore sessionStorage quota errors
+    return false;
   }
 }
 
@@ -122,15 +134,23 @@ export function clearPreviewSessionConfig(): void {
 }
 
 /**
- * Remove `?preview=...` parameter from the current browser URL via `history.replaceState`
- * without triggering a full page reload.
+ * Remove `?preview=...` and `?share=...` parameters from the current browser URL
+ * via `history.replaceState` without triggering a full page reload.
  */
 export function removePreviewQueryFromLocation(): void {
   if (typeof window === 'undefined') return;
   try {
     const url = new URL(window.location.href);
+    let changed = false;
     if (url.searchParams.has('preview')) {
       url.searchParams.delete('preview');
+      changed = true;
+    }
+    if (url.searchParams.has('share')) {
+      url.searchParams.delete('share');
+      changed = true;
+    }
+    if (changed) {
       window.history.replaceState(window.history.state, '', url.toString());
     }
   } catch {

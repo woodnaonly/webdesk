@@ -11,10 +11,7 @@ import {
  * into a same-origin `blob:` ObjectURL with automatic reference-counted cleanup on unmount.
  * Non-`idb://` URLs are returned synchronously without overhead.
  */
-export function useIdbAssetUrl(
-  url: string | undefined | null,
-  preferSmall = false,
-): string {
+export function useIdbAssetUrl(url: string | undefined | null, preferSmall = false): string {
   const normalized = typeof url === 'string' ? url.trim() : '';
   const isIdb = isIdbAssetUrl(normalized);
 

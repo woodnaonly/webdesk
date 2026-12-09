@@ -166,7 +166,11 @@ describe('1. executeFetch & apiUpload content-type validation', () => {
         err.status === 413 &&
         err.message.includes('文件上传失败 (HTTP 413)'),
     );
-    assert.equal(jsonCalled, false, 'apiUpload must reject non-JSON before calling response.json()');
+    assert.equal(
+      jsonCalled,
+      false,
+      'apiUpload must reject non-JSON before calling response.json()',
+    );
 
     // Simulate HTTP 200 non-JSON response (e.g. misconfigured proxy returning HTML)
     jsonCalled = false;
@@ -185,9 +189,7 @@ describe('1. executeFetch & apiUpload content-type validation', () => {
     await assert.rejects(
       () => apiUpload('/upload', form),
       (err: unknown) =>
-        err instanceof ApiError &&
-        err.status === 200 &&
-        err.message.includes('非 JSON'),
+        err instanceof ApiError && err.status === 200 && err.message.includes('非 JSON'),
     );
     assert.equal(jsonCalled, false);
 
@@ -273,7 +275,11 @@ describe('2. Concurrent 401 short-window idempotent lock in notifySessionExpired
     registerSessionExpiredHandler(() => {
       stickyCalls += 1;
     });
-    await Promise.allSettled([apiRequest('/config'), apiRequest('/backups'), apiRequest('/uploads')]);
+    await Promise.allSettled([
+      apiRequest('/config'),
+      apiRequest('/backups'),
+      apiRequest('/uploads'),
+    ]);
     assert.equal(stickyCalls, 1);
   });
 });
@@ -398,10 +404,12 @@ describe('4. disconnectCloudSyncEngine symmetrical listener cleanup & shared ITE
       },
     });
 
-    assert.deepEqual(
-      winTracker.added.map((e) => e.type).sort(),
-      ['offline', 'online', 'pagehide', 'storage'],
-    );
+    assert.deepEqual(winTracker.added.map((e) => e.type).sort(), [
+      'offline',
+      'online',
+      'pagehide',
+      'storage',
+    ]);
     assert.deepEqual(
       docTracker.added.map((e) => e.type),
       ['visibilitychange'],
@@ -459,7 +467,9 @@ describe('4. disconnectCloudSyncEngine symmetrical listener cleanup & shared ITE
     const appSource = fs.readFileSync(path.join(FRONTEND_SRC, 'App.tsx'), 'utf8');
     assert.ok(appSource.includes('<DomEffectsSync />'), 'App.tsx must mount <DomEffectsSync />');
     assert.ok(
-      !/useDesktopStore\(\(s\)\s*=>\s*s\.settings\.(wallpaper|dock|layout\.theme)\)/.test(appSource),
+      !/useDesktopStore\(\(s\)\s*=>\s*s\.settings\.(wallpaper|dock|layout\.theme)\)/.test(
+        appSource,
+      ),
       'AppContent must not subscribe directly to wallpaper, dock, or theme tokens',
     );
 

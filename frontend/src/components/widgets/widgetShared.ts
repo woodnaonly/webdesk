@@ -12,10 +12,7 @@ export const stopPointer = (e: React.PointerEvent | React.MouseEvent): void => {
  * Trigger an activation callback on Enter or Space keydown for non-button
  * elements with `role="button"`.
  */
-export function handleRoleButtonKeyDown(
-  e: React.KeyboardEvent,
-  onActivate: () => void,
-): void {
+export function handleRoleButtonKeyDown(e: React.KeyboardEvent, onActivate: () => void): void {
   if (e.key === 'Enter' || e.key === ' ') {
     e.preventDefault();
     onActivate();

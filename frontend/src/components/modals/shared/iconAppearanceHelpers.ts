@@ -29,9 +29,7 @@ export function formatIconSourceDisplay(icon: string, iconifyId?: string): strin
   return '[内联优化位图 DataURI]';
 }
 
-export function stripIconifyMetaFromConfig(
-  prev: Record<string, unknown>,
-): Record<string, unknown> {
+export function stripIconifyMetaFromConfig(prev: Record<string, unknown>): Record<string, unknown> {
   const next = { ...prev };
   delete next.iconifyId;
   delete next.iconifyColor;

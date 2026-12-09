@@ -39,6 +39,7 @@ let isRuntimeRunning = false;
 let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
 let boundOnVisibleOrFocus: (() => void) | null = null;
 let boundOnPageHide: (() => void) | null = null;
+const inProcessSubscribers = new Set<(state: PomodoroRuntimeState) => void>();
 
 function getChannel(): BroadcastChannel | null {
   if (typeof BroadcastChannel === 'undefined') return null;
@@ -300,8 +301,7 @@ export function readPomodoroRuntime(defaultFocusMinutes = 25): PomodoroRuntimeSt
       lastCompletedEndTs:
         typeof parsed.lastCompletedEndTs === 'number' ? parsed.lastCompletedEndTs : null,
       updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : Date.now(),
-      updatedByTabId:
-        typeof parsed.updatedByTabId === 'string' ? parsed.updatedByTabId : TAB_ID,
+      updatedByTabId: typeof parsed.updatedByTabId === 'string' ? parsed.updatedByTabId : TAB_ID,
     };
   } catch {
     return createDefaultPomodoroRuntime(defaultFocusMinutes);
@@ -325,6 +325,13 @@ export function writePomodoroRuntime(
     }
   }
   syncHeartbeatTimer(normalized.isRunning);
+  for (const listener of inProcessSubscribers) {
+    try {
+      listener(normalized);
+    } catch {
+      // Ignore subscriber errors so sibling same-tab widgets still update
+    }
+  }
   if (broadcast) {
     postChannelMessage({
       type: 'state',
@@ -506,7 +513,6 @@ export function subscribePomodoroSync(options: PomodoroSyncSubscriptionOptions):
       completedEndTs: expectedEndTs,
     });
 
-    options.onStateChange(nextState);
     options.onLeaderComplete?.(completedMode, nextState);
   };
 
@@ -531,6 +537,14 @@ export function subscribePomodoroSync(options: PomodoroSyncSubscriptionOptions):
     options.onStateChange(state);
     scheduleCompletionWatch(state);
   };
+
+  const onInProcessStateChange = (incoming: PomodoroRuntimeState) => {
+    if (incoming.lastCompletedEndTs) {
+      handledEndTs = incoming.lastCompletedEndTs;
+    }
+    syncFromCurrent(incoming);
+  };
+  inProcessSubscribers.add(onInProcessStateChange);
 
   // Initial hydrate & catch up if timer elapsed while all tabs were closed
   syncFromCurrent();
@@ -564,6 +578,7 @@ export function subscribePomodoroSync(options: PomodoroSyncSubscriptionOptions):
   return () => {
     if (unsubscribed) return;
     unsubscribed = true;
+    inProcessSubscribers.delete(onInProcessStateChange);
     clearCompletionTimer();
     window.removeEventListener('storage', onStorage);
     localBc?.close();

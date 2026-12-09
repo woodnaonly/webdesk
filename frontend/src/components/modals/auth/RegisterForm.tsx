@@ -64,9 +64,7 @@ export const RegisterForm: React.FC<RegisterFormProps> = ({
     <form onSubmit={(e) => void handleSubmit(e)} className="space-y-3">
       <div className="grid grid-cols-2 gap-3">
         <div className="space-y-1">
-          <label className="text-xs font-medium text-[var(--mac-text-primary)]">
-            用户名 *
-          </label>
+          <label className="text-xs font-medium text-[var(--mac-text-primary)]">用户名 *</label>
           <input
             type="text"
             autoComplete="username"
@@ -77,9 +75,7 @@ export const RegisterForm: React.FC<RegisterFormProps> = ({
           />
         </div>
         <div className="space-y-1">
-          <label className="text-xs font-medium text-[var(--mac-text-primary)]">
-            昵称
-          </label>
+          <label className="text-xs font-medium text-[var(--mac-text-primary)]">昵称</label>
           <input
             type="text"
             value={nickname}
@@ -109,9 +105,7 @@ export const RegisterForm: React.FC<RegisterFormProps> = ({
 
       <div className="grid grid-cols-2 gap-3">
         <div className="space-y-1">
-          <label className="text-xs font-medium text-[var(--mac-text-primary)]">
-            设置密码 *
-          </label>
+          <label className="text-xs font-medium text-[var(--mac-text-primary)]">设置密码 *</label>
           <input
             type="password"
             autoComplete="new-password"
@@ -122,9 +116,7 @@ export const RegisterForm: React.FC<RegisterFormProps> = ({
           />
         </div>
         <div className="space-y-1">
-          <label className="text-xs font-medium text-[var(--mac-text-primary)]">
-            确认密码 *
-          </label>
+          <label className="text-xs font-medium text-[var(--mac-text-primary)]">确认密码 *</label>
           <input
             type="password"
             autoComplete="new-password"

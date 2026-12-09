@@ -127,7 +127,9 @@ describe('sunset theme single source of truth & account storage isolation', () =
     // 1. Guest modifies desktop -> writes webdesk_guest_config_v1 and sets webdesk_guest_dirty
     saveAccountScopedConfig(guestCfg, null, { markGuestDirty: true, storage });
     assert.equal(readGuestDirtyFlag(storage), true);
-    assert.deepEqual(readAccountScopedRawConfig(null, storage)?.searchHistory, ['guest-only-query']);
+    assert.deepEqual(readAccountScopedRawConfig(null, storage)?.searchHistory, [
+      'guest-only-query',
+    ]);
 
     // 2. Logged-in User 101 saves private desktop -> writes webdesk_user_config_v1:101 ONLY
     const user101Cfg = createDefaultDesktopConfig();

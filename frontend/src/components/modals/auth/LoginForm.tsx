@@ -41,9 +41,7 @@ export const LoginForm: React.FC<LoginFormProps> = ({
   return (
     <form onSubmit={(e) => void handleSubmit(e)} className="space-y-3.5">
       <div className="space-y-1.5">
-        <label className="text-xs font-medium text-[var(--mac-text-primary)]">
-          用户名或邮箱
-        </label>
+        <label className="text-xs font-medium text-[var(--mac-text-primary)]">用户名或邮箱</label>
         <div className="relative">
           <User className="w-4 h-4 text-[var(--mac-text-secondary)] absolute left-3 top-1/2 -translate-y-1/2" />
           <input
@@ -58,9 +56,7 @@ export const LoginForm: React.FC<LoginFormProps> = ({
       </div>
 
       <div className="space-y-1.5">
-        <label className="text-xs font-medium text-[var(--mac-text-primary)]">
-          登录密码
-        </label>
+        <label className="text-xs font-medium text-[var(--mac-text-primary)]">登录密码</label>
         <div className="relative">
           <Lock className="w-4 h-4 text-[var(--mac-text-secondary)] absolute left-3 top-1/2 -translate-y-1/2" />
           <input

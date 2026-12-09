@@ -66,11 +66,7 @@ export function getTileDimensions(
  * Ensure sufficient vertical gap between desktop rows when external icon names
  * are visible so labels never overlap tiles on the row below.
  */
-export function getEffectiveRowGap(
-  gapY: number,
-  showName: boolean,
-  nameFontSize: number,
-): number {
+export function getEffectiveRowGap(gapY: number, showName: boolean, nameFontSize: number): number {
   if (!showName) return gapY;
   const minGapForLabel = Math.ceil(nameFontSize * 1.35) + 12;
   return Math.max(gapY, minGapForLabel);

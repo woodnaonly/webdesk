@@ -222,9 +222,7 @@ export function buildMergedDesktopConfig(
   const defaultDockUrlKeys = new Set(
     defaultDock.map((d) => canonicalUrlKey(d.url)).filter(Boolean),
   );
-  const remoteDockUrls = new Set(
-    remote.dock.map((d) => canonicalUrlKey(d.url)).filter(Boolean),
-  );
+  const remoteDockUrls = new Set(remote.dock.map((d) => canonicalUrlKey(d.url)).filter(Boolean));
   const remoteDockActions = new Set(
     remote.dock.map((d) => d.action).filter((a): a is NonNullable<typeof a> => Boolean(a)),
   );
@@ -251,19 +249,16 @@ export function buildMergedDesktopConfig(
     });
   }
 
-  const mergedDock =
-    extraDockItems.length > 0 ? [...remote.dock, ...extraDockItems] : remote.dock;
+  const mergedDock = extraDockItems.length > 0 ? [...remote.dock, ...extraDockItems] : remote.dock;
 
   // Preserve non-empty local todos / notes when remote widgetData lists are empty
   const remoteTodos = Array.isArray(remote.widgetData?.todos) ? remote.widgetData.todos : [];
   const localTodos = Array.isArray(local.widgetData?.todos) ? local.widgetData.todos : [];
-  const mergedTodos =
-    remoteTodos.length === 0 && localTodos.length > 0 ? localTodos : remoteTodos;
+  const mergedTodos = remoteTodos.length === 0 && localTodos.length > 0 ? localTodos : remoteTodos;
 
   const remoteNotes = Array.isArray(remote.widgetData?.notes) ? remote.widgetData.notes : [];
   const localNotes = Array.isArray(local.widgetData?.notes) ? local.widgetData.notes : [];
-  const mergedNotes =
-    remoteNotes.length === 0 && localNotes.length > 0 ? localNotes : remoteNotes;
+  const mergedNotes = remoteNotes.length === 0 && localNotes.length > 0 ? localNotes : remoteNotes;
 
   return {
     ...remote,

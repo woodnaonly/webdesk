@@ -47,21 +47,84 @@ export function sanitizeTileShell(rawShell: unknown): TileShellStyle | undefined
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
-export function sanitizePlainRecord(raw: unknown): Record<string, unknown> | undefined {
+const DANGEROUS_RECORD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const MAX_PLAIN_RECORD_DEPTH = 6;
+
+function sanitizeRecordValue(value: unknown, remainingDepth: number): unknown {
+  if (
+    value === null ||
+    typeof value === 'string' ||
+    typeof value === 'number' ||
+    typeof value === 'boolean'
+  ) {
+    return value;
+  }
+  if (remainingDepth <= 0) {
+    return undefined;
+  }
+  if (Array.isArray(value)) {
+    const out: unknown[] = [];
+    for (const item of value) {
+      const clean = sanitizeRecordValue(item, remainingDepth - 1);
+      if (clean !== undefined) {
+        out.push(clean);
+      }
+    }
+    return out;
+  }
+  if (typeof value === 'object') {
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) {
+      return undefined;
+    }
+    const out: Record<string, unknown> = {};
+    for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
+      if (DANGEROUS_RECORD_KEYS.has(key)) continue;
+      const clean = sanitizeRecordValue(val, remainingDepth - 1);
+      if (clean !== undefined) {
+        Object.defineProperty(out, key, {
+          value: clean,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      }
+    }
+    return out;
+  }
+  return undefined;
+}
+
+export function sanitizePlainRecord(
+  raw: unknown,
+  maxDepth = MAX_PLAIN_RECORD_DEPTH,
+): Record<string, unknown> | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return undefined;
   }
-  return { ...(raw as Record<string, unknown>) };
+  const proto = Object.getPrototypeOf(raw);
+  if (proto !== Object.prototype && proto !== null) {
+    return undefined;
+  }
+  const boundedDepth = Math.max(0, Math.min(MAX_PLAIN_RECORD_DEPTH, Math.floor(maxDepth)));
+  const out: Record<string, unknown> = {};
+  for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
+    if (DANGEROUS_RECORD_KEYS.has(key)) continue;
+    const clean = sanitizeRecordValue(val, boundedDepth);
+    if (clean !== undefined) {
+      Object.defineProperty(out, key, {
+        value: clean,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+  }
+  return out;
 }
 
 export function isValidNoteTheme(val: unknown): val is NoteThemeId {
-  return (
-    val === 'amber' ||
-    val === 'sky' ||
-    val === 'emerald' ||
-    val === 'rose' ||
-    val === 'slate'
-  );
+  return val === 'amber' || val === 'sky' || val === 'emerald' || val === 'rose' || val === 'slate';
 }
 
 export function sanitizeNoteItem(raw: NoteItem): NoteItem | null {
@@ -83,9 +146,7 @@ export function sanitizeNoteItem(raw: NoteItem): NoteItem | null {
     color: safeColor,
     theme: resolvedTheme,
     updatedAt:
-      typeof raw.updatedAt === 'string' && raw.updatedAt
-        ? raw.updatedAt
-        : new Date().toISOString(),
+      typeof raw.updatedAt === 'string' && raw.updatedAt ? raw.updatedAt : new Date().toISOString(),
   };
 }
 
@@ -101,9 +162,7 @@ export function sanitizeTodoItem(raw: unknown): TodoItem | null {
   if (!trimmedText) return null;
 
   const id =
-    typeof record.id === 'string' && record.id.trim()
-      ? record.id.trim()
-      : createId('todo');
+    typeof record.id === 'string' && record.id.trim() ? record.id.trim() : createId('todo');
   const done = record.done === true;
   const priority: TodoItem['priority'] =
     record.priority === undefined

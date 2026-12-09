@@ -30,12 +30,7 @@ export function useProgressiveList<T>(
   items: readonly T[],
   options: UseProgressiveListOptions = {},
 ): ProgressiveListResult<T> {
-  const {
-    threshold = 60,
-    initialCount = 60,
-    batchSize = 60,
-    resetKey = '',
-  } = options;
+  const { threshold = 60, initialCount = 60, batchSize = 60, resetKey = '' } = options;
 
   const totalCount = items.length;
   const isProgressive = totalCount > threshold;

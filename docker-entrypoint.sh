@@ -25,10 +25,17 @@ derive_db_path() {
     sqlite:*)   _raw="${_url#sqlite:}" ;;
     *)          _raw="$_url" ;;
   esac
+  # 必须在剥离 ? 查询串前识别 mode=memory 与 file::memory:，否则 ?mode=memory 分支会变成死代码
+  case "$_raw" in
+    ""|":memory:"|":memory:"\?*|file::memory:*|*"?mode=memory"*|*"&mode=memory"*)
+      printf '%s' ""
+      return 0
+      ;;
+  esac
   # 剥离 ?mode=rwc 等查询串
   _raw="${_raw%%\?*}"
   case "$_raw" in
-    ""|":memory:"|*"mode=memory"*)
+    ""|":memory:"|file::memory:*)
       printf '%s' ""
       ;;
     *)

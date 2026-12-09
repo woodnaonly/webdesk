@@ -55,9 +55,12 @@ services:
       DATABASE_URL: "${DATABASE_URL:-sqlite:/app/data/webdesk.db?mode=rwc}"
       UPLOAD_DIR: "${UPLOAD_DIR:-/app/data/uploads}"
       FRONTEND_DIST_DIR: "${FRONTEND_DIST_DIR:-/app/frontend-dist}"
-      # 生产公网部署必填安全密钥（未配置时 docker compose 将拒绝启动并给出提示）
+      # 生产公网部署必填安全密钥（未配置时 docker compose 将拒绝启动并给出提示；
+      # 若改用 Docker Secrets 挂载文件，可改为配置 JWT_SECRET_FILE / AI_ENCRYPTION_KEY_FILE）
       JWT_SECRET: "${JWT_SECRET:?请运行 node scripts/init-env.mjs 或配置不少于 32 字节的高强度 JWT_SECRET}"
+      JWT_SECRET_PREVIOUS: "${JWT_SECRET_PREVIOUS:-}"
       AI_ENCRYPTION_KEY: "${AI_ENCRYPTION_KEY:?请运行 node scripts/init-env.mjs 或配置不少于 32 字节的高强度 AI_ENCRYPTION_KEY}"
+      AI_ENCRYPTION_KEY_PREVIOUS: "${AI_ENCRYPTION_KEY_PREVIOUS:-}"
       # 可选生产与安全配置
       JWT_EXPIRES_DAYS: "${JWT_EXPIRES_DAYS:-7}"
       # 【调试提示】本机 http://localhost:3000 或内网纯 HTTP（无 HTTPS）首次测试 Compose 时，
@@ -80,4 +83,7 @@ services:
       DAILY_HOT_API_URL: "${DAILY_HOT_API_URL:-}"
       AI_ALLOW_LOCAL_BASE_URL: "${AI_ALLOW_LOCAL_BASE_URL:-false}"
       AI_ALLOWED_LOCAL_PORTS: "${AI_ALLOWED_LOCAL_PORTS:-11434,1234}"
+      AI_ALLOWED_LOCAL_HOSTS: "${AI_ALLOWED_LOCAL_HOSTS:-}"
       RUST_LOG: "${RUST_LOG:-info}"
+      LOG_FORMAT: "${LOG_FORMAT:-text}"
+      METRICS_TOKEN: "${METRICS_TOKEN:-}"

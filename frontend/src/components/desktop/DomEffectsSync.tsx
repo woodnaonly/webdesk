@@ -9,7 +9,7 @@ import { applyPotatoMode } from '@/utils/potatoMode';
 import {
   applyWallpaperCssTokens,
   computeDotsBottomOffset,
-  resolveIsDarkTheme,
+  resolveDomThemeAttributes,
   subscribeSystemColorScheme,
 } from '@/utils/themeTokens';
 
@@ -18,10 +18,10 @@ function applyThemeClass(theme: ThemeMode): void {
   const prefersDark =
     typeof window !== 'undefined' &&
     Boolean(window.matchMedia?.('(prefers-color-scheme: dark)').matches);
-  const shouldDark = resolveIsDarkTheme(theme, prefersDark);
+  const { isDark, dataTheme } = resolveDomThemeAttributes(theme, prefersDark);
   const root = document.documentElement;
-  root.classList.toggle('dark', shouldDark);
-  root.setAttribute('data-theme', shouldDark ? 'dark' : 'light');
+  root.classList.toggle('dark', isDark);
+  root.setAttribute('data-theme', dataTheme);
 }
 
 /**

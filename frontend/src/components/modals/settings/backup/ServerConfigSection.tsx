@@ -8,8 +8,10 @@ import {
   getServerBaseUrl,
   isNonLoopbackHttpServerUrl,
   requestServerHostPermission,
+  runWithTemporaryHostPermission,
   subscribeExtensionStorageChanges,
   switchServerEndpointWithCleanup,
+  type TemporaryHostPermissionResult,
 } from '@/utils/extensionBridge';
 
 export interface ServerConfigSectionProps {
@@ -25,9 +27,7 @@ export const ServerConfigSection: React.FC<ServerConfigSectionProps> = ({ inExte
   );
   const [testingServer, setTestingServer] = useState(false);
   const [savingServer, setSavingServer] = useState(false);
-  const [serverTestResult, setServerTestResult] = useState<ServerConnectionTestResult | null>(
-    null,
-  );
+  const [serverTestResult, setServerTestResult] = useState<ServerConnectionTestResult | null>(null);
   const [serverSavedMsg, setServerSavedMsg] = useState<string | null>(null);
   const [serverErrorMsg, setServerErrorMsg] = useState<string | null>(null);
 
@@ -64,7 +64,9 @@ export const ServerConfigSection: React.FC<ServerConfigSectionProps> = ({ inExte
     const targetUrl = validated.url;
 
     if (validated.requiresInsecureHttpConfirm && !insecureHttpConfirmed) {
-      setServerErrorMsg('非本机回环的明文 HTTP 地址存在凭证泄露风险，请先勾选下方安全风险确认项后再保存');
+      setServerErrorMsg(
+        '非本机回环的明文 HTTP 地址存在凭证泄露风险，请先勾选下方安全风险确认项后再保存',
+      );
       return;
     }
 
@@ -128,23 +130,29 @@ export const ServerConfigSection: React.FC<ServerConfigSectionProps> = ({ inExte
 
     const target = validated.url;
 
-    // CRITICAL: Request host permission synchronously on click stack before any `await`
-    const permissionPromise =
+    // CRITICAL: Request temporary host permission synchronously on click stack before any `await`,
+    // and automatically revoke it in `finally` if freshly granted solely for this connection test.
+    const testPromise: Promise<TemporaryHostPermissionResult<ServerConnectionTestResult>> =
       inExtension && target
-        ? requestServerHostPermission(target)
-        : Promise.resolve({ granted: true } as { granted: boolean; error?: string });
+        ? runWithTemporaryHostPermission(target, () => testServerConnection(target), {
+            getSavedServerUrl: getServerBaseUrl,
+          })
+        : testServerConnection(target).then((result) => ({
+            granted: true,
+            result,
+            temporaryGrantRevoked: false,
+          }));
 
     setTestingServer(true);
     try {
-      const permResult = await permissionPromise;
-      if (!permResult.granted) {
-        setServerErrorMsg(
-          permResult.error || '测试连接前需在浏览器弹窗中允许访问该服务器域名',
-        );
+      const outcome = await testPromise;
+      if (!outcome.granted) {
+        setServerErrorMsg(outcome.error || '测试连接前需在浏览器弹窗中允许访问该服务器域名');
         return;
       }
-      const res = await testServerConnection(target);
-      setServerTestResult(res);
+      if (outcome.result) {
+        setServerTestResult(outcome.result);
+      }
     } finally {
       setTestingServer(false);
     }
@@ -179,9 +187,7 @@ export const ServerConfigSection: React.FC<ServerConfigSectionProps> = ({ inExte
         );
       } else {
         setServerSavedMsg(
-          inExtension
-            ? `已恢复默认地址：${DEFAULT_OFFICIAL_SERVER_URL}`
-            : '已恢复默认同源地址',
+          inExtension ? `已恢复默认地址：${DEFAULT_OFFICIAL_SERVER_URL}` : '已恢复默认同源地址',
         );
       }
     } finally {
@@ -249,9 +255,7 @@ export const ServerConfigSection: React.FC<ServerConfigSectionProps> = ({ inExte
             </button>
             <button
               type="button"
-              disabled={
-                savingServer || (requiresInsecureHttpConfirm && !insecureHttpConfirmed)
-              }
+              disabled={savingServer || (requiresInsecureHttpConfirm && !insecureHttpConfirmed)}
               onClick={() => void handleSaveServerUrl()}
               className="inline-flex items-center gap-1 px-3 py-2 rounded-lg text-xs font-medium bg-[#1890ff] hover:bg-[#1677ff] text-white cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
             >

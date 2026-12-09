@@ -1,24 +1,25 @@
-import { afterEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { afterEach, describe, it } from 'node:test';
 import {
   ACTION_FEEDBACK_BADGE_STALE_MS,
-  EXTENSION_STORAGE_KEYS,
   buildPendingBookmarkKey,
+  EXTENSION_STORAGE_KEYS,
   type PendingExtensionBookmark,
 } from '@webdesk/shared';
-import {
-  MENU_ID_ADD_LINK,
-  MENU_ID_ADD_LINK_DOCK,
-  MENU_ID_ADD_PAGE,
-  MENU_ID_ADD_PAGE_ROOT,
-  healStaleActionFeedbackBadge,
-  type ContextMenuItemDefinition,
-} from '../src/shared/extensionUx.ts';
 import {
   ACTION_FEEDBACK_BADGE_DURATION_MS,
   COMMAND_OPEN_WEBDESK,
   createServiceWorkerController,
+  defaultCreateContextMenuItem,
 } from '../src/background/handlers.ts';
+import {
+  type ContextMenuItemDefinition,
+  healStaleActionFeedbackBadge,
+  MENU_ID_ADD_LINK,
+  MENU_ID_ADD_LINK_DOCK,
+  MENU_ID_ADD_PAGE,
+  MENU_ID_ADD_PAGE_ROOT,
+} from '../src/shared/extensionUx.ts';
 
 function createFakeTimerHarness() {
   let nextId = 1;
@@ -337,15 +338,33 @@ describe('Extension MV3 Service Worker Event Handlers', () => {
     assert.equal(addDuringFeedback.clearedFeedbackTimer, false);
     assert.equal(badgeSyncCount, 1);
 
-    // 4. Local pending REMOVAL (consumed by New Tab) while feedback timer active -> cancels timer & syncs badge
-    const removeDuringFeedback = await controller.handleStorageChanged(
+    // 4. Local pending REMOVAL (consumed by New Tab) while ✓ success feedback timer is active ->
+    //    MUST preserve the active ✓ feedback timer so the SW 2.5s timer clears it cleanly
+    const removeDuringSuccessFeedback = await controller.handleStorageChanged(
       { [buildPendingBookmarkKey('a2')]: { oldValue: { id: 'a2' }, newValue: undefined } },
       'local',
     );
-    assert.equal(removeDuringFeedback.clearedFeedbackTimer, true);
-    assert.equal(removeDuringFeedback.syncedBadge, true);
+    assert.equal(removeDuringSuccessFeedback.clearedFeedbackTimer, false);
+    assert.equal(removeDuringSuccessFeedback.syncedBadge, false);
+    assert.equal(controller.hasActiveFeedbackTimer(), true);
+    assert.equal(badgeSyncCount, 1);
+
+    // Once the 2.5s feedback timer fires, badge syncs and clears ✓
+    timers.flushAll();
     assert.equal(controller.hasActiveFeedbackTimer(), false);
     assert.equal(badgeSyncCount, 2);
+
+    // 4b. Removal during '!' error feedback timer cancels timer and syncs badge
+    controller.notifyActionFeedback(false);
+    assert.equal(controller.hasActiveFeedbackTimer(), true);
+    const removeDuringErrorFeedback = await controller.handleStorageChanged(
+      { [buildPendingBookmarkKey('a3')]: { oldValue: { id: 'a3' }, newValue: undefined } },
+      'local',
+    );
+    assert.equal(removeDuringErrorFeedback.clearedFeedbackTimer, true);
+    assert.equal(removeDuringErrorFeedback.syncedBadge, true);
+    assert.equal(controller.hasActiveFeedbackTimer(), false);
+    assert.equal(badgeSyncCount, 3);
 
     // 5. META change rebuilds context menus
     const metaChange = await controller.handleStorageChanged(
@@ -492,6 +511,112 @@ describe('Extension MV3 Service Worker Event Handlers', () => {
         globalRec.chrome = originalChrome;
       }
     }
+  });
+
+  it('distinguishes duplicate-id from real menu creation errors, clears signature on failure, and self-heals on cold wakeup', async () => {
+    const globalRec = globalThis as unknown as Record<string, unknown>;
+    const originalChrome = globalRec.chrome;
+
+    // 1. Unit test defaultCreateContextMenuItem with runtime.lastError variants
+    let simulatedError: { message: string } | undefined;
+    globalRec.chrome = {
+      runtime: {
+        get lastError() {
+          return simulatedError;
+        },
+      },
+      contextMenus: {
+        create: (_props: unknown, cb?: () => void) => {
+          cb?.();
+        },
+      },
+    };
+    try {
+      const sampleDef: ContextMenuItemDefinition = {
+        id: MENU_ID_ADD_PAGE,
+        title: 'Test',
+        contexts: ['page'],
+      };
+      simulatedError = undefined;
+      assert.equal(await defaultCreateContextMenuItem(sampleDef), true);
+
+      simulatedError = { message: 'Cannot create item with duplicate id webdesk-add-page' };
+      assert.equal(await defaultCreateContextMenuItem(sampleDef), true);
+
+      simulatedError = { message: 'Context menu internal failure' };
+      assert.equal(await defaultCreateContextMenuItem(sampleDef), false);
+    } finally {
+      if (originalChrome === undefined) {
+        delete globalRec.chrome;
+      } else {
+        globalRec.chrome = originalChrome;
+      }
+    }
+
+    // 2. Partial creation failure must NOT write persisted signature, clears stale signature, and retries next time
+    let persistedSig: string | null = 'stale-sig';
+    let clearCount = 0;
+    let shouldFailCreate = true;
+    const createdIds: string[] = [];
+
+    const controller = createServiceWorkerController({
+      hasContextMenusCreate: () => true,
+      removeAllContextMenus: async () => undefined,
+      createContextMenuItem: async (def) => {
+        createdIds.push(def.id);
+        if (shouldFailCreate && def.id === MENU_ID_ADD_LINK) {
+          return false;
+        }
+        return true;
+      },
+      readStoredMeta: async () => ({ pages: [{ id: 'p1', name: '主页' }] }),
+      getPersistedMenuSignature: async () => persistedSig,
+      setPersistedMenuSignature: async (sig) => {
+        persistedSig = sig;
+      },
+      clearPersistedMenuSignature: async () => {
+        persistedSig = null;
+        clearCount += 1;
+      },
+    });
+
+    const failedRebuild = await controller.rebuildContextMenusFromMeta(
+      { pages: [{ id: 'p1', name: '主页' }] },
+      false,
+    );
+    assert.equal(failedRebuild.rebuilt, false);
+    assert.equal(persistedSig, null);
+    assert.equal(clearCount, 1);
+
+    // 3. Cold wakeup with no persisted signature runs non-forced fallback and succeeds on retry
+    shouldFailCreate = false;
+    const wakeupOutcome = await controller.ensureContextMenusOnWakeup();
+    assert.equal(wakeupOutcome?.rebuilt, true);
+    assert.equal(persistedSig, '__single__');
+
+    // 4. Subsequent cold wakeup with persisted signature skips rebuild
+    const secondWakeup = await controller.ensureContextMenusOnWakeup();
+    assert.equal(secondWakeup, null);
+  });
+
+  it('preserves unexpired ✓ feedback badge across cold-wakeup live pending drain', async () => {
+    let syncCount = 0;
+    const currentNow = 1_770_000_000_000;
+    const controller = createServiceWorkerController({
+      readBadgeText: async () => '✓',
+      getFeedbackTimestamp: async () => currentNow - 500,
+      syncPendingBadge: async () => {
+        syncCount += 1;
+      },
+      now: () => currentNow,
+    });
+
+    const res = await controller.handleStorageChanged(
+      { [buildPendingBookmarkKey('live-1')]: { oldValue: { id: 'live-1' }, newValue: undefined } },
+      'local',
+    );
+    assert.equal(res.syncedBadge, false);
+    assert.equal(syncCount, 0);
   });
 });
 

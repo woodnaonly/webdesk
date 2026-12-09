@@ -17,6 +17,8 @@ const UTF8_DIRS = [
   'backend/src',
   'backend/tests',
   'backend/migrations',
+  'docs',
+  '.github',
 ];
 const EXTRA_UTF8_TARGETS = [
   'package.json',
@@ -38,9 +40,6 @@ const EXTRA_UTF8_TARGETS = [
   'packages/shared/package.json',
   'packages/shared/tsconfig.json',
   'backend/Cargo.toml',
-  '.github/dependabot.yml',
-  '.github/workflows/ci.yml',
-  '.github/workflows/release.yml',
   'Dockerfile',
   'docker-compose.yml',
   'docker-compose.build.yml',
@@ -50,13 +49,10 @@ const EXTRA_UTF8_TARGETS = [
   '.dockerignore',
   '.env.example',
   'backend/.env.example',
-  'docs/presets.json',
-  'docs/design-and-presets.md',
-  'docs/privacy-policy.html',
-  'docs/api-contract.md',
   'LICENSE',
   'SECURITY.md',
   'CONTRIBUTING.md',
+  'CHANGELOG.md',
   'README.md',
   'README_EN.md',
 ];
@@ -134,12 +130,7 @@ function walkFiles(dirPath, out = []) {
 function isIdentStart(ch) {
   if (!ch) return false;
   const code = ch.charCodeAt(0);
-  return (
-    (code >= 65 && code <= 90) ||
-    (code >= 97 && code <= 122) ||
-    ch === '_' ||
-    ch === '$'
-  );
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || ch === '_' || ch === '$';
 }
 
 function isIdentPart(ch) {
@@ -589,8 +580,7 @@ export function stripCommentsAndStrings(source, isJsx = false) {
         i += 1;
       }
       const word = chars.slice(start, i).join('');
-      frame.prevTokenAllowsRegex =
-        !frame.prevCharWasDot && REGEX_PRECEDING_KEYWORDS.has(word);
+      frame.prevTokenAllowsRegex = !frame.prevCharWasDot && REGEX_PRECEDING_KEYWORDS.has(word);
       frame.prevCharWasDot = false;
       continue;
     }
@@ -796,6 +786,31 @@ function checkWorkspaceDependencyParity() {
     );
   }
 
+  const manifestPath = path.join(rootDir, 'extension/public/manifest.json');
+  if (fs.existsSync(manifestPath)) {
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    const numericCore = String(rootPkg.version).split('-', 1)[0];
+    const isPrerelease = String(rootPkg.version).includes('-');
+    if (manifest.version !== numericCore) {
+      errors.push(
+        `MV3 manifest version drift: extension/public/manifest.json version (${manifest.version}) !== numeric core (${numericCore}) of root package.json (${rootPkg.version})`,
+      );
+    }
+    if (isPrerelease && manifest.version_name !== rootPkg.version) {
+      errors.push(
+        `MV3 manifest prerelease drift: extension/public/manifest.json version_name (${manifest.version_name ?? ''}) !== root package.json (${rootPkg.version})`,
+      );
+    } else if (
+      !isPrerelease &&
+      manifest.version_name !== undefined &&
+      manifest.version_name !== rootPkg.version
+    ) {
+      errors.push(
+        `MV3 manifest version_name drift: extension/public/manifest.json version_name (${manifest.version_name}) must be omitted or equal to ${rootPkg.version}`,
+      );
+    }
+  }
+
   const feAll = { ...fePkg.devDependencies, ...fePkg.dependencies };
   const extAll = { ...extPkg.devDependencies, ...extPkg.dependencies };
   const sharedAll = { ...sharedPkg.devDependencies, ...sharedPkg.dependencies };
@@ -852,8 +867,9 @@ function checkWorkspaceDependencyParity() {
 }
 
 /**
- * Verifies that the pinned Rust toolchain version matches across all 4 sources:
- * `rust-toolchain.toml`, `Dockerfile`, `.github/workflows/ci.yml`, and `.github/workflows/release.yml`.
+ * Verifies that the pinned Rust toolchain version matches across all 6 sources:
+ * `rust-toolchain.toml`, `Dockerfile`, `.github/workflows/ci.yml`, `.github/workflows/release.yml`,
+ * `README.md` Rust badge, and `README_EN.md` Rust badge.
  */
 export function checkRustToolchainParity(baseDir = rootDir) {
   const specs = [
@@ -869,13 +885,23 @@ export function checkRustToolchainParity(baseDir = rootDir) {
     },
     {
       relPath: '.github/workflows/ci.yml',
-      regex: /^\s*toolchain\s*:\s*['"]?([^\s'"#]+)['"]?/m,
-      label: '.github/workflows/ci.yml toolchain',
+      regex: /^\s*(?:toolchain|RUST_TOOLCHAIN)\s*:\s*['"]?([^\s'"#]+)['"]?/m,
+      label: '.github/workflows/ci.yml Rust toolchain',
     },
     {
       relPath: '.github/workflows/release.yml',
-      regex: /^\s*toolchain\s*:\s*['"]?([^\s'"#]+)['"]?/m,
-      label: '.github/workflows/release.yml toolchain',
+      regex: /^\s*(?:toolchain|RUST_TOOLCHAIN)\s*:\s*['"]?([^\s'"#]+)['"]?/m,
+      label: '.github/workflows/release.yml Rust toolchain',
+    },
+    {
+      relPath: 'README.md',
+      regex: /\[!\[Rust\s+([0-9]+\.[0-9]+\.[0-9]+)\]\(https:\/\/img\.shields\.io\/badge\/Rust-\1-/m,
+      label: 'README.md Rust version badge',
+    },
+    {
+      relPath: 'README_EN.md',
+      regex: /\[!\[Rust\s+([0-9]+\.[0-9]+\.[0-9]+)\]\(https:\/\/img\.shields\.io\/badge\/Rust-\1-/m,
+      label: 'README_EN.md Rust version badge',
     },
   ];
 
@@ -981,8 +1007,7 @@ function runMain() {
 }
 
 const isDirectExecution =
-  process.argv[1] &&
-  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+  process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 
 if (isDirectExecution) {
   runMain();

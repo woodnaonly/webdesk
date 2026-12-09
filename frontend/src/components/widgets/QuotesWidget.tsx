@@ -44,8 +44,7 @@ function formatQuoteSource(quote: QuoteResponse): string {
 export const QuotesWidget: React.FC<QuotesWidgetProps> = ({ item }) => {
   const isPageVisible = usePageVisibility();
 
-  const category =
-    typeof item.config?.category === 'string' ? item.config.category.trim() : '';
+  const category = typeof item.config?.category === 'string' ? item.config.category.trim() : '';
   const showAuthor = item.config?.showAuthor !== false;
   const autoRefreshMinutes =
     typeof item.config?.autoRefreshMinutes === 'number' &&
@@ -120,12 +119,9 @@ export const QuotesWidget: React.FC<QuotesWidgetProps> = ({ item }) => {
   // Low-power auto-rotation when tab is visible
   useEffect(() => {
     if (!isPageVisible || autoRefreshMinutes <= 0) return;
-    const intervalId = window.setInterval(
-      () => {
-        void fetchNextQuote(true);
-      },
-      autoRefreshMinutes * 60_000,
-    );
+    const intervalId = window.setInterval(() => {
+      void fetchNextQuote(true);
+    }, autoRefreshMinutes * 60_000);
     return () => window.clearInterval(intervalId);
   }, [isPageVisible, autoRefreshMinutes, fetchNextQuote]);
 
@@ -200,9 +196,7 @@ export const QuotesWidget: React.FC<QuotesWidgetProps> = ({ item }) => {
         >
           「{quote.text}」
         </p>
-        {sourceText && (
-          <div className="text-xs text-violet-200/80 text-right">—— {sourceText}</div>
-        )}
+        {sourceText && <div className="text-xs text-violet-200/80 text-right">—— {sourceText}</div>}
       </div>
     </ActionPopover>
   );
@@ -262,11 +256,7 @@ export const QuotesWidget: React.FC<QuotesWidgetProps> = ({ item }) => {
             className="p-1 rounded-md bg-black/35 hover:bg-black/55 text-white/85 hover:text-white backdrop-blur-md transition cursor-pointer"
             title="复制此句"
           >
-            {copied ? (
-              <Check className="w-3 h-3 text-emerald-400" />
-            ) : (
-              <Copy className="w-3 h-3" />
-            )}
+            {copied ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
           </button>
           <button
             type="button"

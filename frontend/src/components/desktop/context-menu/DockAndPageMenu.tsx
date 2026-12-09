@@ -183,9 +183,7 @@ export const PageDotContextMenu: React.FC<PageDotContextMenuProps> = ({
 
   const page = pages[pageIndex];
   const [isRenaming, setIsRenaming] = useState(false);
-  const [pageNameInput, setPageNameInput] = useState(
-    page?.name || `第 ${pageIndex + 1} 页`,
-  );
+  const [pageNameInput, setPageNameInput] = useState(page?.name || `第 ${pageIndex + 1} 页`);
   const pageNameInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -268,7 +266,11 @@ export const PageDotContextMenu: React.FC<PageDotContextMenuProps> = ({
         {page.name || `第 ${pageIndex + 1} 页`}（{page.items.length} 项）
       </MenuSectionTitle>
 
-      <MenuButton icon={<Pencil className="h-4 w-4" />} label="重命名此分页" onClick={startRenaming} />
+      <MenuButton
+        icon={<Pencil className="h-4 w-4" />}
+        label="重命名此分页"
+        onClick={startRenaming}
+      />
       <MenuButton
         icon={
           isPinned ? (

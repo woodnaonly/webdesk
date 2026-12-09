@@ -35,6 +35,7 @@ const RescueModal = lazyWithRetry(() =>
 function AppContent() {
   const layoutMode = useDesktopStore((s) => s.settings.layout.mode);
   const isPreviewMode = useDesktopStore((s) => s.isPreviewMode);
+  const isAuthInitialized = useAuthStore((s) => s.isInitialized);
 
   const openFolderId = useModalStore((s) => s.openFolderId);
   const hasContextMenu = useModalStore((s) => s.contextMenu !== null);
@@ -47,22 +48,23 @@ function AppContent() {
   }, []);
 
   // Consume pending bookmarks queued by the companion Chrome Extension Popup / Context Menu.
-  // Pause consumption while in preview sandbox mode so queued bookmarks are never dropped.
+  // Wait for auth initialization (to avoid guest-vs-user startup race) and pause in preview sandbox mode.
   useEffect(() => {
-    if (isPreviewMode) return;
-    return consumePendingExtensionAdds((entry) => {
-      const applied = useDesktopStore.getState().applyPendingExtensionBookmark(entry);
-      if (!applied) return false;
-      const dest =
-        entry.targetType === 'dock'
-          ? 'Dock'
-          : entry.targetType === 'folder'
-            ? '文件夹'
-            : '桌面';
-      toast.success(`已收藏「${entry.title || entry.url}」到${dest}`);
-      return true;
-    });
-  }, [isPreviewMode]);
+    if (isPreviewMode || !isAuthInitialized) return;
+    return consumePendingExtensionAdds(
+      (entry) => {
+        const applied = useDesktopStore.getState().applyPendingExtensionBookmark(entry);
+        if (!applied) return false;
+        const dest =
+          entry.targetType === 'dock' ? 'Dock' : entry.targetType === 'folder' ? '文件夹' : '桌面';
+        toast.success(`已收藏「${entry.title || entry.url}」到${dest}`);
+        return true;
+      },
+      {
+        onBeforeCommit: () => useDesktopStore.getState().flushLocalPersistence(),
+      },
+    );
+  }, [isAuthInitialized, isPreviewMode]);
 
   // Global keyboard shortcuts: Ctrl/Cmd+Shift+?, /, Ctrl+K, Escape, Home, ArrowLeft/ArrowRight
   useEffect(() => {

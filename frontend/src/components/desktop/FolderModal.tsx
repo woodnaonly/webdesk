@@ -1,7 +1,8 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { SortableContext, rectSortingStrategy, useSortable } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
 import { Plus, X, ArrowUpRight, ExternalLink, Search } from 'lucide-react';
+import { useModalStackLayer } from '@/components/modals/modalStack';
 import { useFocusTrap } from '@/components/modals/useFocusTrap';
 import { useProgressiveList } from '@/hooks/useProgressiveList';
 import { useDesktopStore } from '@/store/useDesktopStore';
@@ -25,6 +26,7 @@ interface SortableFolderChildProps {
   pageIndex: number;
   tileSize: number;
   borderRadius: number;
+  dragDisabled?: boolean;
   shortcutBadge?: number;
   onClick: (child: DesktopItem) => void;
   onContextMenu: (e: React.MouseEvent, child: DesktopItem) => void;
@@ -37,12 +39,14 @@ const SortableFolderChild: React.FC<SortableFolderChildProps> = React.memo(
     pageIndex,
     tileSize,
     borderRadius,
+    dragDisabled = false,
     shortcutBadge,
     onClick,
     onContextMenu,
   }) => {
     const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
       id: `folder-item:${child.id}`,
+      disabled: dragDisabled,
       data: {
         zone: 'folder-item',
         folderId,
@@ -169,10 +173,58 @@ export const FolderModal: React.FC = () => {
   const dialogRef = useRef<HTMLDivElement>(null);
   const newUrlInputRef = useRef<HTMLInputElement>(null);
 
-  useFocusTrap(dialogRef, Boolean(openFolderId && found));
+  const isFolderOpen = Boolean(openFolderId && found);
+  const isTopModal = useModalStackLayer(isFolderOpen);
+  useFocusTrap(dialogRef, isFolderOpen && isTopModal);
+
+  useEffect(() => {
+    if (!isFolderOpen || !isTopModal) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !e.defaultPrevented) {
+        e.preventDefault();
+        e.stopPropagation();
+        closeFolder();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isFolderOpen, isTopModal, closeFolder]);
 
   const foundFolderId = found?.folder.id;
   const foundFolderName = found?.folder.name;
+  const foundPageIndex = found?.pageIndex ?? 0;
+
+  const handleChildClick = useCallback(
+    (child: DesktopItem) => {
+      if (child.type === 'system' || child.type === 'tool') {
+        closeFolder();
+        const toolId = typeof child.config?.toolId === 'string' ? child.config.toolId : undefined;
+        triggerSystemAction(child.action, toolId);
+        return;
+      }
+      if (child.url) {
+        openUrl(child.url, openInNewTab);
+      }
+    },
+    [closeFolder, openInNewTab],
+  );
+
+  const handleChildContextMenu = useCallback(
+    (e: React.MouseEvent, child: DesktopItem) => {
+      if (e.altKey || e.ctrlKey || !foundFolderId) {
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      openContextMenu(e.clientX, e.clientY, {
+        type: 'item',
+        item: child,
+        pageIndex: foundPageIndex,
+        folderId: foundFolderId,
+      });
+    },
+    [foundFolderId, foundPageIndex, openContextMenu],
+  );
 
   useEffect(() => {
     if (foundFolderId !== undefined && foundFolderName !== undefined) {
@@ -237,32 +289,6 @@ export const FolderModal: React.FC = () => {
     } else {
       setTitle(folder.name);
     }
-  };
-
-  const handleChildClick = (child: DesktopItem) => {
-    if (child.type === 'system' || child.type === 'tool') {
-      closeFolder();
-      const toolId = typeof child.config?.toolId === 'string' ? child.config.toolId : undefined;
-      triggerSystemAction(child.action, toolId);
-      return;
-    }
-    if (child.url) {
-      openUrl(child.url, openInNewTab);
-    }
-  };
-
-  const handleChildContextMenu = (e: React.MouseEvent, child: DesktopItem) => {
-    if (e.altKey || e.ctrlKey) {
-      return;
-    }
-    e.preventDefault();
-    e.stopPropagation();
-    openContextMenu(e.clientX, e.clientY, {
-      type: 'item',
-      item: child,
-      pageIndex,
-      folderId: folder.id,
-    });
   };
 
   const handleOpenAllInFolder = () => {
@@ -346,9 +372,7 @@ export const FolderModal: React.FC = () => {
         data-progressive-scroll-root="1"
         onClick={(e) => e.stopPropagation()}
         className={`glass-folder-modal animate-modal-in mac-scrollbar relative max-h-[72vh] min-h-[280px] w-[92vw] max-w-[820px] overflow-y-auto rounded-[20px] p-6 transition-all duration-150 sm:p-8 ${
-          isDraggingOutOfFolder
-            ? 'scale-[0.985] ring-2 ring-sky-400/75'
-            : ''
+          isDraggingOutOfFolder ? 'scale-[0.985] ring-2 ring-sky-400/75' : ''
         }`}
       >
         {/* Top-Right Action Controls (Search for large folders, Open All Links & Close) */}
@@ -429,6 +453,7 @@ export const FolderModal: React.FC = () => {
                   pageIndex={pageIndex}
                   tileSize={tileSize}
                   borderRadius={iconSettings.borderRadius}
+                  dragDisabled={Boolean(trimmedSearch)}
                   shortcutBadge={altBadgesVisible && idx < 9 ? idx + 1 : undefined}
                   onClick={handleChildClick}
                   onContextMenu={handleChildContextMenu}

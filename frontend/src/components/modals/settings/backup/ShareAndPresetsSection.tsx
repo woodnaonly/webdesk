@@ -1,15 +1,6 @@
 import type React from 'react';
 import { useEffect, useMemo, useState } from 'react';
-import {
-  Check,
-  Copy,
-  Download,
-  Eye,
-  Loader2,
-  Palette,
-  QrCode,
-  Share2,
-} from 'lucide-react';
+import { Check, Copy, Download, Eye, Loader2, Palette, QrCode, Share2 } from 'lucide-react';
 import { DEFAULT_OFFICIAL_SERVER_URL } from '@webdesk/shared';
 import { shareApi } from '@/api/endpoints';
 import { useDesktopStore } from '@/store/useDesktopStore';
@@ -35,8 +26,7 @@ function buildSharePreviewUrl(code: string, inExtension: boolean): string {
     const base = `${window.location.origin}${window.location.pathname}`;
     return `${base}?preview=${encoded}`;
   }
-  const serverBase =
-    normalizeServerBaseUrl(getServerBaseUrl()) || DEFAULT_OFFICIAL_SERVER_URL;
+  const serverBase = normalizeServerBaseUrl(getServerBaseUrl()) || DEFAULT_OFFICIAL_SERVER_URL;
   return `${serverBase}/?preview=${encoded}`;
 }
 

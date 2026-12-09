@@ -431,16 +431,19 @@ export const AddIconModal: React.FC<AddIconModalProps> = ({ open, onClose }) => 
               );
             })}
             <div className="hidden sm:block px-2 pt-3 text-[11px] text-[var(--mac-text-secondary)] leading-relaxed">
-              支持 5 档尺寸自由混排，标记「多实例」的组件可重复添加并右键独立配置城市、时区、热榜源与纪念日。
+              支持 5
+              档尺寸自由混排，标记「多实例」的组件可重复添加并右键独立配置城市、时区、热榜源与纪念日。
             </div>
           </div>
         ) : addIconTab === 'tools' ? (
           <div className="hidden sm:block flex-1 p-3 text-[11px] text-[var(--mac-text-secondary)] leading-relaxed space-y-2">
             <p>
-              汇总全部 <strong className="text-[var(--mac-text-primary)]">9 项</strong> 系统入口与极客效率工具。
+              汇总全部 <strong className="text-[var(--mac-text-primary)]">9 项</strong>{' '}
+              系统入口与极客效率工具。
             </p>
             <p>
-              误删「系统设置」「壁纸画廊」或「AI 助手」后，随时在此一键恢复到当前桌面页或固定回底部 Dock 栏。
+              误删「系统设置」「壁纸画廊」或「AI 助手」后，随时在此一键恢复到当前桌面页或固定回底部
+              Dock 栏。
             </p>
           </div>
         ) : (
@@ -462,7 +465,7 @@ export const AddIconModal: React.FC<AddIconModalProps> = ({ open, onClose }) => 
               {addIconTab === 'directory'
                 ? keyword.trim()
                   ? `搜索「${keyword.trim()}」`
-                  : catalog.categories.find((c) => c.id === selectedCategory)?.name ?? '网址导航'
+                  : (catalog.categories.find((c) => c.id === selectedCategory)?.name ?? '网址导航')
                 : addIconTab === 'widgets'
                   ? '桌面小组件中心'
                   : addIconTab === 'tools'

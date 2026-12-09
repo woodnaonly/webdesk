@@ -383,10 +383,7 @@ describe('3. URL-scoped tiny wallpaper poster isolation & legacy DataURI compati
     const { localStorage } = installMockWebWindow();
 
     setTinyWallpaperPoster(SAMPLE_POSTER_A, 'https://cdn.example.com/wp-user-a.webp');
-    assert.equal(
-      getTinyWallpaperPoster('https://cdn.example.com/wp-user-a.webp'),
-      SAMPLE_POSTER_A,
-    );
+    assert.equal(getTinyWallpaperPoster('https://cdn.example.com/wp-user-a.webp'), SAMPLE_POSTER_A);
 
     // Switching to User B's wallpaper URL or empty/reset wallpaper must NOT return User A's poster
     assert.equal(getTinyWallpaperPoster('https://cdn.example.com/wp-user-b.webp'), null);

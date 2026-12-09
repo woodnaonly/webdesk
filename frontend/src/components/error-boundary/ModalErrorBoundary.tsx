@@ -6,8 +6,11 @@ import { AlertTriangle, RefreshCw, RotateCcw, X } from 'lucide-react';
  * (e.g. transient offline state), clicking "重试加载" inside `ModalErrorBoundary`
  * creates a fresh uninitialized lazy target instead of re-throwing a cached rejection.
  */
-type LazyComponentConstraint =
-  Parameters<typeof React.lazy>[0] extends () => Promise<{ default: infer C }> ? C : never;
+type LazyComponentConstraint = Parameters<typeof React.lazy>[0] extends () => Promise<{
+  default: infer C;
+}>
+  ? C
+  : never;
 
 export function lazyWithRetry<T extends LazyComponentConstraint>(
   importer: () => Promise<{ default: T }>,
@@ -77,10 +80,7 @@ export class ModalErrorBoundary extends React.Component<
     this.syncEscapeListener(true);
   }
 
-  componentDidUpdate(
-    prevProps: ModalErrorBoundaryProps,
-    prevState: ModalErrorBoundaryState,
-  ): void {
+  componentDidUpdate(prevProps: ModalErrorBoundaryProps, prevState: ModalErrorBoundaryState): void {
     if (this.state.hasError && prevProps.modalKey !== this.props.modalKey) {
       this.setState({ hasError: false, error: null });
       return;
@@ -135,11 +135,7 @@ export class ModalErrorBoundary extends React.Component<
 
   render(): React.ReactNode {
     if (!this.state.hasError) {
-      return (
-        <React.Fragment key={this.state.retryCount}>
-          {this.props.children}
-        </React.Fragment>
-      );
+      return <React.Fragment key={this.state.retryCount}>{this.props.children}</React.Fragment>;
     }
 
     const chunkFailed = isChunkLoadFailure(this.state.error);

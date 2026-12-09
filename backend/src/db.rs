@@ -5,7 +5,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use chrono::{Duration as ChronoDuration, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
 use sqlx::{
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
     Row, Sqlite, SqlitePool, Transaction,
@@ -26,8 +26,20 @@ pub const MAX_CACHE_ENTRIES_ROWS: i64 = 10_000;
 /// Maximum total rows retained in `shares` (global watermark protection).
 pub const MAX_SHARES_ROWS: i64 = 10_000;
 
-fn base_sqlite_options(database_url: &str) -> Result<SqliteConnectOptions, sqlx::Error> {
+/// Format a UTC timestamp as fixed-width RFC 3339 with millisecond precision (`YYYY-MM-DDTHH:MM:SS.mmmZ`)
+/// so lexicographical SQLite `TEXT` comparisons (`<=`, `>`, `ORDER BY`) are always exact and unambiguous.
+pub fn format_utc_rfc3339(dt: DateTime<Utc>) -> String {
+    dt.to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+/// Return current UTC time formatted as fixed-width RFC 3339 milliseconds (`Z`).
+pub fn utc_now_rfc3339() -> String {
+    format_utc_rfc3339(Utc::now())
+}
+
+fn write_sqlite_options(database_url: &str) -> Result<SqliteConnectOptions, sqlx::Error> {
     Ok(SqliteConnectOptions::from_str(database_url)?
+        .create_if_missing(true)
         .journal_mode(SqliteJournalMode::Wal)
         .synchronous(SqliteSynchronous::Normal)
         .foreign_keys(true)
@@ -36,17 +48,29 @@ fn base_sqlite_options(database_url: &str) -> Result<SqliteConnectOptions, sqlx:
         .pragma("cache_size", "-16000"))
 }
 
+fn read_sqlite_options(database_url: &str) -> Result<SqliteConnectOptions, sqlx::Error> {
+    // Read-only connections skip write-side PRAGMAs (`journal_mode`, `synchronous`) to avoid
+    // read-only lock contention or errors when opening connections against WAL databases.
+    Ok(SqliteConnectOptions::from_str(database_url)?
+        .create_if_missing(false)
+        .read_only(true)
+        .busy_timeout(Duration::from_secs(5))
+        .pragma("temp_store", "MEMORY")
+        .pragma("cache_size", "-16000"))
+}
+
 /// Initialize separate SQLite single-writer (`max=1`) and read-only (`max=8`) connection pools for file-backed DBs
-/// (reusing a single connection pool for `:memory:` SQLite databases).
+/// (reusing a single connection pool for `:memory:` SQLite databases with `idle_timeout` / `max_lifetime` disabled).
 pub async fn init_db_pools(database_url: &str) -> Result<(SqlitePool, SqlitePool), sqlx::Error> {
     ensure_sqlite_parent_dir(database_url)?;
 
     let is_memory = database_url.contains(":memory:");
-    let write_options = base_sqlite_options(database_url)?.create_if_missing(true);
-    let write_pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(write_options)
-        .await?;
+    let write_options = write_sqlite_options(database_url)?;
+    let mut write_pool_opts = SqlitePoolOptions::new().max_connections(1);
+    if is_memory {
+        write_pool_opts = write_pool_opts.idle_timeout(None).max_lifetime(None);
+    }
+    let write_pool = write_pool_opts.connect_with(write_options).await?;
 
     run_migrations(&write_pool).await?;
 
@@ -54,15 +78,22 @@ pub async fn init_db_pools(database_url: &str) -> Result<(SqlitePool, SqlitePool
         return Ok((write_pool.clone(), write_pool));
     }
 
-    let read_options = base_sqlite_options(database_url)?
-        .create_if_missing(false)
-        .read_only(true);
+    let read_options = read_sqlite_options(database_url)?;
     let read_pool = SqlitePoolOptions::new()
         .max_connections(8)
         .connect_with(read_options)
         .await?;
 
     Ok((write_pool, read_pool))
+}
+
+/// Run SQLite `PRAGMA optimize` to keep query planner statistics fresh (safe on periodic tick & shutdown).
+pub async fn optimize_db(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    if pool.is_closed() {
+        return Ok(());
+    }
+    sqlx::query("PRAGMA optimize").execute(pool).await?;
+    Ok(())
 }
 
 /// Initialize the SQLite connection pool, ensure parent directory exists,
@@ -127,7 +158,7 @@ async fn record_migration_tx(
     tx: &mut Transaction<'_, Sqlite>,
     version: &str,
 ) -> Result<(), sqlx::Error> {
-    let applied_at = Utc::now().to_rfc3339();
+    let applied_at = utc_now_rfc3339();
     sqlx::query("INSERT OR IGNORE INTO _schema_migrations (version, applied_at) VALUES (?1, ?2)")
         .bind(version)
         .bind(applied_at)
@@ -199,7 +230,7 @@ fn ensure_sqlite_parent_dir(database_url: &str) -> Result<(), sqlx::Error> {
 /// Fetch a non-expired JSON entry and its remaining valid TTL in seconds (`>= 1`) from SQLite `cache_entries`.
 pub async fn cache_get_with_ttl(pool: &SqlitePool, key: &str) -> Option<(String, u64)> {
     let now = Utc::now();
-    let now_str = now.to_rfc3339();
+    let now_str = format_utc_rfc3339(now);
     match sqlx::query_as::<_, (String, String)>(
         "SELECT value_json, expires_at FROM cache_entries WHERE cache_key = ?1 AND expires_at > ?2",
     )
@@ -271,8 +302,8 @@ pub async fn cache_set(
     ttl_secs: i64,
 ) -> Result<(), sqlx::Error> {
     let now = Utc::now();
-    let expires_at = (now + ChronoDuration::seconds(ttl_secs.max(1))).to_rfc3339();
-    let updated_at = now.to_rfc3339();
+    let expires_at = format_utc_rfc3339(now + ChronoDuration::seconds(ttl_secs.max(1)));
+    let updated_at = format_utc_rfc3339(now);
 
     if let Err(err) = sqlx::query(
         r#"
@@ -351,7 +382,7 @@ pub async fn purge_expired_shares_with_watermark(
     pool: &SqlitePool,
     max_rows: i64,
 ) -> Result<u64, sqlx::Error> {
-    let now_str = Utc::now().to_rfc3339();
+    let now_str = utc_now_rfc3339();
     let expired_res = sqlx::query("DELETE FROM shares WHERE expires_at <= ?1")
         .bind(now_str)
         .execute(pool)
@@ -362,33 +393,21 @@ pub async fn purge_expired_shares_with_watermark(
 
 /// Purge expired entries from `cache_entries` (retaining 24h stale window for API fallback)
 /// and evict oldest rows whenever total count exceeds `max_rows`.
-/// Splits the `OR` predicate into two index-friendly `DELETE` statements so `idx_cache_entries_expires`
-/// is always utilized instead of triggering a full table scan.
+/// Uses `idx_cache_entries_expires` directly with a single range predicate.
 pub async fn purge_expired_cache_with_watermark(
     pool: &SqlitePool,
     max_rows: i64,
 ) -> Result<u64, sqlx::Error> {
     let now = Utc::now();
-    let now_str = now.to_rfc3339();
-    let stale_cutoff_str = (now - ChronoDuration::seconds(STALE_CACHE_RETENTION_SECS)).to_rfc3339();
+    let stale_cutoff_str =
+        format_utc_rfc3339(now - ChronoDuration::seconds(STALE_CACHE_RETENTION_SECS));
 
-    let share_res = sqlx::query(
-        "DELETE FROM cache_entries WHERE expires_at <= ?1 AND cache_key LIKE 'share:v1:%'",
-    )
-    .bind(&now_str)
-    .execute(pool)
-    .await?;
+    let api_res = sqlx::query("DELETE FROM cache_entries WHERE expires_at <= ?1")
+        .bind(&stale_cutoff_str)
+        .execute(pool)
+        .await?;
 
-    let api_res = sqlx::query(
-        "DELETE FROM cache_entries WHERE expires_at <= ?1 AND cache_key NOT LIKE 'share:v1:%'",
-    )
-    .bind(&stale_cutoff_str)
-    .execute(pool)
-    .await?;
-
-    let mut removed = share_res
-        .rows_affected()
-        .saturating_add(api_res.rows_affected());
+    let mut removed = api_res.rows_affected();
 
     // Watermark protection: cap total `cache_entries` row count by evicting oldest `updated_at` rows
     if max_rows > 0 {
@@ -472,7 +491,7 @@ pub async fn cleanup_stale_tmp_files(dir: &Path, max_age: Duration) -> u64 {
         let Some(name_str) = file_name.to_str() else {
             continue;
         };
-        if !name_str.starts_with(".tmp-") {
+        if !name_str.starts_with(".tmp-") && !name_str.starts_with(".write-probe-") {
             continue;
         }
 
@@ -703,18 +722,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_purge_expired_cache_preserves_24h_stale_for_api_but_purges_shares_strictly() {
+    async fn test_purge_expired_cache_preserves_24h_stale_for_api_and_purges_shares_table() {
         let pool = init_db("sqlite::memory:").await.unwrap();
         let now = Utc::now();
-        let now_str = now.to_rfc3339();
-        let one_hour_ago = (now - ChronoDuration::hours(1)).to_rfc3339();
-        let two_days_ago = (now - ChronoDuration::hours(48)).to_rfc3339();
+        let now_str = format_utc_rfc3339(now);
+        let one_hour_ago = format_utc_rfc3339(now - ChronoDuration::hours(1));
+        let two_days_ago = format_utc_rfc3339(now - ChronoDuration::hours(48));
 
-        // 1. Expired share (1h ago) -> MUST be purged immediately
+        // 1. Expired share in `shares` table (1h ago) -> MUST be purged strictly by `purge_expired_shares`
         sqlx::query(
-            "INSERT INTO cache_entries (cache_key, value_json, expires_at, updated_at) VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO shares (code, value_json, expires_at, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?4)",
         )
-        .bind("share:v1:ABC234")
+        .bind("ABC234")
         .bind(r#"{"pages":[]}"#)
         .bind(&one_hour_ago)
         .bind(&now_str)
@@ -746,12 +765,12 @@ mod tests {
         .await
         .unwrap();
 
-        let purged = purge_expired_cache(&pool).await.unwrap();
-        assert_eq!(purged, 2, "expired share and >24h cache should be deleted");
+        let purged_cache = purge_expired_cache(&pool).await.unwrap();
+        assert_eq!(purged_cache, 1, ">24h cache entry should be deleted");
 
-        assert!(cache_get_allow_stale(&pool, "share:v1:ABC234")
-            .await
-            .is_none());
+        let purged_shares = purge_expired_shares(&pool).await.unwrap();
+        assert_eq!(purged_shares, 1, "expired share row should be deleted");
+
         assert!(cache_get_allow_stale(&pool, "hot:v1:weibo").await.is_none());
         // Within 24h stale window: normal `cache_get` misses, `cache_get_allow_stale` hits!
         assert!(cache_get(&pool, "hot:v1:github").await.is_none());

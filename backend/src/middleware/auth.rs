@@ -76,11 +76,82 @@ fn extract_origin_from_referer(referer: &str) -> Option<String> {
     }
 }
 
+fn is_strict_same_origin(
+    origin_str: &str,
+    parts: &Parts,
+    sec_fetch_site: Option<&str>,
+    cookie_secure: bool,
+) -> bool {
+    if let Some(sfs) = sec_fetch_site {
+        if !sfs.eq_ignore_ascii_case("same-origin") {
+            return false;
+        }
+    }
+
+    let Ok(parsed_origin) = url::Url::parse(origin_str.trim()) else {
+        return false;
+    };
+    if !matches!(parsed_origin.scheme(), "http" | "https") {
+        return false;
+    }
+    if cookie_secure && parsed_origin.scheme() != "https" {
+        return false;
+    }
+    let Some(origin_host) = parsed_origin.host_str() else {
+        return false;
+    };
+    let Some(origin_port) = parsed_origin.port_or_known_default() else {
+        return false;
+    };
+
+    let Some(host_header) = parts
+        .headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+    else {
+        return false;
+    };
+
+    if host_header.contains('/')
+        || host_header.contains('?')
+        || host_header.contains('#')
+        || host_header.contains('@')
+        || host_header.chars().any(|c| c.is_whitespace())
+    {
+        return false;
+    }
+
+    let Ok(parsed_host) = url::Url::parse(&format!("{}://{}", parsed_origin.scheme(), host_header))
+    else {
+        return false;
+    };
+    if !parsed_host.username().is_empty()
+        || parsed_host.password().is_some()
+        || parsed_host.query().is_some()
+        || parsed_host.fragment().is_some()
+        || (parsed_host.path() != "/" && !parsed_host.path().is_empty())
+    {
+        return false;
+    }
+
+    let Some(req_host) = parsed_host.host_str() else {
+        return false;
+    };
+    let Some(req_port) = parsed_host.port_or_known_default() else {
+        return false;
+    };
+
+    origin_host.eq_ignore_ascii_case(req_host) && origin_port == req_port
+}
+
 /// Fail-closed CSRF origin verification when a non-safe write request authenticates via Cookie fallback
 /// (without `Authorization: Bearer`):
 /// 1. Rejects immediately if `Sec-Fetch-Site: cross-site` is present.
-/// 2. Validates `Origin` header against `config.is_allowed_origin` when present (rejects `null` or unlisted).
-/// 3. Falls back to parsing origin from `Referer` header when `Origin` is absent.
+/// 2. Validates `Origin` header against `config.is_allowed_origin` OR strict same-origin (`Origin` host+port
+///    matches request `Host` header, and if `Sec-Fetch-Site` is present it must be `same-origin`).
+/// 3. Falls back to parsing origin from `Referer` header when `Origin` is absent (same allowlist or strict same-origin).
 /// 4. Returns `403 Forbidden` if both `Origin` and `Referer` are missing.
 fn validate_cookie_csrf_origin(parts: &Parts, config: &AppConfig) -> Result<(), AppError> {
     let is_unsafe_write = matches!(
@@ -91,12 +162,14 @@ fn validate_cookie_csrf_origin(parts: &Parts, config: &AppConfig) -> Result<(), 
         return Ok(());
     }
 
-    if let Some(sfs) = parts
+    let sec_fetch_site = parts
         .headers
         .get("sec-fetch-site")
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
-    {
+        .filter(|s| !s.is_empty());
+
+    if let Some(sfs) = sec_fetch_site {
         if sfs.eq_ignore_ascii_case("cross-site") {
             return Err(AppError::Forbidden(
                 "跨站请求来源未受信任（CSRF 拦截）".to_string(),
@@ -108,7 +181,8 @@ fn validate_cookie_csrf_origin(parts: &Parts, config: &AppConfig) -> Result<(), 
         let origin_str = origin_val.to_str().map(str::trim).unwrap_or("");
         if origin_str.is_empty()
             || origin_str.eq_ignore_ascii_case("null")
-            || !config.is_allowed_origin(origin_str)
+            || (!config.is_allowed_origin(origin_str)
+                && !is_strict_same_origin(origin_str, parts, sec_fetch_site, config.cookie_secure))
         {
             return Err(AppError::Forbidden(
                 "跨站请求来源未受信任（CSRF 拦截）".to_string(),
@@ -120,7 +194,14 @@ fn validate_cookie_csrf_origin(parts: &Parts, config: &AppConfig) -> Result<(), 
     if let Some(referer_val) = parts.headers.get(header::REFERER) {
         let referer_str = referer_val.to_str().map(str::trim).unwrap_or("");
         if let Some(referer_origin) = extract_origin_from_referer(referer_str) {
-            if config.is_allowed_origin(&referer_origin) {
+            if config.is_allowed_origin(&referer_origin)
+                || is_strict_same_origin(
+                    &referer_origin,
+                    parts,
+                    sec_fetch_site,
+                    config.cookie_secure,
+                )
+            {
                 return Ok(());
             }
         }
@@ -135,7 +216,11 @@ fn validate_cookie_csrf_origin(parts: &Parts, config: &AppConfig) -> Result<(), 
 }
 
 async fn verify_token_and_version(token: &str, app_state: &AppState) -> Result<AuthUser, AppError> {
-    let claims = crypto::verify_jwt(token, &app_state.config.jwt_secret)?;
+    let claims = crypto::verify_jwt_with_fallback(
+        token,
+        &app_state.config.jwt_secret,
+        app_state.config.jwt_secret_previous.as_deref(),
+    )?;
 
     match app_state.lookup_cached_auth_user(&claims.sub).await {
         AuthCacheLookup::Hit {

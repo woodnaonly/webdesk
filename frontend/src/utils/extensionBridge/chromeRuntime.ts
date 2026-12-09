@@ -1,40 +1,40 @@
 import {
+  buildPendingBookmarkKey,
+  type ChromeApiLike,
+  type ChromePermissionsRequest,
+  type ChromeStorageChange,
+  chromeStorageLocalRemoveAsync,
+  chromeStorageLocalSetAsync,
   DEFAULT_OFFICIAL_SERVER_URL,
   DEFAULT_PERMITTED_HOSTS,
   EXTENSION_STORAGE_KEYS,
-  IPV6_HOST_PERMISSION_ERROR_MESSAGE,
-  QUOTA_LIMITS,
-  buildPendingBookmarkKey,
-  chromeStorageLocalRemoveAsync,
-  chromeStorageLocalSetAsync,
+  type ExtensionMetadata,
+  type ExtensionMetaFolder,
+  type ExtensionMetaPage,
+  type ExtensionMetaUser,
   getChromeGlobal,
+  type HostPermissionTargetResolution,
+  IPV6_HOST_PERMISSION_ERROR_MESSAGE,
   isChromeExtensionRuntime,
   isLoopbackHostname,
   isNonLoopbackHttpUrl,
   normalizeServerBaseUrl,
-  type ChromeApiLike,
-  type ChromePermissionsRequest,
-  type ChromeStorageChange,
-  type ExtensionMetaFolder,
-  type ExtensionMetaPage,
-  type ExtensionMetaUser,
-  type ExtensionMetadata,
-  type HostPermissionTargetResolution,
   type PendingExtensionBookmark,
+  QUOTA_LIMITS,
 } from '@webdesk/shared';
 
 export {
-  DEFAULT_PERMITTED_HOSTS,
-  IPV6_HOST_PERMISSION_ERROR_MESSAGE,
-  normalizeServerBaseUrl,
   type ChromeApiLike,
   type ChromePermissionsRequest,
   type ChromeStorageChange,
+  DEFAULT_PERMITTED_HOSTS,
+  type ExtensionMetadata,
   type ExtensionMetaFolder,
   type ExtensionMetaPage,
   type ExtensionMetaUser,
-  type ExtensionMetadata,
   type HostPermissionTargetResolution,
+  IPV6_HOST_PERMISSION_ERROR_MESSAGE,
+  normalizeServerBaseUrl,
   type PendingExtensionBookmark,
 };
 
@@ -83,6 +83,23 @@ export const isNonLoopbackHttpServerUrl = isNonLoopbackHttpUrl;
 
 export function isChromeExtension(): boolean {
   return isChromeExtensionRuntime();
+}
+
+export function readLocalServerBaseUrl(): string {
+  if (typeof window !== 'undefined') {
+    try {
+      const stored = window.localStorage.getItem(EXTENSION_STORAGE_KEYS.SERVER_URL);
+      if (stored !== null) {
+        const normalized = normalizeServerBaseUrl(stored);
+        if (normalized) return normalized;
+        if (!isChromeExtension()) return '';
+      }
+    } catch {
+      // Ignore storage read errors
+    }
+  }
+
+  return isChromeExtension() ? DEFAULT_OFFICIAL_SERVER_URL : '';
 }
 
 export function extractOriginForComparison(baseUrl: string): string {

@@ -25,9 +25,5 @@ function getServerSnapshot(): boolean {
  * Reactive hook returning `document.visibilityState === 'visible'`.
  */
 export function usePageVisibility(): boolean {
-  return useSyncExternalStore(
-    subscribeVisibility,
-    getVisibilitySnapshot,
-    getServerSnapshot,
-  );
+  return useSyncExternalStore(subscribeVisibility, getVisibilitySnapshot, getServerSnapshot);
 }

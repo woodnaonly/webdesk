@@ -1,14 +1,6 @@
 import type React from 'react';
 import { useMemo, useRef, useState } from 'react';
-import {
-  Check,
-  CheckCircle2,
-  Circle,
-  ListTodo,
-  Plus,
-  Trash2,
-  X,
-} from 'lucide-react';
+import { Check, CheckCircle2, Circle, ListTodo, Plus, Trash2, X } from 'lucide-react';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import type { DesktopItem, TodoItem } from '@/types';
 import { ActionPopover } from './ActionPopover';
@@ -99,10 +91,7 @@ export const TodoWidget: React.FC<TodoWidgetProps> = ({ item }) => {
     return list;
   }, [baseScopedTodos, filter, hideCompleted]);
 
-  const pendingTodos = useMemo(
-    () => baseScopedTodos.filter((t) => !t.done),
-    [baseScopedTodos],
-  );
+  const pendingTodos = useMemo(() => baseScopedTodos.filter((t) => !t.done), [baseScopedTodos]);
 
   const handleSubmit = (e?: React.FormEvent) => {
     e?.preventDefault();
@@ -179,9 +168,7 @@ export const TodoWidget: React.FC<TodoWidgetProps> = ({ item }) => {
 
       <div className="flex-1 min-h-0 overflow-y-auto mac-scrollbar px-3 pb-3 space-y-1.5">
         {baseScopedTodos.length === 0 ? (
-          <div className="py-10 text-center text-xs text-white/50">
-            暂无待办事项，先添一条吧
-          </div>
+          <div className="py-10 text-center text-xs text-white/50">暂无待办事项，先添一条吧</div>
         ) : (
           baseScopedTodos.map((todo) => {
             const p = todo.priority ?? 'medium';

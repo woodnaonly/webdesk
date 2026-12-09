@@ -1,13 +1,6 @@
 import type React from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  AlertTriangle,
-  ExternalLink,
-  Flame,
-  Maximize2,
-  RefreshCw,
-  X,
-} from 'lucide-react';
+import { AlertTriangle, ExternalLink, Flame, Maximize2, RefreshCw, X } from 'lucide-react';
 import { widgetsApi } from '@/api/endpoints';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
@@ -250,6 +243,7 @@ export const HotListWidget: React.FC<HotListWidgetProps> = ({ item }) => {
             disabled={loading}
             className="p-1.5 rounded-lg bg-white/8 hover:bg-white/18 text-white/80 hover:text-white transition cursor-pointer"
             title="强制刷新榜单"
+            aria-label="强制刷新榜单"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
           </button>
@@ -501,6 +495,7 @@ export const HotListWidget: React.FC<HotListWidgetProps> = ({ item }) => {
               disabled={loading}
               className="p-1 rounded hover:bg-white/14 text-white/70 hover:text-white transition cursor-pointer"
               title="刷新当前热榜"
+              aria-label="刷新当前热榜"
             >
               <RefreshCw className={`w-3 h-3 ${loading ? 'animate-spin' : ''}`} />
             </button>
@@ -509,6 +504,7 @@ export const HotListWidget: React.FC<HotListWidgetProps> = ({ item }) => {
               onClick={() => setPopoverOpen(true)}
               className="p-1 rounded hover:bg-white/14 text-white/70 hover:text-white transition cursor-pointer"
               title="展开完整 30 条榜单"
+              aria-label="展开完整 30 条榜单"
             >
               <Maximize2 className="w-3 h-3" />
             </button>
@@ -527,7 +523,9 @@ export const HotListWidget: React.FC<HotListWidgetProps> = ({ item }) => {
           ) : errorMsg && items.length === 0 ? (
             <div className={isWide ? 'col-span-2' : ''}>{renderErrorState(false)}</div>
           ) : items.length === 0 ? (
-            <div className={`py-8 text-center text-[11px] text-white/45 ${isWide ? 'col-span-2' : ''}`}>
+            <div
+              className={`py-8 text-center text-[11px] text-white/45 ${isWide ? 'col-span-2' : ''}`}
+            >
               暂无热榜条目
             </div>
           ) : (

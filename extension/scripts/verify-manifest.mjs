@@ -7,6 +7,10 @@ const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const defaultExtensionDir = path.resolve(scriptDir, '..');
 const defaultRepoRootDir = path.resolve(defaultExtensionDir, '..');
 
+const MANIFEST_NUMERIC_VERSION_RE = /^\d+(?:\.\d+){0,3}$/;
+const PKG_SEMVER_RE = /^(\d+(?:\.\d+){0,3})(?:-([0-9A-Za-z.-]+))?(?:\+([0-9A-Za-z.-]+))?$/;
+const MAX_CHROME_VERSION_SEGMENT = 65535;
+
 /**
  * Extract canonical `DEFAULT_OFFICIAL_SERVER_URL` from `packages/shared/src/constants.ts`
  * (falling back to `packages/shared/src/index.ts`).
@@ -28,6 +32,80 @@ export function readDefaultOfficialServerUrl(repoRootDir = defaultRepoRootDir) {
     }
   }
   return null;
+}
+
+/**
+ * Validate Chrome MV3 `manifest.version` (strictly 1-4 dot-separated integers 0..65535)
+ * and optional `manifest.version_name` against `extension/package.json` `version`:
+ * - Stable SemVer (`1.2.3`): `manifest.version === "1.2.3"`, and `manifest.version_name`
+ *   must be omitted or equal `"1.2.3"`.
+ * - Prerelease SemVer (`1.2.3-rc.1`): `manifest.version === "1.2.3"` (MV3 numeric core)
+ *   AND `manifest.version_name === "1.2.3-rc.1"`.
+ */
+export function verifyManifestVersionSync(manifest, rawPkgVersion) {
+  const errors = [];
+  const manifestVersion = typeof manifest?.version === 'string' ? manifest.version.trim() : '';
+  const manifestVersionName =
+    typeof manifest?.version_name === 'string' ? manifest.version_name.trim() : undefined;
+  const pkgVersion = typeof rawPkgVersion === 'string' ? rawPkgVersion.trim() : '';
+
+  if (!manifestVersion || !MANIFEST_NUMERIC_VERSION_RE.test(manifestVersion)) {
+    errors.push(
+      `Invalid MV3 manifest.version ${JSON.stringify(manifest?.version)}: expected 1-4 dot-separated integers (e.g. "1.0.0")`,
+    );
+  } else {
+    const segments = manifestVersion.split('.').map((part) => Number.parseInt(part, 10));
+    if (
+      segments.some((seg) => !Number.isInteger(seg) || seg < 0 || seg > MAX_CHROME_VERSION_SEGMENT)
+    ) {
+      errors.push(
+        `Invalid MV3 manifest.version "${manifestVersion}": each numeric segment must be 0..${MAX_CHROME_VERSION_SEGMENT}`,
+      );
+    }
+  }
+
+  const pkgMatch = pkgVersion.match(PKG_SEMVER_RE);
+  if (!pkgMatch) {
+    errors.push(`Invalid extension/package.json version: ${JSON.stringify(rawPkgVersion)}`);
+    return errors;
+  }
+
+  const pkgCore = pkgMatch[1];
+  const pkgPrerelease = pkgMatch[2] ?? '';
+
+  if (manifestVersion && manifestVersion !== pkgCore) {
+    errors.push(
+      `Version mismatch: manifest.json version (${manifestVersion}) !== extension/package.json numeric core (${pkgCore} from ${pkgVersion})`,
+    );
+  }
+
+  if (pkgPrerelease) {
+    if (manifestVersionName !== pkgVersion) {
+      errors.push(
+        `Prerelease version mismatch: extension/package.json is "${pkgVersion}", so manifest.json must set version="${pkgCore}" and version_name="${pkgVersion}" (got version_name=${JSON.stringify(manifest?.version_name)})`,
+      );
+    }
+  } else if (manifestVersionName !== undefined && manifestVersionName !== pkgVersion) {
+    errors.push(
+      `Stable release version_name mismatch: extension/package.json is "${pkgVersion}", so manifest.json version_name must be omitted or "${pkgVersion}" (got ${JSON.stringify(manifest?.version_name)})`,
+    );
+  }
+
+  return errors;
+}
+
+function canonicalizeJson(value) {
+  if (Array.isArray(value)) {
+    return value.map(canonicalizeJson);
+  }
+  if (value && typeof value === 'object') {
+    const sorted = {};
+    for (const key of Object.keys(value).sort()) {
+      sorted[key] = canonicalizeJson(value[key]);
+    }
+    return sorted;
+  }
+  return value;
 }
 
 /**
@@ -69,6 +147,87 @@ export function scanHtmlForForbiddenScripts(html, label) {
   }
 
   return { errors, localScriptSrcs };
+}
+
+/**
+ * Scan an HTML document for inline event handler attributes (`on*=`, e.g. `onclick=`, `onload=`).
+ * Strips HTML comments and `<script>` / `<style>` bodies to avoid false positives.
+ */
+export function scanHtmlForInlineEventHandlers(html, label) {
+  const errors = [];
+  const cleaned = html
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '');
+
+  const TAG_RE = /<([a-zA-Z][\w:-]*)(\s[^>]*?)?>/g;
+  const INLINE_EVENT_ATTR_RE = /(?:^|\s)(on[a-z]+)\s*=/gi;
+
+  let tagMatch;
+  while ((tagMatch = TAG_RE.exec(cleaned)) !== null) {
+    const tagName = tagMatch[1];
+    const attrs = tagMatch[2] ?? '';
+    if (!attrs) continue;
+
+    INLINE_EVENT_ATTR_RE.lastIndex = 0;
+    let attrMatch;
+    while ((attrMatch = INLINE_EVENT_ATTR_RE.exec(attrs)) !== null) {
+      errors.push(
+        `${label} contains forbidden inline event handler attribute "${attrMatch[1]}" on <${tagName}>`,
+      );
+    }
+  }
+
+  return errors;
+}
+
+/**
+ * Scan `<link rel="stylesheet|modulepreload|icon" href="...">` tags in dist HTML.
+ * Rejects external `http(s)://` / `//` hrefs and returns local asset hrefs for existence verification.
+ */
+export function scanHtmlForLinkAssets(html, label) {
+  const errors = [];
+  const localLinkHrefs = [];
+  const CHECKED_RELS = new Set(['stylesheet', 'modulepreload', 'icon']);
+
+  const cleaned = html.replace(/<!--[\s\S]*?-->/g, '');
+  const LINK_TAG_RE = /<link\b([^>]*?)>/gi;
+  const REL_ATTR_RE = /\brel\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/i;
+  const HREF_ATTR_RE = /\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/i;
+
+  let match;
+  while ((match = LINK_TAG_RE.exec(cleaned)) !== null) {
+    const attrs = match[1] ?? '';
+    const relMatch = attrs.match(REL_ATTR_RE);
+    const relRaw = (relMatch?.[1] ?? relMatch?.[2] ?? relMatch?.[3] ?? '').trim().toLowerCase();
+    if (!relRaw) continue;
+
+    const relTokens = relRaw.split(/\s+/).filter(Boolean);
+    const matchedRel = relTokens.find((token) => CHECKED_RELS.has(token));
+    if (!matchedRel) continue;
+
+    const hrefMatch = attrs.match(HREF_ATTR_RE);
+    const hrefVal = (hrefMatch?.[1] ?? hrefMatch?.[2] ?? hrefMatch?.[3] ?? '').trim();
+    if (!hrefVal) {
+      errors.push(`${label} contains <link rel="${relRaw}"> without a valid href attribute`);
+      continue;
+    }
+
+    if (/^(?:https?:)?\/\//i.test(hrefVal)) {
+      errors.push(
+        `${label} contains a forbidden external <link rel="${relRaw}" href="${hrefVal}"> reference`,
+      );
+      continue;
+    }
+
+    if (matchedRel === 'icon' && /^data:/i.test(hrefVal)) {
+      continue;
+    }
+
+    localLinkHrefs.push({ rel: relRaw, href: hrefVal });
+  }
+
+  return { errors, localLinkHrefs };
 }
 
 function collectHtmlFiles(dir, acc = []) {
@@ -130,9 +289,24 @@ export function verifyExtensionManifest(options = {}) {
   const manifest = JSON.parse(fs.readFileSync(targetManifestPath, 'utf8'));
   const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
 
+  // 0. When verifying dist, assert public/manifest.json and dist/manifest.json parity
+  if (verifyDist && fs.existsSync(publicManifestPath)) {
+    const publicManifest = JSON.parse(fs.readFileSync(publicManifestPath, 'utf8'));
+    if (
+      JSON.stringify(canonicalizeJson(publicManifest)) !==
+      JSON.stringify(canonicalizeJson(manifest))
+    ) {
+      errors.push(
+        'Manifest parity mismatch: extension/public/manifest.json differs from extension/dist/manifest.json (rebuild extension/dist)',
+      );
+    }
+  }
+
   // 1. Strict Manifest V3 check
   if (manifest.manifest_version !== 3) {
-    errors.push(`Expected manifest_version === 3, got ${JSON.stringify(manifest.manifest_version)}`);
+    errors.push(
+      `Expected manifest_version === 3, got ${JSON.stringify(manifest.manifest_version)}`,
+    );
   }
 
   // 1b. minimum_chrome_version check (chrome.runtime.getContexts requires Chromium 116+)
@@ -152,12 +326,9 @@ export function verifyExtensionManifest(options = {}) {
     }
   }
 
-  // 2. Version sync between manifest.json and extension/package.json
-  if (!manifest.version || manifest.version !== pkg.version) {
-    errors.push(
-      `Version mismatch: manifest.json (${manifest.version}) !== extension/package.json (${pkg.version})`,
-    );
-  }
+  // 2. Version sync between manifest.json (numeric `version` + optional prerelease `version_name`)
+  //    and extension/package.json
+  errors.push(...verifyManifestVersionSync(manifest, pkg.version));
 
   // 3. Least-privilege permission checks (CWS compliance)
   const permissions = Array.isArray(manifest.permissions) ? manifest.permissions : [];
@@ -324,9 +495,7 @@ export function verifyExtensionManifest(options = {}) {
       const fullPath = path.resolve(distDir, cleanRel);
       const relToDist = path.relative(distDir, fullPath);
       if (relToDist.startsWith('..') || path.isAbsolute(relToDist)) {
-        errors.push(
-          `Path traversal detected for ${label}: "${rawRelPath}" resolves outside dist/`,
-        );
+        errors.push(`Path traversal detected for ${label}: "${rawRelPath}" resolves outside dist/`);
         return null;
       }
 
@@ -337,9 +506,7 @@ export function verifyExtensionManifest(options = {}) {
 
       const stat = fs.statSync(fullPath);
       if (!stat.isFile()) {
-        errors.push(
-          `Expected regular file for ${label}, got non-file: extension/dist/${cleanRel}`,
-        );
+        errors.push(`Expected regular file for ${label}, got non-file: extension/dist/${cleanRel}`);
         return null;
       }
       if (stat.size <= 0) {
@@ -368,13 +535,24 @@ export function verifyExtensionManifest(options = {}) {
 
     // Traverse static ESM import graph of dist/background.js and assert:
     // 1) every transitively imported chunk exists and is non-empty inside dist/
-    // 2) no file in the Service Worker chunk graph contains uncontrolled `window.` or `document.` references
+    // 2) no file in the Service Worker chunk graph contains dynamic `import()`,
+    //    DOM global access (`window.`, `document.`), or forbidden SW globals/APIs
+    //    (`localStorage`, `sessionStorage`, `XMLHttpRequest`, `HTMLElement`, `eval(`, `new Function(`)
     if (backgroundFullPath) {
       const STATIC_IMPORT_RE =
         /\b(?:import|export)\s*(?:[\w*{},\s$]+?from\s*)?["'](\.{1,2}\/[^"']+)["']/g;
       const STRINGS_AND_COMMENTS_RE =
         /\/\*[\s\S]*?\*\/|\/\/[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`/g;
       const DOM_GLOBAL_ACCESS_RE = /(?<![.$\w])(?:window|document)\s*\./g;
+      const DYNAMIC_IMPORT_RE = /\bimport\s*\(/g;
+      const FORBIDDEN_SW_PATTERNS = [
+        { label: 'localStorage', re: /(?<![.$\w])localStorage\b/g },
+        { label: 'sessionStorage', re: /(?<![.$\w])sessionStorage\b/g },
+        { label: 'XMLHttpRequest', re: /(?<![.$\w])XMLHttpRequest\b/g },
+        { label: 'HTMLElement', re: /(?<![.$\w])HTMLElement\b/g },
+        { label: 'eval(', re: /(?<![.$\w])eval\s*\(/g },
+        { label: 'new Function(', re: /\bnew\s+Function\s*\(/g },
+      ];
 
       const visitedSwFiles = new Set();
       const swQueue = [backgroundFullPath];
@@ -403,6 +581,7 @@ export function verifyExtensionManifest(options = {}) {
         }
 
         const strippedSource = source.replace(STRINGS_AND_COMMENTS_RE, ' ');
+
         DOM_GLOBAL_ACCESS_RE.lastIndex = 0;
         const domHits = [];
         let domMatch;
@@ -413,6 +592,26 @@ export function verifyExtensionManifest(options = {}) {
           const uniqueHits = [...new Set(domHits)];
           errors.push(
             `Service Worker bundle "${relCurrent}" contains disallowed DOM global reference(s): ${uniqueHits.join(', ')}`,
+          );
+        }
+
+        DYNAMIC_IMPORT_RE.lastIndex = 0;
+        if (DYNAMIC_IMPORT_RE.test(strippedSource)) {
+          errors.push(
+            `Service Worker bundle "${relCurrent}" contains disallowed dynamic import() call`,
+          );
+        }
+
+        const forbiddenHits = [];
+        for (const { label, re } of FORBIDDEN_SW_PATTERNS) {
+          re.lastIndex = 0;
+          if (re.test(strippedSource)) {
+            forbiddenHits.push(label);
+          }
+        }
+        if (forbiddenHits.length > 0) {
+          errors.push(
+            `Service Worker bundle "${relCurrent}" contains forbidden SW global/API reference(s): ${forbiddenHits.join(', ')}`,
           );
         }
       }
@@ -437,18 +636,36 @@ export function verifyExtensionManifest(options = {}) {
       }
     }
 
-    // Scan all dist/*.html files: forbid inline <script> and external http(s):// / // scripts
+    // Scan all dist/*.html files:
+    // - forbid inline <script> and external http(s):// / // scripts
+    // - forbid inline event handler attributes (on*=)
+    // - validate <link rel="stylesheet|modulepreload|icon" href> local asset existence
     const htmlFiles = collectHtmlFiles(distDir);
     for (const htmlFilePath of htmlFiles) {
       const relHtml = path.relative(distDir, htmlFilePath).split(path.sep).join('/');
       const htmlContent = fs.readFileSync(htmlFilePath, 'utf8');
-      const scan = scanHtmlForForbiddenScripts(htmlContent, `dist/${relHtml}`);
-      errors.push(...scan.errors);
-      for (const localSrc of scan.localScriptSrcs) {
+
+      const scriptScan = scanHtmlForForbiddenScripts(htmlContent, `dist/${relHtml}`);
+      errors.push(...scriptScan.errors);
+      for (const localSrc of scriptScan.localScriptSrcs) {
         const resolvedScriptRel = localSrc.startsWith('/')
           ? localSrc
           : path.posix.join(path.posix.dirname(relHtml), localSrc);
         assertNonEmptyDistFile(resolvedScriptRel, `dist/${relHtml} <script src="${localSrc}">`);
+      }
+
+      errors.push(...scanHtmlForInlineEventHandlers(htmlContent, `dist/${relHtml}`));
+
+      const linkScan = scanHtmlForLinkAssets(htmlContent, `dist/${relHtml}`);
+      errors.push(...linkScan.errors);
+      for (const { rel, href } of linkScan.localLinkHrefs) {
+        const resolvedLinkRel = href.startsWith('/')
+          ? href
+          : path.posix.join(path.posix.dirname(relHtml), href);
+        assertNonEmptyDistFile(
+          resolvedLinkRel,
+          `dist/${relHtml} <link rel="${rel}" href="${href}">`,
+        );
       }
     }
 
@@ -495,17 +712,17 @@ function runMain() {
     process.exit(1);
   }
 
-  const distSummary = verifyDist
-    ? ` | dist_assets_verified=${result.verifiedDistFilesCount}`
-    : '';
+  const distSummary = verifyDist ? ` | dist_assets_verified=${result.verifiedDistFilesCount}` : '';
+  const versionDisplay = result.manifest.version_name
+    ? `${result.manifest.version} (${result.manifest.version_name})`
+    : result.manifest.version;
   console.log(
-    `[verify-manifest] OK (${path.relative(process.cwd(), result.targetManifestPath)}) — MV${result.manifest.manifest_version} v${result.manifest.version} | permissions=${JSON.stringify(result.permissions)} | optional_permissions=${JSON.stringify(result.optionalPermissions)}${distSummary}`,
+    `[verify-manifest] OK (${path.relative(process.cwd(), result.targetManifestPath)}) — MV${result.manifest.manifest_version} v${versionDisplay} | permissions=${JSON.stringify(result.permissions)} | optional_permissions=${JSON.stringify(result.optionalPermissions)}${distSummary}`,
   );
 }
 
 const isDirectExecution =
-  process.argv[1] &&
-  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+  process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 
 if (isDirectExecution) {
   runMain();

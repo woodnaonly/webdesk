@@ -1,14 +1,6 @@
 import type React from 'react';
 import { useMemo, useState } from 'react';
-import {
-  Search,
-  Check,
-  Plus,
-  Trash2,
-  Wand2,
-  Loader2,
-  AlertCircle,
-} from 'lucide-react';
+import { Search, Check, Plus, Trash2, Wand2, Loader2, AlertCircle } from 'lucide-react';
 import { directoryApi } from '@/api/endpoints';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import { getFaviconUrl, normalizeUrl } from '@/utils/layout';
@@ -151,9 +143,7 @@ export const SearchEngineModal: React.FC<SearchEngineModalProps> = ({ open, onCl
       <header className="h-12 shrink-0 px-5 border-b border-[var(--mac-divider)] flex items-center justify-between gap-3">
         <div className="flex items-center gap-2.5">
           <Search className="w-4 h-4 text-[#1890ff]" />
-          <h2 className="text-[15px] font-semibold text-[var(--mac-text-primary)]">
-            搜索引擎管理
-          </h2>
+          <h2 className="text-[15px] font-semibold text-[var(--mac-text-primary)]">搜索引擎管理</h2>
           <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-[#1890ff]/12 text-[#1890ff]">
             已启用 {enabledCount} / {MAX_ENABLED_ENGINES}
           </span>
@@ -204,9 +194,7 @@ export const SearchEngineModal: React.FC<SearchEngineModalProps> = ({ open, onCl
                   <div className="text-xs font-semibold text-[var(--mac-text-primary)] truncate">
                     {engine.name}
                   </div>
-                  {engine.isCustom && (
-                    <div className="text-[10px] text-[#1890ff]">自定义</div>
-                  )}
+                  {engine.isCustom && <div className="text-[10px] text-[#1890ff]">自定义</div>}
                 </div>
 
                 {engine.isCustom && (
@@ -244,7 +232,8 @@ export const SearchEngineModal: React.FC<SearchEngineModalProps> = ({ open, onCl
               添加自定义搜索引擎
             </div>
             <span className="text-[11px] text-[var(--mac-text-secondary)]">
-              搜索关键词占位符请使用 <code className="px-1 py-0.5 rounded bg-black/10 dark:bg-white/10">{'{query}'}</code>
+              搜索关键词占位符请使用{' '}
+              <code className="px-1 py-0.5 rounded bg-black/10 dark:bg-white/10">{'{query}'}</code>
             </span>
           </div>
 

@@ -16,7 +16,7 @@
     "dev:backend": "node scripts/dev-all.mjs --backend-only",
     "build:frontend": "pnpm --dir frontend build",
     "build:extension": "pnpm --dir extension build",
-    "build:backend": "cargo build --release --locked --manifest-path backend/Cargo.toml",
+    "build:backend": "node scripts/run-cargo.mjs build --release --locked --manifest-path backend/Cargo.toml",
     "build": "pnpm --dir frontend build && pnpm --dir extension build",
     "typecheck:shared": "pnpm --dir packages/shared typecheck",
     "typecheck:frontend": "pnpm --dir frontend typecheck",
@@ -26,13 +26,13 @@
     "test:scripts": "node --test scripts/tests/scripts.test.mjs",
     "test:frontend": "pnpm --dir frontend test",
     "test:extension": "pnpm --dir extension test",
-    "test:backend": "cargo test --locked --manifest-path backend/Cargo.toml",
+    "test:backend": "node scripts/run-cargo.mjs test --locked --manifest-path backend/Cargo.toml",
     "test": "pnpm test:shared && pnpm test:scripts && pnpm test:frontend && pnpm test:extension && pnpm test:backend",
     "audit:manifest": "node extension/scripts/verify-manifest.mjs",
     "audit:extension": "node extension/scripts/verify-manifest.mjs --verify-dist",
     "zip:extension": "node extension/scripts/pack-extension.mjs",
     "pack:extension": "pnpm build:extension && pnpm audit:extension && pnpm zip:extension",
-    "fmt:backend": "cargo fmt --manifest-path backend/Cargo.toml --all -- --check",
+    "fmt:backend": "node scripts/run-cargo.mjs fmt --manifest-path backend/Cargo.toml --all -- --check",
     "format": "biome format --write .",
     "format:check": "biome format .",
     "sync:presets": "node scripts/sync-boot-presets.mjs",
@@ -40,11 +40,11 @@
     "check:constants": "node scripts/check-shared-constants.mjs --check",
     "lint:web": "node scripts/lint-check.mjs",
     "lint:biome": "biome lint --error-on-warnings .",
-    "lint:backend": "cargo clippy --locked --manifest-path backend/Cargo.toml --all-targets -- -D warnings",
+    "lint:backend": "node scripts/run-cargo.mjs clippy --locked --manifest-path backend/Cargo.toml --all-targets -- -D warnings",
     "lint": "pnpm lint:web && pnpm lint:biome && pnpm lint:backend",
-    "check": "pnpm check:presets && pnpm check:constants && pnpm fmt:backend && pnpm lint && pnpm typecheck && pnpm test && pnpm build && pnpm audit:extension"
+    "check": "pnpm check:presets && pnpm check:constants && pnpm fmt:backend && pnpm format:check && pnpm lint && pnpm typecheck && pnpm test && pnpm build && pnpm audit:extension"
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.6.10"
+    "@biomejs/biome": "2.6.10"
   }
 }

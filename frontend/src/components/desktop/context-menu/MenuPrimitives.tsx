@@ -102,9 +102,7 @@ export const SizeSelectorSection: React.FC<SizeSelectorSectionProps> = ({
   onCloseMenu,
 }) => (
   <div className="px-2 py-1.5">
-    <div className="mb-1.5 text-[11px] font-medium text-slate-500 dark:text-zinc-400">
-      磁贴尺寸
-    </div>
+    <div className="mb-1.5 text-[11px] font-medium text-slate-500 dark:text-zinc-400">磁贴尺寸</div>
     <div className="grid grid-cols-5 gap-1">
       {allowedSizes.map((sz) => {
         const active = sz === currentSize;

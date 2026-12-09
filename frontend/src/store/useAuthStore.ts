@@ -2,6 +2,7 @@ import { isJwtExpired } from '@webdesk/shared';
 import { create } from 'zustand';
 import {
   ApiError,
+  bumpApiSessionEpoch,
   registerSessionAuthStatusGetter,
   registerSessionExpiredHandler,
 } from '../api/client.ts';
@@ -101,10 +102,7 @@ async function performRemoteInitialHydration(
 
     const desktop = useDesktopStore.getState();
     const hasUnsyncedLocal =
-      hadGuestDirtyOnLogin ||
-      isGuestConfigDirty() ||
-      isCloudConfigDirty(userId) ||
-      desktop.isDirty;
+      hadGuestDirtyOnLogin || isGuestConfigDirty() || isCloudConfigDirty(userId) || desktop.isDirty;
 
     clearInitialHydrationTracking();
     setPendingHydrationFlag(false);
@@ -158,12 +156,9 @@ async function performRemoteInitialHydration(
 
     // Transient network / server failure: record pendingInitialHydration so manual `syncNow()`
     // or automatic `online` reconnect re-runs `configApi.get()` first instead of leaving cloudSyncEnabled stuck at false
-    const isOffline =
-      isBrowserOffline() || (err instanceof ApiError && err.status === 0);
+    const isOffline = isBrowserOffline() || (err instanceof ApiError && err.status === 0);
     const errMsg =
-      err instanceof Error
-        ? err.message
-        : '首次获取云端桌面配置失败，网络恢复后将自动重连';
+      err instanceof Error ? err.message : '首次获取云端桌面配置失败，网络恢复后将自动重连';
 
     pendingHydrationContext = { userId, hadGuestDirtyOnLogin };
     setPendingHydrationFlag(true);
@@ -189,8 +184,7 @@ async function syncDesktopAfterAuth(
 
   const prevBoundUserId = desktop.boundUserId;
   const isTransitionFromGuest = prevBoundUserId === null;
-  const isAccountSwitch =
-    prevBoundUserId !== null && String(prevBoundUserId) !== String(user.id);
+  const isAccountSwitch = prevBoundUserId !== null && String(prevBoundUserId) !== String(user.id);
 
   // Keep cloudSyncEnabled OFF until we verify there is no conflict (or merge is resolved)
   desktop.setCloudSyncEnabled(false);
@@ -230,12 +224,7 @@ let authRecoveryCleanup: (() => void) | null = null;
 function isTransientAuthFailure(err: unknown): boolean {
   if (isBrowserOffline()) return true;
   if (err instanceof ApiError) {
-    return (
-      err.status === 0 ||
-      err.status === 408 ||
-      err.status === 429 ||
-      err.status >= 500
-    );
+    return err.status === 0 || err.status === 408 || err.status === 429 || err.status >= 500;
   }
   return err instanceof TypeError;
 }
@@ -317,6 +306,7 @@ export const useAuthStore = create<AuthStoreState>((set, get) => ({
       // Only short-circuit in Chrome Extension mode where Bearer token is required;
       // in regular Web mode, `getAuthToken()` is null after page reload because auth relies on HttpOnly session cookies (`credentials: 'include'`).
       if (inExtension && !tokenBeforeCheck) {
+        bumpApiSessionEpoch();
         clearInitialHydrationTracking();
         clearAuthRecoveryListeners();
         if (
@@ -342,9 +332,7 @@ export const useAuthStore = create<AuthStoreState>((set, get) => ({
         return;
       }
 
-      const hasValidLocalToken = Boolean(
-        tokenBeforeCheck && !isJwtExpired(tokenBeforeCheck, 0),
-      );
+      const hasValidLocalToken = Boolean(tokenBeforeCheck && !isJwtExpired(tokenBeforeCheck, 0));
       const hadPriorSession =
         Boolean(tokenBeforeCheck) ||
         get().isAuthenticated ||
@@ -356,6 +344,9 @@ export const useAuthStore = create<AuthStoreState>((set, get) => ({
         const user = await authApi.me();
         isSilentAuthCheckInProgress = false;
         clearAuthRecoveryListeners();
+        if (String(get().user?.id ?? '') !== String(user.id)) {
+          bumpApiSessionEpoch();
+        }
         useAiStore.getState().bindAccount(user.id);
         set({
           user,
@@ -377,6 +368,7 @@ export const useAuthStore = create<AuthStoreState>((set, get) => ({
         if (err instanceof ApiError && err.status === 401) {
           clearAuthRecoveryListeners();
           setAuthToken(null);
+          bumpApiSessionEpoch();
           if (hadPriorSession) {
             useDesktopStore.getState().resetAfterLogout({ preserveCloudDirty: true });
             useAiStore.getState().resetOnLogout();
@@ -409,8 +401,7 @@ export const useAuthStore = create<AuthStoreState>((set, get) => ({
           isTransientAuthFailure(err) &&
           (hasValidLocalToken || (!inExtension && hadPriorSession))
         ) {
-          const offline =
-            isBrowserOffline() || (err instanceof ApiError && err.status === 0);
+          const offline = isBrowserOffline() || (err instanceof ApiError && err.status === 0);
           const errMsg = offline
             ? '当前处于离线状态，联网后将自动恢复登录与云同步'
             : err instanceof Error && err.message
@@ -467,6 +458,7 @@ export const useAuthStore = create<AuthStoreState>((set, get) => ({
         extensionStorageSubscribed = true;
         subscribeExtensionStorageChanges({
           onAuthTokenChange: (token) => {
+            bumpApiSessionEpoch();
             if (!token && (get().isAuthenticated || get().pendingAuthRecovery)) {
               clearInitialHydrationTracking();
               clearAuthRecoveryListeners();
@@ -484,7 +476,32 @@ export const useAuthStore = create<AuthStoreState>((set, get) => ({
               void get().refreshAuth();
             }
           },
+          onAuthStorageModeChange: (mode) => {
+            bumpApiSessionEpoch();
+            if (mode === 'session' && !getAuthToken()) {
+              const hasBoundSession =
+                get().isAuthenticated ||
+                get().pendingAuthRecovery ||
+                useDesktopStore.getState().boundUserId !== null ||
+                useAiStore.getState().boundUserId !== null;
+              if (hasBoundSession) {
+                clearInitialHydrationTracking();
+                clearAuthRecoveryListeners();
+                useDesktopStore.getState().resetAfterLogout({ purgeAccountData: true });
+                useAiStore.getState().resetOnLogout({ purgeAccountData: true });
+                syncExtensionMetadata(useDesktopStore.getState().pages, null);
+                set({
+                  user: null,
+                  isAuthenticated: false,
+                  pendingMerge: null,
+                  pendingInitialHydration: false,
+                  pendingAuthRecovery: false,
+                });
+              }
+            }
+          },
           onServerUrlChange: () => {
+            bumpApiSessionEpoch();
             void get().refreshAuth();
           },
         });
@@ -506,6 +523,7 @@ export const useAuthStore = create<AuthStoreState>((set, get) => ({
       const res = await authApi.login(req);
       clearAuthRecoveryListeners();
       setAuthToken(res.token);
+      bumpApiSessionEpoch();
       useAiStore.getState().bindAccount(res.user.id);
       set({
         user: res.user,
@@ -535,6 +553,7 @@ export const useAuthStore = create<AuthStoreState>((set, get) => ({
       const res = await authApi.register(req);
       clearAuthRecoveryListeners();
       setAuthToken(res.token);
+      bumpApiSessionEpoch();
       useAiStore.getState().bindAccount(res.user.id);
       set({
         user: res.user,
@@ -568,6 +587,7 @@ export const useAuthStore = create<AuthStoreState>((set, get) => ({
     clearAuthRecoveryListeners();
     const outgoingUserId = get().user?.id ?? useDesktopStore.getState().boundUserId;
     setAuthToken(null);
+    bumpApiSessionEpoch();
     clearCloudDirtyFlag(outgoingUserId);
     useDesktopStore.getState().resetAfterLogout();
     useAiStore.getState().resetOnLogout();
@@ -590,6 +610,7 @@ export const useAuthStore = create<AuthStoreState>((set, get) => ({
       clearAuthRecoveryListeners();
       const outgoingUserId = get().user?.id ?? useDesktopStore.getState().boundUserId;
       setAuthToken(null);
+      bumpApiSessionEpoch();
       clearCloudDirtyFlag(outgoingUserId);
       useDesktopStore.getState().resetAfterLogout({ purgeAccountData: true });
       useAiStore.getState().resetOnLogout({ purgeAccountData: true });
@@ -647,11 +668,7 @@ export const useAuthStore = create<AuthStoreState>((set, get) => ({
       const local = desktop.getDesktopConfig();
       const mergedConfig = buildMergedDesktopConfig(local, pending.remoteConfig);
 
-      desktop.applyRemoteConfig(
-        mergedConfig,
-        pending.remoteVersion,
-        pending.remoteUpdatedAt,
-      );
+      desktop.applyRemoteConfig(mergedConfig, pending.remoteVersion, pending.remoteUpdatedAt);
       desktop.setCloudSyncEnabled(true);
       await desktop.syncNow();
     }

@@ -24,6 +24,9 @@ Usage:
 Options:
   --template=<path>  Source template file (default: ./.env.example)
   --out=<path>       Destination .env file (default: ./.env)
+  --port=<port>      Set host PORT (1-65535); also syncs CORS_ORIGINS to localhost/127.0.0.1:<port>
+                     unless --origin is explicitly provided
+  --origin=<url>     Set CORS_ORIGINS (single origin or comma-separated origins, e.g. https://desk.example.com)
   --force            Overwrite an existing destination .env file
   --fill-missing     If destination .env already exists, only fill blank JWT_SECRET / AI_ENCRYPTION_KEY
   --http-local       Set COOKIE_SECURE=false for local/LAN HTTP testing
@@ -35,11 +38,57 @@ Examples:
   # Standard first-time setup
   node scripts/init-env.mjs
 
-  # Same-host Nginx/Caddy reverse-proxy setup (loopback port binding)
-  node scripts/init-env.mjs --bind-loopback
+  # Same-host Nginx/Caddy reverse-proxy setup (loopback binding + production origin)
+  node scripts/init-env.mjs --bind-loopback --origin=https://desk.example.com
 
-  # Local pure-HTTP quick test
-  node scripts/init-env.mjs --http-local`);
+  # Local pure-HTTP quick test on a custom port (syncs PORT & CORS_ORIGINS automatically)
+  node scripts/init-env.mjs --http-local --port=8080`);
+}
+
+function parsePortValue(raw) {
+  const trimmed = String(raw ?? '').trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(`Invalid --port value "${raw}": expected an integer between 1 and 65535`);
+  }
+  const num = Number.parseInt(trimmed, 10);
+  if (!Number.isInteger(num) || num < 1 || num > 65535) {
+    throw new Error(`Invalid --port value "${raw}": expected an integer between 1 and 65535`);
+  }
+  return num;
+}
+
+function normalizeOriginList(raw) {
+  const parts = String(raw ?? '')
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean);
+  if (parts.length === 0) {
+    throw new Error('Invalid --origin value: expected at least one http:// or https:// origin');
+  }
+  const normalized = [];
+  for (const part of parts) {
+    if (part === '*' || part.includes('*')) {
+      throw new Error(`Invalid --origin value "${part}": wildcard origins are forbidden`);
+    }
+    let parsed;
+    try {
+      parsed = new URL(part);
+    } catch {
+      throw new Error(`Invalid --origin URL: "${part}"`);
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new Error(
+        `Invalid --origin protocol in "${part}": only http:// and https:// are allowed`,
+      );
+    }
+    if (parsed.username || parsed.password) {
+      throw new Error(`Invalid --origin URL "${part}": embedded credentials are forbidden`);
+    }
+    if (!normalized.includes(parsed.origin)) {
+      normalized.push(parsed.origin);
+    }
+  }
+  return normalized.join(',');
 }
 
 export function parseCliArgs(argv) {
@@ -47,6 +96,8 @@ export function parseCliArgs(argv) {
     help: false,
     templatePath: path.join(rootDir, '.env.example'),
     outPath: path.join(rootDir, '.env'),
+    port: null,
+    origin: null,
     force: false,
     fillMissing: false,
     httpLocal: false,
@@ -78,6 +129,24 @@ export function parseCliArgs(argv) {
     }
     if (arg === '--dry-run') {
       opts.dryRun = true;
+      continue;
+    }
+    if (arg.startsWith('--port=')) {
+      opts.port = parsePortValue(arg.slice('--port='.length));
+      continue;
+    }
+    if (arg === '--port' && i + 1 < argv.length) {
+      i += 1;
+      opts.port = parsePortValue(argv[i]);
+      continue;
+    }
+    if (arg.startsWith('--origin=')) {
+      opts.origin = normalizeOriginList(arg.slice('--origin='.length));
+      continue;
+    }
+    if (arg === '--origin' && i + 1 < argv.length) {
+      i += 1;
+      opts.origin = normalizeOriginList(argv[i]);
       continue;
     }
     if (arg.startsWith('--template=')) {
@@ -139,6 +208,8 @@ export function renderEnvContent(
     onlyIfEmpty = false,
     httpLocal = false,
     bindLoopback = false,
+    port = null,
+    origin = null,
   } = {},
 ) {
   let effectiveAiKey = aiEncryptionKey;
@@ -172,6 +243,26 @@ export function renderEnvContent(
     if (bindRes.updated) changedKeys.push('BIND_HOST');
   }
 
+  const effectivePort = port !== null && port !== undefined ? parsePortValue(port) : null;
+  if (effectivePort !== null) {
+    const portRes = setOrAppendEnvKey(lines, 'PORT', String(effectivePort));
+    lines = portRes.lines;
+    if (portRes.updated) changedKeys.push('PORT');
+  }
+
+  const effectiveCorsOrigins =
+    origin !== null && origin !== undefined
+      ? normalizeOriginList(origin)
+      : effectivePort !== null
+        ? `http://localhost:${effectivePort},http://127.0.0.1:${effectivePort}`
+        : null;
+
+  if (effectiveCorsOrigins !== null) {
+    const corsRes = setOrAppendEnvKey(lines, 'CORS_ORIGINS', effectiveCorsOrigins);
+    lines = corsRes.lines;
+    if (corsRes.updated) changedKeys.push('CORS_ORIGINS');
+  }
+
   return {
     content: `${lines.join('\n')}\n`,
     changedKeys,
@@ -186,6 +277,8 @@ export function initEnvFile(options) {
     fillMissing = false,
     httpLocal = false,
     bindLoopback = false,
+    port = null,
+    origin = null,
     dryRun = false,
   } = options;
 
@@ -206,6 +299,8 @@ export function initEnvFile(options) {
     onlyIfEmpty: targetExists && fillMissing && !force,
     httpLocal,
     bindLoopback,
+    port,
+    origin,
   });
 
   if (!dryRun) {
@@ -264,8 +359,7 @@ function main() {
 }
 
 const isDirectExecution =
-  process.argv[1] &&
-  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+  process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 
 if (isDirectExecution) {
   main();

@@ -5,34 +5,34 @@
  * retains only extension-specific custom icon validation and link fallback title extraction.
  */
 import {
-  ICON_FALLBACK_COLORS,
-  IDB_ASSET_URL_RE,
-  MAX_FAVICON_URL_LENGTH,
-  SAFE_DATA_IMAGE_RE,
   deriveFaviconFromUrl,
   extractWebHostname,
+  ICON_FALLBACK_COLORS,
+  IDB_ASSET_URL_RE,
   isIpv6LiteralHost,
   isLoopbackHostname,
   isNonLoopbackHttpUrl,
+  MAX_FAVICON_URL_LENGTH,
   pickFallbackColor,
+  SAFE_DATA_IMAGE_RE,
   sanitizeBookmarkFaviconUrl,
   sanitizeIconCandidateUrl,
   validateAndNormalizeWebUrl,
 } from '@webdesk/shared';
 
 export {
+  deriveFaviconFromUrl,
+  extractWebHostname,
   ICON_FALLBACK_COLORS,
   ICON_FALLBACK_COLORS as EXT_ICON_FALLBACK_COLORS,
   IDB_ASSET_URL_RE,
-  MAX_FAVICON_URL_LENGTH,
-  SAFE_DATA_IMAGE_RE,
-  deriveFaviconFromUrl,
-  extractWebHostname,
   isIpv6LiteralHost,
   isLoopbackHostname,
   isNonLoopbackHttpUrl,
+  MAX_FAVICON_URL_LENGTH,
   pickFallbackColor,
   pickFallbackColor as pickExtFallbackColor,
+  SAFE_DATA_IMAGE_RE,
   sanitizeBookmarkFaviconUrl,
   sanitizeIconCandidateUrl,
   validateAndNormalizeWebUrl,
@@ -78,8 +78,7 @@ export function validateCustomFaviconUrl(
 
 const GENERIC_PATH_SEGMENTS_RE = /^(?:index|default|home|main)$/i;
 const WEB_PAGE_EXT_RE = /\.(?:html?|php|aspx?|jsp|md|mdx|xml|json)$/i;
-const UUID_SEGMENT_RE =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const UUID_SEGMENT_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const LONG_HEX_HASH_RE = /^[0-9a-f]{16,}$/i;
 
 /**
@@ -113,10 +112,7 @@ export function deriveLinkFallbackTitle(rawUrl: string): string {
         continue;
       }
 
-      const cleaned = withoutExt
-        .replace(/[-_]+/g, ' ')
-        .replace(/\s+/g, ' ')
-        .trim();
+      const cleaned = withoutExt.replace(/[-_]+/g, ' ').replace(/\s+/g, ' ').trim();
       if (cleaned.length >= 2) {
         return cleaned.slice(0, 60);
       }

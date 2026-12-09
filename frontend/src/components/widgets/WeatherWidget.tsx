@@ -1,21 +1,10 @@
 import type React from 'react';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import {
-  Droplets,
-  Loader2,
-  MapPin,
-  RefreshCw,
-  Thermometer,
-  Wind,
-} from 'lucide-react';
+import { Droplets, Loader2, MapPin, RefreshCw, Thermometer, Wind } from 'lucide-react';
 import { ApiError } from '@/api/client';
 import { toast } from '@/components/desktop/ToastContainer';
 import { useDesktopStore } from '@/store/useDesktopStore';
-import type {
-  DesktopItem,
-  WeatherCoords,
-  WeatherResponse,
-} from '@/types';
+import type { DesktopItem, WeatherCoords, WeatherResponse } from '@/types';
 import {
   convertTemp,
   createFallbackWeather,
@@ -40,8 +29,7 @@ export const WeatherWidget: React.FC<WeatherWidgetProps> = ({ item }) => {
   const setWeatherCity = useDesktopStore((s) => s.setWeatherCity);
   const updateItem = useDesktopStore((s) => s.updateItem);
 
-  const instanceCityRaw =
-    typeof item.config?.city === 'string' ? item.config.city.trim() : '';
+  const instanceCityRaw = typeof item.config?.city === 'string' ? item.config.city.trim() : '';
   const isInstanceBound = instanceCityRaw.length > 0;
   const activeCity = isInstanceBound ? instanceCityRaw : globalCity;
 
@@ -87,29 +75,26 @@ export const WeatherWidget: React.FC<WeatherWidgetProps> = ({ item }) => {
     setPopoverOpen(true);
   };
 
-  const fetchWeather = useCallback(
-    async (city: string, coords?: WeatherCoords, force = false) => {
-      const seq = ++weatherReqSeqRef.current;
-      setLoading(true);
-      try {
-        const data = await fetchSharedWeather(city, coords, force);
-        if (seq !== weatherReqSeqRef.current) return;
-        setWeather(data);
-      } catch (err) {
-        if (seq !== weatherReqSeqRef.current) return;
-        if (err instanceof ApiError && err.status === 404) {
-          toast.error(err.message || `未找到城市「${city}」`);
-        } else {
-          setWeather((prev) => prev ?? createFallbackWeather(city, coords));
-        }
-      } finally {
-        if (seq === weatherReqSeqRef.current) {
-          setLoading(false);
-        }
+  const fetchWeather = useCallback(async (city: string, coords?: WeatherCoords, force = false) => {
+    const seq = ++weatherReqSeqRef.current;
+    setLoading(true);
+    try {
+      const data = await fetchSharedWeather(city, coords, force);
+      if (seq !== weatherReqSeqRef.current) return;
+      setWeather(data);
+    } catch (err) {
+      if (seq !== weatherReqSeqRef.current) return;
+      if (err instanceof ApiError && err.status === 404) {
+        toast.error(err.message || `未找到城市「${city}」`);
+      } else {
+        setWeather((prev) => prev ?? createFallbackWeather(city, coords));
       }
-    },
-    [],
-  );
+    } finally {
+      if (seq === weatherReqSeqRef.current) {
+        setLoading(false);
+      }
+    }
+  }, []);
 
   const activeLat = activeCoords?.lat;
   const activeLon = activeCoords?.lon;
@@ -336,16 +321,12 @@ export const WeatherWidget: React.FC<WeatherWidgetProps> = ({ item }) => {
 
           <div className="flex flex-col items-center">
             <WeatherIcon className="w-7 h-7 drop-shadow-sm" />
-            <div className="text-xl font-bold tabular-nums mt-0.5">
-              {fmtT(data.temperature)}
-            </div>
+            <div className="text-xl font-bold tabular-nums mt-0.5">{fmtT(data.temperature)}</div>
             <div className="text-[10px] text-white/85 text-center leading-tight">
               {data.conditionText}
             </div>
             {data.isFallback && (
-              <span className="mt-0.5 rounded bg-black/25 px-1 text-[8px] text-white/80">
-                离线
-              </span>
+              <span className="mt-0.5 rounded bg-black/25 px-1 text-[8px] text-white/80">离线</span>
             )}
           </div>
 
