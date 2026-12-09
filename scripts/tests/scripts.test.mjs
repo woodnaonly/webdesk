@@ -41,11 +41,14 @@ import {
   stripCommentsAndStrings,
 } from '../lint-check.mjs';
 import {
+  DEFAULT_DB_NAME,
+  DEFAULT_UPLOADS_DIR,
   SAFE_DIR_MODE,
   SAFE_FILE_MODE,
   applyRestore,
   checkActiveWalWrite,
   extractTarGzStream,
+  parseCliArgs as parseRestoreArgs,
   probeDatabaseExclusiveLock,
   verifyBackupArchive,
 } from '../restore-sqlite.mjs';
@@ -162,6 +165,22 @@ describe('lint-check.mjs: stripCommentsAndStrings & Rust toolchain parity', () =
         drift.errors[1],
         /README_EN\.md \(1\.97\.0\) !== rust-toolchain\.toml \(1\.99\.0\)/,
       );
+
+      // Verify duplicate backend/rust-toolchain.toml is rejected even when all 6 sources align
+      fs.writeFileSync(path.join(tmpRoot, 'Dockerfile'), 'ARG RUST_VERSION=1.99.0\n');
+      fs.writeFileSync(
+        path.join(tmpRoot, 'README_EN.md'),
+        '[![Rust 1.99.0](https://img.shields.io/badge/Rust-1.99.0-CE422B)](rust-toolchain.toml)\n',
+      );
+      fs.mkdirSync(path.join(tmpRoot, 'backend'), { recursive: true });
+      fs.writeFileSync(
+        path.join(tmpRoot, 'backend', 'rust-toolchain.toml'),
+        '[toolchain]\nchannel = "stable"\n',
+      );
+      const dupCheck = checkRustToolchainParity(tmpRoot);
+      assert.equal(dupCheck.ok, false);
+      assert.equal(dupCheck.errors.length, 1);
+      assert.match(dupCheck.errors[0], /backend\/rust-toolchain\.toml must not exist/);
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
@@ -590,6 +609,148 @@ describe('backup-sqlite.mjs & restore-sqlite.mjs: online WAL hot backup flow', (
         fs.readdirSync(rollbackDir).some((f) => f.startsWith('.webdesk.db.pre-restore-')),
         false,
       );
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('supports custom --db-name and --uploads-dir in parseCliArgs, applyRestore, and CLI execution', async () => {
+    const defaultOpts = parseRestoreArgs([]);
+    assert.equal(defaultOpts.dbName, DEFAULT_DB_NAME);
+    assert.equal(defaultOpts.uploadsDir, DEFAULT_UPLOADS_DIR);
+
+    const eqOpts = parseRestoreArgs(['--db-name=custom.db', '--uploads-dir=media/assets']);
+    assert.equal(eqOpts.dbName, 'custom.db');
+    assert.equal(eqOpts.uploadsDir, 'media/assets');
+
+    const spaceOpts = parseRestoreArgs(['--db-name', 'prod.sqlite', '--uploads-dir', 'custom-up']);
+    assert.equal(spaceOpts.dbName, 'prod.sqlite');
+    assert.equal(spaceOpts.uploadsDir, 'custom-up');
+
+    assert.throws(() => parseRestoreArgs(['--db-name=']), /Invalid --db-name/);
+    assert.throws(() => parseRestoreArgs(['--db-name=../evil.db']), /Invalid --db-name/);
+    assert.throws(() => parseRestoreArgs(['--db-name=sub/custom.db']), /Invalid --db-name/);
+    assert.throws(() => parseRestoreArgs(['--db-name=C:evil.db']), /Invalid --db-name/);
+    assert.throws(() => parseRestoreArgs(['--uploads-dir=']), /Invalid --uploads-dir/);
+
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'webdesk-restore-custom-paths-'));
+    try {
+      const srcDir = path.join(tmpRoot, 'src');
+      const srcUploads = path.join(srcDir, 'uploads');
+      const backupsDir = path.join(tmpRoot, 'backups');
+      fs.mkdirSync(srcUploads, { recursive: true });
+      fs.mkdirSync(backupsDir, { recursive: true });
+
+      const srcDbPath = path.join(srcDir, 'webdesk.db');
+      const srcDb = new DatabaseSync(srcDbPath);
+      try {
+        srcDb.exec("CREATE TABLE kv (k TEXT); INSERT INTO kv VALUES ('custom-path-ok');");
+      } finally {
+        srcDb.close();
+      }
+      fs.writeFileSync(path.join(srcUploads, 'banner.txt'), 'custom-upload-payload', 'utf8');
+
+      const snapPath = path.join(backupsDir, 'snap.db');
+      await createOnlineSqliteSnapshot(srcDbPath, snapPath);
+      const archivePath = path.join(backupsDir, 'webdesk-full-20261209-020000.tar.gz');
+      await createFullTarGzArchive({
+        outTarGzPath: archivePath,
+        snapshotDbPath: snapPath,
+        uploadsDir: srcUploads,
+        timestampIso: '2026-12-09T02:00:00.000Z',
+      });
+
+      // 1. Custom relative --db-name & --uploads-dir via applyRestore
+      const targetRelDir = path.join(tmpRoot, 'target-rel');
+      const existingCustomUploads = path.join(targetRelDir, 'custom-media');
+      fs.mkdirSync(existingCustomUploads, { recursive: true });
+      fs.writeFileSync(path.join(existingCustomUploads, 'stale.txt'), 'dirty');
+      fs.writeFileSync(path.join(targetRelDir, 'prod.db-shm'), 'stale-shm');
+
+      const verifiedRel = await verifyBackupArchive(archivePath, { keepStagingDir: true });
+      const resRel = await applyRestore(verifiedRel, archivePath, targetRelDir, true, {
+        dbName: 'prod.db',
+        uploadsDir: 'custom-media',
+      });
+      assert.equal(resRel.restoredUploads, 1);
+      assert.equal(fs.existsSync(path.join(targetRelDir, 'webdesk.db')), false);
+      assert.equal(fs.existsSync(path.join(targetRelDir, 'prod.db')), true);
+      assert.equal(fs.existsSync(path.join(targetRelDir, 'prod.db-shm')), false);
+      assert.equal(fs.existsSync(path.join(existingCustomUploads, 'stale.txt')), false);
+      assert.equal(
+        fs.readFileSync(path.join(existingCustomUploads, 'banner.txt'), 'utf8'),
+        'custom-upload-payload',
+      );
+
+      const relDb = new DatabaseSync(path.join(targetRelDir, 'prod.db'), { readOnly: true });
+      const relRow = relDb.prepare('SELECT k FROM kv').get();
+      relDb.close();
+      assert.equal(relRow.k, 'custom-path-ok');
+
+      // 2. Rejects unsafe --uploads-dir=. and ancestor --uploads-dir=.. (would replace targetDir or its parent)
+      const verifiedUnsafeDot = await verifyBackupArchive(archivePath);
+      await assert.rejects(
+        () =>
+          applyRestore(verifiedUnsafeDot, archivePath, targetRelDir, true, {
+            dbName: 'prod.db',
+            uploadsDir: '.',
+          }),
+        /Refusing to replace unsafe uploads target directory/,
+      );
+
+      const verifiedUnsafeParent = await verifyBackupArchive(archivePath);
+      await assert.rejects(
+        () =>
+          applyRestore(verifiedUnsafeParent, archivePath, targetRelDir, true, {
+            dbName: 'prod.db',
+            uploadsDir: '..',
+          }),
+        /Refusing to replace unsafe uploads target directory/,
+      );
+
+      // 3. End-to-end CLI execution with custom --db-name and absolute --uploads-dir (preserving existing parent dir mode)
+      const cliTargetDir = path.join(tmpRoot, 'cli-target-db');
+      const existingExternalParent = path.join(tmpRoot, 'external-existing-parent');
+      fs.mkdirSync(existingExternalParent, { recursive: true });
+      if (process.platform !== 'win32') {
+        fs.chmodSync(existingExternalParent, 0o750);
+      }
+      const cliAbsUploadsDir = path.join(existingExternalParent, 'webdesk-files');
+      const guideOutput = execFileSync(
+        process.execPath,
+        [
+          restoreScriptPath,
+          `--archive=${archivePath}`,
+          `--target-dir=${cliTargetDir}`,
+          '--db-name=app.sqlite',
+          `--uploads-dir=${cliAbsUploadsDir}`,
+        ],
+        { encoding: 'utf8' },
+      );
+      assert.match(guideOutput, /--db-name="app\.sqlite"/);
+      assert.match(guideOutput, /--uploads-dir=/);
+
+      execFileSync(
+        process.execPath,
+        [
+          restoreScriptPath,
+          `--archive=${archivePath}`,
+          `--target-dir=${cliTargetDir}`,
+          '--db-name=app.sqlite',
+          `--uploads-dir=${cliAbsUploadsDir}`,
+          '--apply',
+        ],
+        { stdio: 'pipe' },
+      );
+      assert.equal(fs.existsSync(path.join(cliTargetDir, 'app.sqlite')), true);
+      assert.equal(fs.existsSync(path.join(cliTargetDir, 'webdesk.db')), false);
+      assert.equal(
+        fs.readFileSync(path.join(cliAbsUploadsDir, 'banner.txt'), 'utf8'),
+        'custom-upload-payload',
+      );
+      if (process.platform !== 'win32') {
+        assert.equal(fs.statSync(existingExternalParent).mode & 0o777, 0o750);
+      }
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }

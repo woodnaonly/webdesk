@@ -4,7 +4,23 @@ on:
   push:
     branches:
       - main
+    # 仅忽略纯说明文档变更，避免跳过被 sync-boot-presets/seed.rs 依赖的 docs/presets.json
+    # 以及被 lint-check 校验 Rust 版本徽章的 README.md / README_EN.md
+    paths-ignore:
+      - 'CHANGELOG.md'
+      - 'CONTRIBUTING.md'
+      - 'SECURITY.md'
+      - 'LICENSE'
+      - 'docs/**/*.md'
+      - 'docs/**/*.html'
   pull_request:
+    paths-ignore:
+      - 'CHANGELOG.md'
+      - 'CONTRIBUTING.md'
+      - 'SECURITY.md'
+      - 'LICENSE'
+      - 'docs/**/*.md'
+      - 'docs/**/*.html'
   schedule:
     # 每周一 02:00 UTC 定期执行依赖与镜像安全巡检
     - cron: '0 2 * * 1'
@@ -114,6 +130,13 @@ jobs:
       - name: Audit Chrome Web Store Manifest V3 policy
         run: pnpm audit:extension
 
+      - name: Build & verify Firefox MV3 extension
+        run: |
+          set -euo pipefail
+          pnpm --dir extension build:firefox
+          test -f extension/dist-firefox/manifest.json
+          node -e 'const fs = require("node:fs"); const m = JSON.parse(fs.readFileSync("extension/dist-firefox/manifest.json", "utf8")); if (!m.browser_specific_settings?.gecko?.id || !Array.isArray(m.background?.scripts) || m.minimum_chrome_version !== undefined) { throw new Error("Invalid Firefox MV3 manifest"); }'
+
       - name: Package Chrome MV3 extension ZIP (reusing built dist)
         run: pnpm zip:extension
 
@@ -174,12 +197,15 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Validate Docker Compose configurations (GHCR & local build override)
-        env:
-          JWT_SECRET: ci-validation-jwt-secret-at-least-32-bytes-long-01
-          AI_ENCRYPTION_KEY: ci-validation-ai-encryption-key-distinct-32-bytes
+      - name: Validate Docker Compose configurations (GHCR, Docker Secrets & local build override)
         run: |
-          docker compose config -q
+          set -euo pipefail
+          JWT_SECRET="ci-validation-jwt-secret-at-least-32-bytes-long-01" \
+          AI_ENCRYPTION_KEY="ci-validation-ai-encryption-key-distinct-32-bytes" \
+            docker compose config -q
+          JWT_SECRET_FILE="/run/secrets/jwt_secret" \
+          AI_ENCRYPTION_KEY_FILE="/run/secrets/ai_encryption_key" \
+            docker compose config -q
           docker compose -f docker-compose.yml -f docker-compose.build.yml config -q
 
       - name: Build multi-stage Dockerfile runtime target
@@ -210,6 +236,17 @@ jobs:
           ignore-unfixed: true
           vuln-type: 'os,library'
           severity: 'HIGH,CRITICAL'
+
+      - name: Verify offline CLI subcommands (--help & --init-env) on read-only runtime image
+        run: |
+          set -euo pipefail
+          INIT_ENV_DIR="${RUNNER_TEMP}/webdesk-ci-init-env"
+          mkdir -p "${INIT_ENV_DIR}"
+          docker run --rm --read-only webdesk:ci-verify --help
+          docker run --rm --read-only -v "${INIT_ENV_DIR}:/out" webdesk:ci-verify --init-env /out/.env
+          test -s "${INIT_ENV_DIR}/.env"
+          grep -q '^JWT_SECRET=' "${INIT_ENV_DIR}/.env"
+          grep -q '^AI_ENCRYPTION_KEY=' "${INIT_ENV_DIR}/.env"
 
       - name: Run default runtime container smoke & HEALTHCHECK verification
         run: |

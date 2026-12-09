@@ -11,6 +11,7 @@ node_modules/
 /frontend/dist/
 /frontend/dist-ssr/
 /extension/dist/
+/extension/dist-firefox/
 extension/release/
 /extension/release/
 extension/*.zip

@@ -153,17 +153,17 @@ You can run zero-dependency operational commands directly with the `webdesk-back
 
 ```bash
 # 1. Online consistent SQLite snapshot (VACUUM INTO; refuses to overwrite existing files)
-docker compose exec webdesk /app/webdesk-backend --backup /app/data/webdesk-backup.db
+docker compose exec -u 1000:1000 webdesk /app/webdesk-backend --backup /app/data/webdesk-backup.db
 
 # 2. Reset a user's password (Argon2id + increments token_version to revoke all active tokens)
-docker compose exec -e WEBDESK_NEW_PASSWORD='NewStrongPassword!' webdesk \
+docker compose exec -u 1000:1000 -e WEBDESK_NEW_PASSWORD='NewStrongPassword!' webdesk \
   /app/webdesk-backend --reset-password alice
 
 # 3. Generate a .env file with high-entropy secrets (equivalent to node scripts/init-env.mjs)
 docker run --rm -v "$PWD:/out" ghcr.io/woodnaonly/webdesk:latest --init-env /out/.env
 
 # 4. Run the built-in healthcheck probe (exits 0 only on HTTP 200)
-docker compose exec webdesk /app/webdesk-backend --healthcheck
+docker compose exec -u 1000:1000 webdesk /app/webdesk-backend --healthcheck
 ```
 
 > **Docker Secrets & Key Rotation**: Set `JWT_SECRET_FILE` / `AI_ENCRYPTION_KEY_FILE` to read secrets from mounted files (e.g. `/run/secrets/jwt_secret`). To rotate keys without downtime, move the retiring keys to `JWT_SECRET_PREVIOUS` / `AI_ENCRYPTION_KEY_PREVIOUS` (or their `*_FILE` variants), set the new keys, and restart.
@@ -390,7 +390,7 @@ On Windows, `scripts/dev-all.mjs` and `scripts/run-cargo.mjs` automatically dete
 | `pnpm dev` / `pnpm dev:backend` / `pnpm dev:frontend` / `pnpm dev:extension` | Start full-stack or single-service dev servers |
 | `pnpm check:presets` / `pnpm sync:presets` | Verify or regenerate frontend boot presets from `docs/presets.json` |
 | `pnpm check:constants` | Verify cross-language constant parity between `packages/shared/src/` and `backend/src/` |
-| `pnpm lint:web` | Check UTF-8 no-BOM, `.sh` LF-only, pnpm `catalog:`, 4-way Rust version parity, and static safety rules |
+| `pnpm lint:web` | Check UTF-8 no-BOM, `.sh` LF-only, pnpm `catalog:`, 6-way Rust version parity (and forbid duplicate `backend/rust-toolchain.toml`), and static safety rules |
 | `pnpm lint:biome` / `pnpm format:check` | Run Biome lint gate and formatting check |
 | `pnpm lint:backend` / `pnpm fmt:backend` | Run `cargo clippy --locked --all-targets -- -D warnings` and `cargo fmt --check` |
 | `pnpm typecheck` / `pnpm test` / `pnpm build` | Full monorepo typecheck, unit/integration tests (`--locked`), and builds |

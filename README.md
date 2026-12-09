@@ -160,17 +160,17 @@ DOCKER_TARGET=runtime-rootless docker compose -f docker-compose.yml -f docker-co
 
 ```bash
 # 1. 在线热备份 SQLite 单文件快照（VACUUM INTO，拒绝覆盖已存在文件）
-docker compose exec webdesk /app/webdesk-backend --backup /app/data/webdesk-backup.db
+docker compose exec -u 1000:1000 webdesk /app/webdesk-backend --backup /app/data/webdesk-backup.db
 
 # 2. 忘记密码时重置账号密码（Argon2id 哈希并自增 token_version 立即吊销全部旧会话）
-docker compose exec -e WEBDESK_NEW_PASSWORD='NewStrongPassword!' webdesk \
+docker compose exec -u 1000:1000 -e WEBDESK_NEW_PASSWORD='NewStrongPassword!' webdesk \
   /app/webdesk-backend --reset-password alice
 
 # 3. 零依赖生成高熵 .env 文件（等效于 node scripts/init-env.mjs）
 docker run --rm -v "$PWD:/out" ghcr.io/woodnaonly/webdesk:latest --init-env /out/.env
 
 # 4. 内置健康检查探针（仅在 /api/v1/health 返回 HTTP 200 时退出 0）
-docker compose exec webdesk /app/webdesk-backend --healthcheck
+docker compose exec -u 1000:1000 webdesk /app/webdesk-backend --healthcheck
 ```
 
 > **Docker Secrets 与无停机密钥轮换**：支持通过 `JWT_SECRET_FILE` / `AI_ENCRYPTION_KEY_FILE` 从只读文件（如 `/run/secrets/jwt_secret`）加载密钥；轮换密钥时，将旧密钥移入 `JWT_SECRET_PREVIOUS` / `AI_ENCRYPTION_KEY_PREVIOUS` 并填入新密钥重启即可平滑过渡。
@@ -408,7 +408,7 @@ pnpm dev -- --with-extension
 | `pnpm dev` / `pnpm dev:backend` / `pnpm dev:frontend` / `pnpm dev:extension` | 全栈或单模块本地开发服务 |
 | `pnpm check:presets` / `pnpm sync:presets` | 校验或从 `docs/presets.json` 同步前端首屏冷启动预设 |
 | `pnpm check:constants` | 校验 `packages/shared/src/` 与 `backend/src/` 全量跨语言共享常量一致性 |
-| `pnpm lint:web` | 校验 UTF-8 无 BOM、`.sh` LF 行尾、pnpm `catalog:`、Rust 工具链四处版本一致性及静态安全审计 |
+| `pnpm lint:web` | 校验 UTF-8 无 BOM、`.sh` LF 行尾、pnpm `catalog:`、Rust 工具链六处版本一致性（并防重复 `backend/rust-toolchain.toml`）及静态安全审计 |
 | `pnpm lint:biome` / `pnpm format:check` | 运行 Biome 静态 lint 门禁与代码格式检查 |
 | `pnpm lint:backend` / `pnpm fmt:backend` | 运行 `cargo clippy --locked --all-targets -- -D warnings` 与 `cargo fmt --check` |
 | `pnpm typecheck` / `pnpm test` / `pnpm build` | 全工作区类型检查、单元测试（含 `--locked` 后端测试）与生产构建 |

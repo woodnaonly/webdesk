@@ -23,6 +23,8 @@ const rootDir = path.resolve(scriptDir, '..');
 export const SAFE_DIR_MODE = 0o755;
 export const SAFE_FILE_MODE = 0o644;
 export const ACTIVE_WAL_WINDOW_MS = 5000;
+export const DEFAULT_DB_NAME = 'webdesk.db';
+export const DEFAULT_UPLOADS_DIR = 'uploads';
 
 const MAX_PAX_HEADER_BYTES = 1024 * 1024; // 1 MiB safety cap for PAX metadata blocks
 const MAX_META_JSON_BYTES = 1024 * 1024; // 1 MiB safety cap for backup-meta.json
@@ -35,8 +37,12 @@ Usage:
 
 Options:
   --archive=<path>     Path to a .tar.gz full backup archive or standalone .db snapshot.
-  --target-dir=<dir>   Target WebDesk data directory containing webdesk.db and uploads/.
+  --target-dir=<dir>   Target WebDesk data directory containing the database and uploads.
                        Default: ./data
+  --db-name=<name>     Target SQLite database filename inside --target-dir.
+                       Default: ${DEFAULT_DB_NAME}
+  --uploads-dir=<dir>  Target uploads directory name (relative to --target-dir) or path.
+                       Default: ${DEFAULT_UPLOADS_DIR}
   --apply              Actually restore files into --target-dir after passing all integrity checks.
                        Without --apply, runs in read-only verify + guided instructions mode.
   --force              Allow overwriting existing data in --target-dir when --apply is set.
@@ -54,11 +60,41 @@ Safety Checklist (ALWAYS follow before --apply):
        docker compose start webdesk`);
 }
 
+function normalizeDbName(rawDbName) {
+  const trimmed = String(rawDbName ?? '').trim();
+  if (
+    !trimmed ||
+    trimmed === '.' ||
+    trimmed === '..' ||
+    trimmed.includes('/') ||
+    trimmed.includes('\\') ||
+    trimmed.includes(':') ||
+    trimmed.includes('\0')
+  ) {
+    throw new Error(
+      `Invalid --db-name value: "${rawDbName}" (must be a non-empty filename without path separators)`,
+    );
+  }
+  return trimmed;
+}
+
+function normalizeUploadsDir(rawUploadsDir) {
+  const trimmed = String(rawUploadsDir ?? '').trim();
+  if (!trimmed || trimmed.includes('\0')) {
+    throw new Error(
+      `Invalid --uploads-dir value: "${rawUploadsDir}" (must be a non-empty directory name or path)`,
+    );
+  }
+  return trimmed;
+}
+
 export function parseCliArgs(argv) {
   const opts = {
     help: false,
     archivePath: null,
     targetDir: path.join(rootDir, 'data'),
+    dbName: DEFAULT_DB_NAME,
+    uploadsDir: DEFAULT_UPLOADS_DIR,
     apply: false,
     force: false,
     allowActiveWal: false,
@@ -98,6 +134,24 @@ export function parseCliArgs(argv) {
     if (arg === '--target-dir' && i + 1 < argv.length) {
       i += 1;
       opts.targetDir = path.resolve(process.cwd(), argv[i]);
+      continue;
+    }
+    if (arg.startsWith('--db-name=')) {
+      opts.dbName = normalizeDbName(arg.slice('--db-name='.length));
+      continue;
+    }
+    if (arg === '--db-name' && i + 1 < argv.length) {
+      i += 1;
+      opts.dbName = normalizeDbName(argv[i]);
+      continue;
+    }
+    if (arg.startsWith('--uploads-dir=')) {
+      opts.uploadsDir = normalizeUploadsDir(arg.slice('--uploads-dir='.length));
+      continue;
+    }
+    if (arg === '--uploads-dir' && i + 1 < argv.length) {
+      i += 1;
+      opts.uploadsDir = normalizeUploadsDir(argv[i]);
       continue;
     }
     if (!arg.startsWith('-') && !opts.archivePath) {
@@ -692,18 +746,44 @@ function copyFileAtomicallyWithSafeMode(srcPath, destPath) {
   }
 }
 
-/**
- * Atomically replaces `uploads/` inside `targetDir` with a cleanly staged directory built from
- * the backup archive, removing any post-backup dirty files while rolling back on rename failure.
- */
-function replaceUploadsAtomically(targetDir, entries) {
+function resolveSafeUploadsTarget(targetDir, uploadsDir = DEFAULT_UPLOADS_DIR) {
   const resolvedTargetDir = path.resolve(targetDir);
-  const uploadsTarget = path.join(resolvedTargetDir, 'uploads');
-  const uniqueSuffix = `${process.pid}-${Date.now()}`;
-  const uploadsTempDir = path.join(resolvedTargetDir, `.uploads-restore-tmp-${uniqueSuffix}`);
-  const uploadsPrevDir = path.join(resolvedTargetDir, `.uploads-pre-restore-${uniqueSuffix}`);
+  const uploadsTarget = path.resolve(resolvedTargetDir, normalizeUploadsDir(uploadsDir));
+  const rootAnchor = path.parse(uploadsTarget).root;
+  const relToTargetDir = path.relative(uploadsTarget, resolvedTargetDir);
+  const uploadsIsOutsideTargetAncestry =
+    relToTargetDir === '..' ||
+    relToTargetDir.startsWith(`..${path.sep}`) ||
+    path.isAbsolute(relToTargetDir);
+  if (!uploadsIsOutsideTargetAncestry || uploadsTarget === rootAnchor) {
+    throw new Error(`Refusing to replace unsafe uploads target directory: "${uploadsTarget}"`);
+  }
+  return uploadsTarget;
+}
 
-  ensureSafeDir(uploadsTempDir, resolvedTargetDir);
+/**
+ * Atomically replaces the target uploads directory (default `uploads/` inside `targetDir`,
+ * or a custom relative/absolute path via `--uploads-dir`) with a cleanly staged directory built
+ * from the backup archive, removing any post-backup dirty files while rolling back on rename failure.
+ */
+function replaceUploadsAtomically(targetDir, entries, uploadsDir = DEFAULT_UPLOADS_DIR) {
+  const uploadsTarget = resolveSafeUploadsTarget(targetDir, uploadsDir);
+  const uploadsParentDir = path.dirname(uploadsTarget);
+  const uploadsBaseName = path.basename(uploadsTarget);
+  const uniqueSuffix = `${process.pid}-${Date.now()}`;
+  const uploadsTempDir = path.join(
+    uploadsParentDir,
+    `.${uploadsBaseName}-restore-tmp-${uniqueSuffix}`,
+  );
+  const uploadsPrevDir = path.join(
+    uploadsParentDir,
+    `.${uploadsBaseName}-pre-restore-${uniqueSuffix}`,
+  );
+
+  if (!fs.existsSync(uploadsParentDir)) {
+    ensureSafeDir(uploadsParentDir);
+  }
+  ensureSafeDir(uploadsTempDir, uploadsParentDir);
 
   let restoredUploads = 0;
   let movedPrevious = false;
@@ -753,9 +833,15 @@ export async function applyRestore(verified, archivePath, targetDir, force, opti
   const {
     allowActiveWal = false,
     activeWalWindowMs = ACTIVE_WAL_WINDOW_MS,
+    dbName = DEFAULT_DB_NAME,
+    uploadsDir = DEFAULT_UPLOADS_DIR,
     replaceUploadsFn = replaceUploadsAtomically,
   } = options;
-  const targetDbPath = path.join(targetDir, 'webdesk.db');
+  const normalizedDbName = normalizeDbName(dbName);
+  const normalizedUploadsDir = normalizeUploadsDir(uploadsDir);
+  const validatedUploadsTarget =
+    verified.kind === 'db' ? null : resolveSafeUploadsTarget(targetDir, normalizedUploadsDir);
+  const targetDbPath = path.join(targetDir, normalizedDbName);
   const walPath = `${targetDbPath}-wal`;
   const shmPath = `${targetDbPath}-shm`;
 
@@ -837,12 +923,12 @@ export async function applyRestore(verified, archivePath, targetDir, force, opti
       throw new Error('Staged database entry is unavailable for restore.');
     }
 
-    // Snapshot existing webdesk.db before overwriting so any uploads/ swap failure rolls back cleanly
+    // Snapshot existing database before overwriting so any uploads swap failure rolls back cleanly
     if (fs.existsSync(targetDbPath)) {
       hadPreviousDb = true;
       dbRollbackBackupPath = path.join(
         targetDir,
-        `.webdesk.db.pre-restore-${process.pid}-${Date.now()}`,
+        `.${normalizedDbName}.pre-restore-${process.pid}-${Date.now()}`,
       );
       fs.copyFileSync(targetDbPath, dbRollbackBackupPath);
       applySafeMode(dbRollbackBackupPath, SAFE_FILE_MODE);
@@ -852,8 +938,12 @@ export async function applyRestore(verified, archivePath, targetDir, force, opti
     dbOverwritten = true;
     console.log(`[restore-sqlite] Restored SQLite database to: ${targetDbPath}`);
 
-    const uploadsTarget = path.join(targetDir, 'uploads');
-    const restoredUploads = replaceUploadsFn(targetDir, effectiveVerified.entries);
+    const uploadsTarget = validatedUploadsTarget ?? path.resolve(targetDir, normalizedUploadsDir);
+    const restoredUploads = replaceUploadsFn(
+      targetDir,
+      effectiveVerified.entries,
+      normalizedUploadsDir,
+    );
     console.log(
       `[restore-sqlite] Atomically replaced ${uploadsTarget} with ${restoredUploads} upload file(s) (dir=0755, file=0644)`,
     );
@@ -930,7 +1020,15 @@ async function main() {
     console.log('  PRAGMA integrity : ok');
 
     if (!opts.apply) {
-      const targetDb = path.join(opts.targetDir, 'webdesk.db');
+      const targetDb = path.join(opts.targetDir, opts.dbName);
+      const extraArgs = [];
+      if (opts.dbName !== DEFAULT_DB_NAME) {
+        extraArgs.push(`--db-name="${opts.dbName}"`);
+      }
+      if (opts.uploadsDir !== DEFAULT_UPLOADS_DIR) {
+        extraArgs.push(`--uploads-dir="${opts.uploadsDir}"`);
+      }
+      const extraSuffix = extraArgs.length > 0 ? ` ${extraArgs.join(' ')}` : '';
       console.log('');
       console.log('[restore-sqlite] Guided Restore Steps (read-only verification completed):');
       console.log('  1. Stop WebDesk before touching live database files:');
@@ -939,7 +1037,7 @@ async function main() {
       console.log(`       rm -f "${targetDb}-wal" "${targetDb}-shm"`);
       console.log('  3. Apply the verified backup:');
       console.log(
-        `       node scripts/restore-sqlite.mjs --archive="${opts.archivePath}" --target-dir="${opts.targetDir}" --apply --force`,
+        `       node scripts/restore-sqlite.mjs --archive="${opts.archivePath}" --target-dir="${opts.targetDir}"${extraSuffix} --apply --force`,
       );
       console.log(
         '  4. Restart WebDesk (docker-entrypoint.sh will auto-fix 1000:1000 ownership on startup):',
@@ -950,6 +1048,8 @@ async function main() {
 
     await applyRestore(verified, opts.archivePath, opts.targetDir, opts.force, {
       allowActiveWal: opts.allowActiveWal,
+      dbName: opts.dbName,
+      uploadsDir: opts.uploadsDir,
     });
     console.log('');
     console.log(

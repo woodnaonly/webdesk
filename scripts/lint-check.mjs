@@ -77,6 +77,7 @@ const IGNORED_DIRS = new Set([
   'node_modules',
   '.git',
   'dist',
+  'dist-firefox',
   'release',
   'backups',
   'data',
@@ -869,7 +870,8 @@ function checkWorkspaceDependencyParity() {
 /**
  * Verifies that the pinned Rust toolchain version matches across all 6 sources:
  * `rust-toolchain.toml`, `Dockerfile`, `.github/workflows/ci.yml`, `.github/workflows/release.yml`,
- * `README.md` Rust badge, and `README_EN.md` Rust badge.
+ * `README.md` Rust badge, and `README_EN.md` Rust badge, and ensures no duplicate
+ * `backend/rust-toolchain.toml` overrides the root toolchain definition.
  */
 export function checkRustToolchainParity(baseDir = rootDir) {
   const specs = [
@@ -907,6 +909,13 @@ export function checkRustToolchainParity(baseDir = rootDir) {
 
   const found = [];
   const parityErrors = [];
+
+  const duplicateBackendToolchain = path.join(baseDir, 'backend', 'rust-toolchain.toml');
+  if (fs.existsSync(duplicateBackendToolchain)) {
+    parityErrors.push(
+      'Duplicate Rust toolchain file detected: backend/rust-toolchain.toml must not exist (keep root rust-toolchain.toml as the single source of truth)',
+    );
+  }
 
   for (const spec of specs) {
     const absPath = path.join(baseDir, spec.relPath);
@@ -987,7 +996,7 @@ function runMain() {
   // 2. Verify dependency & package version parity across workspace packages
   const sharedDepCount = checkWorkspaceDependencyParity();
 
-  // 3. Verify 4-way Rust toolchain version parity (rust-toolchain.toml, Dockerfile, ci.yml, release.yml)
+  // 3. Verify 6-way Rust toolchain version parity (rust-toolchain.toml, Dockerfile, ci.yml, release.yml, README.md, README_EN.md) and forbid duplicate backend/rust-toolchain.toml
   const rustParity = checkRustToolchainParity(rootDir);
   if (!rustParity.ok) {
     errors.push(...rustParity.errors);

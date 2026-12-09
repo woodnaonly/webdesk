@@ -55,12 +55,16 @@ services:
       DATABASE_URL: "${DATABASE_URL:-sqlite:/app/data/webdesk.db?mode=rwc}"
       UPLOAD_DIR: "${UPLOAD_DIR:-/app/data/uploads}"
       FRONTEND_DIST_DIR: "${FRONTEND_DIST_DIR:-/app/frontend-dist}"
-      # 生产公网部署必填安全密钥（未配置时 docker compose 将拒绝启动并给出提示；
-      # 若改用 Docker Secrets 挂载文件，可改为配置 JWT_SECRET_FILE / AI_ENCRYPTION_KEY_FILE）
-      JWT_SECRET: "${JWT_SECRET:?请运行 node scripts/init-env.mjs 或配置不少于 32 字节的高强度 JWT_SECRET}"
+      # 生产公网部署必填安全密钥（支持直接配置或通过 Docker Secrets `*_FILE` 文件挂载提供；
+      # 此处允许留空以便 `*_FILE` 生效，后端 AppConfig::try_from_env 将在启动时统一强制校验非空与强度）
+      JWT_SECRET: "${JWT_SECRET:-}"
+      JWT_SECRET_FILE: "${JWT_SECRET_FILE:-}"
       JWT_SECRET_PREVIOUS: "${JWT_SECRET_PREVIOUS:-}"
-      AI_ENCRYPTION_KEY: "${AI_ENCRYPTION_KEY:?请运行 node scripts/init-env.mjs 或配置不少于 32 字节的高强度 AI_ENCRYPTION_KEY}"
+      JWT_SECRET_PREVIOUS_FILE: "${JWT_SECRET_PREVIOUS_FILE:-}"
+      AI_ENCRYPTION_KEY: "${AI_ENCRYPTION_KEY:-}"
+      AI_ENCRYPTION_KEY_FILE: "${AI_ENCRYPTION_KEY_FILE:-}"
       AI_ENCRYPTION_KEY_PREVIOUS: "${AI_ENCRYPTION_KEY_PREVIOUS:-}"
+      AI_ENCRYPTION_KEY_PREVIOUS_FILE: "${AI_ENCRYPTION_KEY_PREVIOUS_FILE:-}"
       # 可选生产与安全配置
       JWT_EXPIRES_DAYS: "${JWT_EXPIRES_DAYS:-7}"
       # 【调试提示】本机 http://localhost:3000 或内网纯 HTTP（无 HTTPS）首次测试 Compose 时，

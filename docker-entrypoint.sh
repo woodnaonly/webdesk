@@ -2,6 +2,10 @@
 set -eu
 
 # 容器启动入口脚本：
+# 0. 当首参数以 '-' 开头时自动补全执行 `/app/webdesk-backend "$@"`；
+#    对于 `--init-env` / `--help` / `--version` / `--healthcheck` 等无需访问 `/app/data` 的离线 CLI 子命令，
+#    跳过 `/app/data` 初始化与权限检查并直接执行；其中 root 执行 `--init-env` 时自动对齐输出目录属主 UID:GID
+#    （避免 `0600` 的 `.env` 归属 root:root 导致非 root 宿主机用户无权读取）；
 # 1. 根据 UPLOAD_DIR（默认 /app/data/uploads）与 DATABASE_URL 动态推导数据目录、SQLite DB 文件前缀
 #    以及同级上传暂存目录 .<basename>_tmp（例如 /app/data/.uploads_tmp）；
 # 2. 当以默认 root (UID 0) 启动时，兼容 cap_drop: ALL + cap_add: [CHOWN, SETUID, SETGID]（无 DAC_OVERRIDE），
@@ -9,6 +13,61 @@ set -eu
 #    随后通过 setpriv (--inh-caps=-all) 彻底降权并清空继承能力集，以非特权账号 webdesk (1000:1000) 运行主进程；
 # 3. 当直接以非 root 身份（如 user: "1000:1000" 或 runtime-rootless 镜像）启动时，
 #    自动预检数据目录、上传目录、暂存目录与数据库文件的读写执行权限，失败时输出明确修复指令并退出。
+
+init_env_target_path() {
+  shift 2
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      -*) ;;
+      *)
+        printf '%s' "$1"
+        return 0
+        ;;
+    esac
+    shift
+  done
+  printf '%s' ".env"
+}
+
+if [ "$#" -gt 0 ] && [ "${1#-}" != "$1" ]; then
+  set -- /app/webdesk-backend "$@"
+fi
+
+case "${1:-}" in
+  /app/webdesk-backend|webdesk-backend)
+    case "${2:-}" in
+      --init-env)
+        if [ "$(id -u)" = "0" ]; then
+          _init_env_out="$(init_env_target_path "$@")"
+          _probe="$(dirname "$_init_env_out")"
+          while [ ! -e "$_probe" ]; do
+            _next="$(dirname "$_probe")"
+            if [ "$_next" = "$_probe" ]; then
+              break
+            fi
+            _probe="$_next"
+          done
+          _owner="$(stat -c '%u:%g' "$_probe" 2>/dev/null || echo '0:0')"
+          _uid="${_owner%%:*}"
+          _gid="${_owner#*:}"
+          case "$_uid" in
+            ""|*[!0-9]*) _uid="" ;;
+          esac
+          case "$_gid" in
+            ""|*[!0-9]*) _gid="" ;;
+          esac
+          if [ -n "$_uid" ] && [ -n "$_gid" ] && [ "${_uid}:${_gid}" != "0:0" ]; then
+            exec setpriv --reuid="$_uid" --regid="$_gid" --clear-groups --inh-caps=-all -- "$@"
+          fi
+        fi
+        exec "$@"
+        ;;
+      --help|-h|--version|-V|--healthcheck)
+        exec "$@"
+        ;;
+    esac
+    ;;
+esac
 
 strip_trailing_slashes() {
   _val="$1"
