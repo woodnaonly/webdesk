@@ -19,7 +19,7 @@ import {
   type DetectedFontOption,
 } from '@/utils/fontLoader';
 import { isImeComposing } from '@/utils/keyboard';
-import { detectSoftwareRenderer } from '@/utils/potatoMode';
+import { DEFAULT_POTATO_MODE, detectSoftwareRenderer } from '@/utils/potatoMode';
 import { CardGroup } from './SettingsShared';
 
 const POTATO_OPTIONS: ReadonlyArray<{ id: PotatoModePref; label: string; desc: string }> = [
@@ -141,7 +141,7 @@ export const LayoutAdvancedSection: React.FC = () => {
     );
   }
 
-  const currentPotato = layout.potatoMode ?? 'auto';
+  const currentPotato = layout.potatoMode ?? DEFAULT_POTATO_MODE;
   const currentFontFamily = layout.customFontFamily ?? '';
   const currentFontUrl = layout.customFontUrl ?? '';
   const fontUrlValidation = validateCustomFontUrl(fontUrlDraft);
@@ -177,6 +177,7 @@ export const LayoutAdvancedSection: React.FC = () => {
                 <button
                   key={opt.id}
                   type="button"
+                  aria-pressed={active}
                   onClick={() => updateSettings({ layout: { potatoMode: opt.id } })}
                   className={`p-2.5 rounded-xl border text-left transition-all cursor-pointer ${
                     active

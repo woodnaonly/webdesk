@@ -114,10 +114,14 @@ export function detectSoftwareRenderer(forceRefresh = false): boolean {
   return isSoftware;
 }
 
+export const DEFAULT_POTATO_MODE: PotatoModePref = 'off';
+
 /**
  * Resolve effective potato mode boolean from user preference (`'auto' | 'on' | 'off'`).
+ * Defaults to `'off'` (always disabled) so standard GPU / integrated GPU environments
+ * never unexpectedly lose glassmorphism or animations unless explicitly enabled.
  */
-export function resolvePotatoMode(pref: PotatoModePref = 'auto'): boolean {
+export function resolvePotatoMode(pref: PotatoModePref = DEFAULT_POTATO_MODE): boolean {
   if (pref === 'on') return true;
   if (pref === 'off') return false;
   return detectSoftwareRenderer(false);
@@ -127,7 +131,7 @@ export function resolvePotatoMode(pref: PotatoModePref = 'auto'): boolean {
  * Apply or remove `.potato` class on `<html>` (`document.documentElement`)
  * and return whether potato mode is currently active.
  */
-export function applyPotatoMode(pref: PotatoModePref = 'auto'): boolean {
+export function applyPotatoMode(pref: PotatoModePref = DEFAULT_POTATO_MODE): boolean {
   const enabled = resolvePotatoMode(pref);
   if (typeof document !== 'undefined') {
     document.documentElement.classList.toggle('potato', enabled);

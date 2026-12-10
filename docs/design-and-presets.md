@@ -297,7 +297,7 @@ font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text",
 | 滚轮切换分页 | `layout.scrollSwitchPage` | Switch | `true` |
 | 显示底部分页指示器 | `layout.showPageIndicator` | Switch | `true` |
 | 显示高级设置选项 | `layout.showAdvancedSettings` | Switch（可选扩展字段） | `false`（省略） |
-| 低性能设备省电模式 | `layout.potatoMode` | 分段选择：`'auto' \| 'on' \| 'off'`（可选扩展字段） | `'auto'`（省略） |
+| 低性能设备省电模式 | `layout.potatoMode` | 分段选择：`'auto' \| 'on' \| 'off'`（可选扩展字段） | `'off'`（省略） |
 | 自定义全局字体族 | `layout.customFontFamily` | Input（最长 256 字符，绑定 `--custom-font-family`，可选扩展字段） | `""`（省略） |
 | 自定义字体 CSS 链接 | `layout.customFontUrl` | Input（最长 2048 字符，可选扩展字段） | `""`（省略） |
 | 自定义样式 CSS | `layout.customCss` | Textarea（最长 65536 字符，经 `cssSafety.ts` 消毒注入，可选扩展字段） | `""`（省略） |

@@ -25,7 +25,12 @@ import {
   persistAndScheduleSync,
   saveLocalConfig,
 } from '../src/store/desktop/cloudSyncEngine.ts';
-import { applyAllDomAppearanceEffects } from '../src/store/desktop/domAppearance.ts';
+import {
+  applyAllDomAppearanceEffects,
+  computeAppearanceSignature,
+  resetDomAppearanceCache,
+  syncPotatoModeEffect,
+} from '../src/store/desktop/domAppearance.ts';
 import { createDockAndSearchSlice } from '../src/store/desktop/slices/dockAndSearchSlice.ts';
 import { createItemsAndFoldersSlice } from '../src/store/desktop/slices/itemsAndFoldersSlice.ts';
 import { createPagesSlice } from '../src/store/desktop/slices/pagesSlice.ts';
@@ -46,6 +51,11 @@ import {
   writePomodoroRuntime,
   type PomodoroRuntimeState,
 } from '../src/utils/pomodoroSync.ts';
+import {
+  applyPotatoMode,
+  DEFAULT_POTATO_MODE,
+  resolvePotatoMode,
+} from '../src/utils/potatoMode.ts';
 import { parsePreviewQuery, removePreviewQueryFromLocation } from '../src/utils/previewQuery.ts';
 import { applyDomThemeTokens, resolveDomThemeAttributes } from '../src/utils/themeTokens.ts';
 import { sanitizePlainRecord } from '../src/utils/tileStyleSafety.ts';
@@ -626,6 +636,46 @@ describe('Frontend audit P0/P1/P2 hardening regressions', () => {
     assert.ok(
       cssText.includes('html[data-search-popover="1"] [data-desktop-grid="1"]'),
       'index.css must softly de-emphasize desktop grid while a search popover is open',
+    );
+  });
+
+  it('11. Defaults potatoMode degradation strategy to "off" (always disabled) unless explicitly enabled', () => {
+    assert.equal(DEFAULT_POTATO_MODE, 'off');
+
+    // Simulate a headless / software-renderer environment where WebGL is unavailable
+    const { docEl } = installMockDom();
+    resetDomAppearanceCache();
+
+    // Omitted preference must resolve to false without activating `.potato`
+    assert.equal(resolvePotatoMode(), false);
+    assert.equal(resolvePotatoMode(undefined), false);
+    assert.equal(resolvePotatoMode('off'), false);
+    assert.equal(resolvePotatoMode('on'), true);
+
+    assert.equal(applyPotatoMode(), false);
+    assert.equal(docEl.classList.contains('potato'), false);
+
+    // Explicit 'on' toggles `.potato`, and reverting to undefined removes it again
+    syncPotatoModeEffect('on', true);
+    assert.equal(docEl.classList.contains('potato'), true);
+
+    syncPotatoModeEffect(undefined);
+    assert.equal(docEl.classList.contains('potato'), false);
+
+    // Appearance signature treats omitted potatoMode identically to explicit 'off'
+    const baseSettings = createDefaultSettings();
+    const explicitOffSettings = createDefaultSettings();
+    explicitOffSettings.layout.potatoMode = 'off';
+    const explicitAutoSettings = createDefaultSettings();
+    explicitAutoSettings.layout.potatoMode = 'auto';
+
+    assert.equal(
+      computeAppearanceSignature(baseSettings, false),
+      computeAppearanceSignature(explicitOffSettings, false),
+    );
+    assert.notEqual(
+      computeAppearanceSignature(baseSettings, false),
+      computeAppearanceSignature(explicitAutoSettings, false),
     );
   });
 });

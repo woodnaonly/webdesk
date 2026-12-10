@@ -462,4 +462,30 @@ describe('TopBar A11y, SettingsModal i18n/version, AccountSessionsPanel, and Qui
       }
     }
   });
+
+  it('LayoutAdvancedSection defaults potatoMode selection to 始终关闭 ("off") and allows switching', async () => {
+    const user = userEvent.setup();
+    render(<SettingsModal open onClose={() => undefined} initialTab="layout" />);
+
+    const expandBtn = await screen.findByRole('button', { name: '展开高级设置' });
+    await user.click(expandBtn);
+
+    const offBtn = await screen.findByRole('button', { name: /始终关闭/ });
+    const autoBtn = screen.getByRole('button', { name: /智能检测/ });
+    const onBtn = screen.getByRole('button', { name: /强制开启/ });
+
+    expect(offBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(autoBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(onBtn.getAttribute('aria-pressed')).toBe('false');
+    expect(document.documentElement.classList.contains('potato')).toBe(false);
+
+    await user.click(autoBtn);
+    expect(useDesktopStore.getState().settings.layout.potatoMode).toBe('auto');
+    expect(autoBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(offBtn.getAttribute('aria-pressed')).toBe('false');
+
+    await user.click(offBtn);
+    expect(useDesktopStore.getState().settings.layout.potatoMode).toBe('off');
+    expect(offBtn.getAttribute('aria-pressed')).toBe('true');
+  });
 });

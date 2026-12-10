@@ -1,7 +1,7 @@
 import type { ColorSettings, PotatoModePref, ThemeMode, UserSettings } from '../../types/index.ts';
 import { applyCustomCssLazy } from '../../utils/cssSafetyBridge.ts';
 import { applyCustomFont } from '../../utils/fontLoader.ts';
-import { applyPotatoMode } from '../../utils/potatoMode.ts';
+import { applyPotatoMode, DEFAULT_POTATO_MODE } from '../../utils/potatoMode.ts';
 import {
   applyColorAppearanceCssTokens,
   applyThemeColorMeta,
@@ -64,7 +64,7 @@ export function computeAppearanceSignature(
   return [
     settings.layout.theme,
     sunsetBit,
-    settings.layout.potatoMode ?? 'auto',
+    settings.layout.potatoMode ?? DEFAULT_POTATO_MODE,
     settings.layout.customFontFamily ?? '',
     allowCustomCss ? (settings.layout.customFontUrl ?? '') : '',
     allowCustomCss ? '1' : '0',
@@ -127,7 +127,7 @@ export function syncThemeEffect(theme: ThemeMode, force = false): void {
 }
 
 export function syncPotatoModeEffect(potatoMode: PotatoModePref | undefined, force = false): void {
-  const resolved = potatoMode ?? 'auto';
+  const resolved = potatoMode ?? DEFAULT_POTATO_MODE;
   if (!force && appliedCache.potatoSig === resolved) return;
   appliedCache.potatoSig = resolved;
   applyPotatoMode(resolved);

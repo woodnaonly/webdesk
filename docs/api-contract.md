@@ -284,7 +284,7 @@ export interface UserSettings {
     scrollSwitchPage: boolean;
     showPageIndicator: boolean;
     showAdvancedSettings?: boolean;
-    potatoMode?: 'auto' | 'on' | 'off';
+    potatoMode?: 'auto' | 'on' | 'off'; // 默认 'off'（始终关闭）
     customFontFamily?: string;     // 最长 256 字符
     customFontUrl?: string;        // 最长 2048 字符
     customCss?: string;            // 最长 65536 字符（前端经 cssSafety.ts 消毒注入）
