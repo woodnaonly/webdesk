@@ -586,6 +586,7 @@ export const DesktopGrid: React.FC = () => {
         {items.length === 0 ? (
           <div
             data-grid-canvas="1"
+            data-empty-grid-card={showDockToGridHint ? undefined : '1'}
             className={`mx-auto mt-16 flex max-w-sm flex-col items-center justify-center rounded-2xl border px-6 py-10 text-center backdrop-blur-md transition-colors ${
               showDockToGridHint
                 ? 'border-sky-400/70 bg-sky-500/20 shadow-[0_0_24px_rgba(56,189,248,0.3)]'

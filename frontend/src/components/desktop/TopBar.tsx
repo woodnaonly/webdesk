@@ -310,6 +310,7 @@ export const TopBar: React.FC = () => {
         <button
           ref={mobileMenuTriggerRef}
           type="button"
+          data-desktop-topbar-pill="1"
           onClick={() => setMobileMenuOpen((prev) => !prev)}
           aria-haspopup="menu"
           aria-expanded={mobileMenuOpen}

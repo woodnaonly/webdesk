@@ -167,6 +167,7 @@ describe('ColorSettings helpers, sanitizer, diff, merge, and DOM tokens', () => 
       assert.equal(props.get('--desktop-text-color'), '#1f2937');
       assert.equal(props.get('--folder-text-color'), '#1f2937');
       assert.equal(attrs.get('data-custom-desktop-text'), '1');
+      assert.equal(attrs.get('data-desktop-dark-text'), '1');
       assert.equal(attrs.get('data-folder-dark-text'), '1');
       assert.equal(attrs.get('data-text-scale'), '1');
       assert.equal(props.get('--text-scale'), '1.25');
@@ -179,6 +180,8 @@ describe('ColorSettings helpers, sanitizer, diff, merge, and DOM tokens', () => 
       assert.equal(props.has('--folder-text-color'), false);
       assert.equal(props.has('--text-scale'), false);
       assert.equal(attrs.has('data-custom-desktop-text'), false);
+      assert.equal(attrs.has('data-desktop-dark-text'), false);
+      assert.equal(attrs.has('data-folder-dark-text'), false);
       assert.equal(attrs.has('data-text-scale'), false);
       assert.equal(props.has('--search-text-primary'), false);
       assert.equal(props.has('--mac-text-primary'), false);

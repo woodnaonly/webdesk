@@ -677,5 +677,30 @@ describe('Frontend audit P0/P1/P2 hardening regressions', () => {
       computeAppearanceSignature(baseSettings, false),
       computeAppearanceSignature(explicitAutoSettings, false),
     );
+
+    // Guard potato mode folder surfaces against white-on-white contrast regressions in light & sunset themes
+    const cssText = fs.readFileSync(path.join(frontendSrcDir, 'index.css'), 'utf8');
+    const assertDarkRgb = (selectorPattern: RegExp, label: string) => {
+      const match = selectorPattern.exec(cssText);
+      assert.ok(match, `Expected ${label} --glass-folder-bg-rgb override in index.css`);
+      const [r, g, b] = [Number(match[1]), Number(match[2]), Number(match[3])];
+      const luma = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+      assert.ok(
+        luma < 0.3,
+        `Expected ${label} --glass-folder-bg-rgb (${r},${g},${b}) to remain dark for white folder text (luma=${luma.toFixed(2)})`,
+      );
+    };
+    assertDarkRgb(
+      /html\.potato\s*\{[^}]*--glass-folder-bg-rgb:\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/,
+      'html.potato',
+    );
+    assertDarkRgb(
+      /html\.potato\[data-theme="sunset"\]\s*\{[^}]*--glass-folder-bg-rgb:\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/,
+      'html.potato[data-theme="sunset"]',
+    );
+    assert.ok(
+      cssText.includes('html.potato[data-folder-dark-text="1"]'),
+      'index.css must provide light potato folder surface when user selects dark folder text',
+    );
   });
 });

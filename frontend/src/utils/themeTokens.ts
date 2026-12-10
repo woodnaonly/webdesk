@@ -363,16 +363,17 @@ export function applyColorAppearanceCssTokens(color?: ColorSettings): void {
   // 2. Global desktop text color & adaptive label shadow
   const desktopTextColor = color?.textColor?.trim() || '';
   if (desktopTextColor) {
+    const darkDesktopText = isDarkCssColor(desktopTextColor);
     setAttr('data-custom-desktop-text', true);
+    setAttr('data-desktop-dark-text', darkDesktopText);
     setProp('--desktop-text-color', desktopTextColor);
     setProp(
       '--desktop-text-shadow',
-      isDarkCssColor(desktopTextColor)
-        ? '0 1px 2px rgba(255, 255, 255, 0.45)'
-        : '0 1px 3px rgba(0, 0, 0, 0.52)',
+      darkDesktopText ? '0 1px 2px rgba(255, 255, 255, 0.45)' : '0 1px 3px rgba(0, 0, 0, 0.52)',
     );
   } else {
     setAttr('data-custom-desktop-text', false);
+    setAttr('data-desktop-dark-text', false);
     setProp('--desktop-text-color', null);
     setProp('--desktop-text-shadow', null);
   }

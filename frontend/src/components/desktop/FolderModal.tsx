@@ -376,10 +376,10 @@ export const FolderModal: React.FC = () => {
       closeOnBackdrop={!isDraggingFolderChild}
       framelessContent
       ariaLabel={`文件夹：${folder.name}`}
-      backdropClassName={`flex-col px-4 transition-colors duration-200 ${
+      backdropClassName={`folder-modal-backdrop flex-col px-4 transition-colors duration-200 ${
         isDraggingOutOfFolder
-          ? '!bg-sky-950/35 !backdrop-blur-[3px]'
-          : '!bg-black/35 !backdrop-blur-[6px]'
+          ? 'folder-modal-backdrop-drag !backdrop-blur-[3px]'
+          : '!backdrop-blur-[6px]'
       }`}
     >
       {/* Floating Editable Folder Title */}
@@ -439,6 +439,7 @@ export const FolderModal: React.FC = () => {
                 />
                 <input
                   type="text"
+                  data-folder-input="1"
                   value={searchKeyword}
                   onChange={(e) => setSearchKeyword(e.target.value)}
                   onKeyDown={(e) => {
@@ -470,6 +471,7 @@ export const FolderModal: React.FC = () => {
               </div>
               <button
                 type="button"
+                data-folder-chip="1"
                 onClick={() => handleSortFolderChildren('name')}
                 title="按名称 A-Z 排序"
                 className={`flex h-7 cursor-pointer items-center gap-1 rounded-full px-2.5 text-[11px] font-medium opacity-90 transition-colors hover:opacity-100 ${folderActionChipClass}`}
@@ -480,6 +482,7 @@ export const FolderModal: React.FC = () => {
               </button>
               <button
                 type="button"
+                data-folder-chip="1"
                 onClick={() => handleSortFolderChildren('type')}
                 title="按类型排序"
                 className={`flex h-7 cursor-pointer items-center gap-1 rounded-full px-2.5 text-[11px] font-medium opacity-90 transition-colors hover:opacity-100 ${folderActionChipClass}`}
@@ -497,6 +500,7 @@ export const FolderModal: React.FC = () => {
             {linkCount > 1 && (
               <button
                 type="button"
+                data-folder-chip="1"
                 onClick={handleOpenAllInFolder}
                 title="在后台打开此文件夹内的全部网址（桌面中键点击文件夹同样有效）"
                 className={`flex h-7 cursor-pointer items-center gap-1 rounded-full px-2.5 text-[11px] font-medium opacity-90 transition-colors hover:opacity-100 ${folderActionChipClass}`}
@@ -508,6 +512,7 @@ export const FolderModal: React.FC = () => {
             )}
             <button
               type="button"
+              data-folder-chip="1"
               onClick={closeFolder}
               aria-label="关闭文件夹"
               className={`flex h-7 w-7 cursor-pointer items-center justify-center rounded-full opacity-90 transition-colors hover:opacity-100 ${folderCloseBtnClass}`}
@@ -614,6 +619,7 @@ export const FolderModal: React.FC = () => {
             <div ref={sentinelRef} className="mt-5 flex justify-center">
               <button
                 type="button"
+                data-folder-chip="1"
                 onClick={loadMore}
                 className={`cursor-pointer rounded-full border px-3.5 py-1 text-[11px] opacity-90 transition hover:opacity-100 ${folderActionChipClass}`}
                 style={{
@@ -677,6 +683,7 @@ export const FolderModal: React.FC = () => {
               </button>
               <button
                 type="button"
+                data-folder-chip="1"
                 onClick={() => setAdding(false)}
                 className={`rounded-lg px-3 py-1.5 text-xs transition-colors ${folderActionChipClass}`}
                 style={{ color: 'var(--folder-text-color, #ffffff)' }}

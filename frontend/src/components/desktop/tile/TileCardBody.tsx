@@ -143,7 +143,7 @@ export const TileCardBody: React.FC<TileCardBodyProps> = memo(
 
       return (
         <div
-          className={`glass-widget flex overflow-hidden p-3 text-white transition-colors duration-150 hover:bg-white/30 ${
+          className={`glass-widget glass-widget-card flex overflow-hidden p-3 text-white transition-colors duration-150 ${
             effectiveSize === '1x2'
               ? 'flex-col items-center justify-center gap-2.5 text-center'
               : effectiveSize === '2x1'
