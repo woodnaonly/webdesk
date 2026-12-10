@@ -260,6 +260,7 @@ export const DockBar: React.FC = () => {
 
       <div
         ref={dockContainerRef}
+        data-system-keepout="dock"
         onMouseEnter={() => setHovered(true)}
         onMouseLeave={() => {
           setHovered(false);

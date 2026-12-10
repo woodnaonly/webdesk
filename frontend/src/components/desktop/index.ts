@@ -5,18 +5,24 @@ export { SearchBar } from './SearchBar';
 export { DesktopTile } from './DesktopTile';
 export type { DesktopTileProps } from './DesktopTile';
 export { DesktopGrid } from './DesktopGrid';
+export { FreeDesktopCanvas } from './FreeDesktopCanvas';
+export type { FreeDesktopCanvasProps } from './FreeDesktopCanvas';
 export {
   DesktopDndCoordinator,
   useActiveDrag,
+  useDesktopFreeDnd,
   useDesktopGridDnd,
   useDesktopOverlayDnd,
   useRegisterFolderPanel,
+  useRegisterFreeStage,
 } from './DesktopDndCoordinator';
 export type {
   ActiveDragMeta,
   DesktopDndGridFeedbackValue,
   DesktopDndOverlayTargetsValue,
   DragZone,
+  FreeDragPreviewState,
+  FreeStageSnapshotProvider,
 } from './DesktopDndCoordinator';
 export { isEditableElement, openFolderUrlsInBackground } from './desktopHelpers';
 export { REGISTRY_LUCIDE_ICONS, resolveRegistryLucideIcon } from './lucideIcons';

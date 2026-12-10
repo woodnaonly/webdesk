@@ -1,4 +1,5 @@
 import type { DesktopPage } from '../../../types/index.ts';
+import { sanitizeFreePosition } from '../../../utils/freeLayout.ts';
 import { normalizePinnedPages } from '../../../utils/tileStyleSafety.ts';
 import { createId } from '../../../utils/layout.ts';
 import { persistAndScheduleSync } from '../cloudSyncEngine.ts';
@@ -18,6 +19,10 @@ export type PagesSlice = Pick<
   | 'reorderPages'
   | 'clonePage'
   | 'deletePage'
+  | 'setPageLayoutMode'
+  | 'setPageLayoutLocked'
+  | 'updatePageItemsFreePositions'
+  | 'resetPageFreeLayout'
 >;
 
 export function createPagesSlice(
@@ -147,6 +152,8 @@ export function createPagesSlice(
         id: createId('page'),
         name: `${sourcePage.name} 副本`,
         pinned: undefined,
+        layoutMode: sourcePage.layoutMode === 'free' ? 'free' : undefined,
+        layoutLocked: sourcePage.layoutLocked === true ? true : undefined,
         items: sourcePage.items.map(cloneItemTreeWithFreshIds),
       };
 
@@ -192,7 +199,10 @@ export function createPagesSlice(
           const mergeTargetIdx = Math.max(0, Math.min(pageIndex - 1, remaining.length - 1));
           remaining[mergeTargetIdx] = {
             ...remaining[mergeTargetIdx],
-            items: [...remaining[mergeTargetIdx].items, ...pageToDelete.items],
+            items: [
+              ...remaining[mergeTargetIdx].items,
+              ...pageToDelete.items.map((it) => ({ ...it, freePos: undefined })),
+            ],
           };
         }
 
@@ -216,6 +226,132 @@ export function createPagesSlice(
           ? `已将「${targetPage.name}」图标合并至上一页`
           : `已删除分页「${targetPage.name}」`,
       );
+    },
+
+    setPageLayoutMode: (pageIndex, mode, initialPositions) => {
+      const state = get();
+      const targetPage = state.pages[pageIndex];
+      if (!targetPage) return;
+
+      const currentMode = targetPage.layoutMode === 'free' ? 'free' : 'grid';
+      if (currentMode === mode) return;
+
+      const pageLabel = targetPage.name || `第 ${pageIndex + 1} 页`;
+      get().pushUndoSnapshot(
+        mode === 'free' ? `切换「${pageLabel}」为自由布局` : `切换「${pageLabel}」为网格布局`,
+      );
+
+      set((prev) => {
+        const pages = prev.pages.map((page, idx) => {
+          if (idx !== pageIndex) return page;
+          if (mode === 'grid') {
+            return {
+              ...page,
+              layoutMode: undefined,
+            };
+          }
+          const nextItems = page.items.map((item) => {
+            if (item.freePos) return item;
+            const candidate = initialPositions
+              ? sanitizeFreePosition(initialPositions[item.id])
+              : undefined;
+            return candidate ? { ...item, freePos: candidate } : item;
+          });
+          return {
+            ...page,
+            layoutMode: 'free' as const,
+            items: nextItems,
+          };
+        });
+        return { pages };
+      });
+      persistAndScheduleSync();
+    },
+
+    setPageLayoutLocked: (pageIndex, locked) => {
+      set((prev) => {
+        const targetPage = prev.pages[pageIndex];
+        if (!targetPage) return prev;
+        if (Boolean(targetPage.layoutLocked) === locked) return prev;
+        const pages = prev.pages.map((page, idx) =>
+          idx === pageIndex ? { ...page, layoutLocked: locked ? true : undefined } : page,
+        );
+        return { pages };
+      });
+      persistAndScheduleSync();
+    },
+
+    updatePageItemsFreePositions: (pageIndex, updates, options) => {
+      const entries = Object.entries(updates);
+      if (entries.length === 0) return;
+
+      const sanitizedMap = new Map<string, ReturnType<typeof sanitizeFreePosition>>();
+      for (const [id, rawPos] of entries) {
+        const safePos = sanitizeFreePosition(rawPos);
+        if (safePos) {
+          sanitizedMap.set(id, safePos);
+        }
+      }
+      if (sanitizedMap.size === 0) return;
+
+      const state = get();
+      const page = state.pages[pageIndex];
+      if (!page) return;
+
+      const hasRealChange = page.items.some((item) => {
+        const nextPos = sanitizedMap.get(item.id);
+        if (!nextPos) return false;
+        return (
+          !item.freePos ||
+          item.freePos.anchor !== nextPos.anchor ||
+          item.freePos.x !== nextPos.x ||
+          item.freePos.y !== nextPos.y
+        );
+      });
+      if (!hasRealChange) return;
+
+      if (options?.pushUndo !== false) {
+        get().pushUndoSnapshot(options?.undoLabel ?? '调整自由布局位置');
+      }
+
+      set((prev) => {
+        const pages = prev.pages.map((p, idx) => {
+          if (idx !== pageIndex) return p;
+          return {
+            ...p,
+            items: p.items.map((item) => {
+              const nextPos = sanitizedMap.get(item.id);
+              return nextPos ? { ...item, freePos: nextPos } : item;
+            }),
+          };
+        });
+        return { pages };
+      });
+      persistAndScheduleSync();
+    },
+
+    resetPageFreeLayout: (pageIndex, nextPositions) => {
+      const state = get();
+      const page = state.pages[pageIndex];
+      if (!page) return;
+      const pageLabel = page.name || `第 ${pageIndex + 1} 页`;
+
+      get().pushUndoSnapshot(`按网格重置「${pageLabel}」自由排布`);
+      set((prev) => {
+        const pages = prev.pages.map((p, idx) => {
+          if (idx !== pageIndex) return p;
+          return {
+            ...p,
+            items: p.items.map((item) => {
+              const nextPos = sanitizeFreePosition(nextPositions[item.id]);
+              return { ...item, freePos: nextPos };
+            }),
+          };
+        });
+        return { pages };
+      });
+      persistAndScheduleSync();
+      get().notifyUndoableAction(`已按网格重新整理「${pageLabel}」`);
     },
   });
 }

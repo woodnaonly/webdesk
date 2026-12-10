@@ -35,6 +35,10 @@ export function isGridContainerId(id: string): boolean {
   return id.startsWith('grid:') || id === 'zone:grid-stage';
 }
 
+export function isFreeContainerId(id: string): boolean {
+  return id.startsWith('free:') || id === 'zone:free-canvas';
+}
+
 export function preferSpecificHits(
   hits: Collision[],
   predicate: (id: string) => boolean,
@@ -95,10 +99,43 @@ export function createDesktopCollisionDetection(
         return preferSpecificHits(dockHits, (id) => id.startsWith('dock:'));
       }
 
-      const gridTargets = filterContainersById(containers, isGridContainerId);
-      const gridHits = pointerWithinFn({ ...args, droppableContainers: gridTargets });
-      if (gridHits.length > 0) {
-        return preferSpecificHits(gridHits, (id) => id.startsWith('grid:'));
+      const desktopTargets = filterContainersById(
+        containers,
+        (id) => isGridContainerId(id) || isFreeContainerId(id),
+      );
+      const desktopHits = pointerWithinFn({ ...args, droppableContainers: desktopTargets });
+      if (desktopHits.length > 0) {
+        return preferSpecificHits(
+          desktopHits,
+          (id) => id.startsWith('grid:') || id.startsWith('free:'),
+        );
+      }
+      return [];
+    }
+
+    if (zone === 'free') {
+      // 1. Floating overlays (PageDots & DockBar) take pointer priority over free cards
+      const floatingTargets = filterContainersById(containers, isFloatingOverlayContainerId);
+      const floatingHits = pointerWithinFn({ ...args, droppableContainers: floatingTargets });
+      if (floatingHits.length > 0) {
+        return preferSpecificHits(floatingHits, (id) => id !== 'zone:dock-bar');
+      }
+
+      // 2. Direct pointer hit on another free card (enables folder/link center merge)
+      const activeIdStr = String(args.active.id);
+      const freeTileTargets = filterContainersById(
+        containers,
+        (id) => id.startsWith('free:') && id !== activeIdStr,
+      );
+      const freeTileHits = pointerWithinFn({ ...args, droppableContainers: freeTileTargets });
+      if (freeTileHits.length > 0) {
+        return freeTileHits;
+      }
+
+      // 3. Fallback to full-viewport free canvas container
+      const freeCanvasTargets = filterContainersById(containers, (id) => id === 'zone:free-canvas');
+      if (freeCanvasTargets.length > 0) {
+        return [{ id: freeCanvasTargets[0].id }];
       }
       return [];
     }

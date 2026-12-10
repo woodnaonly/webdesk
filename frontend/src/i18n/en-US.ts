@@ -171,6 +171,19 @@ export const enUS: I18nDictionary = {
   'settings.layout.showAdvancedDesc':
     'Reveal low-spec mode, custom fonts, safe custom CSS editor, and self-hosted server settings',
   'settings.layout.advancedShort': 'Advanced',
+  'settings.layout.pageFreeGroup': 'Current Page Arrangement',
+  'settings.layout.pageFreeMode': 'Arrangement ({name})',
+  'settings.layout.pageFreeModeDesc':
+    'Switch each page independently between Grid and Free layout with full-viewport dragging, magnetic snap, and anti-overlap',
+  'settings.layout.pageModeGrid': 'Grid',
+  'settings.layout.pageModeFree': 'Free',
+  'settings.layout.pageFreeLock': 'Lock free-layout positions',
+  'settings.layout.pageFreeLockDesc':
+    'Prevent accidental dragging of cards on the current free-layout page',
+  'settings.layout.pageFreeReset': 'Reset to grid layout',
+  'settings.layout.pageFreeResetDesc':
+    'Re-align all cards on the current page into a neat grid (undoable via Ctrl+Z)',
+  'settings.layout.pageFreeResetBtn': 'Reset now',
 
   // Settings - About
   'settings.about.version': 'Current Version',

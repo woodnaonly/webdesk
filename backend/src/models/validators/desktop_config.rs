@@ -192,6 +192,18 @@ fn validate_desktop_item_tree(
             }
         }
     }
+    if let Some(ref pos) = item.free_pos {
+        if !matches!(pos.anchor.as_str(), "tl" | "tc" | "tr" | "bl" | "bc" | "br") {
+            return Err("桌面自由布局锚点仅支持 tl、tc、tr、bl、bc 或 br".to_string());
+        }
+        if !pos.x.is_finite()
+            || !pos.y.is_finite()
+            || !(-10_000.0..=10_000.0).contains(&pos.x)
+            || !(-10_000.0..=10_000.0).contains(&pos.y)
+        {
+            return Err("桌面自由布局坐标偏移超出有效范围".to_string());
+        }
+    }
     if let Some(ref children) = item.children {
         if children.len() > MAX_ITEMS_PER_CONTAINER {
             return Err(format!(
@@ -393,6 +405,12 @@ pub fn validate_desktop_config_with_origins(
         }
         if page.name.chars().count() > 128 {
             return Err("桌面分页名称长度不能超过 128 个字符".to_string());
+        }
+        if let Some(ref page_mode) = page.layout_mode {
+            let trimmed_mode = page_mode.trim();
+            if !trimmed_mode.is_empty() && !matches!(trimmed_mode, "grid" | "free") {
+                return Err("桌面分页布局模式仅支持 grid 或 free".to_string());
+            }
         }
         if page.items.len() > MAX_ITEMS_PER_CONTAINER {
             return Err(format!(
@@ -997,6 +1015,7 @@ mod tests {
                 bg_color: None,
                 config: Some(weather_cfg),
                 shell: None,
+                free_pos: None,
                 children: None,
             });
             cfg
@@ -1166,5 +1185,71 @@ mod tests {
                 lon: 108.3,
             });
         assert!(bad_coords.validate().is_err());
+    }
+
+    #[test]
+    fn free_layout_page_mode_and_item_positions_roundtrip_and_validate() {
+        let presets =
+            load_presets_file("../docs/presets.json").expect("docs/presets.json should parse");
+        let base = default_desktop_config_from_presets(&presets);
+        let mut val = serde_json::to_value(&base).expect("serialize base config");
+
+        val["pages"][0]["layoutMode"] = json!("free");
+        val["pages"][0]["layoutLocked"] = json!(true);
+        val["pages"][0]["items"][0]["freePos"] = json!({
+            "anchor": "bl",
+            "x": 16,
+            "y": 18
+        });
+        if val["pages"][0]["items"].as_array().unwrap().len() > 1 {
+            val["pages"][0]["items"][1]["freePos"] = json!({
+                "anchor": "tc",
+                "x": -220,
+                "y": 260
+            });
+        }
+
+        let parsed: DesktopConfig =
+            serde_json::from_value(val).expect("free layout config must deserialize");
+        assert!(parsed.validate().is_ok());
+
+        let roundtrip = serde_json::to_value(&parsed).expect("reserialize config");
+        assert_eq!(roundtrip["pages"][0]["layoutMode"], "free");
+        assert_eq!(roundtrip["pages"][0]["layoutLocked"], true);
+        assert_eq!(roundtrip["pages"][0]["items"][0]["freePos"]["anchor"], "bl");
+        assert_eq!(roundtrip["pages"][0]["items"][0]["freePos"]["x"], 16.0);
+        assert_eq!(roundtrip["pages"][0]["items"][0]["freePos"]["y"], 18.0);
+
+        // Reject unsupported page layoutMode
+        let mut bad_mode = parsed.clone();
+        bad_mode.pages[0].layout_mode = Some("masonry".to_string());
+        assert!(bad_mode.validate().is_err());
+
+        // Reject unsupported freePos anchor
+        let mut bad_anchor = parsed.clone();
+        bad_anchor.pages[0].items[0].free_pos = Some(crate::models::dto::FreePosition {
+            anchor: "center".to_string(),
+            x: 10.0,
+            y: 20.0,
+        });
+        assert!(bad_anchor.validate().is_err());
+
+        // Reject out-of-range freePos coordinates
+        let mut bad_range = parsed.clone();
+        bad_range.pages[0].items[0].free_pos = Some(crate::models::dto::FreePosition {
+            anchor: "bl".to_string(),
+            x: 25_000.0,
+            y: 12.0,
+        });
+        assert!(bad_range.validate().is_err());
+
+        // Reject non-finite freePos coordinates
+        let mut bad_nan = parsed;
+        bad_nan.pages[0].items[0].free_pos = Some(crate::models::dto::FreePosition {
+            anchor: "tl".to_string(),
+            x: f64::NAN,
+            y: 12.0,
+        });
+        assert!(bad_nan.validate().is_err());
     }
 }

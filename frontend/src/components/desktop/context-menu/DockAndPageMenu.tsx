@@ -7,12 +7,17 @@ import {
   Check,
   Copy,
   ExternalLink,
+  LayoutGrid,
+  Lock,
   Merge,
+  Move,
   Pencil,
   Pin,
   PinOff,
   Trash2,
+  Unlock,
 } from 'lucide-react';
+import { switchPageLayoutMode } from '@/components/desktop/freeLayoutActions';
 import { triggerSystemAction } from '@/components/desktop/TileVisual';
 import { toast } from '@/components/desktop/ToastContainer';
 import { useI18n } from '@/i18n';
@@ -228,6 +233,7 @@ export const PageDotContextMenu: React.FC<PageDotContextMenuProps> = ({
   const reorderPages = useDesktopStore((s) => s.reorderPages);
   const clonePage = useDesktopStore((s) => s.clonePage);
   const deletePage = useDesktopStore((s) => s.deletePage);
+  const setPageLayoutLocked = useDesktopStore((s) => s.setPageLayoutLocked);
 
   const page = pages[pageIndex];
   const [isRenaming, setIsRenaming] = useState(false);
@@ -307,6 +313,8 @@ export const PageDotContextMenu: React.FC<PageDotContextMenuProps> = ({
   }
 
   const isPinned = page.pinned === true;
+  const isPageFree = page.layoutMode === 'free';
+  const isPageLocked = Boolean(page.layoutLocked);
   const hasPinnedAtZero = pages[0]?.pinned === true;
   const minMovableIdx = hasPinnedAtZero ? 1 : 0;
   const canMoveLeft = !isPinned && pageIndex > minMovableIdx;
@@ -351,6 +359,45 @@ export const PageDotContextMenu: React.FC<PageDotContextMenuProps> = ({
           closeContextMenu();
         }}
       />
+      <MenuButton
+        icon={
+          isPageFree ? (
+            <LayoutGrid className="h-4 w-4 text-sky-500" />
+          ) : (
+            <Move className="h-4 w-4 text-sky-500" />
+          )
+        }
+        label={isPageFree ? '切换为网格布局' : '切换为自由布局'}
+        onClick={() => {
+          const nextMode = isPageFree ? 'grid' : 'free';
+          switchPageLayoutMode(pageIndex, nextMode);
+          toast.info(
+            nextMode === 'free'
+              ? `「${page.name}」已切换为自由布局`
+              : `「${page.name}」已切换为网格布局（自由坐标已保留）`,
+          );
+          closeContextMenu();
+        }}
+      />
+      {isPageFree && (
+        <MenuButton
+          icon={
+            isPageLocked ? (
+              <Lock className="h-4 w-4 text-amber-500" />
+            ) : (
+              <Unlock className="h-4 w-4" />
+            )
+          }
+          label={isPageLocked ? '解锁自由布局' : '锁定自由布局'}
+          checked={isPageLocked}
+          onClick={() => {
+            const nextLocked = !isPageLocked;
+            setPageLayoutLocked(pageIndex, nextLocked);
+            toast.info(nextLocked ? '已锁定此页自由布局' : '已解锁此页自由布局');
+            closeContextMenu();
+          }}
+        />
+      )}
 
       <MenuDivider />
 

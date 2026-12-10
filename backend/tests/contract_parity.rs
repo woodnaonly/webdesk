@@ -520,6 +520,7 @@ fn shared_enumerations_match_rust_validators_widget_registry_and_presets_json() 
             action: None,
             config: Some(serde_json::json!({})),
             shell: None,
+            free_pos: None,
         });
     }
     for (idx, act) in system_actions.iter().enumerate() {
@@ -540,6 +541,7 @@ fn shared_enumerations_match_rust_validators_widget_registry_and_presets_json() 
             action: Some(act.clone()),
             config: None,
             shell: None,
+            free_pos: None,
         });
     }
     synthetic_items.push(DesktopItem {
@@ -567,11 +569,13 @@ fn shared_enumerations_match_rust_validators_widget_registry_and_presets_json() 
             action: None,
             config: None,
             shell: None,
+            free_pos: None,
         }]),
         widget_type: None,
         action: None,
         config: None,
         shell: None,
+        free_pos: None,
     });
 
     let mut synthetic_cfg = default_cfg.clone();
@@ -580,6 +584,8 @@ fn shared_enumerations_match_rust_validators_widget_registry_and_presets_json() 
         name: "契约校验页".to_string(),
         items: synthetic_items,
         pinned: Some(true),
+        layout_mode: None,
+        layout_locked: None,
     }];
     synthetic_cfg.dock = system_actions
         .iter()

@@ -29,21 +29,34 @@ export const DesktopDragOverlayContent: React.FC<DesktopDragOverlayContentProps>
 
   const dockIconRadius = Math.max(8, Math.round((iconRadius / 64) * dockIconSize));
 
-  if (activeDrag.zone === 'grid' && activeDrag.item) {
+  if ((activeDrag.zone === 'grid' || activeDrag.zone === 'free') && activeDrag.item) {
+    const groupExtraCount =
+      activeDrag.selectedIds && activeDrag.selectedIds.length > 1
+        ? activeDrag.selectedIds.length - 1
+        : 0;
+    const groupBadge =
+      groupExtraCount > 0 ? (
+        <span className="pointer-events-none absolute -top-2.5 -right-2.5 z-40 rounded-full border border-white/60 bg-[var(--p-c)] px-2 py-0.5 text-[11px] font-bold text-white shadow-lg">
+          +{groupExtraCount}
+        </span>
+      ) : null;
+
     if (activeDrag.item.type === 'widget') {
       return (
-        <div className="pointer-events-none scale-105 opacity-95 drop-shadow-2xl">
+        <div className="pointer-events-none relative scale-105 opacity-95 drop-shadow-2xl">
           <WidgetDragPreview item={activeDrag.item} />
+          {groupBadge}
         </div>
       );
     }
     return (
       <div
-        className={`pointer-events-none transition-transform duration-150 drop-shadow-2xl ${
+        className={`pointer-events-none relative transition-transform duration-150 drop-shadow-2xl ${
           isMergingIntoTarget ? 'scale-90 opacity-85' : 'scale-105 opacity-95'
         }`}
       >
         <DesktopTile item={activeDrag.item} pageIndex={safePageIndex} isOverlay />
+        {groupBadge}
       </div>
     );
   }

@@ -364,6 +364,7 @@ export const DesktopTile: React.FC<DesktopTileProps> = memo(
       <div
         ref={tileRootRef}
         data-desktop-tile-root="1"
+        data-desktop-tile-id={isOverlay ? undefined : item.id}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={clearLongPress}

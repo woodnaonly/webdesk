@@ -5,6 +5,14 @@ use super::{
     widgets::{WeatherCoords, WidgetData},
 };
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct FreePosition {
+    pub anchor: String,
+    pub x: f64,
+    pub y: f64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DesktopItem {
@@ -34,6 +42,8 @@ pub struct DesktopItem {
     pub config: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shell: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free_pos: Option<FreePosition>,
 }
 
 fn default_item_size() -> String {
@@ -49,6 +59,10 @@ pub struct DesktopPage {
     pub items: Vec<DesktopItem>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout_locked: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

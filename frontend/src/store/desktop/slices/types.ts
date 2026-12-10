@@ -5,9 +5,11 @@ import type {
   DesktopPage,
   DockItem,
   ExtensionProfile,
+  FreePosition,
   ItemSize,
   NoteItem,
   NoteThemeId,
+  PageLayoutMode,
   PomodoroState,
   SearchEngine,
   TodoItem,
@@ -126,6 +128,18 @@ export interface DesktopStoreState {
   reorderPages: (fromIndex: number, toIndex: number) => void;
   clonePage: (pageIndex: number) => number;
   deletePage: (pageIndex: number, strategy?: 'merge' | 'delete') => void;
+  setPageLayoutMode: (
+    pageIndex: number,
+    mode: PageLayoutMode,
+    initialPositions?: Record<string, FreePosition>,
+  ) => void;
+  setPageLayoutLocked: (pageIndex: number, locked: boolean) => void;
+  updatePageItemsFreePositions: (
+    pageIndex: number,
+    updates: Record<string, FreePosition>,
+    options?: { undoLabel?: string; pushUndo?: boolean },
+  ) => void;
+  resetPageFreeLayout: (pageIndex: number, nextPositions: Record<string, FreePosition>) => void;
 
   // Desktop Item, Folder & Cross-Zone CRUD
   addItemToDesktop: (
@@ -175,11 +189,17 @@ export interface DesktopStoreState {
     pageIndex?: number,
   ) => void;
   reorderFolderChildren: (folderId: string, activeId: string, overId: string) => void;
-  moveItemOutOfFolder: (folderId: string, childId: string, targetPageIndex?: number) => void;
+  moveItemOutOfFolder: (
+    folderId: string,
+    childId: string,
+    targetPageIndex?: number,
+    freePos?: FreePosition,
+  ) => void;
   moveItemBetweenGridAndDock: (
     itemId: string,
     direction: 'toDock' | 'toGrid',
     targetIndex?: number,
+    freePos?: FreePosition,
   ) => void;
   dissolveFolder: (folderId: string, pageIndex?: number) => void;
   createEmptyFolder: (name?: string, pageIndex?: number) => DesktopItem;

@@ -182,6 +182,7 @@ export const TopBar: React.FC = () => {
 
   return (
     <header
+      data-system-keepout="topbar"
       className={`fixed right-2.5 z-40 flex max-w-[calc(100vw-1.25rem)] items-center gap-1.5 transition-all select-none sm:right-3.5 sm:gap-2 ${
         isPreviewMode ? 'top-[76px] lg:top-3' : 'top-3'
       }`}

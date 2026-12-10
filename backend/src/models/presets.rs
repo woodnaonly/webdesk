@@ -133,6 +133,8 @@ fn fallback_default_pages() -> Vec<DesktopPage> {
         id: "page-1".to_string(),
         name: "主页".to_string(),
         pinned: None,
+        layout_mode: None,
+        layout_locked: None,
         items: vec![
             DesktopItem {
                 id: "item-bilibili".to_string(),
@@ -149,6 +151,7 @@ fn fallback_default_pages() -> Vec<DesktopPage> {
                 action: None,
                 config: None,
                 shell: None,
+                free_pos: None,
             },
             DesktopItem {
                 id: "item-zhihu".to_string(),
@@ -165,6 +168,7 @@ fn fallback_default_pages() -> Vec<DesktopPage> {
                 action: None,
                 config: None,
                 shell: None,
+                free_pos: None,
             },
             DesktopItem {
                 id: "item-settings".to_string(),
@@ -181,6 +185,7 @@ fn fallback_default_pages() -> Vec<DesktopPage> {
                 action: Some("settings".to_string()),
                 config: None,
                 shell: None,
+                free_pos: None,
             },
             DesktopItem {
                 id: "item-add-icon".to_string(),
@@ -197,6 +202,7 @@ fn fallback_default_pages() -> Vec<DesktopPage> {
                 action: Some("add-icon".to_string()),
                 config: None,
                 shell: None,
+                free_pos: None,
             },
         ],
     }]

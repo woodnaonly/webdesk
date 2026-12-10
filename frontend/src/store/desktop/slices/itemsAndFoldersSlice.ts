@@ -1,5 +1,6 @@
 import { t } from '../../../i18n/core.ts';
 import type { DesktopItem, DockItem, ItemSize } from '../../../types/index.ts';
+import { sanitizeFreePosition } from '../../../utils/freeLayout.ts';
 import { createId } from '../../../utils/layout.ts';
 import { persistAndScheduleSync } from '../cloudSyncEngine.ts';
 import { normalizeDesktopItemMetadata } from '../configSanitizer.ts';
@@ -334,7 +335,9 @@ export function createItemsAndFoldersSlice(
             }
 
             if (idx === toPageIndex) {
-              nextItems = [...nextItems, movingItem];
+              const relocated: DesktopItem =
+                fromPageIndex !== toPageIndex ? { ...movingItem, freePos: undefined } : movingItem;
+              nextItems = [...nextItems, relocated];
             }
 
             return nextItems === p.items ? p : { ...p, items: nextItems };
@@ -738,8 +741,9 @@ export function createItemsAndFoldersSlice(
         persistAndScheduleSync();
       },
 
-      moveItemOutOfFolder: (folderId, childId, targetPageIndex) => {
+      moveItemOutOfFolder: (folderId, childId, targetPageIndex, freePos) => {
         const destroyedFolders = new Set<string>();
+        const safeFreePos = sanitizeFreePosition(freePos);
 
         set((state) => {
           let folderPageIdx = -1;
@@ -784,7 +788,14 @@ export function createItemsAndFoldersSlice(
             }
 
             if (idx === destPageIdx) {
-              nextItems = [...nextItems, { ...extractedChild, size: '1x1' as ItemSize }];
+              nextItems = [
+                ...nextItems,
+                {
+                  ...extractedChild,
+                  size: '1x1' as ItemSize,
+                  ...(safeFreePos ? { freePos: safeFreePos } : { freePos: undefined }),
+                },
+              ];
             }
 
             return nextItems === page.items ? page : { ...page, items: nextItems };
@@ -797,8 +808,9 @@ export function createItemsAndFoldersSlice(
         persistAndScheduleSync();
       },
 
-      moveItemBetweenGridAndDock: (itemId, direction, targetIndex) => {
+      moveItemBetweenGridAndDock: (itemId, direction, targetIndex, freePos) => {
         const destroyedFolders = new Set<string>();
+        const safeFreePos = sanitizeFreePosition(freePos);
 
         set((state) => {
           if (direction === 'toDock') {
@@ -895,6 +907,7 @@ export function createItemsAndFoldersSlice(
             iconText: dockItem.iconText,
             bgColor: dockItem.bgColor,
             action: dockItem.action,
+            ...(safeFreePos ? { freePos: safeFreePos } : {}),
           };
 
           const safePageIdx = Math.max(0, Math.min(state.currentPage, state.pages.length - 1));
@@ -977,9 +990,16 @@ export function createItemsAndFoldersSlice(
           const topIdx = page.items.findIndex((it) => it.id === itemId);
           if (topIdx !== -1) {
             const source = page.items[topIdx];
+            const clonedBase = cloneItemTreeWithFreshIds(source);
             const cloned = normalizeDesktopItemMetadata({
-              ...cloneItemTreeWithFreshIds(source),
+              ...clonedBase,
               name: `${source.name} 副本`,
+              freePos: source.freePos
+                ? {
+                    ...source.freePos,
+                    x: source.freePos.x + 28,
+                  }
+                : undefined,
             });
             created = cloned;
             const nextItems = [...page.items];

@@ -18,28 +18,43 @@ import { DesktopDragOverlayContent } from './dnd/DesktopDragOverlay';
 import {
   DesktopDndActionsContext,
   DesktopDndActiveContext,
+  DesktopDndFreeFeedbackContext,
+  DesktopDndFreeStageContext,
   DesktopDndGridFeedbackContext,
   DesktopDndOverlayTargetsContext,
   useActiveDrag,
+  useDesktopFreeDnd,
   useDesktopGridDnd,
   useDesktopOverlayDnd,
   useRegisterFolderPanel,
+  useRegisterFreeStage,
 } from './dnd/dndContexts';
 import type {
   ActiveDragMeta,
   DesktopDndGridFeedbackValue,
   DesktopDndOverlayTargetsValue,
   DragZone,
+  FreeDragPreviewState,
+  FreeStageSnapshotProvider,
 } from './dnd/types';
 import { useAltQuickLaunch } from './dnd/useAltQuickLaunch';
 import { useDesktopDragFeedback } from './dnd/useDesktopDragFeedback';
 
-export { useActiveDrag, useDesktopGridDnd, useDesktopOverlayDnd, useRegisterFolderPanel };
+export {
+  useActiveDrag,
+  useDesktopFreeDnd,
+  useDesktopGridDnd,
+  useDesktopOverlayDnd,
+  useRegisterFolderPanel,
+  useRegisterFreeStage,
+};
 export type {
   ActiveDragMeta,
   DesktopDndGridFeedbackValue,
   DesktopDndOverlayTargetsValue,
   DragZone,
+  FreeDragPreviewState,
+  FreeStageSnapshotProvider,
 };
 
 /**
@@ -87,6 +102,11 @@ export const DesktopDndCoordinator: React.FC<{ children: React.ReactNode }> = ({
     folderPanelElRef.current = el;
   }, []);
 
+  const freeStageProviderRef = useRef<FreeStageSnapshotProvider | null>(null);
+  const registerFreeStageProvider = useCallback((provider: FreeStageSnapshotProvider | null) => {
+    freeStageProviderRef.current = provider;
+  }, []);
+
   const { altBadgesVisible, hideAltBadges } = useAltQuickLaunch();
 
   const onDragStartCleanups = useCallback(() => {
@@ -102,6 +122,7 @@ export const DesktopDndCoordinator: React.FC<{ children: React.ReactNode }> = ({
     hoveredPageDotIndex,
     isDockDropActive,
     isDraggingOutOfFolder,
+    freeDragPreview,
     getCachedFolderPanelRect,
     handleDragStart,
     evaluateDragFeedback,
@@ -110,6 +131,7 @@ export const DesktopDndCoordinator: React.FC<{ children: React.ReactNode }> = ({
   } = useDesktopDragFeedback({
     currentItems,
     folderPanelElRef,
+    freeStageProviderRef,
     onDragStartCleanups,
   });
 
@@ -156,38 +178,46 @@ export const DesktopDndCoordinator: React.FC<{ children: React.ReactNode }> = ({
 
   return (
     <DesktopDndActionsContext.Provider value={registerFolderPanelElement}>
-      <DesktopDndActiveContext.Provider value={activeDrag}>
-        <DesktopDndGridFeedbackContext.Provider value={gridFeedbackValue}>
-          <DesktopDndOverlayTargetsContext.Provider value={overlayTargetsValue}>
-            <DndContext
-              sensors={sensors}
-              collisionDetection={collisionDetection}
-              onDragStart={handleDragStart}
-              onDragMove={evaluateDragFeedback}
-              onDragOver={evaluateDragFeedback}
-              onDragEnd={handleDragEnd}
-              onDragCancel={resetAllDragTransient}
-            >
-              {children}
+      <DesktopDndFreeStageContext.Provider value={registerFreeStageProvider}>
+        <DesktopDndActiveContext.Provider value={activeDrag}>
+          <DesktopDndGridFeedbackContext.Provider value={gridFeedbackValue}>
+            <DesktopDndOverlayTargetsContext.Provider value={overlayTargetsValue}>
+              <DesktopDndFreeFeedbackContext.Provider value={freeDragPreview}>
+                <DndContext
+                  sensors={sensors}
+                  collisionDetection={collisionDetection}
+                  onDragStart={handleDragStart}
+                  onDragMove={evaluateDragFeedback}
+                  onDragOver={evaluateDragFeedback}
+                  onDragEnd={handleDragEnd}
+                  onDragCancel={resetAllDragTransient}
+                >
+                  {children}
 
-              <DragOverlay
-                zIndex={120}
-                dropAnimation={{ duration: 160, easing: 'cubic-bezier(0.2, 0, 0, 1)' }}
-              >
-                <DesktopDragOverlayContent
-                  activeDrag={activeDrag}
-                  safePageIndex={safePageIndex}
-                  isDraggingOutOfFolder={isDraggingOutOfFolder}
-                  isMergingIntoTarget={mergeTargetId !== null}
-                  iconRadius={iconRadius}
-                  dockIconSize={dockIconSize}
-                  folderTileSize={folderTileSize}
-                />
-              </DragOverlay>
-            </DndContext>
-          </DesktopDndOverlayTargetsContext.Provider>
-        </DesktopDndGridFeedbackContext.Provider>
-      </DesktopDndActiveContext.Provider>
+                  <DragOverlay
+                    zIndex={120}
+                    dropAnimation={
+                      activeDrag?.zone === 'free'
+                        ? null
+                        : { duration: 160, easing: 'cubic-bezier(0.2, 0, 0, 1)' }
+                    }
+                  >
+                    <DesktopDragOverlayContent
+                      activeDrag={activeDrag}
+                      safePageIndex={safePageIndex}
+                      isDraggingOutOfFolder={isDraggingOutOfFolder}
+                      isMergingIntoTarget={mergeTargetId !== null}
+                      iconRadius={iconRadius}
+                      dockIconSize={dockIconSize}
+                      folderTileSize={folderTileSize}
+                    />
+                  </DragOverlay>
+                </DndContext>
+              </DesktopDndFreeFeedbackContext.Provider>
+            </DesktopDndOverlayTargetsContext.Provider>
+          </DesktopDndGridFeedbackContext.Provider>
+        </DesktopDndActiveContext.Provider>
+      </DesktopDndFreeStageContext.Provider>
     </DesktopDndActionsContext.Provider>
   );
 };

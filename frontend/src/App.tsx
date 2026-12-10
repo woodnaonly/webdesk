@@ -243,8 +243,18 @@ function AppContent() {
     });
   };
 
+  const handleRootClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    const state = useDesktopStore.getState();
+    if (!state.isEditMode) return;
+    if (e.target === e.currentTarget || (e.target as HTMLElement).tagName === 'MAIN') {
+      state.setEditMode(false);
+    }
+  };
+
   return (
+    // biome-ignore lint/a11y/useKeyWithClickEvents: Blank desktop click exits edit mode; Escape key is handled globally
     <div
+      onClick={handleRootClick}
       onContextMenu={handleRootContextMenu}
       className="relative isolate h-screen supports-[height:100dvh]:h-dvh w-screen overflow-hidden select-none"
     >

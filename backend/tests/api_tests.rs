@@ -2406,3 +2406,120 @@ async fn test_uploads_list_api_quota_accounting_svg_limits_and_cli_healthcheck()
     assert_eq!(after_del["data"]["items"].as_array().unwrap().len(), 1);
     assert_eq!(after_del["data"]["usedBytes"], small_svg.len() as i64);
 }
+
+#[tokio::test]
+async fn test_config_sync_persists_and_validates_free_layout_fields() {
+    let srv = spawn_test_server().await;
+    let client = reqwest::Client::new();
+    let (token, _, _) = register_user(
+        &client,
+        &srv.base_url,
+        "free_layout_user",
+        "free_layout@example.com",
+    )
+    .await;
+
+    let cfg0: Value = client
+        .get(format!("{}/api/v1/config", srv.base_url))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let mut custom = cfg0["data"]["config"].clone();
+    custom["pages"] = json!([
+        {
+            "id": "free-home",
+            "name": "自由首页",
+            "layoutMode": "free",
+            "layoutLocked": true,
+            "items": [
+                {
+                    "id": "w-hefei",
+                    "type": "widget",
+                    "widgetType": "weather",
+                    "name": "合肥天气",
+                    "size": "2x1",
+                    "config": { "city": "合肥" },
+                    "freePos": { "anchor": "bl", "x": 16, "y": 16 }
+                },
+                {
+                    "id": "link-github",
+                    "type": "link",
+                    "name": "GitHub",
+                    "size": "1x1",
+                    "url": "https://github.com",
+                    "freePos": { "anchor": "tc", "x": -180, "y": 240 }
+                }
+            ]
+        },
+        {
+            "id": "grid-page",
+            "name": "网格页",
+            "items": []
+        }
+    ]);
+
+    let save_res = client
+        .put(format!("{}/api/v1/config", srv.base_url))
+        .bearer_auth(&token)
+        .json(&json!({ "config": custom, "expectedVersion": 0 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(save_res.status(), 200);
+    let save_body: Value = save_res.json().await.unwrap();
+    assert_eq!(save_body["code"], 0);
+    assert_eq!(save_body["data"]["version"], 1);
+
+    // Fetch back and verify all free-layout metadata persisted accurately
+    let loaded: Value = client
+        .get(format!("{}/api/v1/config", srv.base_url))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(loaded["data"]["config"]["pages"][0]["layoutMode"], "free");
+    assert_eq!(loaded["data"]["config"]["pages"][0]["layoutLocked"], true);
+    assert_eq!(
+        loaded["data"]["config"]["pages"][0]["items"][0]["freePos"]["anchor"],
+        "bl"
+    );
+    assert_eq!(
+        loaded["data"]["config"]["pages"][0]["items"][0]["freePos"]["x"],
+        16.0
+    );
+    assert!(loaded["data"]["config"]["pages"][1]
+        .get("layoutMode")
+        .is_none());
+
+    // Invalid freePos anchor must be rejected with HTTP 400
+    let mut bad_cfg = custom.clone();
+    bad_cfg["pages"][0]["items"][0]["freePos"]["anchor"] = json!("invalid-corner");
+    let bad_res = client
+        .put(format!("{}/api/v1/config", srv.base_url))
+        .bearer_auth(&token)
+        .json(&json!({ "config": bad_cfg, "expectedVersion": 1 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_res.status(), 400);
+
+    // Invalid page layoutMode must be rejected with HTTP 400
+    let mut bad_mode_cfg = custom;
+    bad_mode_cfg["pages"][0]["layoutMode"] = json!("floating-invalid");
+    let bad_mode_res = client
+        .put(format!("{}/api/v1/config", srv.base_url))
+        .bearer_auth(&token)
+        .json(&json!({ "config": bad_mode_cfg, "expectedVersion": 1 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_mode_res.status(), 400);
+}

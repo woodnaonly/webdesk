@@ -696,6 +696,7 @@ export const ClockWidget: React.FC = () => {
     return (
       <div
         ref={rootRef}
+        data-system-keepout="clock"
         role="button"
         tabIndex={0}
         aria-expanded={calendarOpen}
@@ -703,7 +704,7 @@ export const ClockWidget: React.FC = () => {
         aria-label={t('clock.ariaLabel')}
         {...handlers}
         title={t('clock.titleHint')}
-        className="group flex max-w-full cursor-pointer flex-col items-center justify-center rounded-2xl px-3 py-1 outline-none select-none focus-visible:ring-2 focus-visible:ring-[var(--p-c)]"
+        className="group relative z-20 flex max-w-full cursor-pointer flex-col items-center justify-center rounded-2xl px-3 py-1 outline-none select-none focus-visible:ring-2 focus-visible:ring-[var(--p-c)]"
         style={{ color: clock.color || '#ffffff' }}
       >
         {showRegionBadge && (
@@ -792,8 +793,9 @@ export const ClockWidget: React.FC = () => {
     return (
       <div
         ref={rootRef}
+        data-system-keepout="clock"
         data-testid="clock-multi-zone-strip"
-        className="group/clock-strip relative flex w-full max-w-[min(1360px,calc(100vw-20px))] items-center justify-center px-2 sm:px-5 select-none"
+        className="group/clock-strip relative z-20 flex w-full max-w-[min(1360px,calc(100vw-20px))] items-center justify-center px-2 sm:px-5 select-none"
         style={{ color: clock.color || '#ffffff' }}
       >
         {/* Left paging arrow when horizontally scrollable */}

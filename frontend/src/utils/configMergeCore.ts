@@ -199,6 +199,7 @@ function mergeFolderMetaThreeWay(
     'bgColor',
     'description',
     'config',
+    'freePos',
   ] as const;
 
   for (const key of metaKeys) {
@@ -801,7 +802,16 @@ export function mergeDesktopConfigsCore(
       } else {
         const remoteNameChanged = page.name !== basePage.name;
         const remotePinnedChanged = Boolean(page.pinned) !== Boolean(basePage.pinned);
-        if (remoteNameChanged || remotePinnedChanged) {
+        const remoteLayoutModeChanged =
+          (page.layoutMode ?? 'grid') !== (basePage.layoutMode ?? 'grid');
+        const remoteLayoutLockedChanged =
+          Boolean(page.layoutLocked) !== Boolean(basePage.layoutLocked);
+        if (
+          remoteNameChanged ||
+          remotePinnedChanged ||
+          remoteLayoutModeChanged ||
+          remoteLayoutLockedChanged
+        ) {
           remoteTouchedPageIds.add(page.id);
         }
 
@@ -815,6 +825,28 @@ export function mergeDesktopConfigsCore(
               page.pinned = true;
             } else {
               delete page.pinned;
+            }
+            preservedLocalDraft = true;
+          }
+          if (
+            (localPage.layoutMode ?? 'grid') !== (basePage.layoutMode ?? 'grid') &&
+            !remoteLayoutModeChanged
+          ) {
+            if (localPage.layoutMode === 'free') {
+              page.layoutMode = 'free';
+            } else {
+              delete page.layoutMode;
+            }
+            preservedLocalDraft = true;
+          }
+          if (
+            Boolean(localPage.layoutLocked) !== Boolean(basePage.layoutLocked) &&
+            !remoteLayoutLockedChanged
+          ) {
+            if (localPage.layoutLocked) {
+              page.layoutLocked = true;
+            } else {
+              delete page.layoutLocked;
             }
             preservedLocalDraft = true;
           }

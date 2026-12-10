@@ -23,6 +23,7 @@ export function cloneItemTreeSnapshot(item: DesktopItem): DesktopItem {
     ...item,
     config: item.config ? { ...item.config } : undefined,
     shell: item.shell ? { ...item.shell } : undefined,
+    freePos: item.freePos ? { ...item.freePos } : undefined,
     children: item.children ? item.children.map(cloneItemTreeSnapshot) : undefined,
   };
 }
@@ -66,6 +67,7 @@ export function cloneItemTreeWithFreshIds(item: DesktopItem): DesktopItem {
     id: createId(item.type),
     config: item.config ? { ...item.config } : undefined,
     shell: item.shell ? { ...item.shell } : undefined,
+    freePos: item.freePos ? { ...item.freePos } : undefined,
     children: item.children ? item.children.map(cloneItemTreeWithFreshIds) : undefined,
   };
 }
@@ -115,7 +117,11 @@ export function computeMergedFolderPageItems(
     // Dual-folder merge (folder -> folder): append all source children into target folder
     const mergedChildren = [
       ...(target.children ?? []),
-      ...(source.children ?? []).map((c) => ({ ...c, size: '1x1' as ItemSize })),
+      ...(source.children ?? []).map((c) => ({
+        ...c,
+        size: '1x1' as ItemSize,
+        freePos: undefined,
+      })),
     ];
     const updatedTarget: DesktopItem = {
       ...target,
@@ -130,7 +136,8 @@ export function computeMergedFolderPageItems(
     // Folder dragged onto a single item: fold target into source folder at target's slot
     const updatedFolder: DesktopItem = {
       ...source,
-      children: [{ ...target, size: '1x1' }, ...(source.children ?? [])],
+      freePos: target.freePos ?? source.freePos,
+      children: [{ ...target, size: '1x1', freePos: undefined }, ...(source.children ?? [])],
     };
     return pageItems
       .filter((i) => i.id !== sourceId)
@@ -141,7 +148,7 @@ export function computeMergedFolderPageItems(
     // Item dragged onto folder
     const updatedFolder: DesktopItem = {
       ...target,
-      children: [...(target.children ?? []), { ...source, size: '1x1' }],
+      children: [...(target.children ?? []), { ...source, size: '1x1', freePos: undefined }],
     };
     return pageItems
       .filter((i) => i.id !== sourceId)
@@ -154,9 +161,10 @@ export function computeMergedFolderPageItems(
     type: 'folder',
     name: folderName,
     size: '1x1',
+    freePos: target.freePos ? { ...target.freePos } : undefined,
     children: [
-      { ...target, size: '1x1' },
-      { ...source, size: '1x1' },
+      { ...target, size: '1x1', freePos: undefined },
+      { ...source, size: '1x1', freePos: undefined },
     ],
   };
   return pageItems.filter((i) => i.id !== sourceId).map((i) => (i.id === targetId ? newFolder : i));

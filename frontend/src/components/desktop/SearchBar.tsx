@@ -388,6 +388,7 @@ export const SearchBar: React.FC = () => {
       className="relative z-30 mx-auto mt-5 w-[92vw] max-w-[600px]"
     >
       <div
+        data-system-keepout="search"
         onMouseEnter={() => setIsHovered(true)}
         onMouseLeave={() => setIsHovered(false)}
         className={`glass-search flex items-center transition-all duration-200 ${

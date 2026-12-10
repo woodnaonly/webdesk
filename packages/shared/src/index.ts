@@ -167,7 +167,14 @@ export {
   sanitizeIconCandidateUrl,
   validateAndNormalizeWebUrl,
 } from './urlSecurity.ts';
-export { MAX_CLOCK_ZONES } from './types/desktop.ts';
+export {
+  FREE_POSITION_ANCHORS,
+  type FreePosition,
+  type FreePositionAnchor,
+  MAX_CLOCK_ZONES,
+  PAGE_LAYOUT_MODES,
+  type PageLayoutMode,
+} from './types/desktop.ts';
 export type {
   AdminAuditLogItem,
   AdminAuditLogsListResponse,

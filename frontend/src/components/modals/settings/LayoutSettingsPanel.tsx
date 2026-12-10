@@ -1,5 +1,10 @@
 import type React from 'react';
-import { CheckCircle2, Globe } from 'lucide-react';
+import { CheckCircle2, Globe, LayoutGrid, Move, RotateCcw } from 'lucide-react';
+import {
+  resetPageFreeLayoutToGrid,
+  switchPageLayoutMode,
+} from '@/components/desktop/freeLayoutActions';
+import { toast } from '@/components/desktop/ToastContainer';
 import { type AppLocale, useI18n } from '@/i18n';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import { MacSwitch } from '../ModalShell';
@@ -9,8 +14,16 @@ import { CardGroup, Row } from './SettingsShared';
 export const LayoutSettingsPanel: React.FC = () => {
   const { locale, setLocale, t } = useI18n();
   const layout = useDesktopStore((s) => s.settings.layout);
+  const pages = useDesktopStore((s) => s.pages);
+  const currentPage = useDesktopStore((s) => s.currentPage);
   const updateSettings = useDesktopStore((s) => s.updateSettings);
+  const setPageLayoutLocked = useDesktopStore((s) => s.setPageLayoutLocked);
   const showAdvanced = Boolean(layout.showAdvancedSettings);
+  const safePageIndex = Math.max(0, Math.min(currentPage, Math.max(0, pages.length - 1)));
+  const activePage = pages[safePageIndex];
+  const activePageName = activePage?.name || `第 ${safePageIndex + 1} 页`;
+  const isPageFree = activePage?.layoutMode === 'free';
+  const isPageLocked = Boolean(activePage?.layoutLocked);
 
   const handleSelectLocale = (nextLocale: AppLocale) => {
     setLocale(nextLocale);
@@ -121,6 +134,93 @@ export const LayoutSettingsPanel: React.FC = () => {
           </button>
         </div>
       </CardGroup>
+
+      {layout.mode !== 'minimal' && activePage && (
+        <CardGroup title={t('settings.layout.pageFreeGroup')}>
+          <Row
+            label={t('settings.layout.pageFreeMode', { name: activePageName })}
+            desc={t('settings.layout.pageFreeModeDesc')}
+          >
+            <div
+              role="radiogroup"
+              aria-label={t('settings.layout.pageFreeGroup')}
+              className="inline-flex items-center gap-1 rounded-xl bg-black/6 p-1 dark:bg-white/10"
+            >
+              {(
+                [
+                  { id: 'grid', label: t('settings.layout.pageModeGrid'), Icon: LayoutGrid },
+                  { id: 'free', label: t('settings.layout.pageModeFree'), Icon: Move },
+                ] as const
+              ).map(({ id, label, Icon }) => {
+                const active = (isPageFree ? 'free' : 'grid') === id;
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    data-testid={`settings-page-layout-${id}`}
+                    onClick={() => {
+                      const changed = switchPageLayoutMode(safePageIndex, id);
+                      if (changed) {
+                        toast.info(
+                          id === 'free'
+                            ? `「${activePageName}」已切换为自由布局`
+                            : `「${activePageName}」已切换为网格布局（自由坐标已保留）`,
+                        );
+                      }
+                    }}
+                    className={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-3 py-1 text-xs font-medium transition-all ${
+                      active
+                        ? 'bg-[var(--p-c)] text-white shadow-sm'
+                        : 'text-[var(--mac-text-secondary)] hover:text-[var(--mac-text-primary)]'
+                    }`}
+                  >
+                    <Icon className="h-3 w-3" />
+                    <span>{label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </Row>
+
+          {isPageFree && (
+            <>
+              <Row
+                label={t('settings.layout.pageFreeLock')}
+                desc={t('settings.layout.pageFreeLockDesc')}
+              >
+                <MacSwitch
+                  checked={isPageLocked}
+                  onChange={(val) => {
+                    setPageLayoutLocked(safePageIndex, val);
+                    toast.info(val ? '已锁定本页自由布局' : '已解锁本页自由布局');
+                  }}
+                  ariaLabel={t('settings.layout.pageFreeLock')}
+                />
+              </Row>
+
+              <Row
+                label={t('settings.layout.pageFreeReset')}
+                desc={t('settings.layout.pageFreeResetDesc')}
+              >
+                <button
+                  type="button"
+                  data-testid="settings-page-free-reset"
+                  disabled={activePage.items.length === 0}
+                  onClick={() => {
+                    resetPageFreeLayoutToGrid(safePageIndex);
+                  }}
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-black/12 bg-black/5 px-3 py-1.5 text-xs font-medium text-[var(--mac-text-primary)] transition hover:bg-black/10 disabled:cursor-not-allowed disabled:opacity-45 dark:border-white/15 dark:bg-white/10 dark:hover:bg-white/18"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  <span>{t('settings.layout.pageFreeResetBtn')}</span>
+                </button>
+              </Row>
+            </>
+          )}
+        </CardGroup>
+      )}
 
       <CardGroup title={t('settings.layout.paginationGroup')}>
         <Row

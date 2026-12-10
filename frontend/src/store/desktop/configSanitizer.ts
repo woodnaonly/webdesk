@@ -51,6 +51,7 @@ import {
   sanitizeTileShell,
   sanitizeTodoItem,
 } from '../../utils/tileStyleSafety.ts';
+import { sanitizeFreePosition } from '../../utils/freeLayout.ts';
 import { sanitizeHttpUrl } from '../../utils/urlSafety.ts';
 
 const LEGACY_NOTE_COLORS_KEY = 'webdesk_note_colors_v1';
@@ -510,6 +511,7 @@ export function normalizeDesktopItemMetadata(item: DesktopItem): DesktopItem {
     bgColor: safeBgColor,
     config: safeConfig,
     shell: sanitizeTileShell(item.shell),
+    freePos: sanitizeFreePosition(item.freePos),
     children: Array.isArray(item.children)
       ? item.children
           .filter(
@@ -532,6 +534,8 @@ export function normalizeDesktopPages(pages: DesktopPage[]): DesktopPage[] {
     id: typeof page.id === 'string' && page.id.trim() ? page.id.trim() : `page-${idx + 1}`,
     name: typeof page.name === 'string' && page.name.trim() ? page.name.trim() : `第 ${idx + 1} 页`,
     pinned: page.pinned === true ? true : undefined,
+    layoutMode: page.layoutMode === 'free' ? ('free' as const) : undefined,
+    layoutLocked: page.layoutLocked === true ? true : undefined,
     items: Array.isArray(page.items)
       ? page.items
           .filter(

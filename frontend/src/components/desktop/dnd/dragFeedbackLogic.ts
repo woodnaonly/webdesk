@@ -148,7 +148,7 @@ export function parseHoveredPageDotIndex(
   currentPage: number,
 ): number | null {
   if (!overRawId?.startsWith('pagedot:')) return null;
-  if (zone !== 'grid' && zone !== 'folder-item') return null;
+  if (zone !== 'grid' && zone !== 'free' && zone !== 'folder-item') return null;
 
   const targetPageIdx = Number(overRawId.slice('pagedot:'.length));
   if (!Number.isInteger(targetPageIdx) || targetPageIdx < 0 || targetPageIdx >= pageCount) {
@@ -182,7 +182,7 @@ export type GridDropIntent =
     };
 
 export function evaluateGridDropIntent(params: {
-  activeDrag: Pick<ActiveDragMeta, 'zone' | 'itemId' | 'item' | 'dockItem'>;
+  activeDrag: Pick<ActiveDragMeta, 'zone' | 'itemId' | 'item' | 'dockItem' | 'selectedIds'>;
   overRawId: string | null;
   overRect: SizeRect | null;
   activeTranslatedRect: SizeRect | null;
@@ -192,11 +192,13 @@ export function evaluateGridDropIntent(params: {
   const { activeDrag, overRawId, overRect, activeTranslatedRect, currentPointer, pageItems } =
     params;
 
-  if (!overRawId?.startsWith('grid:') || !overRect) {
+  const isGridOver = Boolean(overRawId?.startsWith('grid:'));
+  const isFreeOver = Boolean(overRawId?.startsWith('free:'));
+  if ((!isGridOver && !isFreeOver) || !overRawId || !overRect) {
     return { kind: 'none' };
   }
 
-  const overItemId = overRawId.slice('grid:'.length);
+  const overItemId = isGridOver ? overRawId.slice('grid:'.length) : overRawId.slice('free:'.length);
   const overIdx = pageItems.findIndex((it) => it.id === overItemId);
   if (overIdx === -1) {
     return { kind: 'none' };
@@ -207,7 +209,7 @@ export function evaluateGridDropIntent(params: {
   const placement: 'before' | 'after' =
     cx < overRect.left + overRect.width / 2 ? 'before' : 'after';
 
-  // Dock item dragged over desktop grid: drop directly into folder core or insert beside tile
+  // Dock item dragged over desktop grid or free tile: drop directly into folder core or insert beside tile
   if (activeDrag.zone === 'dock') {
     if (
       target.type === 'folder' &&
@@ -219,6 +221,9 @@ export function evaluateGridDropIntent(params: {
         label: buildMergeActionLabel('dock', target),
       };
     }
+    if (isFreeOver) {
+      return { kind: 'none' };
+    }
     return {
       kind: 'dock-to-grid',
       targetId: target.id,
@@ -227,7 +232,29 @@ export function evaluateGridDropIntent(params: {
     };
   }
 
-  if (activeDrag.zone !== 'grid') {
+  if (activeDrag.zone === 'free') {
+    if (activeDrag.selectedIds && activeDrag.selectedIds.length > 1) {
+      return { kind: 'none' };
+    }
+    if (overItemId === activeDrag.itemId) {
+      return { kind: 'none' };
+    }
+    const fromIdx = pageItems.findIndex((it) => it.id === activeDrag.itemId);
+    const source = fromIdx >= 0 ? pageItems[fromIdx] : activeDrag.item;
+    if (
+      canDesktopItemsMerge(source, target) &&
+      isInCenterMergeCore(currentPointer, activeTranslatedRect, overRect, target.type)
+    ) {
+      return {
+        kind: 'merge',
+        targetId: target.id,
+        label: buildMergeActionLabel(source?.type ?? 'link', target, source?.name),
+      };
+    }
+    return { kind: 'none' };
+  }
+
+  if (activeDrag.zone !== 'grid' || !isGridOver) {
     return { kind: 'none' };
   }
 
@@ -316,13 +343,15 @@ export type DragEndDecision =
   | { type: 'reorder-dock'; fromIdx: number; toIdx: number }
   | { type: 'move-dock-to-folder'; itemId: string; targetFolderId: string }
   | { type: 'move-dock-to-grid'; itemId: string; gridIndex?: number; toastMessage: string }
+  | { type: 'move-dock-to-free'; itemId: string; toastMessage: string }
   | {
       type: 'merge-grid-items';
       pageIndex: number;
       activeId: string;
       overId: string;
     }
-  | { type: 'reorder-grid'; pageIndex: number; fromIdx: number; toIdx: number };
+  | { type: 'reorder-grid'; pageIndex: number; fromIdx: number; toIdx: number }
+  | { type: 'free-drop'; pageIndex: number };
 
 export function resolveDragEndDecision(params: {
   drag: ActiveDragMeta;
@@ -469,6 +498,39 @@ export function resolveDragEndDecision(params: {
       };
     }
 
+    if (overRawId.startsWith('free:')) {
+      if (overRect) {
+        const intent = evaluateGridDropIntent({
+          activeDrag: drag,
+          overRawId,
+          overRect,
+          activeTranslatedRect,
+          currentPointer: finalPointer,
+          pageItems,
+        });
+        if (intent.kind === 'dock-to-folder') {
+          return {
+            type: 'move-dock-to-folder',
+            itemId: drag.itemId,
+            targetFolderId: intent.targetId,
+          };
+        }
+      }
+      return {
+        type: 'move-dock-to-free',
+        itemId: drag.itemId,
+        toastMessage: `已将「${drag.dockItem?.name ?? '图标'}」移回桌面`,
+      };
+    }
+
+    if (overRawId === 'zone:free-canvas') {
+      return {
+        type: 'move-dock-to-free',
+        itemId: drag.itemId,
+        toastMessage: `已将「${drag.dockItem?.name ?? '图标'}」移回桌面`,
+      };
+    }
+
     if (overRawId === 'zone:grid-stage') {
       return {
         type: 'move-dock-to-grid',
@@ -481,7 +543,67 @@ export function resolveDragEndDecision(params: {
     return { type: 'noop' };
   }
 
-  // Case 3: Dragging an item from DesktopGrid
+  // Case 3: Dragging card(s) on a Free Layout canvas
+  if (drag.zone === 'free') {
+    const isGroupDrag = Boolean(drag.selectedIds && drag.selectedIds.length > 1);
+
+    if (!isGroupDrag) {
+      if (drag.canMoveToDock && overRawId && isDockContainerId(overRawId)) {
+        const overDockId = overRawId.startsWith('dock:') ? overRawId.slice('dock:'.length) : null;
+        const dockIdx = overDockId ? dock.findIndex((d) => d.id === overDockId) : -1;
+        return {
+          type: 'move-to-dock',
+          itemId: drag.itemId,
+          dockIndex: dockIdx >= 0 ? dockIdx : undefined,
+          toastMessage: `已将「${drag.item?.name ?? '图标'}」固定到 Dock`,
+        };
+      }
+
+      if (overRawId?.startsWith('pagedot:')) {
+        const targetPageIdx = Number(overRawId.slice('pagedot:'.length));
+        if (
+          alreadyDeliveredPage !== targetPageIdx &&
+          Number.isInteger(targetPageIdx) &&
+          targetPageIdx >= 0 &&
+          targetPageIdx < pages.length &&
+          targetPageIdx !== activePageIdx
+        ) {
+          const destName = pages[targetPageIdx]?.name || `第 ${targetPageIdx + 1} 页`;
+          return {
+            type: 'move-to-page',
+            itemId: drag.itemId,
+            targetPageIdx,
+            closeFolder: false,
+            toastMessage: `已移动到「${destName}」`,
+          };
+        }
+        return { type: 'noop' };
+      }
+
+      if (overRawId?.startsWith('free:') && overRect) {
+        const intent = evaluateGridDropIntent({
+          activeDrag: drag,
+          overRawId,
+          overRect,
+          activeTranslatedRect,
+          currentPointer: finalPointer,
+          pageItems,
+        });
+        if (intent.kind === 'merge') {
+          return {
+            type: 'merge-grid-items',
+            pageIndex: activePageIdx,
+            activeId: drag.itemId,
+            overId: intent.targetId,
+          };
+        }
+      }
+    }
+
+    return { type: 'free-drop', pageIndex: activePageIdx };
+  }
+
+  // Case 4: Dragging an item from DesktopGrid
   if (!overRawId) return { type: 'noop' };
 
   // 3a. Grid 1x1 icon -> DockBar

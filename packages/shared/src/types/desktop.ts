@@ -8,6 +8,21 @@ import {
 } from '../constants.ts';
 import type { TranslateEngine, WeatherCoords, WidgetConfigMap, WidgetData } from './widgets.ts';
 
+export const PAGE_LAYOUT_MODES = ['grid', 'free'] as const;
+export type PageLayoutMode = (typeof PAGE_LAYOUT_MODES)[number];
+
+export const FREE_POSITION_ANCHORS = ['tl', 'tc', 'tr', 'bl', 'bc', 'br'] as const;
+export type FreePositionAnchor = (typeof FREE_POSITION_ANCHORS)[number];
+
+export interface FreePosition {
+  /** Smart viewport region anchor: horizontal (left/center/right) x vertical (top/bottom) */
+  anchor: FreePositionAnchor;
+  /** Pixel offset relative to anchor (l: from left, r: from right, c: signed offset from center) */
+  x: number;
+  /** Pixel offset relative to anchor (t: from top, b: from bottom) */
+  y: number;
+}
+
 export interface TileShellStyle {
   opacity?: number;
   borderRadius?: number;
@@ -36,6 +51,8 @@ export interface DesktopItem {
   config?: Record<string, unknown>;
   /** Instance-level tile shell style overrides */
   shell?: TileShellStyle;
+  /** Free-layout anchor & pixel offset when parent page uses free layout mode */
+  freePos?: FreePosition;
 }
 
 export type TypedWidgetDesktopItem<W extends WidgetType = WidgetType> = Omit<
@@ -110,6 +127,10 @@ export interface DesktopPage {
   items: DesktopItem[];
   /** Locked as primary home page at index 0 */
   pinned?: boolean;
+  /** Per-page desktop layout mode ('grid' default, 'free' for full-viewport free positioning) */
+  layoutMode?: PageLayoutMode;
+  /** Lock card dragging on this page when layoutMode === 'free' */
+  layoutLocked?: boolean;
 }
 
 export interface DockItem {

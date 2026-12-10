@@ -9,10 +9,15 @@ import {
   FolderInput,
   FolderPlus,
   Layers,
+  LayoutGrid,
+  Lock,
+  Move,
   MoveRight,
   Plus,
+  RotateCcw,
   Sparkles,
   Trash2,
+  Unlock,
   X,
 } from 'lucide-react';
 import { getTopModalLayerId } from '@/components/modals/modalStack';
@@ -22,10 +27,13 @@ import { useAuthStore } from '@/store/useAuthStore';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
 import type { DesktopItem } from '@/types';
+import { FREE_NARROW_BREAKPOINT_PX } from '@/utils/freeLayout';
 import { getEffectiveRowGap, parseItemSize } from '@/utils/layout';
 import { resolveTextScaleFactor } from '@/utils/themeTokens';
 import { useActiveDrag, useDesktopGridDnd } from './dnd/dndContexts';
 import { DesktopTile, isInteractiveKeyboardTarget } from './DesktopTile';
+import { FreeDesktopCanvas } from './FreeDesktopCanvas';
+import { resetPageFreeLayoutToGrid, switchPageLayoutMode } from './freeLayoutActions';
 import { toast } from './ToastContainer';
 
 interface SortableTileWrapperProps {
@@ -237,6 +245,7 @@ export const DesktopGrid: React.FC = () => {
   const batchGroupIntoFolder = useDesktopStore((s) => s.batchGroupIntoFolder);
   const batchRemoveItems = useDesktopStore((s) => s.batchRemoveItems);
   const sortCurrentPageItems = useDesktopStore((s) => s.sortCurrentPageItems);
+  const setPageLayoutLocked = useDesktopStore((s) => s.setPageLayoutLocked);
 
   const [selectionState, setSelectionState] = useState<{ pageIndex: number; ids: string[] }>({
     pageIndex: 0,
@@ -260,10 +269,16 @@ export const DesktopGrid: React.FC = () => {
   const [gridAvailableWidth, setGridAvailableWidth] = useState<number>(() =>
     typeof window !== 'undefined' ? Math.floor(window.innerWidth * 0.9) : 1200,
   );
+  const [isNarrowViewport, setIsNarrowViewport] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth < FREE_NARROW_BREAKPOINT_PX : false,
+  );
 
   useEffect(() => {
     if (layoutMode === 'minimal') return;
     const updateWidth = () => {
+      if (typeof window !== 'undefined') {
+        setIsNarrowViewport(window.innerWidth < FREE_NARROW_BREAKPOINT_PX);
+      }
       const el = scrollContainerRef.current;
       if (el) {
         const style = window.getComputedStyle(el);
@@ -294,6 +309,9 @@ export const DesktopGrid: React.FC = () => {
 
   const safePageIndex = Math.max(0, Math.min(currentPage, Math.max(0, pagesLength - 1)));
   const items = page?.items ?? [];
+  const isPageFreeMode = page?.layoutMode === 'free';
+  const isFreeLayoutActive = isPageFreeMode && !isNarrowViewport;
+  const isPageLayoutLocked = Boolean(page?.layoutLocked);
 
   useEffect(() => {
     if (!isEditMode) {
@@ -572,7 +590,8 @@ export const DesktopGrid: React.FC = () => {
     // biome-ignore lint/a11y/useKeyWithClickEvents: Blank canvas click exits edit mode; keyboard Escape is handled globally
     <section
       ref={setCombinedSectionRef}
-      data-desktop-grid="1"
+      data-desktop-grid={isFreeLayoutActive ? undefined : '1'}
+      data-desktop-free-stage={isFreeLayoutActive ? '1' : undefined}
       data-progressive-scroll-root="1"
       onWheel={handleWheel}
       onTouchStart={handleTouchStart}
@@ -580,89 +599,153 @@ export const DesktopGrid: React.FC = () => {
       onTouchCancel={handleTouchCancel}
       onClick={handleEmptyClick}
       onContextMenu={handleEmptyContextMenu}
-      className="desktop-scrollbar relative z-10 mt-6 w-full flex-1 overflow-x-hidden overflow-y-auto px-[5%] pt-3 pb-32 transition-[opacity,filter] duration-200"
+      className={`desktop-scrollbar relative z-10 mt-6 w-full flex-1 overflow-x-hidden px-[5%] pt-3 pb-32 transition-[opacity,filter] duration-200 ${
+        isFreeLayoutActive ? 'overflow-y-hidden' : 'overflow-y-auto'
+      }`}
     >
-      <SortableContext items={sortableIds} strategy={rectSortingStrategy}>
-        {items.length === 0 ? (
-          <div
-            data-grid-canvas="1"
-            data-empty-grid-card={showDockToGridHint ? undefined : '1'}
-            className={`mx-auto mt-16 flex max-w-sm flex-col items-center justify-center rounded-2xl border px-6 py-10 text-center backdrop-blur-md transition-colors ${
-              showDockToGridHint
-                ? 'border-sky-400/70 bg-sky-500/20 shadow-[0_0_24px_rgba(56,189,248,0.3)]'
-                : 'border-white/20 bg-white/15'
-            }`}
-            style={{ color: 'var(--desktop-text-color, #ffffff)' }}
-          >
-            <p className="text-sm font-medium">
-              {showDockToGridHint ? '松手即可将 Dock 图标放到此页' : '这一页还没有图标'}
-            </p>
-            <p
-              className="mt-1 text-xs"
-              style={{
-                color: 'color-mix(in srgb, var(--desktop-text-color, #ffffff) 78%, transparent)',
-              }}
+      {isFreeLayoutActive ? (
+        <>
+          {items.length === 0 ? (
+            <div
+              data-grid-canvas="1"
+              data-empty-grid-card={showDockToGridHint ? undefined : '1'}
+              className={`mx-auto mt-16 flex max-w-sm flex-col items-center justify-center rounded-2xl border px-6 py-10 text-center backdrop-blur-md transition-colors ${
+                showDockToGridHint
+                  ? 'border-sky-400/70 bg-sky-500/20 shadow-[0_0_24px_rgba(56,189,248,0.3)]'
+                  : 'border-white/20 bg-white/15'
+              }`}
+              style={{ color: 'var(--desktop-text-color, #ffffff)' }}
             >
-              右键空白处或点击下方按钮添加常用网站与小组件
-            </p>
-            <button
-              type="button"
-              onClick={() => openModal('addIcon')}
-              className="mt-4 flex items-center gap-1.5 rounded-full bg-[var(--p-c)] px-4 py-1.5 text-xs font-medium text-white shadow transition-colors hover:brightness-95"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              <span>添加图标</span>
-            </button>
-          </div>
-        ) : (
-          <div
-            key={page?.id ?? safePageIndex}
-            data-grid-canvas="1"
-            className="mx-auto grid max-w-full justify-center transition-opacity duration-300 ease-out"
-            style={{
-              maxWidth: `${iconMaxWidth}px`,
-              gridAutoFlow: 'dense',
-              gridTemplateColumns: `repeat(auto-fill, minmax(0, ${iconSize}px))`,
-              gridAutoRows: `${iconSize}px`,
-              columnGap: `${iconGapX}px`,
-              rowGap: `${effectiveGapY}px`,
-            }}
-          >
-            {renderedItems.map((item, idx) => (
-              <SortableTileWrapper
-                key={item.id}
-                item={item}
-                pageIndex={safePageIndex}
-                isMergeTarget={mergeTargetId === item.id}
-                mergeTargetLabel={mergeTargetId === item.id ? mergeTargetLabel : null}
-                insertSide={
-                  insertionIndicator?.targetId === item.id ? insertionIndicator.placement : null
-                }
-                insertOffsetPx={insertOffsetPx}
-                isEditMode={isEditMode}
-                isSelected={selectedIdSet.has(item.id)}
-                onToggleSelect={isEditMode ? handleToggleSelect : undefined}
-                shortcutBadge={altBadgesVisible && !openFolderId && idx < 9 ? idx + 1 : undefined}
-                maxCols={availableCols}
-              />
-            ))}
-          </div>
-        )}
-      </SortableContext>
+              <p className="text-sm font-medium">
+                {showDockToGridHint ? '松手即可将 Dock 图标放到此页' : '这一页还没有图标'}
+              </p>
+              <p
+                className="mt-1 text-xs"
+                style={{
+                  color: 'color-mix(in srgb, var(--desktop-text-color, #ffffff) 78%, transparent)',
+                }}
+              >
+                当前为自由布局模式，添加的图标与小组件可拖放到屏幕任意位置
+              </p>
+              <button
+                type="button"
+                onClick={() => openModal('addIcon')}
+                className="mt-4 flex items-center gap-1.5 rounded-full bg-[var(--p-c)] px-4 py-1.5 text-xs font-medium text-white shadow transition-colors hover:brightness-95"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>添加图标</span>
+              </button>
+            </div>
+          ) : null}
 
-      {showLoadMoreSentinel && (
-        <div ref={progressive.sentinelRef} className="mt-6 flex justify-center">
-          <button
-            type="button"
-            onClick={progressive.loadMore}
-            className="cursor-pointer rounded-full border border-white/25 bg-black/22 px-4 py-1.5 text-xs backdrop-blur-md transition hover:bg-black/35"
-            style={{
-              color: 'color-mix(in srgb, var(--desktop-text-color, #ffffff) 90%, transparent)',
-            }}
-          >
-            已展示 {renderedItems.length} / {items.length} 项 · 向下滚动或点击加载更多
-          </button>
-        </div>
+          <FreeDesktopCanvas
+            items={items}
+            pageIndex={safePageIndex}
+            isLayoutLocked={isPageLayoutLocked}
+            isEditMode={isEditMode}
+            selectedIdSet={selectedIdSet}
+            activeSelectedIds={activeSelectedIds}
+            onToggleSelect={isEditMode ? handleToggleSelect : undefined}
+            onClearSelection={clearSelection}
+            openFolderId={openFolderId}
+            maxCols={availableCols}
+          />
+        </>
+      ) : (
+        <>
+          {isPageFreeMode && isNarrowViewport && isEditMode && (
+            <div className="mx-auto mb-3 flex w-fit items-center gap-1.5 rounded-full border border-white/25 bg-black/35 px-3 py-1 text-[11px] text-white/90 backdrop-blur-md">
+              <LayoutGrid className="h-3 w-3 text-sky-300" />
+              <span>窄屏下临时按网格排布，宽屏自由坐标已保留</span>
+            </div>
+          )}
+
+          <SortableContext items={sortableIds} strategy={rectSortingStrategy}>
+            {items.length === 0 ? (
+              <div
+                data-grid-canvas="1"
+                data-empty-grid-card={showDockToGridHint ? undefined : '1'}
+                className={`mx-auto mt-16 flex max-w-sm flex-col items-center justify-center rounded-2xl border px-6 py-10 text-center backdrop-blur-md transition-colors ${
+                  showDockToGridHint
+                    ? 'border-sky-400/70 bg-sky-500/20 shadow-[0_0_24px_rgba(56,189,248,0.3)]'
+                    : 'border-white/20 bg-white/15'
+                }`}
+                style={{ color: 'var(--desktop-text-color, #ffffff)' }}
+              >
+                <p className="text-sm font-medium">
+                  {showDockToGridHint ? '松手即可将 Dock 图标放到此页' : '这一页还没有图标'}
+                </p>
+                <p
+                  className="mt-1 text-xs"
+                  style={{
+                    color:
+                      'color-mix(in srgb, var(--desktop-text-color, #ffffff) 78%, transparent)',
+                  }}
+                >
+                  右键空白处或点击下方按钮添加常用网站与小组件
+                </p>
+                <button
+                  type="button"
+                  onClick={() => openModal('addIcon')}
+                  className="mt-4 flex items-center gap-1.5 rounded-full bg-[var(--p-c)] px-4 py-1.5 text-xs font-medium text-white shadow transition-colors hover:brightness-95"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  <span>添加图标</span>
+                </button>
+              </div>
+            ) : (
+              <div
+                key={page?.id ?? safePageIndex}
+                data-grid-canvas="1"
+                className="mx-auto grid max-w-full justify-center transition-opacity duration-300 ease-out"
+                style={{
+                  maxWidth: `${iconMaxWidth}px`,
+                  gridAutoFlow: 'dense',
+                  gridTemplateColumns: `repeat(auto-fill, minmax(0, ${iconSize}px))`,
+                  gridAutoRows: `${iconSize}px`,
+                  columnGap: `${iconGapX}px`,
+                  rowGap: `${effectiveGapY}px`,
+                }}
+              >
+                {renderedItems.map((item, idx) => (
+                  <SortableTileWrapper
+                    key={item.id}
+                    item={item}
+                    pageIndex={safePageIndex}
+                    isMergeTarget={mergeTargetId === item.id}
+                    mergeTargetLabel={mergeTargetId === item.id ? mergeTargetLabel : null}
+                    insertSide={
+                      insertionIndicator?.targetId === item.id ? insertionIndicator.placement : null
+                    }
+                    insertOffsetPx={insertOffsetPx}
+                    isEditMode={isEditMode}
+                    isSelected={selectedIdSet.has(item.id)}
+                    onToggleSelect={isEditMode ? handleToggleSelect : undefined}
+                    shortcutBadge={
+                      altBadgesVisible && !openFolderId && idx < 9 ? idx + 1 : undefined
+                    }
+                    maxCols={availableCols}
+                  />
+                ))}
+              </div>
+            )}
+          </SortableContext>
+
+          {showLoadMoreSentinel && (
+            <div ref={progressive.sentinelRef} className="mt-6 flex justify-center">
+              <button
+                type="button"
+                onClick={progressive.loadMore}
+                className="cursor-pointer rounded-full border border-white/25 bg-black/22 px-4 py-1.5 text-xs backdrop-blur-md transition hover:bg-black/35"
+                style={{
+                  color: 'color-mix(in srgb, var(--desktop-text-color, #ffffff) 90%, transparent)',
+                }}
+              >
+                已展示 {renderedItems.length} / {items.length} 项 · 向下滚动或点击加载更多
+              </button>
+            </div>
+          )}
+        </>
       )}
 
       {/* Unified Floating Edit-Mode & Batch Organization Toolbar */}
@@ -704,29 +787,96 @@ export const DesktopGrid: React.FC = () => {
                 <span>全选本页</span>
               </button>
 
-              <button
-                type="button"
-                onClick={() => {
-                  sortCurrentPageItems('name');
-                  toast.success('已按名称对本页排序');
-                }}
-                className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-white/10 px-2.5 py-1.5 font-medium transition-colors hover:bg-white/20"
-              >
-                <ArrowDownAZ className="h-3.5 w-3.5" />
-                <span>按名称排序</span>
-              </button>
+              {isPageFreeMode ? (
+                <>
+                  <button
+                    type="button"
+                    data-testid="toolbar-toggle-free-layout"
+                    onClick={() => {
+                      switchPageLayoutMode(safePageIndex, 'grid');
+                      toast.info('已切换为网格布局（自由坐标已保留）');
+                    }}
+                    className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-white/10 px-2.5 py-1.5 font-medium transition-colors hover:bg-white/20"
+                  >
+                    <LayoutGrid className="h-3.5 w-3.5 text-sky-300" />
+                    <span>切换网格布局</span>
+                  </button>
 
-              <button
-                type="button"
-                onClick={() => {
-                  sortCurrentPageItems('type');
-                  toast.success('已按类型对本页排序');
-                }}
-                className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-white/10 px-2.5 py-1.5 font-medium transition-colors hover:bg-white/20"
-              >
-                <Layers className="h-3.5 w-3.5" />
-                <span>按类型排序</span>
-              </button>
+                  <button
+                    type="button"
+                    data-testid="toolbar-toggle-free-lock"
+                    onClick={() => {
+                      const nextLocked = !isPageLayoutLocked;
+                      setPageLayoutLocked(safePageIndex, nextLocked);
+                      toast.info(nextLocked ? '已锁定本页自由布局' : '已解锁本页自由布局');
+                    }}
+                    className={`inline-flex cursor-pointer items-center gap-1 rounded-lg px-2.5 py-1.5 font-medium transition-colors ${
+                      isPageLayoutLocked
+                        ? 'bg-amber-500/25 text-amber-200 hover:bg-amber-500/35'
+                        : 'bg-white/10 hover:bg-white/20'
+                    }`}
+                  >
+                    {isPageLayoutLocked ? (
+                      <Lock className="h-3.5 w-3.5" />
+                    ) : (
+                      <Unlock className="h-3.5 w-3.5" />
+                    )}
+                    <span>{isPageLayoutLocked ? '已锁定位置' : '锁定位置'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    data-testid="toolbar-reset-free-layout"
+                    disabled={items.length === 0}
+                    onClick={() => {
+                      resetPageFreeLayoutToGrid(safePageIndex);
+                    }}
+                    className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-white/10 px-2.5 py-1.5 font-medium transition-colors hover:bg-white/20 disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    <span>按网格归位</span>
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    data-testid="toolbar-toggle-free-layout"
+                    onClick={() => {
+                      switchPageLayoutMode(safePageIndex, 'free');
+                      toast.success('本页已切换为自由布局，任意拖动即可摆放');
+                    }}
+                    className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-white/10 px-2.5 py-1.5 font-medium transition-colors hover:bg-white/20"
+                  >
+                    <Move className="h-3.5 w-3.5 text-sky-300" />
+                    <span>切换自由布局</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      sortCurrentPageItems('name');
+                      toast.success('已按名称对本页排序');
+                    }}
+                    className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-white/10 px-2.5 py-1.5 font-medium transition-colors hover:bg-white/20"
+                  >
+                    <ArrowDownAZ className="h-3.5 w-3.5" />
+                    <span>按名称排序</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      sortCurrentPageItems('type');
+                      toast.success('已按类型对本页排序');
+                    }}
+                    className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-white/10 px-2.5 py-1.5 font-medium transition-colors hover:bg-white/20"
+                  >
+                    <Layers className="h-3.5 w-3.5" />
+                    <span>按类型排序</span>
+                  </button>
+                </>
+              )}
 
               <span className="mx-0.5 h-4 w-px bg-white/20" />
 
@@ -752,6 +902,9 @@ export const DesktopGrid: React.FC = () => {
             <>
               <span className="px-1.5 font-semibold text-sky-300">
                 已选 {activeSelectedIds.length} 项
+                {isFreeLayoutActive && !isPageLayoutLocked && activeSelectedIds.length > 1
+                  ? ' · 可整体拖动'
+                  : ''}
               </span>
 
               {activeSelectedIds.length < items.length && (

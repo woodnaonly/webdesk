@@ -165,6 +165,17 @@ export const zhCN = {
   'settings.layout.showAdvancedDesc':
     '展开低配流畅降级、本机与 WebFont 字体定制、安全自定义 CSS 编辑器及自托管服务器配置',
   'settings.layout.advancedShort': '高级设置',
+  'settings.layout.pageFreeGroup': '当前分页排版方式',
+  'settings.layout.pageFreeMode': '排版模式（{name}）',
+  'settings.layout.pageFreeModeDesc':
+    '按分页独立切换「网格布局」与「自由布局」，自由布局支持全屏自由拖拽、智能磁吸对齐与强制防重叠',
+  'settings.layout.pageModeGrid': '网格布局',
+  'settings.layout.pageModeFree': '自由布局',
+  'settings.layout.pageFreeLock': '锁定当前页自由布局',
+  'settings.layout.pageFreeLockDesc': '开启后禁止直接拖拽挪动卡片位置，避免日常误触',
+  'settings.layout.pageFreeReset': '按网格重新整理',
+  'settings.layout.pageFreeResetDesc': '将当前页所有卡片重新对齐回标准网格位置（支持 Ctrl+Z 撤销）',
+  'settings.layout.pageFreeResetBtn': '立即归位',
 
   // Settings - About
   'settings.about.version': '当前版本',

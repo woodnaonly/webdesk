@@ -217,6 +217,7 @@ export const PageDots: React.FC = () => {
 
   return (
     <nav
+      data-system-keepout="pagedots"
       aria-label="桌面分页切换"
       className={`fixed left-1/2 z-20 flex -translate-x-1/2 items-center gap-1.5 rounded-full border bg-black/22 px-3 py-1.5 backdrop-blur-md transition-all duration-200 select-none ${
         isDraggingTile

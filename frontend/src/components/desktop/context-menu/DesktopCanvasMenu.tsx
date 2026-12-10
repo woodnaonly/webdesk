@@ -12,15 +12,23 @@ import {
   Image as ImageIcon,
   Languages,
   LayoutGrid,
+  Lock,
   MessageSquareHeart,
   Minimize2,
+  Move,
   Plus,
   Puzzle,
+  RotateCcw,
   Search,
   Settings,
   Sparkles,
   Trash2,
+  Unlock,
 } from 'lucide-react';
+import {
+  resetPageFreeLayoutToGrid,
+  switchPageLayoutMode,
+} from '@/components/desktop/freeLayoutActions';
 import { toast } from '@/components/desktop/ToastContainer';
 import { OPEN_CLOCK_ZONES_POPOVER_EVENT } from '@/components/widgets/ClockWidget';
 import { useI18n } from '@/i18n';
@@ -36,12 +44,17 @@ export const EmptyDesktopMenu: React.FC<{ pageIndex: number }> = ({ pageIndex })
   const isEditMode = useDesktopStore((s) => s.isEditMode);
   const layoutMode = useDesktopStore((s) => s.settings.layout.mode);
   const showIconName = useDesktopStore((s) => s.settings.icon.showName);
+  const page = useDesktopStore((s) => s.pages[pageIndex]);
 
   const toggleEditMode = useDesktopStore((s) => s.toggleEditMode);
   const createEmptyFolder = useDesktopStore((s) => s.createEmptyFolder);
   const addPage = useDesktopStore((s) => s.addPage);
   const toggleLayoutMode = useDesktopStore((s) => s.toggleLayoutMode);
   const updateSettings = useDesktopStore((s) => s.updateSettings);
+  const setPageLayoutLocked = useDesktopStore((s) => s.setPageLayoutLocked);
+
+  const isPageFree = page?.layoutMode === 'free';
+  const isPageLocked = Boolean(page?.layoutLocked);
 
   return (
     <>
@@ -51,22 +64,74 @@ export const EmptyDesktopMenu: React.FC<{ pageIndex: number }> = ({ pageIndex })
         onClick={() => openModal('addIcon')}
       />
       {layoutMode !== 'minimal' && (
-        <MenuButton
-          icon={<Sparkles className="h-4 w-4 text-sky-500" />}
-          label={
-            isEditMode
-              ? locale === 'en-US'
-                ? t('contextMenu.finishEdit')
-                : '完成整理桌面'
-              : locale === 'en-US'
-                ? t('contextMenu.editLayout')
-                : '✨ 整理桌面（编辑模式）'
-          }
-          onClick={() => {
-            toggleEditMode();
-            closeContextMenu();
-          }}
-        />
+        <>
+          <MenuButton
+            icon={<Sparkles className="h-4 w-4 text-sky-500" />}
+            label={
+              isEditMode
+                ? locale === 'en-US'
+                  ? t('contextMenu.finishEdit')
+                  : '完成整理桌面'
+                : locale === 'en-US'
+                  ? t('contextMenu.editLayout')
+                  : '✨ 整理桌面（编辑模式）'
+            }
+            onClick={() => {
+              toggleEditMode();
+              closeContextMenu();
+            }}
+          />
+          <MenuButton
+            icon={
+              isPageFree ? (
+                <LayoutGrid className="h-4 w-4 text-sky-500" />
+              ) : (
+                <Move className="h-4 w-4 text-sky-500" />
+              )
+            }
+            label={isPageFree ? '切换本页为网格布局' : '切换本页为自由布局'}
+            onClick={() => {
+              const nextMode = isPageFree ? 'grid' : 'free';
+              switchPageLayoutMode(pageIndex, nextMode);
+              toast.info(
+                nextMode === 'free'
+                  ? '本页已切换为自由布局，任意拖动即可摆放'
+                  : '本页已切换为网格布局（自由坐标已保留）',
+              );
+              closeContextMenu();
+            }}
+          />
+          {isPageFree && (
+            <>
+              <MenuButton
+                icon={
+                  isPageLocked ? (
+                    <Lock className="h-4 w-4 text-amber-500" />
+                  ) : (
+                    <Unlock className="h-4 w-4" />
+                  )
+                }
+                label={isPageLocked ? '解锁本页自由布局' : '锁定本页自由布局'}
+                checked={isPageLocked}
+                onClick={() => {
+                  const nextLocked = !isPageLocked;
+                  setPageLayoutLocked(pageIndex, nextLocked);
+                  toast.info(nextLocked ? '已锁定本页自由布局' : '已解锁本页自由布局');
+                  closeContextMenu();
+                }}
+              />
+              <MenuButton
+                icon={<RotateCcw className="h-4 w-4" />}
+                label="按网格重新整理本页"
+                disabled={!page || page.items.length === 0}
+                onClick={() => {
+                  resetPageFreeLayoutToGrid(pageIndex);
+                  closeContextMenu();
+                }}
+              />
+            </>
+          )}
+        </>
       )}
       <MenuButton
         icon={<FolderPlus className="h-4 w-4" />}
