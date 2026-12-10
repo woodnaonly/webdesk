@@ -1,6 +1,7 @@
 export {
   type ActionDesktopItem,
   type ClockSettings,
+  type ClockZoneItem,
   type ColorSettings,
   type DesktopConfig,
   type DesktopItem,
@@ -17,6 +18,7 @@ export {
   type LayoutMode,
   type LayoutSettings,
   type LinkDesktopItem,
+  MAX_CLOCK_ZONES,
   type OpenModeSettings,
   type PotatoDetectCachePayload,
   type PotatoModePref,

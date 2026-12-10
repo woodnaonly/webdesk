@@ -8,6 +8,7 @@ import {
   EyeOff,
   FilePlus2,
   FolderPlus,
+  Globe2,
   Image as ImageIcon,
   Languages,
   LayoutGrid,
@@ -21,6 +22,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { toast } from '@/components/desktop/ToastContainer';
+import { OPEN_CLOCK_ZONES_POPOVER_EVENT } from '@/components/widgets/ClockWidget';
 import { useI18n } from '@/i18n';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
@@ -135,6 +137,8 @@ export const EmptyDesktopMenu: React.FC<{ pageIndex: number }> = ({ pageIndex })
 };
 
 export const ClockContextMenu: React.FC = () => {
+  const { t } = useI18n();
+  const closeContextMenu = useModalStore((s) => s.closeContextMenu);
   const openModal = useModalStore((s) => s.openModal);
   const clock = useDesktopStore((s) => s.settings.clock);
   const updateSettings = useDesktopStore((s) => s.updateSettings);
@@ -187,6 +191,14 @@ export const ClockContextMenu: React.FC = () => {
         }}
       />
       <MenuDivider />
+      <MenuButton
+        icon={<Globe2 className="h-4 w-4" />}
+        label={`${t('clock.zones.manage')}...`}
+        onClick={() => {
+          closeContextMenu();
+          window.dispatchEvent(new CustomEvent(OPEN_CLOCK_ZONES_POPOVER_EVENT));
+        }}
+      />
       <MenuButton
         icon={<Settings className="h-4 w-4" />}
         label="时间日期详细设置..."

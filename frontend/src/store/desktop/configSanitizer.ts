@@ -1,4 +1,4 @@
-import { normalizeAppLocale } from '@webdesk/shared';
+import { MAX_CLOCK_ZONES, normalizeAppLocale } from '@webdesk/shared';
 import {
   createMinimalDefaultDesktopConfig,
   createMinimalDefaultSettings,
@@ -9,6 +9,7 @@ import {
   toWidgetType,
 } from '../../data/minimalDefaults.ts';
 import type {
+  ClockZoneItem,
   DesktopConfig,
   DesktopItem,
   DesktopPage,
@@ -740,6 +741,54 @@ export function sanitizeIconSettings(
   };
 }
 
+const SAFE_TIMEZONE_ID_RE = /^[A-Za-z0-9/_+-]{1,64}$/;
+
+export function sanitizeClockZones(raw: unknown): ClockZoneItem[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: ClockZoneItem[] = [];
+  const seenIds = new Set<string>();
+  for (let i = 0; i < raw.length; i += 1) {
+    if (out.length >= MAX_CLOCK_ZONES) break;
+    const entry = raw[i];
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const rec = entry as Record<string, unknown>;
+    const rawTz = typeof rec.timezone === 'string' ? rec.timezone.trim() : '';
+    if (!rawTz || !SAFE_TIMEZONE_ID_RE.test(rawTz)) continue;
+    let id =
+      typeof rec.id === 'string' && rec.id.trim()
+        ? rec.id.trim().slice(0, 64)
+        : `zone-${out.length + 1}`;
+    while (seenIds.has(id)) {
+      id = `${id.slice(0, 56)}-${out.length + 1}`;
+    }
+    seenIds.add(id);
+    const label =
+      typeof rec.label === 'string' && rec.label.trim() ? rec.label.trim().slice(0, 40) : undefined;
+    const weatherCity =
+      typeof rec.weatherCity === 'string' && rec.weatherCity.trim()
+        ? rec.weatherCity.trim().slice(0, 64)
+        : undefined;
+    const weatherCoords = weatherCity
+      ? sanitizeWeatherCoords(rec.weatherCoords, undefined)
+      : undefined;
+    out.push({
+      id,
+      timezone: rawTz,
+      ...(label ? { label } : {}),
+      ...(weatherCity ? { weatherCity } : {}),
+      ...(weatherCoords
+        ? {
+            weatherCoords: {
+              lat: Number(weatherCoords.lat.toFixed(4)),
+              lon: Number(weatherCoords.lon.toFixed(4)),
+            },
+          }
+        : {}),
+    });
+  }
+  return out.length > 0 ? out : undefined;
+}
+
 export function sanitizeClockSettings(
   clock: Partial<UserSettings['clock']> | undefined,
   fallback: UserSettings['clock'],
@@ -749,6 +798,10 @@ export function sanitizeClockSettings(
     typeof src.color === 'string' && isSafeColorOrGradient(src.color)
       ? src.color.trim()
       : fallback.color;
+  const hasZonesKey = Object.hasOwn(src, 'zones');
+  const nextZones = hasZonesKey
+    ? sanitizeClockZones(src.zones)
+    : sanitizeClockZones(fallback.zones);
   return {
     visible: toBoolean(src.visible, fallback.visible),
     format24h: toBoolean(src.format24h, fallback.format24h),
@@ -774,6 +827,7 @@ export function sanitizeClockSettings(
       : fallback.showNaturalWeather !== undefined
         ? { showNaturalWeather: fallback.showNaturalWeather }
         : {}),
+    ...(nextZones !== undefined ? { zones: nextZones } : {}),
   };
 }
 

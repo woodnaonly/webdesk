@@ -26,17 +26,25 @@ export function getCachedWeatherFetchedAt(city: string, coords?: WeatherCoords):
   return entry ? entry.fetchedAt : null;
 }
 
+export interface WeatherCacheWriteOptions {
+  /** Whether to update localStorage global sunrise/sunset cache (used by `sunset` theme). Defaults to true. */
+  persistSunTimes?: boolean;
+}
+
 export function setCachedWeather(
   city: string,
   coords: WeatherCoords | undefined,
   data: WeatherResponse,
+  options?: WeatherCacheWriteOptions,
 ): void {
   if (!data.isFallback) {
     WEATHER_MEM_CACHE.set(makeWeatherCacheKey(city, coords), {
       data,
       fetchedAt: Date.now(),
     });
-    persistSunTimesFromWeather(data);
+    if (options?.persistSunTimes !== false) {
+      persistSunTimesFromWeather(data);
+    }
   }
 }
 
@@ -170,16 +178,28 @@ export async function fetchSharedWeather(
   city: string,
   coords?: WeatherCoords,
   force = false,
+  options?: WeatherCacheWriteOptions,
 ): Promise<WeatherResponse> {
+  const persistSunTimes = options?.persistSunTimes !== false;
   const cacheKey = makeWeatherCacheKey(city, coords);
   const cached = WEATHER_MEM_CACHE.get(cacheKey);
   if (!force && cached && Date.now() - cached.fetchedAt < WEATHER_CACHE_TTL_MS) {
+    if (persistSunTimes) {
+      persistSunTimesFromWeather(cached.data);
+    }
     return cached.data;
   }
 
   if (!force) {
     const inFlight = IN_FLIGHT_REQUESTS.get(cacheKey);
-    if (inFlight) return inFlight;
+    if (inFlight) {
+      return persistSunTimes
+        ? inFlight.then((data) => {
+            if (!data.isFallback) persistSunTimesFromWeather(data);
+            return data;
+          })
+        : inFlight;
+    }
   }
 
   const reqPromise = widgetApi
@@ -190,7 +210,7 @@ export async function fetchSharedWeather(
       refresh: force,
     })
     .then((data) => {
-      setCachedWeather(city, coords, data);
+      setCachedWeather(city, coords, data, { persistSunTimes });
       return data;
     })
     .finally(() => {

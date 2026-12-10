@@ -1,10 +1,11 @@
 import type React from 'react';
 import { useEffect, useState } from 'react';
+import { ClockZonesEditor } from '@/components/widgets/clock/ClockZonesEditor';
 import { TEXT_COLOR_SWATCHES } from '@/data/constants';
 import { useI18n } from '@/i18n';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
-import type { TranslateEngine } from '@/types';
+import { MAX_CLOCK_ZONES, type TranslateEngine } from '@/types';
 import {
   isChromeExtension,
   readExtensionContextMenuEnabled,
@@ -364,6 +365,7 @@ export const DockPanel: React.FC = () => {
 };
 
 export const ClockPanel: React.FC = () => {
+  const { t } = useI18n();
   const clock = useDesktopStore((s) => s.settings.clock);
   const updateSettings = useDesktopStore((s) => s.updateSettings);
 
@@ -444,6 +446,15 @@ export const ClockPanel: React.FC = () => {
         </div>
       </CardGroup>
 
+      <CardGroup title={t('clock.zones.title')}>
+        <div className="px-4 py-3 space-y-2.5">
+          <div className="text-[11px] text-[var(--mac-text-secondary)]">
+            {t('clock.zones.desc', { max: MAX_CLOCK_ZONES })}
+          </div>
+          <ClockZonesEditor variant="settings" />
+        </div>
+      </CardGroup>
+
       <CardGroup title="人文问候与自然天气">
         <Row
           label="五时段人文问候语"
@@ -473,7 +484,7 @@ export const ClockPanel: React.FC = () => {
         )}
         <Row
           label="一句话自然语言跨日天气"
-          desc="结合当地日出日落时间，在时钟区展示今日或明日简明天气提示"
+          desc="结合各时钟所绑定城市的日出日落时间，展示对应地区的今日或明日简明天气提示"
         >
           <MacSwitch
             checked={Boolean(clock.showNaturalWeather)}

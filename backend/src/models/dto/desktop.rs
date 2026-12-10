@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     common::{default_true, deserialize_lenient_u32, deserialize_optional_lenient_u32},
-    widgets::WidgetData,
+    widgets::{WeatherCoords, WidgetData},
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -208,6 +208,19 @@ impl Default for IconSettings {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ClockZoneItem {
+    pub id: String,
+    pub timezone: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weather_city: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weather_coords: Option<WeatherCoords>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ClockSettings {
     pub visible: bool,
     pub format24h: bool,
@@ -226,6 +239,8 @@ pub struct ClockSettings {
     pub greeting_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub show_natural_weather: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zones: Option<Vec<ClockZoneItem>>,
 }
 
 impl Default for ClockSettings {
@@ -243,6 +258,7 @@ impl Default for ClockSettings {
             show_greeting: None,
             greeting_name: None,
             show_natural_weather: None,
+            zones: None,
         }
     }
 }

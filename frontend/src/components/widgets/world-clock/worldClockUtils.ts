@@ -1,4 +1,5 @@
 import { type AppLocale, getLocale, t } from '@/i18n';
+import type { ClockZoneItem, WeatherCoords } from '@/types';
 
 export type DialStyle = 'digital' | 'analog';
 
@@ -307,15 +308,156 @@ export const GLOBAL_TIMEZONES: ReadonlyArray<TimezonePresetItem> = [
 ];
 
 export interface ResolvedZonedTime {
+  year: number;
+  month: number;
+  day: number;
+  weekdayIndex: number;
   hour24: number;
   minute: number;
   second: number;
   timeText: string;
   period: string;
+  monthDayLabel: string;
+  weekdayLongLabel: string;
   dateLabel: string;
   dayDiffLabel: string;
   offsetDiffLabel: string;
+  diffMinutes: number;
+  isSameOffsetAsLocal: boolean;
+  resolvedTimeZone: string;
   isDaytime: boolean;
+}
+
+const WEEKDAYS_ZH = ['星期日', '星期一', '星期二', '星期三', '星期四', '星期五', '星期六'] as const;
+const WEEKDAYS_EN = [
+  'Sunday',
+  'Monday',
+  'Tuesday',
+  'Wednesday',
+  'Thursday',
+  'Friday',
+  'Saturday',
+] as const;
+const MONTHS_EN = [
+  'Jan',
+  'Feb',
+  'Mar',
+  'Apr',
+  'May',
+  'Jun',
+  'Jul',
+  'Aug',
+  'Sep',
+  'Oct',
+  'Nov',
+  'Dec',
+] as const;
+
+const REGION_LABELS_ZH: Record<string, string> = {
+  Asia: '亚洲',
+  Europe: '欧洲',
+  America: '美洲',
+  Australia: '大洋洲',
+  Pacific: '太平洋',
+  Africa: '非洲',
+  Atlantic: '大西洋',
+  Indian: '印度洋',
+  Antarctica: '南极洲',
+  Arctic: '北极',
+  Etc: 'UTC / 偏移',
+};
+
+let cachedAllTimezones: ReadonlyArray<TimezonePresetItem> | null = null;
+
+export function getAllSearchableTimezones(): ReadonlyArray<TimezonePresetItem> {
+  if (cachedAllTimezones) return cachedAllTimezones;
+
+  const list: TimezonePresetItem[] = [...GLOBAL_TIMEZONES];
+  const seenTz = new Set<string>(GLOBAL_TIMEZONES.map((item) => item.tz));
+
+  try {
+    const supported =
+      typeof Intl !== 'undefined' &&
+      'supportedValuesOf' in Intl &&
+      typeof Intl.supportedValuesOf === 'function'
+        ? Intl.supportedValuesOf('timeZone')
+        : [];
+    for (const tz of supported) {
+      if (!tz || seenTz.has(tz)) continue;
+      seenTz.add(tz);
+      const segments = tz.split('/');
+      const regionKey = segments[0] ?? '';
+      const cityPart = (segments[segments.length - 1] ?? tz).replace(/_/g, ' ');
+      list.push({
+        label: cityPart,
+        enLabel: cityPart,
+        tz,
+        region: REGION_LABELS_ZH[regionKey] ?? regionKey,
+        keywords: tz.replace(/[_/]/g, ' ').toLowerCase(),
+      });
+    }
+  } catch {
+    // Fallback cleanly to GLOBAL_TIMEZONES if Intl.supportedValuesOf is unavailable
+  }
+
+  cachedAllTimezones = list;
+  return cachedAllTimezones;
+}
+
+export function isValidIanaTimeZone(timezone: string): boolean {
+  const trimmed = timezone.trim();
+  if (!trimmed) return false;
+  if (trimmed === 'local') return true;
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: trimmed });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function resolveClockZoneDisplayLabel(
+  zone: Pick<ClockZoneItem, 'timezone' | 'label'>,
+  locale: AppLocale = getLocale(),
+): string {
+  const custom = zone.label?.trim();
+  if (custom) return custom;
+  const tz = zone.timezone?.trim() || 'local';
+  const preset = GLOBAL_TIMEZONES.find((p) => p.tz === tz);
+  if (preset) {
+    return locale === 'en-US' ? preset.enLabel : preset.label;
+  }
+  if (tz === 'local') {
+    return locale === 'en-US' ? 'Local Time' : '本地时间';
+  }
+  return tz.split('/').pop()?.replace(/_/g, ' ') || tz;
+}
+
+export function resolveEffectiveClockZones(
+  zones: readonly ClockZoneItem[] | undefined,
+  options?: {
+    showNaturalWeather?: boolean;
+    legacyWeatherCity?: string;
+    legacyWeatherCoords?: WeatherCoords;
+  },
+): ClockZoneItem[] {
+  if (Array.isArray(zones) && zones.length > 0) {
+    return [...zones];
+  }
+  const legacyCity = options?.showNaturalWeather ? options.legacyWeatherCity?.trim() : '';
+  const legacyCoords = legacyCity ? options?.legacyWeatherCoords : undefined;
+  return [
+    {
+      id: 'local',
+      timezone: 'local',
+      ...(legacyCity ? { weatherCity: legacyCity } : {}),
+      ...(legacyCoords ? { weatherCoords: legacyCoords } : {}),
+    },
+  ];
+}
+
+export function isSingleLocalDefaultZone(zones: readonly ClockZoneItem[]): boolean {
+  return zones.length === 1 && zones[0].timezone === 'local' && !zones[0].label?.trim();
 }
 
 const ZONED_DTF_CACHE = new Map<string, Intl.DateTimeFormat>();
@@ -361,8 +503,8 @@ const MONTH_NAME_TO_NUMBER: Record<string, number> = {
   dec: 12,
 };
 
-function formatOffsetHoursDiff(diffMinutes: number): string {
-  if (Math.abs(diffMinutes) < 1) return '同城';
+function formatOffsetHoursDiff(diffMinutes: number, locale: AppLocale = 'zh-CN'): string {
+  if (Math.abs(diffMinutes) < 1) return locale === 'en-US' ? 'Local' : '同城';
   const sign = diffMinutes > 0 ? '+' : '-';
   const absHours = Math.abs(diffMinutes) / 60;
   const formatted = Number.isInteger(absHours) ? String(absHours) : absHours.toFixed(1);
@@ -442,7 +584,16 @@ export function resolveZonedTime(
   );
   const targetWallUtc = Date.UTC(year, month - 1, day, hour24, minute);
   const diffMinutes = Math.round((targetWallUtc - localWallUtc) / 60_000);
-  const offsetDiffLabel = formatOffsetHoursDiff(diffMinutes);
+  const isSameOffsetAsLocal = Math.abs(diffMinutes) < 1;
+  const offsetDiffLabel = formatOffsetHoursDiff(diffMinutes, locale);
+
+  const weekdayIndex = new Date(Date.UTC(year, month - 1, day)).getUTCDay();
+  const monthDayLabel =
+    locale === 'en-US'
+      ? `${MONTHS_EN[Math.max(0, Math.min(11, month - 1))]} ${day}`
+      : `${month}月${day}日`;
+  const weekdayLongLabel =
+    locale === 'en-US' ? WEEKDAYS_EN[weekdayIndex] : WEEKDAYS_ZH[weekdayIndex];
 
   const dateLabel =
     locale === 'en-US'
@@ -451,14 +602,23 @@ export function resolveZonedTime(
   const isDaytime = hour24 >= 6 && hour24 < 18;
 
   return {
+    year,
+    month,
+    day,
+    weekdayIndex,
     hour24,
     minute,
     second,
     timeText,
     period,
+    monthDayLabel,
+    weekdayLongLabel,
     dateLabel,
     dayDiffLabel,
     offsetDiffLabel,
+    diffMinutes,
+    isSameOffsetAsLocal,
+    resolvedTimeZone: safeTz,
     isDaytime,
   };
 }

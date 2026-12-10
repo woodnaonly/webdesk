@@ -3,10 +3,13 @@ import assert from 'node:assert/strict';
 import {
   formatClockTime,
   formatLunarShort,
+  formatLunarShortFromYmd,
   formatMonthDay,
   formatWeekday,
   getLunarDate,
+  getLunarDateFromYmd,
 } from '../src/utils/lunar.ts';
+import { sanitizeClockZones } from '../src/store/desktop/configSanitizer.ts';
 
 describe('lunar calendar & clock utilities', () => {
   it('converts base epoch 1900-01-31 to Lunar 1900 正月初一 (庚子鼠年)', () => {
@@ -100,5 +103,48 @@ describe('lunar calendar & clock utilities', () => {
 
     const midnight = new Date(2026, 0, 1, 0, 5, 0);
     assert.deepEqual(formatClockTime(midnight, false, false), { time: '12:05', period: 'AM' });
+  });
+
+  it('computes timezone-independent lunar dates from explicit solar Y/M/D', () => {
+    const info = getLunarDateFromYmd(2024, 2, 10);
+    assert.equal(info.ganZhiYear, '甲辰');
+    assert.equal(info.shortText, '正月初一');
+    assert.equal(formatLunarShortFromYmd(2025, 7, 25), '闰六月初一');
+  });
+
+  it('sanitizes multi-timezone clock zones with max limit, deduplicated IDs, and coordinate checks', () => {
+    const raw = [
+      {
+        id: 'z-1',
+        timezone: 'Asia/Shanghai',
+        label: '  总部  ',
+        weatherCity: '南宁',
+        weatherCoords: { lat: 22.81701, lon: 108.36651 },
+      },
+      {
+        id: 'z-1',
+        timezone: 'America/New_York',
+        weatherCity: '纽约',
+        weatherCoords: { lat: 999, lon: 10 },
+      },
+      {
+        id: 'bad-tz',
+        timezone: 'Invalid Zone!!',
+      },
+      ...Array.from({ length: 10 }, (_, idx) => ({
+        id: `extra-${idx}`,
+        timezone: 'UTC',
+      })),
+    ];
+
+    const sanitized = sanitizeClockZones(raw);
+    assert.ok(sanitized);
+    assert.equal(sanitized.length, 8);
+    assert.equal(sanitized[0].label, '总部');
+    assert.deepEqual(sanitized[0].weatherCoords, { lat: 22.817, lon: 108.3665 });
+    assert.notEqual(sanitized[1].id, 'z-1');
+    assert.equal(sanitized[1].weatherCity, '纽约');
+    assert.equal(sanitized[1].weatherCoords, undefined);
+    assert.equal(sanitizeClockZones([{ id: 'x', timezone: 'bad tz' }]), undefined);
   });
 });

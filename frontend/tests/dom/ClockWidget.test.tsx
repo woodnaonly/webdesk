@@ -1,17 +1,21 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { widgetApi } from '@/api/endpoints';
 import App from '@/App';
 import {
   CLOCK_CLICK_DISTINGUISH_MS,
   CLOCK_DOUBLE_CLICK_RECOVERY_MS,
   ClockWidget,
+  OPEN_CLOCK_ZONES_POPOVER_EVENT,
 } from '@/components/widgets/ClockWidget';
+import { SUN_TIMES_STORAGE_KEY } from '@/components/widgets/weatherCache';
 import { createDefaultDesktopConfig } from '@/data/defaultPresets';
 import { setLocale } from '@/i18n';
 import { useAuthStore } from '@/store/useAuthStore';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
+import type { WeatherResponse } from '@/types';
 
 function resetClockStore(mode: 'widget' | 'minimal') {
   const defaults = createDefaultDesktopConfig();
@@ -236,5 +240,194 @@ describe('ClockWidget single-click calendar vs double-click minimal mode switchi
     await user.dblClick(clockInMinimal);
     expect(useDesktopStore.getState().settings.layout.mode).toBe('widget');
     expect(screen.queryByRole('dialog')).toBeNull();
+  });
+});
+
+function makeMockWeather(city: string, temp: number, maxTemp: number): WeatherResponse {
+  return {
+    city,
+    country: 'Test',
+    lat: 22.82,
+    lon: 108.37,
+    temperature: temp,
+    feelsLike: temp,
+    humidity: 55,
+    windSpeed: 10,
+    weatherCode: 2,
+    conditionText: '多云',
+    icon: 'partly-cloudy',
+    daily: [
+      {
+        date: '2026-12-10',
+        tempMax: maxTemp,
+        tempMin: temp - 4,
+        weatherCode: 2,
+        conditionText: '多云',
+        sunrise: '06:45',
+        sunset: '18:30',
+      },
+      {
+        date: '2026-12-11',
+        tempMax: maxTemp + 2,
+        tempMin: temp - 2,
+        weatherCode: 0,
+        conditionText: '晴',
+        sunrise: '06:46',
+        sunset: '18:31',
+      },
+    ],
+    updatedAt: '2026-12-10T07:00:00Z',
+    isFallback: false,
+  };
+}
+
+describe('ClockWidget multi-timezone & multi-region side-by-side cards', () => {
+  beforeEach(async () => {
+    localStorage.clear();
+    setLocale('zh-CN');
+    resetClockStore('widget');
+    await import('@/components/widgets/CalendarTodoPopover');
+    await import('@/components/widgets/clock/ClockZonesPopover');
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    localStorage.clear();
+    setLocale('zh-CN');
+    vi.restoreAllMocks();
+  });
+
+  it('renders equal side-by-side glass cards with independent weather, keeps sunset sun-times isolated, and stays multi-card in minimal mode', async () => {
+    vi.spyOn(widgetApi, 'getWeather').mockImplementation(async (params) => {
+      if (params?.city === '南宁') return makeMockWeather('南宁', 17, 19);
+      if (params?.city === '纽约') return makeMockWeather('纽约', 5, 8);
+      return makeMockWeather(params?.city || '北京', 12, 16);
+    });
+
+    useDesktopStore.setState((prev) => ({
+      settings: {
+        ...prev.settings,
+        clock: {
+          ...prev.settings.clock,
+          showGreeting: true,
+          showNaturalWeather: true,
+          zones: [
+            {
+              id: 'z-cn',
+              timezone: 'Asia/Shanghai',
+              label: '办公地',
+              weatherCity: '南宁',
+            },
+            {
+              id: 'z-ny',
+              timezone: 'America/New_York',
+              weatherCity: '纽约',
+            },
+            {
+              id: 'z-utc',
+              timezone: 'UTC',
+            },
+          ],
+        },
+      },
+    }));
+
+    const user = userEvent.setup();
+    render(<ClockWidget />);
+
+    expect(screen.getByTestId('clock-multi-zone-strip')).toBeTruthy();
+    const cnCard = screen.getByTestId('clock-zone-card-z-cn');
+    const nyCard = screen.getByTestId('clock-zone-card-z-ny');
+    const utcCard = screen.getByTestId('clock-zone-card-z-utc');
+
+    // Weather resolves independently per card: 南宁 prefixed because label is 办公地; 纽约 matches card label; UTC has no weather
+    await waitFor(() => {
+      expect(cnCard.textContent).toContain('南宁 · 当前多云 17°C');
+      expect(nyCard.textContent).toContain('当前多云 5°C');
+    });
+    expect(nyCard.textContent).not.toContain('纽约 · 当前多云');
+    expect(utcCard.textContent).not.toContain('当前多云');
+
+    // Multi-zone clock weather fetches must NOT overwrite global sunset theme cache
+    expect(localStorage.getItem(SUN_TIMES_STORAGE_KEY)).toBeNull();
+
+    // Changing global widgetData.weatherCity must NOT alter decoupled clock zone weather
+    act(() => {
+      useDesktopStore.getState().setWeatherCity('哈尔滨');
+    });
+    expect(cnCard.textContent).toContain('南宁 · 当前多云 17°C');
+
+    // Double-clicking any card switches to minimal mode while preserving multi-zone cards
+    await user.dblClick(nyCard);
+    expect(useDesktopStore.getState().settings.layout.mode).toBe('minimal');
+    expect(screen.getByTestId('clock-multi-zone-strip')).toBeTruthy();
+  });
+
+  it('opens CalendarTodoPopover targeting the clicked card timezone and supports managing zones via quick popover', async () => {
+    useDesktopStore.setState((prev) => ({
+      settings: {
+        ...prev.settings,
+        clock: {
+          ...prev.settings.clock,
+          showNaturalWeather: false,
+          zones: [
+            { id: 'z-local', timezone: 'local' },
+            { id: 'z-ny', timezone: 'America/New_York' },
+          ],
+        },
+      },
+    }));
+
+    const user = userEvent.setup();
+    render(<ClockWidget />);
+
+    // Single-click New York card opens calendar popover tagged with 纽约
+    const nyCard = screen.getByTestId('clock-zone-card-z-ny');
+    fireEvent.keyDown(nyCard, { key: 'Enter' });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('calendar-timezone-badge').textContent).toBe('纽约');
+    });
+
+    // Open quick multi-zone management popover via hover button
+    const manageBtn = screen.getByTestId('clock-zones-manage-btn');
+    await user.click(manageBtn);
+
+    await waitFor(() => {
+      expect(screen.getByText('多时区与地区')).toBeTruthy();
+    });
+
+    // Add London timezone via quick popover
+    await user.click(screen.getByRole('button', { name: /添加时区/ }));
+    await user.click(screen.getByRole('button', { name: /伦敦/ }));
+
+    expect(useDesktopStore.getState().settings.clock.zones?.length).toBe(3);
+    expect(screen.getByTestId('clock-zone-card-tz-europe-london')).toBeTruthy();
+  });
+
+  it('shows region badge in single-zone mode when configured to a non-local timezone and responds to context menu manage event', async () => {
+    useDesktopStore.setState((prev) => ({
+      settings: {
+        ...prev.settings,
+        clock: {
+          ...prev.settings.clock,
+          showNaturalWeather: false,
+          zones: [{ id: 'z-tokyo', timezone: 'Asia/Tokyo' }],
+        },
+      },
+    }));
+
+    render(<ClockWidget />);
+
+    expect(screen.queryByTestId('clock-multi-zone-strip')).toBeNull();
+    expect(screen.getByTestId('clock-single-region-badge').textContent).toContain('东京');
+
+    act(() => {
+      window.dispatchEvent(new CustomEvent(OPEN_CLOCK_ZONES_POPOVER_EVENT));
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('多时区与地区')).toBeTruthy();
+    });
   });
 });

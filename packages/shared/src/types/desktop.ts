@@ -6,7 +6,7 @@ import {
   type WidgetType,
   isWidgetType,
 } from '../constants.ts';
-import type { TranslateEngine, WidgetConfigMap, WidgetData } from './widgets.ts';
+import type { TranslateEngine, WeatherCoords, WidgetConfigMap, WidgetData } from './widgets.ts';
 
 export interface TileShellStyle {
   opacity?: number;
@@ -191,6 +191,20 @@ export interface IconSettings {
   maxWidth: number;
 }
 
+export const MAX_CLOCK_ZONES = 8 as const;
+
+export interface ClockZoneItem {
+  id: string;
+  /** 'local' or IANA timezone identifier (e.g. 'Asia/Tokyo', 'America/New_York', 'UTC') */
+  timezone: string;
+  /** Optional custom display name */
+  label?: string;
+  /** Optional independent weather city bound to this clock zone */
+  weatherCity?: string;
+  /** Optional coordinates paired with weatherCity */
+  weatherCoords?: WeatherCoords;
+}
+
 export interface ClockSettings {
   visible: boolean;
   format24h: boolean;
@@ -204,6 +218,8 @@ export interface ClockSettings {
   showGreeting?: boolean;
   greetingName?: string;
   showNaturalWeather?: boolean;
+  /** Optional ordered list of multi-timezone / multi-region clock entries (1..8) */
+  zones?: ClockZoneItem[];
 }
 
 export type WallpaperType = 'image' | 'solid' | 'gradient' | 'bing';

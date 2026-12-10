@@ -93,9 +93,13 @@ export interface LunarDateInfo {
   shortText: string;
 }
 
-export function getLunarDate(date: Date = new Date()): LunarDateInfo {
+export function getLunarDateFromYmd(
+  solarYear: number,
+  solarMonth1To12: number,
+  solarDay: number,
+): LunarDateInfo {
   const baseUtc = Date.UTC(1900, 0, 31);
-  const targetUtc = Date.UTC(date.getFullYear(), date.getMonth(), date.getDate());
+  const targetUtc = Date.UTC(solarYear, solarMonth1To12 - 1, solarDay);
   let offset = Math.floor((targetUtc - baseUtc) / 86_400_000);
 
   if (offset < 0) {
@@ -162,6 +166,18 @@ export function getLunarDate(date: Date = new Date()): LunarDateInfo {
     dayText,
     shortText: `${monthText}${dayText}`,
   };
+}
+
+export function getLunarDate(date: Date = new Date()): LunarDateInfo {
+  return getLunarDateFromYmd(date.getFullYear(), date.getMonth() + 1, date.getDate());
+}
+
+export function formatLunarShortFromYmd(
+  solarYear: number,
+  solarMonth1To12: number,
+  solarDay: number,
+): string {
+  return getLunarDateFromYmd(solarYear, solarMonth1To12, solarDay).shortText;
 }
 
 export function formatLunarShort(date: Date = new Date()): string {

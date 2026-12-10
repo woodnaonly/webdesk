@@ -23,6 +23,7 @@ pub const MAX_NOTES: usize = 1_000;
 pub const MAX_POMODORO_HISTORY_DAYS: usize = 5_000;
 pub const MAX_EXTENSION_PROFILES: usize = 20;
 pub const MAX_EXTENSION_PROFILE_IDS: usize = 200;
+pub const MAX_CLOCK_ZONES: usize = 8;
 pub const MAX_DESKTOP_ITEM_DESCRIPTION_CHARS: usize = 160;
 pub const MAX_SEARCH_ENGINE_BANG_CHARS: usize = 12;
 pub const MAX_JSON_VALUE_DEPTH: usize = 16;
@@ -503,6 +504,46 @@ pub fn validate_desktop_config_with_origins(
     if let Some(ref greeting_name) = config.settings.clock.greeting_name {
         if greeting_name.chars().count() > 64 {
             return Err("问候语昵称长度不能超过 64 个字符".to_string());
+        }
+    }
+
+    if let Some(ref zones) = config.settings.clock.zones {
+        if zones.len() > MAX_CLOCK_ZONES {
+            return Err(format!("多时区时钟数量不能超过 {} 个", MAX_CLOCK_ZONES));
+        }
+        for zone in zones {
+            let id_trimmed = zone.id.trim();
+            if id_trimmed.is_empty() || id_trimmed.chars().count() > 64 {
+                return Err("时区条目 ID 长度必须在 1~64 个字符之间".to_string());
+            }
+            let tz_trimmed = zone.timezone.trim();
+            if tz_trimmed.is_empty()
+                || tz_trimmed.len() > 64
+                || !tz_trimmed
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'+'))
+            {
+                return Err("时区标识符格式无效，请使用合法的 IANA 时区或 local".to_string());
+            }
+            if let Some(ref label) = zone.label {
+                if label.chars().count() > 40 {
+                    return Err("时区自定义名称长度不能超过 40 个字符".to_string());
+                }
+            }
+            if let Some(ref weather_city) = zone.weather_city {
+                if weather_city.chars().count() > 64 {
+                    return Err("时区天气城市名称长度不能超过 64 个字符".to_string());
+                }
+            }
+            if let Some(ref coords) = zone.weather_coords {
+                if !coords.lat.is_finite()
+                    || !coords.lon.is_finite()
+                    || !(-90.0..=90.0).contains(&coords.lat)
+                    || !(-180.0..=180.0).contains(&coords.lon)
+                {
+                    return Err("时区天气经纬度坐标超出有效范围".to_string());
+                }
+            }
         }
     }
 
@@ -1043,5 +1084,87 @@ mod tests {
         let mut bad_size = parsed;
         bad_size.settings.color.as_mut().unwrap().folder_text_size = Some(4);
         assert!(bad_size.validate().is_err());
+    }
+
+    #[test]
+    fn clock_zones_roundtrip_and_validate_limits_timezone_and_coords() {
+        let presets =
+            load_presets_file("../docs/presets.json").expect("docs/presets.json should parse");
+        let base = default_desktop_config_from_presets(&presets);
+        let mut val = serde_json::to_value(&base).expect("serialize base config");
+        val["settings"]["clock"]["zones"] = json!([
+            {
+                "id": "z-local",
+                "timezone": "local",
+                "label": "南宁本地",
+                "weatherCity": "南宁",
+                "weatherCoords": { "lat": 22.817, "lon": 108.3665 }
+            },
+            {
+                "id": "z-tokyo",
+                "timezone": "Asia/Tokyo",
+                "weatherCity": "东京",
+                "weatherCoords": { "lat": 35.6895, "lon": 139.6917 }
+            },
+            {
+                "id": "z-utc",
+                "timezone": "UTC"
+            }
+        ]);
+
+        let parsed: DesktopConfig =
+            serde_json::from_value(val).expect("clock zones must deserialize");
+        assert!(parsed.validate().is_ok());
+
+        let roundtrip = serde_json::to_value(&parsed).expect("reserialize config");
+        assert_eq!(
+            roundtrip["settings"]["clock"]["zones"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+        assert_eq!(
+            roundtrip["settings"]["clock"]["zones"][0]["weatherCity"],
+            "南宁"
+        );
+        assert!(roundtrip["settings"]["clock"]["zones"][2]
+            .get("weatherCity")
+            .is_none());
+
+        // Reject exceeding MAX_CLOCK_ZONES (8)
+        let mut too_many = parsed.clone();
+        too_many.settings.clock.zones = Some(
+            (0..=super::MAX_CLOCK_ZONES)
+                .map(|i| crate::models::dto::ClockZoneItem {
+                    id: format!("z-{i}"),
+                    timezone: "UTC".to_string(),
+                    label: None,
+                    weather_city: None,
+                    weather_coords: None,
+                })
+                .collect(),
+        );
+        assert!(too_many.validate().is_err());
+
+        // Reject unsafe/invalid timezone string
+        let mut bad_tz = parsed.clone();
+        bad_tz.settings.clock.zones.as_mut().unwrap()[0].timezone =
+            "Asia/Tokyo; alert(1)".to_string();
+        assert!(bad_tz.validate().is_err());
+
+        // Reject overly long label
+        let mut bad_label = parsed.clone();
+        bad_label.settings.clock.zones.as_mut().unwrap()[0].label = Some("a".repeat(41));
+        assert!(bad_label.validate().is_err());
+
+        // Reject out-of-range weather coords
+        let mut bad_coords = parsed;
+        bad_coords.settings.clock.zones.as_mut().unwrap()[0].weather_coords =
+            Some(crate::models::dto::WeatherCoords {
+                lat: 91.0,
+                lon: 108.3,
+            });
+        assert!(bad_coords.validate().is_err());
     }
 }

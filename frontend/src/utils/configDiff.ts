@@ -54,18 +54,29 @@ function formatNameListPreview(names: readonly string[], limit = 3): string {
   return names.length > limit ? `${shown} 等 ${names.length} 项` : shown;
 }
 
-function shallowEqualRecord(a: unknown, b: unknown): boolean {
+function deepEqualValue(a: unknown, b: unknown): boolean {
   if (a === b) return true;
   if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (!deepEqualValue(a[i], b[i])) return false;
+    }
+    return true;
+  }
   const recA = a as Record<string, unknown>;
   const recB = b as Record<string, unknown>;
   const keysA = Object.keys(recA);
   const keysB = Object.keys(recB);
   if (keysA.length !== keysB.length) return false;
   for (const k of keysA) {
-    if (recA[k] !== recB[k]) return false;
+    if (!Object.hasOwn(recB, k) || !deepEqualValue(recA[k], recB[k])) return false;
   }
   return true;
+}
+
+function shallowEqualRecord(a: unknown, b: unknown): boolean {
+  return deepEqualValue(a, b);
 }
 
 /**

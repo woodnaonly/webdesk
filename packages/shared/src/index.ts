@@ -167,6 +167,7 @@ export {
   sanitizeIconCandidateUrl,
   validateAndNormalizeWebUrl,
 } from './urlSecurity.ts';
+export { MAX_CLOCK_ZONES } from './types/desktop.ts';
 export type {
   AdminAuditLogItem,
   AdminAuditLogsListResponse,

@@ -14,6 +14,7 @@ import {
 import { useDesktopStore } from '@/store/useDesktopStore';
 import type { TodoItem } from '@/types';
 import { formatWeekday, getLunarDate, type LunarDateInfo } from '@/utils/lunar';
+import { resolveZonedTime } from './world-clock/worldClockUtils';
 import { ActionPopover } from './ActionPopover';
 import {
   PRIORITY_META,
@@ -28,6 +29,19 @@ export interface CalendarTodoPopoverProps {
   onClose: () => void;
   onBackdropClick?: (e: React.MouseEvent<HTMLDivElement>) => void;
   anchorEl: HTMLElement | null;
+  /** Optional IANA timezone (or 'local') for determining 'today' in the calendar */
+  timezone?: string;
+  /** Optional region/timezone label shown in header badge */
+  timezoneLabel?: string;
+}
+
+function getTodayDateForTimezone(timezone?: string): Date {
+  const now = new Date();
+  if (!timezone || timezone === 'local') {
+    return new Date(now.getFullYear(), now.getMonth(), now.getDate(), 12, 0, 0);
+  }
+  const zoned = resolveZonedTime(now, timezone, true, false);
+  return new Date(zoned.year, zoned.month - 1, zoned.day, 12, 0, 0);
 }
 
 const WEEKDAY_HEADERS = ['一', '二', '三', '四', '五', '六', '日'] as const;
@@ -208,24 +222,30 @@ export const CalendarTodoPopover: React.FC<CalendarTodoPopoverProps> = ({
   onClose,
   onBackdropClick,
   anchorEl,
+  timezone,
+  timezoneLabel,
 }) => {
   const todos = useDesktopStore((s) => s.widgetData.todos);
   const toggleTodo = useDesktopStore((s) => s.toggleTodo);
   const updateTodo = useDesktopStore((s) => s.updateTodo);
   const deleteTodo = useDesktopStore((s) => s.deleteTodo);
 
-  const [today, setToday] = useState(() => new Date());
-  useEffect(() => {
-    if (open) {
-      setToday(new Date());
-    }
-  }, [open]);
+  const [today, setToday] = useState(() => getTodayDateForTimezone(timezone));
   const [viewYear, setViewYear] = useState(() => today.getFullYear());
   const [viewMonth, setViewMonth] = useState(() => today.getMonth());
   const [selectedDate, setSelectedDate] = useState<Date>(() => today);
   const [filterBySelectedDate, setFilterBySelectedDate] = useState(false);
   const [todoInput, setTodoInput] = useState('');
   const [priority, setPriority] = useState<NonNullable<TodoItem['priority']>>('medium');
+
+  useEffect(() => {
+    if (!open) return;
+    const nextToday = getTodayDateForTimezone(timezone);
+    setToday(nextToday);
+    setViewYear(nextToday.getFullYear());
+    setViewMonth(nextToday.getMonth());
+    setSelectedDate(nextToday);
+  }, [open, timezone]);
 
   const todayYmd = useMemo(() => formatLocalDateYmd(today), [today]);
   const selectedYmd = useMemo(() => formatLocalDateYmd(selectedDate), [selectedDate]);
@@ -281,10 +301,11 @@ export const CalendarTodoPopover: React.FC<CalendarTodoPopoverProps> = ({
   };
 
   const handleJumpToday = () => {
-    const now = new Date();
-    setViewYear(now.getFullYear());
-    setViewMonth(now.getMonth());
-    setSelectedDate(now);
+    const nextToday = getTodayDateForTimezone(timezone);
+    setToday(nextToday);
+    setViewYear(nextToday.getFullYear());
+    setViewMonth(nextToday.getMonth());
+    setSelectedDate(nextToday);
   };
 
   const handleAddTodo = (e: React.FormEvent) => {
@@ -316,11 +337,19 @@ export const CalendarTodoPopover: React.FC<CalendarTodoPopoverProps> = ({
     >
       {/* Top Bar */}
       <div className="flex items-center justify-between px-4 py-2.5 border-b border-white/12 bg-white/[0.03] shrink-0">
-        <div className="flex items-center gap-2">
-          <CalendarIcon className="w-4 h-4 text-sky-400" />
-          <span className="text-sm font-semibold tracking-wide">
+        <div className="flex items-center gap-2 min-w-0">
+          <CalendarIcon className="w-4 h-4 text-sky-400 shrink-0" />
+          <span className="text-sm font-semibold tracking-wide shrink-0">
             {viewYear}年 {viewMonth + 1}月
           </span>
+          {timezoneLabel && (
+            <span
+              data-testid="calendar-timezone-badge"
+              className="px-1.5 py-0.5 rounded-full bg-sky-500/20 text-sky-200 border border-sky-400/25 text-[10px] font-medium truncate max-w-[120px]"
+            >
+              {timezoneLabel}
+            </span>
+          )}
           {selectedCell && (
             <span className="hidden sm:inline-flex items-center gap-1.5 text-[11px] text-white/65 ml-1">
               <span>·</span>
