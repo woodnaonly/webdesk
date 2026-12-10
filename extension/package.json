@@ -1,7 +1,7 @@
 {
   "name": "webdesk-chrome-extension",
   "private": true,
-  "version": "2.1.0",
+  "version": "2.1.1",
   "type": "module",
   "description": "WebDesk 云桌面浏览器配套扩展（Chrome / Edge / Firefox Manifest V3）",
   "scripts": {
