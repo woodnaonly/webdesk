@@ -8,7 +8,6 @@ import {
   type AdminCreateInvitesResponse,
   type AdminDbOptimizeResult,
   type AdminDeleteInviteResponse,
-  type AdminDeleteUserInput,
   type AdminDirectoryCategoriesListResponse,
   type AdminDirectoryCategory,
   type AdminDirectoryCategoryInput,
@@ -154,10 +153,9 @@ export const adminApi = {
       },
     ),
 
-  deleteUser: (id: string, input: AdminDeleteUserInput) =>
+  deleteUser: (id: string) =>
     apiRequest<{ deleted: boolean; id?: string }>(`/admin/users/${encodeURIComponent(id)}`, {
       method: 'DELETE',
-      body: input,
     }),
 
   // Sessions
@@ -372,10 +370,10 @@ export const adminApi = {
       timeoutMs: 60_000,
     }),
 
-  exportDatabaseBackup: async (adminPassword: string): Promise<BackupDownloadResult> => {
+  exportDatabaseBackup: async (): Promise<BackupDownloadResult> => {
     const path = '/admin/maintenance/backup';
     const url = buildApiUrl(path);
-    const headers = new Headers({ 'Content-Type': 'application/json' });
+    const headers = new Headers();
     const hadToken = attachAuthHeader(headers);
 
     const controller = new AbortController();
@@ -385,7 +383,6 @@ export const adminApi = {
         method: 'POST',
         credentials: 'include',
         headers,
-        body: JSON.stringify({ adminPassword }),
         signal: controller.signal,
       });
 

@@ -139,6 +139,7 @@ export const EXTENSION_STORAGE_KEYS = {
   FEEDBACK_BADGE_TS: 'webdesk_feedback_badge_ts',
   POPUP_HEALTH_CACHE: 'webdesk_popup_health_cache_v1',
   CONTEXT_MENU_SIGNATURE: 'webdesk_ctx_menu_sig_v1',
+  CONTEXT_MENU_ENABLED: 'webdesk_ext_context_menu_enabled',
   LOCALE: 'webdesk_locale_v1',
 } as const;
 
@@ -150,6 +151,10 @@ export type ExtensionAuthStorageMode = 'local' | 'session';
 
 export function normalizeExtensionAuthStorageMode(value: unknown): ExtensionAuthStorageMode {
   return value === 'session' ? 'session' : 'local';
+}
+
+export function normalizeExtensionContextMenuEnabled(value: unknown): boolean {
+  return value !== false;
 }
 
 export const SUPPORTED_LOCALES = ['zh-CN', 'en-US'] as const;

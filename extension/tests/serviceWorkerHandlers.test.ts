@@ -1099,6 +1099,94 @@ describe('Extension MV3 Service Worker Event Handlers', () => {
     assert.equal(ignored.ok, false);
     assert.equal(ignored.reason, 'ignored');
   });
+
+  it('clears and suppresses context menus when CONTEXT_MENU_ENABLED is false and restores live on toggle', async () => {
+    let contextMenuEnabled = false;
+    let persistedSig: string | null = null;
+    let removeAllCalls = 0;
+    const createdIds: string[] = [];
+
+    const controller = createServiceWorkerController({
+      hasContextMenusCreate: () => true,
+      readStoredContextMenuEnabled: async () => contextMenuEnabled,
+      readStoredMeta: async () => ({
+        pages: [{ id: 'p-main', name: '主页', folders: [] }],
+      }),
+      readStoredLocale: async () => 'zh-CN',
+      getPersistedMenuSignature: async () => persistedSig,
+      setPersistedMenuSignature: async (sig) => {
+        persistedSig = sig;
+      },
+      clearPersistedMenuSignature: async () => {
+        persistedSig = null;
+      },
+      removeAllContextMenus: async () => {
+        removeAllCalls += 1;
+        createdIds.length = 0;
+      },
+      createContextMenuItem: async (def) => {
+        createdIds.push(def.id);
+        return true;
+      },
+      syncPendingBadge: async () => undefined,
+    });
+
+    // 1. Lifecycle init while disabled clears menus, persists '__disabled__', and creates 0 items
+    await controller.handleLifecycleInit();
+    assert.equal(removeAllCalls, 1);
+    assert.equal(createdIds.length, 0);
+    assert.equal(persistedSig, '__disabled__');
+    assert.equal(computeContextMenuPagesSignature([], 'zh-CN', false), '__disabled__');
+
+    // 2. Meta or locale updates while disabled stay deduped without rebuilding or calling removeAll
+    const metaUpdateWhileDisabled = await controller.handleStorageChanged(
+      {
+        [EXTENSION_STORAGE_KEYS.META]: {
+          newValue: {
+            pages: [
+              { id: 'p-1', name: '工作', folders: [] },
+              { id: 'p-2', name: '学习', folders: [] },
+            ],
+          },
+        },
+      },
+      'local',
+    );
+    assert.equal(metaUpdateWhileDisabled.rebuiltMenu, false);
+    assert.equal(removeAllCalls, 1);
+    assert.equal(createdIds.length, 0);
+
+    // 3. Toggling CONTEXT_MENU_ENABLED -> true via storage.onChanged immediately rebuilds full menus
+    contextMenuEnabled = true;
+    const reenabledOutcome = await controller.handleStorageChanged(
+      {
+        [EXTENSION_STORAGE_KEYS.CONTEXT_MENU_ENABLED]: { oldValue: false, newValue: true },
+      },
+      'local',
+    );
+    assert.equal(reenabledOutcome.rebuiltMenu, true);
+    assert.equal(removeAllCalls, 2);
+    assert.ok(createdIds.includes(MENU_ID_ADD_PAGE));
+    assert.ok(createdIds.includes(MENU_ID_ADD_LINK));
+    assert.ok(createdIds.includes(MENU_ID_CLIP_NOTE));
+    assert.ok(createdIds.includes(MENU_ID_CLIP_TODO));
+    assert.notEqual(persistedSig, '__disabled__');
+
+    // 4. Toggling CONTEXT_MENU_ENABLED -> false via storage.onChanged immediately wipes all menus
+    contextMenuEnabled = false;
+    const disabledAgain = await controller.handleStorageChanged(
+      {
+        [EXTENSION_STORAGE_KEYS.CONTEXT_MENU_ENABLED]: { oldValue: true, newValue: false },
+      },
+      'local',
+    );
+    assert.equal(disabledAgain.rebuiltMenu, true);
+    assert.equal(removeAllCalls, 3);
+    assert.equal(createdIds.length, 0);
+    assert.equal(persistedSig, '__disabled__');
+
+    controller.dispose();
+  });
 });
 
 afterEach(() => {

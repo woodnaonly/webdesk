@@ -26,6 +26,7 @@ import { TodoItemRow } from './todo/TodoItemRow';
 export interface CalendarTodoPopoverProps {
   open: boolean;
   onClose: () => void;
+  onBackdropClick?: (e: React.MouseEvent<HTMLDivElement>) => void;
   anchorEl: HTMLElement | null;
 }
 
@@ -205,6 +206,7 @@ function buildMonthGrid(viewYear: number, viewMonth0: number, today: Date): Cale
 export const CalendarTodoPopover: React.FC<CalendarTodoPopoverProps> = ({
   open,
   onClose,
+  onBackdropClick,
   anchorEl,
 }) => {
   const todos = useDesktopStore((s) => s.widgetData.todos);
@@ -305,6 +307,7 @@ export const CalendarTodoPopover: React.FC<CalendarTodoPopoverProps> = ({
     <ActionPopover
       open={open}
       onClose={onClose}
+      onBackdropClick={onBackdropClick}
       anchorEl={anchorEl}
       width={620}
       maxHeight={480}

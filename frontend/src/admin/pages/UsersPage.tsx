@@ -170,7 +170,7 @@ export const UsersPage: React.FC<UsersPageProps> = ({ initialQuery = '', onInspe
     setPendingAction(action);
   };
 
-  const executePendingAction = async (adminPassword: string) => {
+  const executePendingAction = async () => {
     if (!pendingAction) return;
     const target = pendingAction.user;
     switch (pendingAction.kind) {
@@ -191,7 +191,6 @@ export const UsersPage: React.FC<UsersPageProps> = ({ initialQuery = '', onInspe
       case 'role':
         await adminApi.updateUser(target.id, {
           role: target.role === 'admin' ? 'user' : 'admin',
-          adminPassword,
         });
         toast.success(t('users.roleSuccess', { username: target.username }));
         break;
@@ -201,12 +200,11 @@ export const UsersPage: React.FC<UsersPageProps> = ({ initialQuery = '', onInspe
         }
         await adminApi.resetUserPassword(target.id, {
           newPassword,
-          adminPassword,
         });
         toast.success(t('users.resetPwdSuccess', { username: target.username }));
         break;
       case 'delete':
-        await adminApi.deleteUser(target.id, { adminPassword });
+        await adminApi.deleteUser(target.id);
         toast.success(t('users.deleteSuccess', { username: target.username }));
         if (detailUserId === target.id) setDetailUserId(null);
         break;
@@ -679,15 +677,10 @@ export const UsersPage: React.FC<UsersPageProps> = ({ initialQuery = '', onInspe
                     : t('users.deleteDesc')
           }
           danger={pendingAction.kind !== 'enable'}
-          requireAdminPassword={
-            pendingAction.kind === 'role' ||
-            pendingAction.kind === 'resetPassword' ||
-            pendingAction.kind === 'delete'
-          }
           requireConfirmText={
             pendingAction.kind === 'delete' ? pendingAction.user.username : undefined
           }
-          onConfirm={({ adminPassword }) => executePendingAction(adminPassword)}
+          onConfirm={() => executePendingAction()}
         >
           {pendingAction.kind === 'disable' && (
             <div className="space-y-1.5">

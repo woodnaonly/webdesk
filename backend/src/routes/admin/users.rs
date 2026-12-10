@@ -13,15 +13,14 @@ use crate::{
     error::{AppError, AppJson, AppQuery, AppResult},
     middleware::{AdminUser, ClientIp},
     models::{
-        AdminDeleteUserInput, AdminPaginatedResponse, AdminResetPasswordInput, AdminSessionItem,
-        AdminUpdateUserInput, AdminUserConfigMeta, AdminUserDetailResponse, AdminUserSummary,
-        ApiResponse, AppState, DeleteIdResponse, RevokeOtherSessionsResponse, UserRow,
-        ARGON2_ACQUIRE_TIMEOUT,
+        AdminPaginatedResponse, AdminResetPasswordInput, AdminSessionItem, AdminUpdateUserInput,
+        AdminUserConfigMeta, AdminUserDetailResponse, AdminUserSummary, ApiResponse, AppState,
+        DeleteIdResponse, RevokeOtherSessionsResponse, UserRow, ARGON2_ACQUIRE_TIMEOUT,
     },
     routes::auth::{validate_optional_email, validate_password},
 };
 
-use super::{clamp_pagination, escape_like_pattern, record_audit_tx, verify_admin_password};
+use super::{clamp_pagination, escape_like_pattern, record_audit_tx};
 
 const MAX_DISABLED_REASON_CHARS: usize = 256;
 
@@ -424,37 +423,6 @@ pub async fn patch_user(
         None => None,
     };
 
-    // Pre-check current role on read_db to run Argon2 sudo password check OUTSIDE SQLite write lock.
-    let existing_preview: Option<(String, Option<String>)> =
-        sqlx::query_as("SELECT role, disabled_at FROM users WHERE id = ?1 LIMIT 1")
-            .bind(target_id)
-            .fetch_optional(&state.read_db)
-            .await?;
-
-    let Some((preview_role, _)) = existing_preview else {
-        return Err(AppError::NotFound("用户不存在".to_string()));
-    };
-
-    let mut password_verified = false;
-    let role_is_changing_preview = validated_role
-        .as_deref()
-        .is_some_and(|new_role| new_role != preview_role);
-
-    if role_is_changing_preview {
-        let Some(ref admin_pwd) = req.admin_password else {
-            return Err(AppError::validation_failed(
-                "修改用户角色需要提供管理员当前密码",
-            ));
-        };
-        if admin_pwd.is_empty() {
-            return Err(AppError::validation_failed(
-                "修改用户角色需要提供管理员当前密码",
-            ));
-        }
-        verify_admin_password(&state, &admin, &client_ip, admin_pwd).await?;
-        password_verified = true;
-    }
-
     let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
 
     let target: UserRow = sqlx::query_as(
@@ -478,12 +446,6 @@ pub async fn patch_user(
     let was_disabled = target.disabled_at.is_some();
 
     let next_role = validated_role.unwrap_or_else(|| old_role.clone());
-    if next_role != old_role && !password_verified {
-        let _ = tx.rollback().await;
-        return Err(AppError::validation_failed(
-            "修改用户角色需要提供管理员当前密码",
-        ));
-    }
 
     let next_disabled = req.disabled.unwrap_or(was_disabled);
 
@@ -676,7 +638,6 @@ pub async fn reset_user_password(
         return Err(AppError::NotFound("用户不存在".to_string()));
     }
 
-    verify_admin_password(&state, &admin, &client_ip, &req.admin_password).await?;
     validate_password(&req.new_password)?;
 
     let target_exists: Option<String> =
@@ -767,7 +728,6 @@ pub async fn delete_user(
     client_ip: ClientIp,
     admin: AdminUser,
     AxumPath(raw_id): AxumPath<String>,
-    AppJson(req): AppJson<AdminDeleteUserInput>,
 ) -> AppResult<Json<ApiResponse<DeleteIdResponse>>> {
     let target_id = raw_id.trim();
     if target_id.is_empty() {
@@ -779,8 +739,6 @@ pub async fn delete_user(
             "不能删除当前登录的管理员账号",
         ));
     }
-
-    verify_admin_password(&state, &admin, &client_ip, &req.admin_password).await?;
 
     let now = db::utc_now_rfc3339();
     let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;

@@ -64,6 +64,10 @@ function installOptionsChromeMock(options?: {
     },
   );
 
+  const storageListeners = new Set<
+    (changes: Record<string, { oldValue?: unknown; newValue?: unknown }>, areaName: string) => void
+  >();
+
   const chromeObj = {
     runtime: {
       id: 'ext-options-dom-test',
@@ -137,14 +141,48 @@ function installOptionsChromeMock(options?: {
         }),
       },
       onChanged: {
-        addListener: vi.fn(),
-        removeListener: vi.fn(),
+        addListener: vi.fn(
+          (
+            fn: (
+              changes: Record<string, { oldValue?: unknown; newValue?: unknown }>,
+              areaName: string,
+            ) => void,
+          ) => {
+            storageListeners.add(fn);
+          },
+        ),
+        removeListener: vi.fn(
+          (
+            fn: (
+              changes: Record<string, { oldValue?: unknown; newValue?: unknown }>,
+              areaName: string,
+            ) => void,
+          ) => {
+            storageListeners.delete(fn);
+          },
+        ),
       },
     },
   };
 
+  const emitStorageChange = (
+    changes: Record<string, { oldValue?: unknown; newValue?: unknown }>,
+    areaName = 'local',
+  ) => {
+    for (const fn of storageListeners) {
+      fn(changes, areaName);
+    }
+  };
+
   (globalThis as unknown as { chrome?: unknown }).chrome = chromeObj;
-  return { localStore, sessionStore, containsPermMock, requestPermMock, removePermMock };
+  return {
+    localStore,
+    sessionStore,
+    containsPermMock,
+    requestPermMock,
+    removePermMock,
+    emitStorageChange,
+  };
 }
 
 describe('Extension OptionsApp DOM interactions & A11y', () => {
@@ -375,5 +413,44 @@ describe('Extension OptionsApp DOM interactions & A11y', () => {
     fireEvent.click(screen.getByRole('button', { name: /清除登录凭证/ }));
     fireEvent.click(screen.getByRole('button', { name: /确认清除/ }));
     await screen.findByText(/远端会话撤销请求未成功/);
+  });
+
+  it('toggles browser context menu preference in Options and syncs external storage updates live', async () => {
+    const { localStore, emitStorageChange } = installOptionsChromeMock({
+      localInitial: {
+        [EXTENSION_STORAGE_KEYS.SERVER_URL]: DEFAULT_OFFICIAL_SERVER_URL,
+      },
+      containsHostPermission: true,
+    });
+
+    render(<OptionsApp />);
+
+    const toggle = (await screen.findByLabelText(
+      '在浏览器右键菜单中显示 WebDesk',
+    )) as HTMLInputElement;
+    expect(toggle.checked).toBe(true);
+    expect(screen.getByText('已显示')).toBeTruthy();
+
+    // Turn off context menu from Options page
+    fireEvent.click(toggle);
+    await waitFor(() => {
+      expect(localStore.get(EXTENSION_STORAGE_KEYS.CONTEXT_MENU_ENABLED)).toBe(false);
+      expect(toggle.checked).toBe(false);
+      expect(screen.getByText('已隐藏')).toBeTruthy();
+    });
+    await screen.findByText(/已隐藏浏览器右键菜单中的所有 WebDesk 入口/);
+
+    // External update (e.g. from desktop SettingsModal) re-enables context menu live
+    localStore.set(EXTENSION_STORAGE_KEYS.CONTEXT_MENU_ENABLED, true);
+    emitStorageChange(
+      {
+        [EXTENSION_STORAGE_KEYS.CONTEXT_MENU_ENABLED]: { oldValue: false, newValue: true },
+      },
+      'local',
+    );
+    await waitFor(() => {
+      expect(toggle.checked).toBe(true);
+      expect(screen.getByText('已显示')).toBeTruthy();
+    });
   });
 });

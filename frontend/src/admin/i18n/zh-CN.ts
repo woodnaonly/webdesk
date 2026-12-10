@@ -99,9 +99,6 @@ export const adminZhCN = {
   'auth.networkErrorDesc': '校验管理员身份时发生网络或服务端异常，请确认后端服务运行正常后重试。',
 
   // Danger Confirm Modal
-  'danger.adminPasswordLabel': '当前管理员密码（二次验证）',
-  'danger.adminPasswordPlaceholder': '请输入当前登录管理员密码以确认高危操作',
-  'danger.adminPasswordRequired': '请输入当前管理员密码',
   'danger.confirmTextLabel': '请输入 "{keyword}" 以确认操作',
   'danger.confirmTextMismatch': '输入内容不匹配，请输入 "{keyword}"',
 
@@ -189,8 +186,7 @@ export const adminZhCN = {
   'users.enableDesc': '恢复后该用户可重新登录并使用云桌面服务。',
   'users.enableSuccess': '已恢复启用用户 @{username}',
   'users.roleTitle': '变更用户角色：@{username}',
-  'users.roleDescPromote':
-    '确认将 @{username} 提升为系统管理员？该操作需要二次验证您的管理员密码。',
+  'users.roleDescPromote': '确认将 @{username} 提升为系统管理员？',
   'users.roleDescDemote': '确认将 @{username} 降级为普通用户？降权后会立即吊销其现有会话。',
   'users.roleSuccess': '已更新 @{username} 的角色',
   'users.resetPwdTitle': '重置用户密码：@{username}',
@@ -432,11 +428,9 @@ export const adminZhCN = {
   'system.dbOptimizeSuccess':
     '维护完成：清理缓存 {cache}、分享 {shares}、会话 {sessions}，WAL 与统计信息已优化',
   'system.backupBtn': '导出 SQLite 在线快照',
-  'system.backupDesc':
-    '通过 VACUUM INTO 在隔离临时目录生成一致性数据库快照并直接下载（需二次验密）。',
+  'system.backupDesc': '通过 VACUUM INTO 在隔离临时目录生成一致性数据库快照并直接下载。',
   'system.backupTitle': '导出全量 SQLite 数据库快照',
-  'system.backupConfirmDesc':
-    '该快照包含全站用户与配置数据，请妥善保管下载文件。请输入当前管理员密码确认。',
+  'system.backupConfirmDesc': '该快照包含全站用户与配置数据，请妥善保管下载文件。确认立即导出？',
   'system.backupSuccess': '数据库快照已开始下载：{filename}',
   'system.readonlyTitle': '只读运行时环境配置（脱敏展示）',
   'system.readonlyDesc': '安全密钥与基础网络参数仅可通过环境变量与容器配置调整，严禁在线修改。',

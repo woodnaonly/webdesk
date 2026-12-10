@@ -5,6 +5,7 @@ import {
   type ExtensionAuthStorageMode,
   type ExtensionMetadata,
   normalizeExtensionAuthStorageMode,
+  normalizeExtensionContextMenuEnabled,
 } from '@webdesk/shared/contracts';
 import { normalizeServerBaseUrl } from '@webdesk/shared/url';
 import {
@@ -50,6 +51,7 @@ import {
   revokeOptionalHostOriginPattern,
   revokeRemoteSessionBestEffort,
   setAuthStorageMode,
+  setExtensionContextMenuEnabled,
 } from '../shared/extensionRuntime.ts';
 import { useExtensionLocale } from '../shared/i18n.ts';
 import { clearCachedPopupServerHealth } from '../shared/popupHealthCache.ts';
@@ -78,6 +80,10 @@ export default function OptionsApp() {
   const [authModeNotice, setAuthModeNotice] = useState<string | null>(null);
   const [authModeError, setAuthModeError] = useState<string | null>(null);
   const authStorageModeRef = useRef<ExtensionAuthStorageMode>('local');
+  const [contextMenuEnabled, setContextMenuEnabledState] = useState(true);
+  const [savingContextMenu, setSavingContextMenu] = useState(false);
+  const [contextMenuNotice, setContextMenuNotice] = useState<string | null>(null);
+  const [contextMenuError, setContextMenuError] = useState<string | null>(null);
   const [meta, setMeta] = useState<ExtensionMetadata | null>(null);
 
   const [clearingAuth, setClearingAuth] = useState(false);
@@ -196,7 +202,11 @@ export default function OptionsApp() {
       if (api?.storage?.local) {
         try {
           const [data, authSnapshot] = await Promise.all([
-            chromeStorageLocalGet([EXTENSION_STORAGE_KEYS.SERVER_URL, EXTENSION_STORAGE_KEYS.META]),
+            chromeStorageLocalGet([
+              EXTENSION_STORAGE_KEYS.SERVER_URL,
+              EXTENSION_STORAGE_KEYS.META,
+              EXTENSION_STORAGE_KEYS.CONTEXT_MENU_ENABLED,
+            ]),
             readExtensionAuthTokenAndMode(),
           ]);
           if (!mounted) return;
@@ -209,6 +219,9 @@ export default function OptionsApp() {
           authStorageModeRef.current = authSnapshot.mode;
           setAuthStorageModeState(authSnapshot.mode);
           setAuthToken(authSnapshot.token);
+          setContextMenuEnabledState(
+            normalizeExtensionContextMenuEnabled(data[EXTENSION_STORAGE_KEYS.CONTEXT_MENU_ENABLED]),
+          );
 
           const rawMeta = data[EXTENSION_STORAGE_KEYS.META] as ExtensionMetadata | undefined;
           if (rawMeta) {
@@ -278,6 +291,13 @@ export default function OptionsApp() {
           | ExtensionMetadata
           | undefined;
         setMeta(next ?? null);
+      }
+
+      if (areaName === 'local' && EXTENSION_STORAGE_KEYS.CONTEXT_MENU_ENABLED in changes) {
+        const nextEnabled = normalizeExtensionContextMenuEnabled(
+          changes[EXTENSION_STORAGE_KEYS.CONTEXT_MENU_ENABLED]?.newValue,
+        );
+        setContextMenuEnabledState(nextEnabled);
       }
     };
 
@@ -372,6 +392,39 @@ export default function OptionsApp() {
       );
     } finally {
       setSwitchingAuthMode(false);
+    }
+  };
+
+  const handleToggleContextMenuEnabled = async (nextEnabled: boolean) => {
+    if (savingContextMenu) return;
+    const prevEnabled = contextMenuEnabled;
+    setSavingContextMenu(true);
+    setContextMenuNotice(null);
+    setContextMenuError(null);
+    setContextMenuEnabledState(nextEnabled);
+    try {
+      const persisted = await setExtensionContextMenuEnabled(nextEnabled);
+      setContextMenuEnabledState(persisted);
+      setContextMenuNotice(
+        persisted
+          ? isEn
+            ? 'Browser right-click context menu enabled. Page, link, and text clipping actions are active immediately.'
+            : '已开启浏览器右键菜单显示：网页收藏、链接收藏与选中文字剪藏入口已立即恢复。'
+          : isEn
+            ? 'Browser right-click context menu hidden. Toolbar popup and shortcut (Alt + Shift + W) remain available.'
+            : '已隐藏浏览器右键菜单中的所有 WebDesk 入口（工具栏弹窗与 Alt + Shift + W 快捷键不受影响）。',
+      );
+    } catch (err) {
+      setContextMenuEnabledState(prevEnabled);
+      setContextMenuError(
+        err instanceof Error && err.message
+          ? err.message
+          : isEn
+            ? 'Failed to update context menu preference. Please try again.'
+            : '更新浏览器右键菜单设置失败，请稍后重试。',
+      );
+    } finally {
+      setSavingContextMenu(false);
     }
   };
 
@@ -1050,6 +1103,72 @@ export default function OptionsApp() {
               </div>
             )}
           </div>
+        </section>
+
+        {/* Browser Context Menu Preference */}
+        <section className="ext-glass-panel rounded-2xl p-5 space-y-3.5">
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <div className="w-8 h-8 rounded-xl ext-badge-sky flex items-center justify-center shrink-0 mt-0.5">
+                <MousePointerClick className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <div className="text-sm font-semibold ext-text-primary flex items-center gap-2 flex-wrap">
+                  <h2>
+                    {isEn
+                      ? 'Show WebDesk in browser context menu'
+                      : '在浏览器右键菜单中显示 WebDesk'}
+                  </h2>
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[10px] font-medium ${
+                      contextMenuEnabled ? 'ext-badge-emerald' : 'ext-badge-neutral'
+                    }`}
+                  >
+                    {contextMenuEnabled
+                      ? isEn
+                        ? 'Visible'
+                        : '已显示'
+                      : isEn
+                        ? 'Hidden'
+                        : '已隐藏'}
+                  </span>
+                </div>
+                <p className="mt-0.5 text-xs ext-text-muted leading-relaxed">
+                  {isEn
+                    ? 'Controls whether WebDesk appears in Chrome / Edge / Firefox right-click menus (bookmark page, bookmark link, and clip selected text to Note or To-Do). Syncs in real time with WebDesk Settings.'
+                    : '控制是否在 Chrome / Edge / Firefox 鼠标右键菜单中显示「添加到云桌面」「收藏此链接」及「剪藏选中文字到便签/待办」入口，并与云桌面内设置实时同步。'}
+                </p>
+              </div>
+            </div>
+
+            <label className="relative inline-flex items-center shrink-0 cursor-pointer select-none mt-1">
+              <input
+                type="checkbox"
+                checked={contextMenuEnabled}
+                disabled={savingContextMenu}
+                onChange={(e) => void handleToggleContextMenuEnabled(e.target.checked)}
+                aria-label={
+                  isEn ? 'Show WebDesk in browser context menu' : '在浏览器右键菜单中显示 WebDesk'
+                }
+                className="sr-only peer"
+              />
+              <div className="w-10 h-5.5 rounded-full ext-toggle-track peer-checked:bg-sky-500 peer-checked:border-sky-500 peer-disabled:opacity-50 transition-colors after:content-[''] after:absolute after:top-0.5 after:left-0.5 after:w-4.5 after:h-4.5 after:rounded-full after:bg-white after:shadow after:transition-transform peer-checked:after:translate-x-4.5" />
+            </label>
+          </div>
+
+          {contextMenuError && (
+            <div className="rounded-lg px-3 py-2 ext-badge-rose text-[11px] flex items-center gap-1.5">
+              <XCircle className="w-3.5 h-3.5 shrink-0" />
+              <span>{contextMenuError}</span>
+            </div>
+          )}
+
+          {contextMenuNotice && (
+            <div className="rounded-lg px-3 py-2 ext-badge-sky text-[11px] flex items-center gap-1.5">
+              <Sparkles className="w-3.5 h-3.5 shrink-0" />
+              <span>{contextMenuNotice}</span>
+            </div>
+          )}
         </section>
 
         {/* Section 3: Authorized Optional Permissions Management */}

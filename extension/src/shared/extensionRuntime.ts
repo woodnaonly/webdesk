@@ -32,6 +32,7 @@ import {
   type ExtensionMetadata,
   IDB_ASSETS_DB_NAME,
   normalizeExtensionAuthStorageMode,
+  normalizeExtensionContextMenuEnabled,
   SESSION_PRIVACY_EXACT_KEYS,
   SESSION_PRIVACY_PREFIXES,
   WEB_STORAGE_KEYS,
@@ -791,6 +792,24 @@ export async function switchServerEndpointWithCleanup(
     hostPermissionRemoved,
     clearedMeta,
   };
+}
+
+export async function readExtensionContextMenuEnabled(): Promise<boolean> {
+  if (!isChromeExtensionRuntime()) {
+    return true;
+  }
+  const stored = await chromeStorageLocalGet([EXTENSION_STORAGE_KEYS.CONTEXT_MENU_ENABLED]);
+  return normalizeExtensionContextMenuEnabled(stored[EXTENSION_STORAGE_KEYS.CONTEXT_MENU_ENABLED]);
+}
+
+export async function setExtensionContextMenuEnabled(enabled: boolean): Promise<boolean> {
+  const normalized = normalizeExtensionContextMenuEnabled(enabled);
+  if (isChromeExtensionRuntime()) {
+    await chromeStorageLocalSetAsync({
+      [EXTENSION_STORAGE_KEYS.CONTEXT_MENU_ENABLED]: normalized,
+    });
+  }
+  return normalized;
 }
 
 export { isDefaultPermittedServer };

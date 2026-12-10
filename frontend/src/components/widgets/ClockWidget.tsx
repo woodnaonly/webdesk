@@ -16,9 +16,16 @@ import {
   persistSunTimesFromWeather,
 } from './weatherCache';
 
-const CalendarTodoPopover = lazyWithRetry(() =>
-  import('./CalendarTodoPopover').then((m) => ({ default: m.CalendarTodoPopover })),
-);
+const loadCalendarTodoPopover = () =>
+  import('./CalendarTodoPopover').then((m) => ({ default: m.CalendarTodoPopover }));
+
+const CalendarTodoPopover = lazyWithRetry(loadCalendarTodoPopover);
+
+/** Delay single-click popover open briefly so double-click isn't intercepted by ActionPopover's backdrop */
+export const CLOCK_CLICK_DISTINGUISH_MS = 250;
+/** Standard OS double-click window for recovering slightly slower 2nd clicks that hit the newly mounted backdrop */
+export const CLOCK_DOUBLE_CLICK_RECOVERY_MS = 500;
+const CLOCK_DOUBLE_CLICK_MAX_DISTANCE_PX = 24;
 
 type TranslateFn = (key: I18nKey, params?: TranslationParams) => string;
 
@@ -136,6 +143,30 @@ export const ClockWidget: React.FC = () => {
   );
 
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const singleClickTimerRef = useRef<number | null>(null);
+  const suppressDoubleClickTimerRef = useRef<number | null>(null);
+  const suppressNextDoubleClickRef = useRef(false);
+  const lastSingleClickRef = useRef<{ at: number; x: number; y: number } | null>(null);
+
+  const clearSingleClickTimer = () => {
+    if (singleClickTimerRef.current !== null) {
+      window.clearTimeout(singleClickTimerRef.current);
+      singleClickTimerRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      if (singleClickTimerRef.current !== null) {
+        window.clearTimeout(singleClickTimerRef.current);
+        singleClickTimerRef.current = null;
+      }
+      if (suppressDoubleClickTimerRef.current !== null) {
+        window.clearTimeout(suppressDoubleClickTimerRef.current);
+        suppressDoubleClickTimerRef.current = null;
+      }
+    };
+  }, []);
 
   // Stable 20% probability roll per hour for the 03:00-05:00 "好梦" Easter egg
   const currentHour = now.getHours();
@@ -216,18 +247,26 @@ export const ClockWidget: React.FC = () => {
     showNaturalWeather && weather ? buildNaturalWeatherBrief(weather, now, t) : '';
 
   const toggleCalendarPopover = () => {
+    setPopoverAnchorEl(rootRef.current);
     setCalendarOpen((prev) => {
       const next = !prev;
-      if (next) {
-        setPopoverAnchorEl(rootRef.current);
+      if (!next) {
+        lastSingleClickRef.current = null;
       }
       return next;
     });
   };
 
-  const switchMinimalMode = () => {
+  const closeCalendarPopover = () => {
+    lastSingleClickRef.current = null;
     setCalendarOpen(false);
-    const nextMinimal = layoutMode === 'widget';
+  };
+
+  const switchMinimalMode = () => {
+    clearSingleClickTimer();
+    lastSingleClickRef.current = null;
+    setCalendarOpen(false);
+    const nextMinimal = useDesktopStore.getState().settings.layout.mode === 'widget';
     toggleLayoutMode();
     toast.info(nextMinimal ? t('clock.toastMinimal') : t('clock.toastWidget'));
   };
@@ -238,17 +277,89 @@ export const ClockWidget: React.FC = () => {
       switchMinimalMode();
       return;
     }
-    if (e.detail > 1) return;
-    toggleCalendarPopover();
+    if (e.detail > 1) {
+      clearSingleClickTimer();
+      return;
+    }
+
+    const nowMs = Date.now();
+    const prevClick = lastSingleClickRef.current;
+    // Recover double-click / double-tap when the 2nd click arrives within the disambiguation
+    // window with e.detail <= 1 (e.g. slight mouse drift > Windows' 4px metric or mobile double-tap).
+    if (singleClickTimerRef.current !== null && prevClick) {
+      const dx = e.clientX - prevClick.x;
+      const dy = e.clientY - prevClick.y;
+      if (
+        nowMs - prevClick.at <= CLOCK_DOUBLE_CLICK_RECOVERY_MS &&
+        dx * dx + dy * dy <= CLOCK_DOUBLE_CLICK_MAX_DISTANCE_PX ** 2
+      ) {
+        suppressNextDoubleClickRef.current = true;
+        if (suppressDoubleClickTimerRef.current !== null) {
+          window.clearTimeout(suppressDoubleClickTimerRef.current);
+        }
+        suppressDoubleClickTimerRef.current = window.setTimeout(() => {
+          suppressNextDoubleClickRef.current = false;
+          suppressDoubleClickTimerRef.current = null;
+        }, 0);
+        switchMinimalMode();
+        return;
+      }
+    }
+
+    clearSingleClickTimer();
+    void loadCalendarTodoPopover();
+    lastSingleClickRef.current = {
+      at: nowMs,
+      x: e.clientX,
+      y: e.clientY,
+    };
+    singleClickTimerRef.current = window.setTimeout(() => {
+      singleClickTimerRef.current = null;
+      toggleCalendarPopover();
+    }, CLOCK_CLICK_DISTINGUISH_MS);
   };
 
   const handleDoubleClick = () => {
+    if (suppressNextDoubleClickRef.current) {
+      suppressNextDoubleClickRef.current = false;
+      if (suppressDoubleClickTimerRef.current !== null) {
+        window.clearTimeout(suppressDoubleClickTimerRef.current);
+        suppressDoubleClickTimerRef.current = null;
+      }
+      return;
+    }
     switchMinimalMode();
+  };
+
+  const handleCalendarBackdropClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    const lastClick = lastSingleClickRef.current;
+    const anchor = rootRef.current;
+    if (lastClick && anchor) {
+      const elapsed = Date.now() - lastClick.at;
+      const dx = e.clientX - lastClick.x;
+      const dy = e.clientY - lastClick.y;
+      const withinDistance = dx * dx + dy * dy <= CLOCK_DOUBLE_CLICK_MAX_DISTANCE_PX ** 2;
+      const rect = anchor.getBoundingClientRect();
+      const insideClock =
+        rect.width > 0 &&
+        rect.height > 0 &&
+        e.clientX >= rect.left &&
+        e.clientX <= rect.right &&
+        e.clientY >= rect.top &&
+        e.clientY <= rect.bottom;
+
+      if (elapsed >= 0 && elapsed <= CLOCK_DOUBLE_CLICK_RECOVERY_MS && withinDistance && insideClock) {
+        switchMinimalMode();
+        return;
+      }
+    }
+    closeCalendarPopover();
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     if (e.key === 'Enter' || e.key === ' ') {
       e.preventDefault();
+      clearSingleClickTimer();
       if (e.altKey) {
         switchMinimalMode();
         return;
@@ -262,6 +373,8 @@ export const ClockWidget: React.FC = () => {
     if (e.altKey || e.ctrlKey) return;
     e.preventDefault();
     e.stopPropagation();
+    clearSingleClickTimer();
+    lastSingleClickRef.current = null;
     openContextMenu(e.clientX, e.clientY, { type: 'clock' });
   };
 
@@ -332,12 +445,13 @@ export const ClockWidget: React.FC = () => {
         <ModalErrorBoundary
           modalKey="calendarTodoPopover"
           modalName={t('clock.calendarPopoverName')}
-          onClose={() => setCalendarOpen(false)}
+          onClose={closeCalendarPopover}
         >
           <Suspense fallback={null}>
             <CalendarTodoPopover
               open={calendarOpen}
-              onClose={() => setCalendarOpen(false)}
+              onClose={closeCalendarPopover}
+              onBackdropClick={handleCalendarBackdropClick}
               anchorEl={popoverAnchorEl}
             />
           </Suspense>

@@ -1,5 +1,6 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { EXTENSION_STORAGE_KEYS } from '@webdesk/shared';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { authApi, searchApi } from '@/api/endpoints';
 import { TopBar } from '@/components/desktop/TopBar';
@@ -360,5 +361,105 @@ describe('TopBar A11y, SettingsModal i18n/version, AccountSessionsPanel, and Qui
       expect(translateSpy).toHaveBeenCalledTimes(1);
       expect(screen.getByText('Hello')).toBeTruthy();
     });
+  });
+
+  it('SettingsModal shows browser context menu switch only in extension runtime and syncs live with chrome.storage', async () => {
+    const user = userEvent.setup();
+
+    // 1. In standard web mode (no chrome.runtime.id), browser context menu section stays hidden
+    const webView = render(<SettingsModal open onClose={() => undefined} initialTab="openMode" />);
+    expect(screen.queryByRole('switch', { name: '在浏览器右键菜单中显示 WebDesk' })).toBeNull();
+    webView.unmount();
+
+    // 2. In browser extension runtime, switch renders, persists to chrome.storage.local, and reacts to external updates
+    const localStore = new Map<string, unknown>();
+    const storageListeners = new Set<
+      (
+        changes: Record<string, { oldValue?: unknown; newValue?: unknown }>,
+        areaName: string,
+      ) => void
+    >();
+    const prevChrome = (globalThis as Record<string, unknown>).chrome;
+    (globalThis as Record<string, unknown>).chrome = {
+      runtime: { id: 'webdesk-settings-ext-test' },
+      storage: {
+        local: {
+          get: vi.fn(
+            (keys: string | string[] | null, cb?: (items: Record<string, unknown>) => void) => {
+              const out: Record<string, unknown> = {};
+              const list =
+                keys === null ? Array.from(localStore.keys()) : Array.isArray(keys) ? keys : [keys];
+              for (const k of list) {
+                if (localStore.has(k)) out[k] = localStore.get(k);
+              }
+              cb?.(out);
+              return Promise.resolve(out);
+            },
+          ),
+          set: vi.fn((items: Record<string, unknown>, cb?: () => void) => {
+            for (const [k, v] of Object.entries(items)) localStore.set(k, v);
+            cb?.();
+            return Promise.resolve();
+          }),
+        },
+        onChanged: {
+          addListener: vi.fn(
+            (
+              fn: (
+                changes: Record<string, { oldValue?: unknown; newValue?: unknown }>,
+                areaName: string,
+              ) => void,
+            ) => {
+              storageListeners.add(fn);
+            },
+          ),
+          removeListener: vi.fn(
+            (
+              fn: (
+                changes: Record<string, { oldValue?: unknown; newValue?: unknown }>,
+                areaName: string,
+              ) => void,
+            ) => {
+              storageListeners.delete(fn);
+            },
+          ),
+        },
+      },
+    };
+
+    try {
+      render(<SettingsModal open onClose={() => undefined} initialTab="openMode" />);
+
+      const ctxSwitch = await screen.findByRole('switch', {
+        name: '在浏览器右键菜单中显示 WebDesk',
+      });
+      expect(ctxSwitch.getAttribute('aria-checked')).toBe('true');
+
+      await user.click(ctxSwitch);
+      await waitFor(() => {
+        expect(localStore.get(EXTENSION_STORAGE_KEYS.CONTEXT_MENU_ENABLED)).toBe(false);
+        expect(ctxSwitch.getAttribute('aria-checked')).toBe('false');
+      });
+
+      // Simulate toggle from Options page via storage.onChanged
+      localStore.set(EXTENSION_STORAGE_KEYS.CONTEXT_MENU_ENABLED, true);
+      for (const listener of storageListeners) {
+        listener(
+          {
+            [EXTENSION_STORAGE_KEYS.CONTEXT_MENU_ENABLED]: { oldValue: false, newValue: true },
+          },
+          'local',
+        );
+      }
+      await waitFor(() => {
+        expect(ctxSwitch.getAttribute('aria-checked')).toBe('true');
+      });
+    } finally {
+      if (prevChrome === undefined) {
+        Reflect.deleteProperty(globalThis, 'chrome');
+      } else {
+        (globalThis as Record<string, unknown>).chrome = prevChrome;
+      }
+    }
   });
 });

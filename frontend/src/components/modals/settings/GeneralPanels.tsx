@@ -1,9 +1,17 @@
 import type React from 'react';
+import { useEffect, useState } from 'react';
 import { TEXT_COLOR_SWATCHES } from '@/data/constants';
 import { useI18n } from '@/i18n';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
 import type { TranslateEngine } from '@/types';
+import {
+  isChromeExtension,
+  readExtensionContextMenuEnabled,
+  setExtensionContextMenuEnabled,
+  subscribeExtensionContextMenuEnabled,
+} from '@/utils/extensionBridge';
+import { toast } from '@/utils/toastBus';
 import { MacColorPicker, MacSwitch } from '../ModalShell';
 import {
   CardGroup,
@@ -15,8 +23,53 @@ import {
 } from './SettingsShared';
 
 export const OpenModePanel: React.FC = () => {
+  const { t } = useI18n();
   const openMode = useDesktopStore((s) => s.settings.openMode);
   const updateSettings = useDesktopStore((s) => s.updateSettings);
+  const inExtension = isChromeExtension();
+  const [contextMenuEnabled, setContextMenuEnabledState] = useState(true);
+  const [savingContextMenu, setSavingContextMenu] = useState(false);
+
+  useEffect(() => {
+    if (!inExtension) return;
+    let mounted = true;
+    void readExtensionContextMenuEnabled()
+      .then((enabled) => {
+        if (mounted) {
+          setContextMenuEnabledState(enabled);
+        }
+      })
+      .catch(() => {
+        // Fallback to default enabled state on storage read failure
+      });
+    const unsubscribe = subscribeExtensionContextMenuEnabled((nextEnabled) => {
+      if (mounted) {
+        setContextMenuEnabledState(nextEnabled);
+      }
+    });
+    return () => {
+      mounted = false;
+      unsubscribe();
+    };
+  }, [inExtension]);
+
+  const handleToggleContextMenu = (nextEnabled: boolean) => {
+    if (savingContextMenu) return;
+    const prevEnabled = contextMenuEnabled;
+    setSavingContextMenu(true);
+    setContextMenuEnabledState(nextEnabled);
+    void setExtensionContextMenuEnabled(nextEnabled)
+      .then((persisted) => {
+        setContextMenuEnabledState(persisted);
+      })
+      .catch(() => {
+        setContextMenuEnabledState(prevEnabled);
+        toast.error(t('settings.extension.contextMenuSaveFailed'));
+      })
+      .finally(() => {
+        setSavingContextMenu(false);
+      });
+  };
 
   return (
     <div className="space-y-4">
@@ -36,6 +89,22 @@ export const OpenModePanel: React.FC = () => {
           />
         </Row>
       </CardGroup>
+
+      {inExtension && (
+        <CardGroup title={t('settings.extension.contextMenuGroup')}>
+          <Row
+            label={t('settings.extension.contextMenuLabel')}
+            desc={t('settings.extension.contextMenuDesc')}
+          >
+            <MacSwitch
+              checked={contextMenuEnabled}
+              disabled={savingContextMenu}
+              onChange={handleToggleContextMenu}
+              ariaLabel={t('settings.extension.contextMenuLabel')}
+            />
+          </Row>
+        </CardGroup>
+      )}
     </div>
   );
 };

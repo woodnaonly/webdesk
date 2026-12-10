@@ -33,6 +33,7 @@ import {
   isApiSuccessEnvelope,
   normalizeAppLocale,
   normalizeExtensionAuthStorageMode,
+  normalizeExtensionContextMenuEnabled,
   QUOTA_LIMITS,
 } from '@webdesk/shared/contracts';
 import { pickFallbackColor } from '@webdesk/shared/palette';
@@ -152,6 +153,7 @@ export interface ServiceWorkerControllerDeps {
   hasContextMenusCreate?: () => boolean;
   readStoredMeta?: () => Promise<unknown>;
   readStoredLocale?: () => Promise<AppLocale | string | null | undefined>;
+  readStoredContextMenuEnabled?: () => Promise<unknown>;
   readStoredServerUrl?: () => Promise<string>;
   readStoredAuthToken?: () => Promise<string | null>;
   getRuntimeId?: () => string | null;
@@ -190,6 +192,7 @@ export interface StorageChangedOutcome {
 
 interface RebuildContextMenuInternalOptions {
   explicitLocale?: AppLocale;
+  explicitEnabled?: boolean;
   respectWakeupRebuild?: boolean;
 }
 
@@ -405,6 +408,14 @@ export function createServiceWorkerController(deps: ServiceWorkerControllerDeps 
       return stored[EXTENSION_STORAGE_KEYS.META];
     });
   const readStoredLocale = deps.readStoredLocale ?? defaultReadStoredLocale;
+  const readStoredContextMenuEnabled =
+    deps.readStoredContextMenuEnabled ??
+    (async () => {
+      const stored = await chromeStorageLocalGet([EXTENSION_STORAGE_KEYS.CONTEXT_MENU_ENABLED]);
+      return normalizeExtensionContextMenuEnabled(
+        stored[EXTENSION_STORAGE_KEYS.CONTEXT_MENU_ENABLED],
+      );
+    });
   const readStoredServerUrl =
     deps.readStoredServerUrl ??
     (async () => {
@@ -488,11 +499,17 @@ export function createServiceWorkerController(deps: ServiceWorkerControllerDeps 
         return { rebuilt: false, signature: '', itemCount: 0 };
       }
 
-      const resolvedLocale = options?.explicitLocale
-        ? normalizeAppLocale(options.explicitLocale)
-        : normalizeAppLocale(await readStoredLocale());
-      const pages = extractValidMetaPages(rawMeta, resolvedLocale);
-      const signature = computeContextMenuPagesSignature(pages, resolvedLocale);
+      const enabled =
+        options?.explicitEnabled !== undefined
+          ? normalizeExtensionContextMenuEnabled(options.explicitEnabled)
+          : normalizeExtensionContextMenuEnabled(await readStoredContextMenuEnabled());
+      const resolvedLocale = enabled
+        ? options?.explicitLocale
+          ? normalizeAppLocale(options.explicitLocale)
+          : normalizeAppLocale(await readStoredLocale())
+        : 'zh-CN';
+      const pages = enabled ? extractValidMetaPages(rawMeta, resolvedLocale) : [];
+      const signature = computeContextMenuPagesSignature(pages, resolvedLocale, enabled);
 
       if (
         options?.respectWakeupRebuild &&
@@ -513,6 +530,11 @@ export function createServiceWorkerController(deps: ServiceWorkerControllerDeps 
       }
 
       await removeAllContextMenus();
+      if (!enabled) {
+        lastAppliedMenuSignature = signature;
+        await setPersistedMenuSignature(signature);
+        return { rebuilt: true, signature, itemCount: 0 };
+      }
       const definitions = buildContextMenuDefinitions(pages, resolvedLocale);
 
       let allSucceeded = true;
@@ -624,8 +646,12 @@ export function createServiceWorkerController(deps: ServiceWorkerControllerDeps 
     rawMeta: unknown,
     force = false,
     explicitLocale?: AppLocale,
+    explicitEnabled?: boolean,
   ): Promise<ContextMenuRebuildOutcome> {
-    return rebuildContextMenusFromMetaInternal(rawMeta, force, { explicitLocale });
+    return rebuildContextMenusFromMetaInternal(rawMeta, force, {
+      explicitLocale,
+      explicitEnabled,
+    });
   }
 
   async function refreshContextMenusFromStorage(
@@ -679,10 +705,19 @@ export function createServiceWorkerController(deps: ServiceWorkerControllerDeps 
     let rebuiltMenu = false;
     const metaChanged = EXTENSION_STORAGE_KEYS.META in changes;
     const localeChanged = EXTENSION_STORAGE_KEYS.LOCALE in changes;
-    if (metaChanged || localeChanged) {
-      const nextMeta = metaChanged
-        ? changes[EXTENSION_STORAGE_KEYS.META]?.newValue
-        : await readStoredMeta();
+    const contextMenuEnabledChanged = EXTENSION_STORAGE_KEYS.CONTEXT_MENU_ENABLED in changes;
+    if (metaChanged || localeChanged || contextMenuEnabledChanged) {
+      const explicitEnabled = contextMenuEnabledChanged
+        ? normalizeExtensionContextMenuEnabled(
+            changes[EXTENSION_STORAGE_KEYS.CONTEXT_MENU_ENABLED]?.newValue,
+          )
+        : undefined;
+      const nextMeta =
+        explicitEnabled === false
+          ? undefined
+          : metaChanged
+            ? changes[EXTENSION_STORAGE_KEYS.META]?.newValue
+            : await readStoredMeta();
       const rawLocale = localeChanged
         ? changes[EXTENSION_STORAGE_KEYS.LOCALE]?.newValue
         : undefined;
@@ -690,7 +725,12 @@ export function createServiceWorkerController(deps: ServiceWorkerControllerDeps 
         typeof rawLocale === 'string' && rawLocale.trim()
           ? normalizeAppLocale(rawLocale)
           : undefined;
-      const rebuildRes = await rebuildContextMenusFromMeta(nextMeta, false, explicitLocale);
+      const rebuildRes = await rebuildContextMenusFromMeta(
+        nextMeta,
+        false,
+        explicitLocale,
+        explicitEnabled,
+      );
       rebuiltMenu = rebuildRes.rebuilt;
     }
 

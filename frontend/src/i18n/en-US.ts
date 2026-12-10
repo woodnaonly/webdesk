@@ -134,6 +134,14 @@ export const enUS: I18nDictionary = {
   'settings.search.tabSwitchEngineDesc':
     'Disabled by default to preserve standard keyboard focus order (Alt+↑/↓ or Ctrl+[/] always works)',
 
+  // Settings - Browser Extension
+  'settings.extension.contextMenuGroup': 'Browser Context Menu',
+  'settings.extension.contextMenuLabel': 'Show WebDesk in browser context menu',
+  'settings.extension.contextMenuDesc':
+    'Control whether WebDesk appears in Chrome / Edge / Firefox right-click menus for bookmarking pages, links, and clipping text (syncs live with Extension Options)',
+  'settings.extension.contextMenuSaveFailed':
+    'Failed to save browser context menu preference. Please try again.',
+
   // Settings - Layout & Language
   'settings.layout.language': 'Interface Language',
   'settings.layout.languageDesc':

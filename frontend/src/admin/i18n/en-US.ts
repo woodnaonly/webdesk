@@ -104,9 +104,6 @@ export const adminEnUS: AdminI18nDictionary = {
     'A network or server error occurred while verifying your session. Ensure the backend is running and retry.',
 
   // Danger Confirm Modal
-  'danger.adminPasswordLabel': 'Current Admin Password (Re-authentication)',
-  'danger.adminPasswordPlaceholder': 'Enter your current admin password to confirm',
-  'danger.adminPasswordRequired': 'Current admin password is required',
   'danger.confirmTextLabel': 'Type "{keyword}" to confirm',
   'danger.confirmTextMismatch': 'Input does not match "{keyword}"',
 
@@ -194,8 +191,7 @@ export const adminEnUS: AdminI18nDictionary = {
   'users.enableDesc': 'The user will be able to sign in again immediately.',
   'users.enableSuccess': 'Re-enabled user @{username}',
   'users.roleTitle': 'Change Role: @{username}',
-  'users.roleDescPromote':
-    'Promote @{username} to administrator? Your current admin password is required.',
+  'users.roleDescPromote': 'Promote @{username} to administrator?',
   'users.roleDescDemote':
     'Demote @{username} to regular user? Active sessions will be revoked immediately.',
   'users.roleSuccess': 'Updated role for @{username}',
@@ -454,7 +450,7 @@ export const adminEnUS: AdminI18nDictionary = {
     'Creates a consistent VACUUM INTO snapshot in an isolated temp directory and streams it for download.',
   'system.backupTitle': 'Export Full SQLite Snapshot',
   'system.backupConfirmDesc':
-    'The snapshot contains all user accounts and configurations. Confirm with your current admin password.',
+    'The snapshot contains all user accounts and configurations. Please keep the downloaded file safe.',
   'system.backupSuccess': 'Database snapshot download started: {filename}',
   'system.readonlyTitle': 'Read-Only Runtime Configuration (Sanitized)',
   'system.readonlyDesc':

@@ -40,7 +40,20 @@ const SETTINGS_TAB_I18N_KEY: Record<SettingsTabId, I18nKey> = {
 };
 
 const SETTINGS_SEARCH_INDEX: Record<SettingsTabId, readonly string[]> = {
-  openMode: ['打开方式', '新标签页', '当前页', '图标打开', '搜索打开', 'open mode', 'new tab'],
+  openMode: [
+    '打开方式',
+    '新标签页',
+    '当前页',
+    '图标打开',
+    '搜索打开',
+    '右键',
+    '右键菜单',
+    '浏览器右键',
+    'context menu',
+    'right click',
+    'open mode',
+    'new tab',
+  ],
   searchBar: [
     '搜索栏',
     '搜索引擎',

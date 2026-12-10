@@ -11,6 +11,8 @@ export interface ActionPopoverProps {
   /** Direct DOM element or React ref of the clicked widget/trigger */
   anchorEl?: HTMLElement | null;
   anchorRef?: React.RefObject<HTMLElement | null>;
+  /** Optional backdrop click handler; when omitted, clicking the backdrop calls `onClose` */
+  onBackdropClick?: (e: React.MouseEvent<HTMLDivElement>) => void;
   /** Preferred panel width in px (clamped to viewport width - 24px) */
   width?: number;
   /** Preferred max height in px (clamped to viewport height - 24px) */
@@ -46,6 +48,7 @@ const VIEWPORT_MARGIN = 12;
 export const ActionPopover: React.FC<ActionPopoverProps> = ({
   open,
   onClose,
+  onBackdropClick,
   anchorEl,
   anchorRef,
   width = 420,
@@ -243,6 +246,10 @@ export const ActionPopover: React.FC<ActionPopoverProps> = ({
       }}
       onClick={(e) => {
         e.stopPropagation();
+        if (onBackdropClick) {
+          onBackdropClick(e);
+          return;
+        }
         onClose();
       }}
       onContextMenu={(e) => {

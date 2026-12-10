@@ -41,6 +41,9 @@ export {
   MAX_PENDING_EXTENSION_BOOKMARKS,
   normalizeServerBaseUrl,
   type PendingExtensionBookmark,
+  readExtensionContextMenuEnabled,
+  setExtensionContextMenuEnabled,
+  subscribeExtensionContextMenuEnabled,
 } from './chromeRuntime.ts';
 export {
   chromePermissionsCall,

@@ -131,6 +131,13 @@ export const zhCN = {
   'settings.search.tabSwitchEngineDesc':
     '默认关闭以遵循标准键盘焦点流（随时可用 Alt+↑/↓ 或 Ctrl+[/] 切换引擎）',
 
+  // Settings - Browser Extension
+  'settings.extension.contextMenuGroup': '浏览器右键菜单',
+  'settings.extension.contextMenuLabel': '在浏览器右键菜单中显示 WebDesk',
+  'settings.extension.contextMenuDesc':
+    '控制是否在 Chrome / Edge / Firefox 右键菜单中显示收藏网页、收藏链接及选中文字剪藏入口（与扩展设置页实时同步）',
+  'settings.extension.contextMenuSaveFailed': '保存浏览器右键菜单设置失败，请稍后重试',
+
   // Settings - Layout & Language
   'settings.layout.language': '界面语言',
   'settings.layout.languageDesc': '切换 WebDesk 界面语言（实时生效并记忆到本地）',

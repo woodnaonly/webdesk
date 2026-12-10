@@ -196,7 +196,7 @@ async fn test_admin_users_sessions_disable_sudo_anti_lockout_and_cli() {
     let self_demote = client
         .patch(format!("{}/api/v1/admin/users/{admin1_id}", srv.base_url))
         .bearer_auth(&admin1_token)
-        .json(&json!({ "role": "user", "adminPassword": "Password123!" }))
+        .json(&json!({ "role": "user" }))
         .send()
         .await
         .unwrap();
@@ -222,7 +222,6 @@ async fn test_admin_users_sessions_disable_sudo_anti_lockout_and_cli() {
     let self_delete = client
         .delete(format!("{}/api/v1/admin/users/{admin1_id}", srv.base_url))
         .bearer_auth(&admin1_token)
-        .json(&json!({ "adminPassword": "Password123!" }))
         .send()
         .await
         .unwrap();
@@ -232,38 +231,11 @@ async fn test_admin_users_sessions_disable_sudo_anti_lockout_and_cli() {
         "ADMIN_SELF_ACTION_FORBIDDEN"
     );
 
-    // 3. Role change requires sudo password: missing -> 400 VALIDATION_FAILED, wrong -> 400 INVALID_CREDENTIALS
-    let role_no_pwd = client
-        .patch(format!("{}/api/v1/admin/users/{alice_id}", srv.base_url))
-        .bearer_auth(&admin1_token)
-        .json(&json!({ "role": "admin" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(role_no_pwd.status(), 400);
-    assert_eq!(
-        role_no_pwd.json::<Value>().await.unwrap()["errorCode"],
-        "VALIDATION_FAILED"
-    );
-
-    let role_wrong_pwd = client
-        .patch(format!("{}/api/v1/admin/users/{alice_id}", srv.base_url))
-        .bearer_auth(&admin1_token)
-        .json(&json!({ "role": "admin", "adminPassword": "WrongPassword999!" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(role_wrong_pwd.status(), 400);
-    assert_eq!(
-        role_wrong_pwd.json::<Value>().await.unwrap()["errorCode"],
-        "INVALID_CREDENTIALS"
-    );
-
-    // Promote alice to admin with correct sudo password
+    // 3. Promote alice to admin (no secondary password required)
     let promote_ok = client
         .patch(format!("{}/api/v1/admin/users/{alice_id}", srv.base_url))
         .bearer_auth(&admin1_token)
-        .json(&json!({ "role": "admin", "adminPassword": "Password123!" }))
+        .json(&json!({ "role": "admin" }))
         .send()
         .await
         .unwrap();
@@ -286,7 +258,7 @@ async fn test_admin_users_sessions_disable_sudo_anti_lockout_and_cli() {
     let demote_ok = client
         .patch(format!("{}/api/v1/admin/users/{alice_id}", srv.base_url))
         .bearer_auth(&admin1_token)
-        .json(&json!({ "role": "user", "adminPassword": "Password123!" }))
+        .json(&json!({ "role": "user" }))
         .send()
         .await
         .unwrap();
@@ -362,29 +334,13 @@ async fn test_admin_users_sessions_disable_sudo_anti_lockout_and_cli() {
         .to_string();
 
     // 5. Reset password for bob -> kicks all sessions & accepts new password
-    let reset_bad = client
-        .post(format!(
-            "{}/api/v1/admin/users/{bob_id}/reset-password",
-            srv.base_url
-        ))
-        .bearer_auth(&admin1_token)
-        .json(&json!({ "newPassword": "NewPassword456!", "adminPassword": "WrongPassword!" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(reset_bad.status(), 400);
-    assert_eq!(
-        reset_bad.json::<Value>().await.unwrap()["errorCode"],
-        "INVALID_CREDENTIALS"
-    );
-
     let reset_ok = client
         .post(format!(
             "{}/api/v1/admin/users/{bob_id}/reset-password",
             srv.base_url
         ))
         .bearer_auth(&admin1_token)
-        .json(&json!({ "newPassword": "NewPassword456!", "adminPassword": "Password123!" }))
+        .json(&json!({ "newPassword": "NewPassword456!" }))
         .send()
         .await
         .unwrap();
@@ -501,7 +457,6 @@ async fn test_admin_users_sessions_disable_sudo_anti_lockout_and_cli() {
     let del_bob = client
         .delete(format!("{}/api/v1/admin/users/{bob_id}", srv.base_url))
         .bearer_auth(&admin1_token)
-        .json(&json!({ "adminPassword": "Password123!" }))
         .send()
         .await
         .unwrap();
@@ -1023,20 +978,10 @@ async fn test_admin_storage_settings_maintenance_backup_and_audit() {
     assert_eq!(opt_res["data"]["walCheckpointed"], true);
     assert_eq!(opt_res["data"]["optimized"], true);
 
-    // 6. Database backup export (requires sudo password + valid SQLite header + temp file cleaned up)
-    let bad_backup = client
-        .post(format!("{}/api/v1/admin/maintenance/backup", srv.base_url))
-        .bearer_auth(&admin_token)
-        .json(&json!({ "adminPassword": "WrongPassword!" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(bad_backup.status(), 400);
-
+    // 6. Database backup export (valid SQLite header + temp file cleaned up)
     let backup_res = client
         .post(format!("{}/api/v1/admin/maintenance/backup", srv.base_url))
         .bearer_auth(&admin_token)
-        .json(&json!({ "adminPassword": "Password123!" }))
         .send()
         .await
         .unwrap();

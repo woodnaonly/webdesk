@@ -202,7 +202,7 @@ describe('AdminApp DOM flows', () => {
   });
 
   it('navigates across Users, System Settings, and Audit Logs with confirmation and drawer flows', async () => {
-    let deleteBody: Record<string, unknown> | null = null;
+    let deleteCalled = false;
     let patchSettingsBody: Record<string, unknown> | null = null;
 
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
@@ -261,7 +261,7 @@ describe('AdminApp DOM flows', () => {
         });
       }
       if (url.endsWith('/api/v1/admin/users/u-bob') && method === 'DELETE') {
-        deleteBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        deleteCalled = true;
         return jsonRes(200, { code: 0, data: { deleted: true, id: 'u-bob' }, message: 'ok' });
       }
       if (url.endsWith('/api/v1/admin/config') && method === 'GET') {
@@ -381,7 +381,7 @@ describe('AdminApp DOM flows', () => {
     render(<AdminApp />);
     expect(await screen.findByText('服务运行正常', {}, { timeout: 5000 })).toBeTruthy();
 
-    // 1. Navigate to Users and delete non-self user bob with re-auth
+    // 1. Navigate to Users and delete non-self user bob (confirm by typing username, no password re-auth)
     fireEvent.click(screen.getByRole('button', { name: '用户管理' }));
     expect(await screen.findAllByText('Bob', {}, { timeout: 5000 })).toBeTruthy();
 
@@ -394,13 +394,10 @@ describe('AdminApp DOM flows', () => {
     fireEvent.change(screen.getByLabelText('请输入 "bob" 以确认操作'), {
       target: { value: 'bob' },
     });
-    fireEvent.change(screen.getByLabelText('当前管理员密码（二次验证）'), {
-      target: { value: 'AdminPass123' },
-    });
     fireEvent.click(screen.getByRole('button', { name: '确认' }));
 
     await waitFor(() => {
-      expect(deleteBody).toEqual({ adminPassword: 'AdminPass123' });
+      expect(deleteCalled).toBe(true);
     });
 
     // 2. Navigate to System Settings and switch tri-state registrationMode

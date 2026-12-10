@@ -13,6 +13,7 @@ import {
   DEFAULT_EXTENSION_ID,
   DEFAULT_OFFICIAL_SERVER_URL,
   DEFAULT_TRUSTED_PROXIES,
+  EXTENSION_STORAGE_KEYS,
   HOTLIST_SOURCES,
   ITEM_SIZES,
   ITEM_TYPES,
@@ -31,6 +32,7 @@ import {
   detectDirectUrl,
   getFallbackIconText,
   normalizeAppLocale,
+  normalizeExtensionContextMenuEnabled,
 } from '../src/index.ts';
 
 const testsDir = path.dirname(fileURLToPath(import.meta.url));
@@ -101,5 +103,12 @@ describe('packages/shared constants.json parity & new utilities', () => {
     assert.equal(getFallbackIconText('Git Hub'), 'GH');
     assert.equal(getFallbackIconText('', 'https://github.com'), 'GI');
     assert.equal(getFallbackIconText(''), 'WD');
+
+    assert.equal(EXTENSION_STORAGE_KEYS.CONTEXT_MENU_ENABLED, 'webdesk_ext_context_menu_enabled');
+    assert.equal(normalizeExtensionContextMenuEnabled(undefined), true);
+    assert.equal(normalizeExtensionContextMenuEnabled(null), true);
+    assert.equal(normalizeExtensionContextMenuEnabled(true), true);
+    assert.equal(normalizeExtensionContextMenuEnabled('false'), true);
+    assert.equal(normalizeExtensionContextMenuEnabled(false), false);
   });
 });

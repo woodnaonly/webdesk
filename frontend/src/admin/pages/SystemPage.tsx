@@ -615,9 +615,8 @@ export const SystemPage: React.FC<SystemPageProps> = ({ onNavigate }) => {
         description={t('system.backupConfirmDesc')}
         confirmLabel={t('system.backupBtn')}
         danger={false}
-        requireAdminPassword
-        onConfirm={async ({ adminPassword }) => {
-          const { blob, filename } = await adminApi.exportDatabaseBackup(adminPassword);
+        onConfirm={async () => {
+          const { blob, filename } = await adminApi.exportDatabaseBackup();
           triggerBrowserDownload(blob, filename);
           toast.success(t('system.backupSuccess', { filename }));
         }}

@@ -1,12 +1,8 @@
 import type React from 'react';
 import { useEffect, useId, useState } from 'react';
-import { AlertTriangle, Loader2, Lock } from 'lucide-react';
+import { AlertTriangle, Loader2 } from 'lucide-react';
 import { ModalShell } from '@/components/modals/ModalShell';
 import { useAdminI18n } from '../../i18n/index.ts';
-
-export interface DangerConfirmContext {
-  adminPassword: string;
-}
 
 export interface DangerConfirmModalProps {
   open: boolean;
@@ -15,10 +11,9 @@ export interface DangerConfirmModalProps {
   description: string;
   confirmLabel?: string;
   danger?: boolean;
-  requireAdminPassword?: boolean;
   requireConfirmText?: string;
   children?: React.ReactNode;
-  onConfirm: (ctx: DangerConfirmContext) => Promise<void> | void;
+  onConfirm: () => Promise<void> | void;
 }
 
 export const DangerConfirmModal: React.FC<DangerConfirmModalProps> = ({
@@ -28,7 +23,6 @@ export const DangerConfirmModal: React.FC<DangerConfirmModalProps> = ({
   description,
   confirmLabel,
   danger = true,
-  requireAdminPassword = false,
   requireConfirmText,
   children,
   onConfirm,
@@ -36,17 +30,14 @@ export const DangerConfirmModal: React.FC<DangerConfirmModalProps> = ({
   const { t } = useAdminI18n();
   const titleId = useId();
   const descId = useId();
-  const passwordId = useId();
   const confirmInputId = useId();
 
-  const [adminPassword, setAdminPassword] = useState('');
   const [confirmInput, setConfirmInput] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   useEffect(() => {
     if (!open) {
-      setAdminPassword('');
       setConfirmInput('');
       setSubmitting(false);
       setErrorMsg(null);
@@ -62,14 +53,10 @@ export const DangerConfirmModal: React.FC<DangerConfirmModalProps> = ({
       setErrorMsg(t('danger.confirmTextMismatch', { keyword: requireConfirmText }));
       return;
     }
-    if (requireAdminPassword && !adminPassword) {
-      setErrorMsg(t('danger.adminPasswordRequired'));
-      return;
-    }
 
     setSubmitting(true);
     try {
-      await onConfirm({ adminPassword });
+      await onConfirm();
       onClose();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
@@ -132,29 +119,6 @@ export const DangerConfirmModal: React.FC<DangerConfirmModalProps> = ({
               placeholder={requireConfirmText}
               className="admin-input w-full rounded-lg px-3 py-2 text-xs font-mono"
             />
-          </div>
-        )}
-
-        {requireAdminPassword && (
-          <div className="space-y-1.5">
-            <label
-              htmlFor={passwordId}
-              className="block text-xs font-medium text-[var(--mac-text-primary)]"
-            >
-              {t('danger.adminPasswordLabel')}
-            </label>
-            <div className="relative">
-              <Lock className="w-3.5 h-3.5 text-[var(--mac-text-secondary)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-              <input
-                id={passwordId}
-                type="password"
-                autoComplete="current-password"
-                value={adminPassword}
-                onChange={(e) => setAdminPassword(e.target.value)}
-                placeholder={t('danger.adminPasswordPlaceholder')}
-                className="admin-input w-full rounded-lg pl-8 pr-3 py-2 text-xs"
-              />
-            </div>
           </div>
         )}
 

@@ -3,6 +3,7 @@ import {
   type ChromeApiLike,
   type ChromePermissionsRequest,
   type ChromeStorageChange,
+  chromeStorageLocalGet,
   chromeStorageLocalRemoveAsync,
   chromeStorageLocalSetAsync,
   DEFAULT_OFFICIAL_SERVER_URL,
@@ -19,6 +20,7 @@ import {
   isChromeExtensionRuntime,
   isLoopbackHostname,
   isNonLoopbackHttpUrl,
+  normalizeExtensionContextMenuEnabled,
   normalizeServerBaseUrl,
   type PendingExtensionBookmark,
   QUOTA_LIMITS,
@@ -126,4 +128,45 @@ export function getLastMirroredUser(): ExtensionMetaUser | null {
 
 export function setLastMirroredUser(user: ExtensionMetaUser | null): void {
   lastMirroredUser = user;
+}
+
+export async function readExtensionContextMenuEnabled(): Promise<boolean> {
+  if (!isChromeExtension()) {
+    return true;
+  }
+  const stored = await chromeStorageLocalGet([EXTENSION_STORAGE_KEYS.CONTEXT_MENU_ENABLED]);
+  return normalizeExtensionContextMenuEnabled(stored[EXTENSION_STORAGE_KEYS.CONTEXT_MENU_ENABLED]);
+}
+
+export async function setExtensionContextMenuEnabled(enabled: boolean): Promise<boolean> {
+  const normalized = normalizeExtensionContextMenuEnabled(enabled);
+  if (isChromeExtension()) {
+    await chromeStorageLocalSetAsync({
+      [EXTENSION_STORAGE_KEYS.CONTEXT_MENU_ENABLED]: normalized,
+    });
+  }
+  return normalized;
+}
+
+export function subscribeExtensionContextMenuEnabled(
+  listener: (enabled: boolean) => void,
+): () => void {
+  const api = getChromeApi();
+  if (!isChromeExtension() || !api?.storage?.onChanged?.addListener) {
+    return () => {};
+  }
+
+  const handler = (changes: Record<string, ChromeStorageChange>, areaName: string) => {
+    if (areaName !== 'local') return;
+    if (!(EXTENSION_STORAGE_KEYS.CONTEXT_MENU_ENABLED in changes)) return;
+    const nextEnabled = normalizeExtensionContextMenuEnabled(
+      changes[EXTENSION_STORAGE_KEYS.CONTEXT_MENU_ENABLED]?.newValue,
+    );
+    listener(nextEnabled);
+  };
+
+  api.storage.onChanged.addListener(handler);
+  return () => {
+    api.storage?.onChanged?.removeListener?.(handler);
+  };
 }

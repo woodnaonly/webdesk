@@ -136,16 +136,10 @@ export interface AdminUpdateUserInput {
   disabledReason?: string | null;
   nickname?: string;
   email?: string | null;
-  adminPassword?: string;
 }
 
 export interface AdminResetPasswordInput {
   newPassword: string;
-  adminPassword: string;
-}
-
-export interface AdminDeleteUserInput {
-  adminPassword: string;
 }
 
 export interface AdminSessionItem {
@@ -343,10 +337,6 @@ export interface AdminDbOptimizeResult {
   expiredSessionsPurged: number;
   walCheckpointed: boolean;
   optimized: boolean;
-}
-
-export interface AdminBackupExportInput {
-  adminPassword: string;
 }
 
 // Audit Logs

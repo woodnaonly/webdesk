@@ -2,7 +2,6 @@ use std::sync::{atomic::Ordering, Arc};
 
 use axum::{
     extract::State,
-    http::StatusCode,
     routing::{delete, get, patch, post, put},
     Json, Router,
 };
@@ -10,14 +9,14 @@ use serde::Serialize;
 use sqlx::{Sqlite, Transaction};
 
 use crate::{
-    crypto, db,
-    error::{reason_codes, AppError, AppResult},
+    db,
+    error::{AppError, AppResult},
     middleware::{AdminUser, ClientIp},
     models::{
         AdminCircuitBreakerStatus, AdminCountsOverview, AdminDatabaseOverview, AdminHealthSummary,
         AdminL1CacheStats, AdminMeResponse, AdminOverviewResponse, AdminRuntimeMetrics,
         AdminRuntimeOverview, AdminServiceInfo, AdminTableStat, ApiResponse, AppState, UserRow,
-        ARGON2_ACQUIRE_TIMEOUT, MAX_MEMORY_CACHE_ENTRIES, MAX_MEMORY_CACHE_TOTAL_BYTES,
+        MAX_MEMORY_CACHE_ENTRIES, MAX_MEMORY_CACHE_TOTAL_BYTES,
     },
 };
 
@@ -27,7 +26,6 @@ mod storage;
 mod system;
 mod users;
 
-const MAX_ADMIN_PASSWORD_BYTES: usize = 1024;
 const DEFAULT_PAGE_SIZE: i64 = 20;
 const MAX_PAGE_SIZE: i64 = 100;
 const MAX_PAGE_NUMBER: i64 = 10_000;
@@ -140,83 +138,6 @@ pub(super) fn escape_like_pattern(raw: &str) -> String {
     }
     escaped.push('%');
     escaped
-}
-
-/// Secondary sudo authentication check for sensitive admin actions (role change, password reset,
-/// user deletion, database backup export). Always runs Argon2id off SQLite locks using the shared
-/// `argon2_semaphore` and per-user password-attempt rate limiter.
-///
-/// Returns HTTP 400 with `reason_codes::INVALID_CREDENTIALS` on password mismatch so the frontend
-/// client does not misinterpret it as a 401 session expiration.
-pub(super) async fn verify_admin_password(
-    state: &AppState,
-    admin: &AdminUser,
-    client_ip: &ClientIp,
-    password: &str,
-) -> AppResult<()> {
-    let Some(attempt_guard) = state
-        .auth_rate_limiter
-        .try_reserve_password_attempt(&admin.user_id, &client_ip.rate_key)
-    else {
-        tracing::warn!(
-            event = "admin.sudo.rate_limited",
-            actor_user_id = %admin.user_id,
-            actor_username = %admin.username,
-            client_ip = %client_ip.raw,
-            "Admin secondary password verification rate limit exceeded (429)"
-        );
-        return Err(AppError::TooManyRequests(
-            "密码验证尝试次数过多，请稍后再试".to_string(),
-        ));
-    };
-
-    if password.is_empty() || password.len() > MAX_ADMIN_PASSWORD_BYTES {
-        attempt_guard.commit_failure();
-        return Err(AppError::with_code(
-            StatusCode::BAD_REQUEST,
-            reason_codes::INVALID_CREDENTIALS,
-            "管理员当前密码不正确",
-        ));
-    }
-
-    let password_hash: Option<String> =
-        sqlx::query_scalar("SELECT password_hash FROM users WHERE id = ?1 LIMIT 1")
-            .bind(&admin.user_id)
-            .fetch_optional(&state.read_db)
-            .await?;
-
-    let Some(password_hash) = password_hash else {
-        attempt_guard.commit_failure();
-        return Err(AppError::Unauthorized("用户不存在或登录已过期".to_string()));
-    };
-
-    let valid = crypto::verify_password_with_semaphore(
-        password.to_string(),
-        password_hash,
-        Arc::clone(&state.argon2_semaphore),
-        ARGON2_ACQUIRE_TIMEOUT,
-    )
-    .await?;
-
-    if !valid {
-        attempt_guard.commit_failure();
-        tracing::warn!(
-            event = "admin.sudo.failed",
-            actor_user_id = %admin.user_id,
-            actor_username = %admin.username,
-            client_ip = %client_ip.raw,
-            request_id = %admin.request_id,
-            "Admin secondary password verification failed"
-        );
-        return Err(AppError::with_code(
-            StatusCode::BAD_REQUEST,
-            reason_codes::INVALID_CREDENTIALS,
-            "管理员当前密码不正确",
-        ));
-    }
-
-    attempt_guard.commit_success();
-    Ok(())
 }
 
 pub(super) async fn record_audit_tx<D: Serialize>(

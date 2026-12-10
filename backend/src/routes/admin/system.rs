@@ -21,16 +21,13 @@ use crate::{
     error::{AppError, AppJson, AppQuery, AppResult},
     middleware::{AdminUser, ClientIp},
     models::{
-        AdminAuditLogItem, AdminAuditLogRow, AdminBackupExportInput, AdminConfigResponse,
-        AdminDbOptimizeResult, AdminDynamicSettings, AdminPaginatedResponse,
-        AdminRuntimeConfigSnapshot, AdminSettingSources, AdminUpdateSettingsInput, ApiResponse,
-        AppState,
+        AdminAuditLogItem, AdminAuditLogRow, AdminConfigResponse, AdminDbOptimizeResult,
+        AdminDynamicSettings, AdminPaginatedResponse, AdminRuntimeConfigSnapshot,
+        AdminSettingSources, AdminUpdateSettingsInput, ApiResponse, AppState,
     },
 };
 
-use super::{
-    clamp_pagination, escape_like_pattern, record_audit, record_audit_tx, verify_admin_password,
-};
+use super::{clamp_pagination, escape_like_pattern, record_audit, record_audit_tx};
 
 const MAX_UPLOAD_QUOTA_MB_UPPER: u64 = 102_400; // 100 GB ceiling
 const MAX_USERS_UPPER: u64 = 10_000_000;
@@ -346,10 +343,7 @@ pub async fn export_backup(
     State(state): State<Arc<AppState>>,
     client_ip: ClientIp,
     admin: AdminUser,
-    AppJson(req): AppJson<AdminBackupExportInput>,
 ) -> AppResult<Response> {
-    verify_admin_password(&state, &admin, &client_ip, &req.admin_password).await?;
-
     let _backup_lock = state.backup_lock.lock().await;
 
     let tmp_dir = resolve_backup_temp_dir(&state);

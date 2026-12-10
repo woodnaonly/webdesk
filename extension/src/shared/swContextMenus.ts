@@ -33,6 +33,7 @@ export const MENU_ID_CLIP_NOTE = 'webdesk-clip-note';
 export const MENU_ID_CLIP_TODO = 'webdesk-clip-todo';
 
 export const CONTEXT_MENU_SIGNATURE_SESSION_KEY = EXTENSION_STORAGE_KEYS.CONTEXT_MENU_SIGNATURE;
+export const CONTEXT_MENU_DISABLED_SIGNATURE = '__disabled__' as const;
 const MAX_CONTEXT_MENU_PAGES = 20;
 export const MAX_CONTEXT_MENU_FOLDERS_PER_PAGE = 8;
 
@@ -124,7 +125,11 @@ export function extractValidMetaPages(
 export function computeContextMenuPagesSignature(
   pages: readonly ContextMenuPageSummary[],
   locale: AppLocale = 'zh-CN',
+  enabled = true,
 ): string {
+  if (!enabled) {
+    return CONTEXT_MENU_DISABLED_SIGNATURE;
+  }
   const normalizedLocale = normalizeAppLocale(locale);
   const hasAnyFolders = pages.some((p) => (p.folders?.length ?? 0) > 0);
   const pagesPart =

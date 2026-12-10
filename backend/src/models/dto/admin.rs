@@ -168,21 +168,12 @@ pub struct AdminUpdateUserInput {
     pub nickname: Option<String>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub email: Option<Option<String>>,
-    #[serde(default)]
-    pub admin_password: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AdminResetPasswordInput {
     pub new_password: String,
-    pub admin_password: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AdminDeleteUserInput {
-    pub admin_password: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -442,12 +433,6 @@ pub struct AdminDbOptimizeResult {
     pub expired_sessions_purged: u64,
     pub wal_checkpointed: bool,
     pub optimized: bool,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AdminBackupExportInput {
-    pub admin_password: String,
 }
 
 #[derive(Debug, Serialize)]

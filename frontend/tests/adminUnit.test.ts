@@ -212,7 +212,7 @@ describe('Admin API client backup download & error handling', () => {
         },
       })) as typeof fetch;
 
-    const okRes = await adminApi.exportDatabaseBackup('secret-pass');
+    const okRes = await adminApi.exportDatabaseBackup();
     assert.equal(okRes.filename, 'webdesk-snapshot.db');
     assert.equal(okRes.blob.size, 6);
 
@@ -230,7 +230,7 @@ describe('Admin API client backup download & error handling', () => {
       )) as typeof fetch;
 
     await assert.rejects(
-      () => adminApi.exportDatabaseBackup('wrong-pass'),
+      () => adminApi.exportDatabaseBackup(),
       (err: unknown) =>
         err instanceof ApiError &&
         err.status === 401 &&

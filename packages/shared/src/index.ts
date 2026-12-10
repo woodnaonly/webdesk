@@ -101,6 +101,7 @@ export {
   isWidgetType,
   normalizeAppLocale,
   normalizeExtensionAuthStorageMode,
+  normalizeExtensionContextMenuEnabled,
   QUOTA_LIMITS,
   RATE_LIMIT_DEFAULTS,
   REQUEST_ID_HEADER,
@@ -169,7 +170,6 @@ export {
 export type {
   AdminAuditLogItem,
   AdminAuditLogsListResponse,
-  AdminBackupExportInput,
   AdminCacheClearInput,
   AdminCacheClearResult,
   AdminCacheClearScope,
@@ -182,7 +182,6 @@ export type {
   AdminDatabaseOverview,
   AdminDbOptimizeResult,
   AdminDeleteInviteResponse,
-  AdminDeleteUserInput,
   AdminDirectoryCategoriesListResponse,
   AdminDirectoryCategory,
   AdminDirectoryCategoryInput,
