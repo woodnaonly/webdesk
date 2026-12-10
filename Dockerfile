@@ -76,11 +76,11 @@ RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
 
 # ==============================================================================
 # Stage 3: Strictly Non-Root Distroless Runtime (Kubernetes / Zero-Shell / Hadolint DL3002)
-# Based on gcr.io/distroless/cc-debian12:nonroot (glibc + libgcc_s + CA certs + tzdata, no shell).
+# Based on gcr.io/distroless/cc-debian13:nonroot (glibc + libgcc_s + CA certs + tzdata, no shell).
 # Pre-create & chown `./data` to `1000:1000` on host or configure fsGroup: 1000 in Kubernetes.
 # Build explicitly with: `docker build --target runtime-rootless .`
 # ==============================================================================
-FROM gcr.io/distroless/cc-debian12:nonroot AS runtime-rootless
+FROM gcr.io/distroless/cc-debian13:nonroot AS runtime-rootless
 
 WORKDIR /app
 
