@@ -492,7 +492,11 @@ export function createSyncAndPreviewSlice(
             fontWeight: incoming.clock.fontWeight,
             fontSize: incoming.clock.fontSize,
           },
+          ...(incoming.color !== undefined ? { color: { ...incoming.color } } : {}),
         };
+        if (incoming.color === undefined) {
+          delete nextSettings.color;
+        }
         applyAllDomAppearanceEffects(nextSettings, !get().isPreviewMode);
         set({ settings: nextSettings });
         persistAndScheduleSync();

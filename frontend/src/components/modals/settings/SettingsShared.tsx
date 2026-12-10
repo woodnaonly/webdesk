@@ -7,6 +7,7 @@ import {
   Info,
   Layers,
   LayoutGrid,
+  Palette,
   PanelBottom,
   RotateCcw,
   Search,
@@ -56,6 +57,7 @@ export const CATEGORIES: readonly NavCategory[] = [
   { id: 'icon', label: '图标', icon: LayoutGrid, badgeBg: 'bg-violet-500' },
   { id: 'clock', label: '时间日期', icon: Clock, badgeBg: 'bg-rose-500' },
   { id: 'wallpaper', label: '主题壁纸', icon: ImageIcon, badgeBg: 'bg-emerald-500' },
+  { id: 'color', label: '颜色设置', icon: Palette, badgeBg: 'bg-pink-500' },
   { id: 'layout', label: '布局与定制', icon: Layers, badgeBg: 'bg-amber-500' },
   { id: 'backup', label: '备份与分享', icon: CloudUpload, badgeBg: 'bg-cyan-600' },
   { id: 'reset', label: '重置', icon: RotateCcw, badgeBg: 'bg-orange-500' },
@@ -104,6 +106,7 @@ export const SliderRow: React.FC<{
       max={max}
       step={step}
       unit={unit}
+      ariaLabel={label}
       formatValue={formatValue}
       onChange={onChange}
     />

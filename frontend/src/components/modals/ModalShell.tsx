@@ -5,6 +5,7 @@ import { useIdbAssetUrl } from '@/hooks/useIdbAssetUrl';
 import { t as translateGlobal, useI18n } from '@/i18n';
 import { resolveAssetUrl } from '@/utils/extensionBridge';
 import { getFallbackColor, getFallbackIconText } from '@/utils/layout';
+import { isDarkCssColor } from '@/utils/themeTokens';
 import { sanitizeHttpUrl } from '@/utils/urlSafety';
 import { useModalStackLayer } from './modalStack';
 import { useFocusTrap } from './useFocusTrap';
@@ -294,7 +295,7 @@ export const MacColorPicker: React.FC<MacColorPickerProps> = ({
             {isSelected && (
               <Check
                 className={`w-3.5 h-3.5 stroke-[3] ${
-                  swatch.toLowerCase() === '#ffffff' || isTransparent
+                  isTransparent || !isDarkCssColor(swatch)
                     ? 'text-[var(--p-c)]'
                     : 'text-white drop-shadow'
                 }`}

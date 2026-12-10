@@ -124,6 +124,7 @@ export const enUS: I18nDictionary = {
   'settings.tab.icon': 'Desktop Icons',
   'settings.tab.clock': 'Date & Clock',
   'settings.tab.wallpaper': 'Wallpaper',
+  'settings.tab.color': 'Color Settings',
   'settings.tab.layout': 'Appearance & Layout',
   'settings.tab.backup': 'Backup & Sync',
   'settings.tab.reset': 'Reset Defaults',

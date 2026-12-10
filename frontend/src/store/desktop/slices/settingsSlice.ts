@@ -3,6 +3,7 @@ import { createMinimalDefaultSettings } from '../../../data/minimalDefaults.ts';
 import { persistAndScheduleSync } from '../cloudSyncEngine.ts';
 import {
   sanitizeClockSettings,
+  sanitizeColorSettings,
   sanitizeDockSettings,
   sanitizeIconSettings,
   sanitizeLayoutSettings,
@@ -66,6 +67,10 @@ export function createSettingsSlice(
           patch.layout !== undefined
             ? sanitizeLayoutSettings({ ...prev.layout, ...patch.layout }, prev.layout)
             : prev.layout;
+        const nextColor =
+          patch.color !== undefined
+            ? sanitizeColorSettings({ ...(prev.color ?? {}), ...patch.color })
+            : prev.color;
 
         if (
           nextOpenMode === prev.openMode &&
@@ -74,7 +79,8 @@ export function createSettingsSlice(
           nextIcon === prev.icon &&
           nextClock === prev.clock &&
           nextWallpaper === prev.wallpaper &&
-          nextLayout === prev.layout
+          nextLayout === prev.layout &&
+          nextColor === prev.color
         ) {
           return state;
         }
@@ -88,6 +94,7 @@ export function createSettingsSlice(
             clock: nextClock,
             wallpaper: nextWallpaper,
             layout: nextLayout,
+            ...(nextColor !== undefined ? { color: nextColor } : {}),
           },
         };
       });

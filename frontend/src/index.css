@@ -14,7 +14,15 @@
 
     /* Glassmorphism & Translucent Surfaces (Light) */
     --glass-modal-bg: rgba(255, 255, 255, 0.62);
-    --glass-folder-bg: rgba(255, 255, 255, 0.3);
+    --glass-folder-bg-rgb: 255, 255, 255;
+    --glass-folder-bg-alpha: 0.3;
+    --glass-folder-bg: var(
+      --custom-folder-bg,
+      rgba(
+        var(--glass-folder-bg-rgb),
+        var(--custom-folder-bg-opacity, var(--glass-folder-bg-alpha))
+      )
+    );
     --dock-bg-rgb: 255, 255, 255;
     --dock-border-alpha: 0.22;
     --glass-search-bg-rgb: 255, 255, 255;
@@ -72,7 +80,8 @@
   html.dark,
   [data-theme="dark"] {
     --glass-modal-bg: rgba(28, 28, 30, 0.76);
-    --glass-folder-bg: rgba(24, 24, 27, 0.45);
+    --glass-folder-bg-rgb: 24, 24, 27;
+    --glass-folder-bg-alpha: 0.45;
     --dock-bg-rgb: 24, 24, 27;
     --dock-border-alpha: 0.14;
     --glass-search-bg-rgb: 24, 26, 34;
@@ -108,7 +117,8 @@
     --p-c: #d97706;
     --p-c-rgb: 217, 119, 6;
     --glass-modal-bg: rgba(255, 248, 238, 0.72);
-    --glass-folder-bg: rgba(255, 240, 220, 0.34);
+    --glass-folder-bg-rgb: 255, 240, 220;
+    --glass-folder-bg-alpha: 0.34;
     --dock-bg-rgb: 255, 244, 230;
     --dock-border-alpha: 0.28;
     --glass-search-bg-rgb: 255, 250, 243;
@@ -144,7 +154,8 @@
     --p-c: #f59e0b;
     --p-c-rgb: 245, 158, 11;
     --glass-modal-bg: rgba(38, 26, 20, 0.8);
-    --glass-folder-bg: rgba(34, 23, 18, 0.52);
+    --glass-folder-bg-rgb: 34, 23, 18;
+    --glass-folder-bg-alpha: 0.52;
     --dock-bg-rgb: 36, 24, 18;
     --dock-border-alpha: 0.2;
     --glass-search-bg-rgb: 36, 24, 19;
@@ -178,7 +189,8 @@
   /* .potato Low-Spec Token Overrides */
   html.potato {
     --glass-modal-bg: rgba(246, 246, 248, 0.96);
-    --glass-folder-bg: rgba(240, 242, 246, 0.86);
+    --glass-folder-bg-rgb: 240, 242, 246;
+    --glass-folder-bg-alpha: 0.86;
     --glass-search-suggest-bg: rgba(250, 250, 252, 0.96);
     --glass-widget-bg: rgba(30, 36, 52, 0.82);
     --glass-widget-border: rgba(255, 255, 255, 0.26);
@@ -186,7 +198,8 @@
 
   html.potato[data-theme="sunset"] {
     --glass-modal-bg: rgba(252, 245, 235, 0.97);
-    --glass-folder-bg: rgba(248, 236, 220, 0.9);
+    --glass-folder-bg-rgb: 248, 236, 220;
+    --glass-folder-bg-alpha: 0.9;
     --glass-search-suggest-bg: rgba(254, 248, 240, 0.97);
     --glass-widget-bg: rgba(68, 42, 24, 0.84);
     --glass-widget-border: rgba(251, 191, 36, 0.3);
@@ -195,7 +208,8 @@
   html.dark.potato,
   html.potato[data-theme="dark"] {
     --glass-modal-bg: rgba(28, 28, 32, 0.96);
-    --glass-folder-bg: rgba(24, 24, 28, 0.88);
+    --glass-folder-bg-rgb: 24, 24, 28;
+    --glass-folder-bg-alpha: 0.88;
     --glass-search-suggest-bg: rgba(28, 28, 34, 0.96);
     --glass-widget-bg: rgba(20, 24, 36, 0.9);
     --glass-widget-border: rgba(255, 255, 255, 0.18);
@@ -203,7 +217,8 @@
 
   html.dark.potato[data-theme="sunset"] {
     --glass-modal-bg: rgba(38, 26, 20, 0.97);
-    --glass-folder-bg: rgba(34, 23, 18, 0.9);
+    --glass-folder-bg-rgb: 34, 23, 18;
+    --glass-folder-bg-alpha: 0.9;
     --glass-search-suggest-bg: rgba(40, 28, 22, 0.97);
     --glass-widget-bg: rgba(42, 26, 18, 0.92);
     --glass-widget-border: rgba(251, 191, 36, 0.24);
@@ -347,7 +362,7 @@
   }
 
   .glass-folder-tile {
-    background-color: var(--glass-folder-bg);
+    background: var(--glass-folder-bg);
     -webkit-backdrop-filter: blur(4px);
     backdrop-filter: blur(4px);
     transition:
@@ -360,10 +375,10 @@
   }
 
   .glass-folder-modal {
-    background-color: var(--glass-folder-bg);
+    background: var(--glass-folder-bg);
     -webkit-backdrop-filter: blur(14px);
     backdrop-filter: blur(14px);
-    border: 1px solid rgba(255, 255, 255, 0.22);
+    border: 1px solid color-mix(in srgb, var(--folder-text-color, #ffffff) 22%, transparent);
     box-shadow: 0 24px 64px rgba(0, 0, 0, 0.32);
   }
 
@@ -568,7 +583,15 @@
 
   /* Text Readability on Wallpapers */
   .tile-label-shadow {
-    text-shadow: 0 1px 3px rgba(0, 0, 0, 0.52);
+    text-shadow: var(--desktop-text-shadow, 0 1px 3px rgba(0, 0, 0, 0.52));
+  }
+
+  .folder-label-shadow {
+    text-shadow: var(--folder-text-shadow, 0 1px 3px rgba(0, 0, 0, 0.52));
+  }
+
+  .folder-modal-input::placeholder {
+    color: color-mix(in srgb, var(--folder-text-color, #ffffff) 58%, transparent);
   }
 
   .clock-tabular {
@@ -712,6 +735,140 @@
     box-shadow:
       0 0 12px rgba(var(--p-c-rgb), 0.9),
       0 0 4px rgba(255, 255, 255, 0.85);
+  }
+}
+
+@layer utilities {
+  /* ============================================================================
+   * User Color & Global Text Size Overrides (Color Settings Panel)
+   * Placed in @layer utilities with higher selector specificity so zero !important is required.
+   * ============================================================================ */
+
+  html[data-text-scale="1"] {
+    --text-xs: calc(0.75rem * var(--text-scale, 1));
+    --text-sm: calc(0.875rem * var(--text-scale, 1));
+    --text-base: calc(1rem * var(--text-scale, 1));
+    --text-lg: calc(1.125rem * var(--text-scale, 1));
+    --text-xl: calc(1.25rem * var(--text-scale, 1));
+    --text-2xl: calc(1.5rem * var(--text-scale, 1));
+    --text-3xl: calc(1.875rem * var(--text-scale, 1));
+    --text-4xl: calc(2.25rem * var(--text-scale, 1));
+    --text-5xl: calc(3rem * var(--text-scale, 1));
+  }
+
+  html[data-text-scale="1"] .text-\[8px\] {
+    font-size: calc(8px * var(--text-scale, 1));
+  }
+  html[data-text-scale="1"] .text-\[8\.5px\] {
+    font-size: calc(8.5px * var(--text-scale, 1));
+  }
+  html[data-text-scale="1"] .text-\[9px\] {
+    font-size: calc(9px * var(--text-scale, 1));
+  }
+  html[data-text-scale="1"] .text-\[9\.5px\] {
+    font-size: calc(9.5px * var(--text-scale, 1));
+  }
+  html[data-text-scale="1"] .text-\[10px\] {
+    font-size: calc(10px * var(--text-scale, 1));
+  }
+  html[data-text-scale="1"] .text-\[10\.5px\] {
+    font-size: calc(10.5px * var(--text-scale, 1));
+  }
+  html[data-text-scale="1"] .text-\[11px\] {
+    font-size: calc(11px * var(--text-scale, 1));
+  }
+  html[data-text-scale="1"] .text-\[11\.5px\] {
+    font-size: calc(11.5px * var(--text-scale, 1));
+  }
+  html[data-text-scale="1"] .text-\[12px\] {
+    font-size: calc(12px * var(--text-scale, 1));
+  }
+  html[data-text-scale="1"] .text-\[12\.5px\] {
+    font-size: calc(12.5px * var(--text-scale, 1));
+  }
+  html[data-text-scale="1"] .text-\[13px\] {
+    font-size: calc(13px * var(--text-scale, 1));
+  }
+  html[data-text-scale="1"] .text-\[13\.5px\] {
+    font-size: calc(13.5px * var(--text-scale, 1));
+  }
+  html[data-text-scale="1"] .text-\[14px\] {
+    font-size: calc(14px * var(--text-scale, 1));
+  }
+  html[data-text-scale="1"] .text-\[15px\] {
+    font-size: calc(15px * var(--text-scale, 1));
+  }
+  html[data-text-scale="1"] .text-\[16px\] {
+    font-size: calc(16px * var(--text-scale, 1));
+  }
+  html[data-text-scale="1"] .text-\[17px\] {
+    font-size: calc(17px * var(--text-scale, 1));
+  }
+  html[data-text-scale="1"] .text-\[24px\] {
+    font-size: calc(24px * var(--text-scale, 1));
+  }
+
+  /* Custom global desktop text color inside desktop widgets & frosted desktop chrome */
+  html[data-custom-desktop-text="1"] [data-widget-type] {
+    color: var(--desktop-text-color);
+  }
+  html[data-custom-desktop-text="1"]
+    [data-widget-type]
+    .text-white:not([class*="bg-[var(--p-c)]"]):not([class*="bg-sky-500"]):not(
+      [class*="bg-rose-500"]
+    ):not([class*="bg-emerald-500"]):not([class*="bg-amber-500"]):not([class*="bg-indigo-500"]) {
+    color: var(--desktop-text-color);
+  }
+  html[data-custom-desktop-text="1"] [data-widget-type] .text-white\/95 {
+    color: color-mix(in srgb, var(--desktop-text-color) 95%, transparent);
+  }
+  html[data-custom-desktop-text="1"] [data-widget-type] .text-white\/92 {
+    color: color-mix(in srgb, var(--desktop-text-color) 92%, transparent);
+  }
+  html[data-custom-desktop-text="1"] [data-widget-type] .text-white\/90 {
+    color: color-mix(in srgb, var(--desktop-text-color) 90%, transparent);
+  }
+  html[data-custom-desktop-text="1"] [data-widget-type] .text-white\/88 {
+    color: color-mix(in srgb, var(--desktop-text-color) 88%, transparent);
+  }
+  html[data-custom-desktop-text="1"] [data-widget-type] .text-white\/85 {
+    color: color-mix(in srgb, var(--desktop-text-color) 85%, transparent);
+  }
+  html[data-custom-desktop-text="1"] [data-widget-type] .text-white\/80 {
+    color: color-mix(in srgb, var(--desktop-text-color) 80%, transparent);
+  }
+  html[data-custom-desktop-text="1"] [data-widget-type] .text-white\/75 {
+    color: color-mix(in srgb, var(--desktop-text-color) 75%, transparent);
+  }
+  html[data-custom-desktop-text="1"] [data-widget-type] .text-white\/70 {
+    color: color-mix(in srgb, var(--desktop-text-color) 70%, transparent);
+  }
+  html[data-custom-desktop-text="1"] [data-widget-type] .text-white\/65 {
+    color: color-mix(in srgb, var(--desktop-text-color) 65%, transparent);
+  }
+  html[data-custom-desktop-text="1"] [data-widget-type] .text-white\/60 {
+    color: color-mix(in srgb, var(--desktop-text-color) 60%, transparent);
+  }
+  html[data-custom-desktop-text="1"] [data-widget-type] .text-white\/55 {
+    color: color-mix(in srgb, var(--desktop-text-color) 55%, transparent);
+  }
+  html[data-custom-desktop-text="1"] [data-widget-type] .text-white\/50 {
+    color: color-mix(in srgb, var(--desktop-text-color) 50%, transparent);
+  }
+  html[data-custom-desktop-text="1"] [data-widget-type] .text-white\/45 {
+    color: color-mix(in srgb, var(--desktop-text-color) 45%, transparent);
+  }
+  html[data-custom-desktop-text="1"] [data-widget-type] .text-white\/40 {
+    color: color-mix(in srgb, var(--desktop-text-color) 40%, transparent);
+  }
+  html[data-custom-desktop-text="1"] [data-widget-type] .text-white\/35 {
+    color: color-mix(in srgb, var(--desktop-text-color) 35%, transparent);
+  }
+  html[data-custom-desktop-text="1"] [data-widget-type] .text-white\/30 {
+    color: color-mix(in srgb, var(--desktop-text-color) 30%, transparent);
+  }
+  html[data-custom-desktop-text="1"] [data-desktop-topbar-pill="1"] {
+    color: var(--desktop-text-color);
   }
 }
 

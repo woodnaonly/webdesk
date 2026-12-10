@@ -304,6 +304,7 @@ function buildBootTypedDefaults(source: BootPresetsSource): BootTypedDefaults {
       mode: toLayoutMode(source.defaultSettings.layout.mode),
       theme: toThemeMode(source.defaultSettings.layout.theme),
     },
+    ...(source.defaultSettings.color ? { color: { ...source.defaultSettings.color } } : {}),
   };
 
   const defaultWidgetData: WidgetData = {

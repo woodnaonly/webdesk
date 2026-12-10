@@ -3,6 +3,7 @@ import { memo, useEffect } from 'react';
 import { fetchSharedWeather } from '@/components/widgets/weatherCache';
 import { setLocale } from '@/i18n';
 import {
+  syncColorAppearanceEffect,
   syncCustomCssEffect,
   syncCustomFontEffect,
   syncDockOffsetEffect,
@@ -36,6 +37,7 @@ export const DomEffectsSync: React.FC = memo(function DomEffectsSync() {
   const customFontFamily = useDesktopStore((s) => s.settings.layout.customFontFamily);
   const customFontUrl = useDesktopStore((s) => s.settings.layout.customFontUrl);
   const customCss = useDesktopStore((s) => s.settings.layout.customCss);
+  const colorSettings = useDesktopStore((s) => s.settings.color);
   const isPreviewMode = useDesktopStore((s) => s.isPreviewMode);
   const previewCustomCssApproved = useDesktopStore((s) => s.previewCustomCssApproved);
 
@@ -95,6 +97,10 @@ export const DomEffectsSync: React.FC = memo(function DomEffectsSync() {
       cancelled = true;
     };
   }, [theme, weatherCity, weatherLat, weatherLon]);
+
+  useEffect(() => {
+    syncColorAppearanceEffect(colorSettings);
+  }, [colorSettings]);
 
   useEffect(() => {
     syncPotatoModeEffect(potatoMode);

@@ -1,6 +1,7 @@
 export {
   type ActionDesktopItem,
   type ClockSettings,
+  type ColorSettings,
   type DesktopConfig,
   type DesktopItem,
   type DesktopPage,

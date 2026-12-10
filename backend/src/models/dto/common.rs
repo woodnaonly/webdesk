@@ -86,3 +86,49 @@ where
 
     deserializer.deserialize_any(LenientU32Visitor)
 }
+
+pub(crate) fn deserialize_optional_lenient_u32<'de, D>(
+    deserializer: D,
+) -> Result<Option<u32>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct OptionalLenientU32Visitor;
+    impl<'de> serde::de::Visitor<'de> for OptionalLenientU32Visitor {
+        type Value = Option<u32>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("null or a non-negative number")
+        }
+
+        fn visit_none<E: serde::de::Error>(self) -> Result<Option<u32>, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Option<u32>, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> Result<Option<u32>, D2::Error> {
+            deserialize_lenient_u32(d).map(Some)
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Option<u32>, E> {
+            Ok(Some(v.min(u32::MAX as u64) as u32))
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Option<u32>, E> {
+            Ok(Some(v.max(0).min(u32::MAX as i64) as u32))
+        }
+
+        fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Option<u32>, E> {
+            if !v.is_finite() || v <= 0.0 {
+                Ok(Some(0))
+            } else {
+                Ok(Some(v.round().min(u32::MAX as f64) as u32))
+            }
+        }
+    }
+
+    deserializer.deserialize_option(OptionalLenientU32Visitor)
+}

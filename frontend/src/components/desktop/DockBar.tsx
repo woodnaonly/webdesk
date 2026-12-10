@@ -134,7 +134,10 @@ const SortableDockItem: React.FC<SortableDockItemProps> = React.memo(
             borderRadius={iconRadius}
           />
           {showLabels && (
-            <span className="tile-label-shadow mt-1 max-w-[56px] truncate text-[10px] leading-tight text-white">
+            <span
+              className="tile-label-shadow mt-1 max-w-[64px] truncate text-[10px] leading-tight"
+              style={{ color: 'var(--desktop-text-color, #ffffff)' }}
+            >
               {item.name}
             </span>
           )}
@@ -290,7 +293,15 @@ export const DockBar: React.FC = () => {
               }}
             >
               {dock.length === 0 ? (
-                <span className="px-3 text-xs font-medium text-white/85">拖入此处固定到 Dock</span>
+                <span
+                  className="px-3 text-xs font-medium"
+                  style={{
+                    color:
+                      'color-mix(in srgb, var(--desktop-text-color, #ffffff) 85%, transparent)',
+                  }}
+                >
+                  拖入此处固定到 Dock
+                </span>
               ) : (
                 dock.map((item, idx) => (
                   <React.Fragment key={item.id}>

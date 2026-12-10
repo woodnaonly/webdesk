@@ -312,6 +312,37 @@ pub fn validate_desktop_config_with_origins(
     validate_optional_css_color(&config.settings.icon.name_color, "图标文字颜色")?;
     validate_optional_css_color(&config.settings.clock.color, "时钟文字颜色")?;
 
+    if let Some(ref color) = config.settings.color {
+        if let Some(ref bg) = color.folder_bg_color {
+            validate_optional_css_color(bg, "文件夹背景颜色")?;
+        }
+        if let Some(opacity) = color.folder_bg_opacity {
+            validate_unit_ratio(opacity, "文件夹背景透明度")?;
+        }
+        if let Some(ref text_color) = color.text_color {
+            validate_optional_css_color(text_color, "全局文字颜色")?;
+        }
+        if let Some(scale) = color.text_scale {
+            if !(50..=200).contains(&scale) {
+                return Err("全局文字缩放比例必须在 50% 到 200% 之间".to_string());
+            }
+        }
+        if let Some(ref folder_text_color) = color.folder_text_color {
+            validate_optional_css_color(folder_text_color, "文件夹文字颜色")?;
+        }
+        if let Some(size) = color.folder_text_size {
+            if !(8..=36).contains(&size) {
+                return Err("文件夹文字大小必须在 8px 到 36px 之间".to_string());
+            }
+        }
+        if let Some(ref search_text_color) = color.search_text_color {
+            validate_optional_css_color(search_text_color, "搜索栏文字颜色")?;
+        }
+        if let Some(ref ui_text_color) = color.ui_text_color {
+            validate_optional_css_color(ui_text_color, "界面文字颜色")?;
+        }
+    }
+
     if let Some(ref coords) = config.widget_data.weather_coords {
         if !coords.lat.is_finite()
             || !coords.lon.is_finite()
@@ -955,5 +986,62 @@ mod tests {
         // Reject overly long cityAlias
         let bad_alias = make_cfg(json!({ "cityAlias": "a".repeat(65) }));
         assert!(bad_alias.validate().is_err());
+    }
+
+    #[test]
+    fn color_settings_roundtrip_and_validate_colors_opacity_and_sizes() {
+        let presets =
+            load_presets_file("../docs/presets.json").expect("docs/presets.json should parse");
+        let base = default_desktop_config_from_presets(&presets);
+        let mut val = serde_json::to_value(&base).expect("serialize base config");
+        val["settings"]["color"] = json!({
+            "folderBgColor": "#1e293b",
+            "folderBgOpacity": 0.65,
+            "textColor": "#f8fafc",
+            "textScale": 115.0,
+            "folderTextColor": "#0f172a",
+            "folderTextSize": 14.0,
+            "searchTextColor": "#111827",
+            "uiTextColor": "#1f2937"
+        });
+
+        let parsed: DesktopConfig =
+            serde_json::from_value(val).expect("color settings must deserialize");
+        assert!(parsed.validate().is_ok());
+
+        let color = parsed
+            .settings
+            .color
+            .as_ref()
+            .expect("color settings present");
+        assert_eq!(color.folder_bg_color.as_deref(), Some("#1e293b"));
+        assert_eq!(color.folder_bg_opacity, Some(0.65));
+        assert_eq!(color.text_scale, Some(115));
+        assert_eq!(color.folder_text_size, Some(14));
+
+        // Reject unsafe CSS color injection
+        let mut bad_color = parsed.clone();
+        bad_color.settings.color.as_mut().unwrap().folder_bg_color =
+            Some("red; background-image: url(https://evil.example/x)".to_string());
+        assert!(bad_color.validate().is_err());
+
+        // Reject out-of-range opacity
+        let mut bad_opacity = parsed.clone();
+        bad_opacity
+            .settings
+            .color
+            .as_mut()
+            .unwrap()
+            .folder_bg_opacity = Some(1.5);
+        assert!(bad_opacity.validate().is_err());
+
+        // Reject out-of-range text scale & folder font size
+        let mut bad_scale = parsed.clone();
+        bad_scale.settings.color.as_mut().unwrap().text_scale = Some(300);
+        assert!(bad_scale.validate().is_err());
+
+        let mut bad_size = parsed;
+        bad_size.settings.color.as_mut().unwrap().folder_text_size = Some(4);
+        assert!(bad_size.validate().is_err());
     }
 }

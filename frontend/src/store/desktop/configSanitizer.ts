@@ -877,11 +877,68 @@ export function sanitizeOpenModeSettings(
   };
 }
 
+function sanitizeOptionalCssColor(val: unknown): string | undefined {
+  if (typeof val !== 'string') return undefined;
+  const trimmed = val.trim();
+  if (!trimmed || trimmed.length > 2048 || !isSafeColorOrGradient(trimmed)) {
+    return undefined;
+  }
+  return trimmed;
+}
+
+export function sanitizeColorSettings(
+  color: Partial<NonNullable<UserSettings['color']>> | undefined,
+): UserSettings['color'] {
+  if (!color || typeof color !== 'object' || Array.isArray(color)) {
+    return undefined;
+  }
+  const src = color as Record<string, unknown>;
+  const folderBgColor = sanitizeOptionalCssColor(src.folderBgColor);
+  const folderBgOpacity =
+    src.folderBgOpacity !== undefined && src.folderBgOpacity !== null && src.folderBgOpacity !== ''
+      ? clampRatio(src.folderBgOpacity, 0, 1, Number.NaN)
+      : undefined;
+  const safeFolderBgOpacity =
+    folderBgOpacity !== undefined && Number.isFinite(folderBgOpacity) ? folderBgOpacity : undefined;
+  const textColor = sanitizeOptionalCssColor(src.textColor);
+  const textScaleRaw =
+    src.textScale !== undefined && src.textScale !== null && src.textScale !== ''
+      ? clampInt(src.textScale, 75, 150, Number.NaN)
+      : undefined;
+  const textScale =
+    textScaleRaw !== undefined && Number.isFinite(textScaleRaw) ? textScaleRaw : undefined;
+  const folderTextColor = sanitizeOptionalCssColor(src.folderTextColor);
+  const folderTextSizeRaw =
+    src.folderTextSize !== undefined && src.folderTextSize !== null && src.folderTextSize !== ''
+      ? clampInt(src.folderTextSize, 10, 24, Number.NaN)
+      : undefined;
+  const folderTextSize =
+    folderTextSizeRaw !== undefined && Number.isFinite(folderTextSizeRaw)
+      ? folderTextSizeRaw
+      : undefined;
+  const searchTextColor = sanitizeOptionalCssColor(src.searchTextColor);
+  const uiTextColor = sanitizeOptionalCssColor(src.uiTextColor);
+
+  const out: NonNullable<UserSettings['color']> = {
+    ...(folderBgColor !== undefined ? { folderBgColor } : {}),
+    ...(safeFolderBgOpacity !== undefined ? { folderBgOpacity: safeFolderBgOpacity } : {}),
+    ...(textColor !== undefined ? { textColor } : {}),
+    ...(textScale !== undefined ? { textScale } : {}),
+    ...(folderTextColor !== undefined ? { folderTextColor } : {}),
+    ...(folderTextSize !== undefined ? { folderTextSize } : {}),
+    ...(searchTextColor !== undefined ? { searchTextColor } : {}),
+    ...(uiTextColor !== undefined ? { uiTextColor } : {}),
+  };
+
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 export function sanitizeUserSettingsNumbers(
   settings: UserSettings,
   defaults: UserSettings = createMinimalDefaultSettings(),
 ): UserSettings {
   const src = settings && typeof settings === 'object' ? settings : defaults;
+  const color = sanitizeColorSettings(src.color ?? defaults.color);
   return {
     openMode: sanitizeOpenModeSettings(src.openMode, defaults.openMode),
     searchBar: sanitizeSearchBarSettings(src.searchBar, defaults.searchBar),
@@ -890,6 +947,7 @@ export function sanitizeUserSettingsNumbers(
     clock: sanitizeClockSettings(src.clock, defaults.clock),
     wallpaper: sanitizeWallpaperSettings(src.wallpaper, defaults.wallpaper),
     layout: sanitizeLayoutSettings(src.layout, defaults.layout),
+    ...(color !== undefined ? { color } : {}),
   };
 }
 
@@ -973,6 +1031,14 @@ export function mergeWithDefaults(
       ? candidate.settings
       : undefined;
 
+  const mergedColor = sanitizeColorSettings(
+    rawSettingsInput?.color &&
+      typeof rawSettingsInput.color === 'object' &&
+      !Array.isArray(rawSettingsInput.color)
+      ? { ...(defaults.settings.color ?? {}), ...rawSettingsInput.color }
+      : defaults.settings.color,
+  );
+
   const rawSettings: UserSettings = {
     openMode: { ...defaults.settings.openMode, ...(rawSettingsInput?.openMode ?? {}) },
     searchBar: { ...defaults.settings.searchBar, ...(rawSettingsInput?.searchBar ?? {}) },
@@ -981,6 +1047,7 @@ export function mergeWithDefaults(
     clock: { ...defaults.settings.clock, ...(rawSettingsInput?.clock ?? {}) },
     wallpaper: { ...defaults.settings.wallpaper, ...(rawSettingsInput?.wallpaper ?? {}) },
     layout: { ...defaults.settings.layout, ...(rawSettingsInput?.layout ?? {}) },
+    ...(mergedColor !== undefined ? { color: mergedColor } : {}),
   };
 
   const rawWidgetData =

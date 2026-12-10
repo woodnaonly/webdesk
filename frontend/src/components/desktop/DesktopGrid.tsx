@@ -17,6 +17,7 @@ import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
 import type { DesktopItem } from '@/types';
 import { getEffectiveRowGap, parseItemSize } from '@/utils/layout';
+import { resolveTextScaleFactor } from '@/utils/themeTokens';
 import { useActiveDrag, useDesktopGridDnd } from './dnd/dndContexts';
 import { DesktopTile, isInteractiveKeyboardTarget } from './DesktopTile';
 import { toast } from './ToastContainer';
@@ -216,6 +217,7 @@ export const DesktopGrid: React.FC = () => {
   const iconMaxWidth = useDesktopStore((s) => s.settings.icon.maxWidth);
   const iconShowName = useDesktopStore((s) => s.settings.icon.showName);
   const iconNameFontSize = useDesktopStore((s) => s.settings.icon.nameFontSize);
+  const textScale = useDesktopStore((s) => s.settings.color?.textScale);
   const layoutMode = useDesktopStore((s) => s.settings.layout.mode);
   const scrollSwitchPage = useDesktopStore((s) => s.settings.layout.scrollSwitchPage);
   const isEditMode = useDesktopStore((s) => s.isEditMode);
@@ -503,7 +505,11 @@ export const DesktopGrid: React.FC = () => {
     });
   };
 
-  const effectiveGapY = getEffectiveRowGap(iconGapY, iconShowName, iconNameFontSize);
+  const scaledNameFontSize = Math.max(
+    9,
+    Math.min(36, Math.round(iconNameFontSize * resolveTextScaleFactor(textScale))),
+  );
+  const effectiveGapY = getEffectiveRowGap(iconGapY, iconShowName, scaledNameFontSize);
 
   // Hidden gracefully in minimal mode
   if (layoutMode === 'minimal') {
@@ -531,16 +537,22 @@ export const DesktopGrid: React.FC = () => {
         {items.length === 0 ? (
           <div
             data-grid-canvas="1"
-            className={`mx-auto mt-16 flex max-w-sm flex-col items-center justify-center rounded-2xl border px-6 py-10 text-center text-white backdrop-blur-md transition-colors ${
+            className={`mx-auto mt-16 flex max-w-sm flex-col items-center justify-center rounded-2xl border px-6 py-10 text-center backdrop-blur-md transition-colors ${
               showDockToGridHint
                 ? 'border-sky-400/70 bg-sky-500/20 shadow-[0_0_24px_rgba(56,189,248,0.3)]'
                 : 'border-white/20 bg-white/15'
             }`}
+            style={{ color: 'var(--desktop-text-color, #ffffff)' }}
           >
             <p className="text-sm font-medium">
               {showDockToGridHint ? '松手即可将 Dock 图标放到此页' : '这一页还没有图标'}
             </p>
-            <p className="mt-1 text-xs text-white/75">
+            <p
+              className="mt-1 text-xs"
+              style={{
+                color: 'color-mix(in srgb, var(--desktop-text-color, #ffffff) 78%, transparent)',
+              }}
+            >
               右键空白处或点击下方按钮添加常用网站与小组件
             </p>
             <button
@@ -593,7 +605,10 @@ export const DesktopGrid: React.FC = () => {
           <button
             type="button"
             onClick={progressive.loadMore}
-            className="cursor-pointer rounded-full border border-white/25 bg-black/22 px-4 py-1.5 text-xs text-white/85 backdrop-blur-md transition hover:bg-black/35 hover:text-white"
+            className="cursor-pointer rounded-full border border-white/25 bg-black/22 px-4 py-1.5 text-xs backdrop-blur-md transition hover:bg-black/35"
+            style={{
+              color: 'color-mix(in srgb, var(--desktop-text-color, #ffffff) 90%, transparent)',
+            }}
           >
             已展示 {renderedItems.length} / {items.length} 项 · 向下滚动或点击加载更多
           </button>

@@ -143,6 +143,7 @@ export type SettingsTabId =
   | 'icon'
   | 'clock'
   | 'wallpaper'
+  | 'color'
   | 'layout'
   | 'backup'
   | 'reset'
@@ -235,6 +236,25 @@ export interface LayoutSettings {
   customCss?: string;
 }
 
+export interface ColorSettings {
+  /** Custom folder background color (hex, rgb/rgba, gradient, or 'transparent'; omitted = follow theme) */
+  folderBgColor?: string;
+  /** Custom folder background opacity (0..1; omitted = follow theme) */
+  folderBgOpacity?: number;
+  /** Unified desktop & folder text color (omitted = follow theme/defaults) */
+  textColor?: string;
+  /** Global text size scale in percent (75..150, 100 = default) */
+  textScale?: number;
+  /** Dedicated folder panel text color override (falls back to textColor) */
+  folderTextColor?: string;
+  /** Dedicated folder panel icon label font size in px (10..20, default 12) */
+  folderTextSize?: number;
+  /** Search bar & suggestions text color override (omitted = follow theme) */
+  searchTextColor?: string;
+  /** Interface / settings / modal text color override (omitted = follow theme) */
+  uiTextColor?: string;
+}
+
 export interface UserSettings {
   openMode: OpenModeSettings;
   searchBar: SearchBarSettings;
@@ -243,6 +263,7 @@ export interface UserSettings {
   clock: ClockSettings;
   wallpaper: WallpaperSettings;
   layout: LayoutSettings;
+  color?: ColorSettings;
 }
 
 export interface DesktopConfig {

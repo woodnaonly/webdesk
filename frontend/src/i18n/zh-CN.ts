@@ -121,6 +121,7 @@ export const zhCN = {
   'settings.tab.icon': '桌面图标',
   'settings.tab.clock': '时间日期',
   'settings.tab.wallpaper': '壁纸外观',
+  'settings.tab.color': '颜色设置',
   'settings.tab.layout': '界面与布局',
   'settings.tab.backup': '备份与同步',
   'settings.tab.reset': '恢复默认',

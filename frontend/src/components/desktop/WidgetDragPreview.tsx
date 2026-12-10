@@ -5,6 +5,7 @@ import { getWidgetRegistryEntry } from '@/registry/widgetRegistry';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import type { DesktopItem } from '@/types';
 import { getEffectiveRowGap, getTileDimensions } from '@/utils/layout';
+import { resolveTextScaleFactor } from '@/utils/themeTokens';
 import { resolveRegistryLucideIcon } from './lucideIcons';
 
 export function getActivatorCoords(ev: Event | null | undefined): { x: number; y: number } | null {
@@ -91,11 +92,16 @@ export interface WidgetDragPreviewProps {
  */
 export const WidgetDragPreview: React.FC<WidgetDragPreviewProps> = React.memo(({ item }) => {
   const iconSettings = useDesktopStore((s) => s.settings.icon);
+  const textScale = useDesktopStore((s) => s.settings.color?.textScale);
 
+  const scaledNameFontSize = Math.max(
+    9,
+    Math.min(36, Math.round(iconSettings.nameFontSize * resolveTextScaleFactor(textScale))),
+  );
   const effectiveGapY = getEffectiveRowGap(
     iconSettings.gapY,
     iconSettings.showName,
-    iconSettings.nameFontSize,
+    scaledNameFontSize,
   );
   const dims = getTileDimensions(item.size, iconSettings.size, iconSettings.gapX, effectiveGapY);
 

@@ -123,8 +123,8 @@ export const IconSettingsPanel: React.FC = () => {
             <SliderRow
               label="名称字号"
               value={icon.nameFontSize}
-              min={11}
-              max={16}
+              min={10}
+              max={22}
               unit="px"
               onChange={(val) => updateSettings({ icon: { nameFontSize: val } })}
             />

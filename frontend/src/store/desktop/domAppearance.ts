@@ -1,8 +1,9 @@
-import type { PotatoModePref, ThemeMode, UserSettings } from '../../types/index.ts';
+import type { ColorSettings, PotatoModePref, ThemeMode, UserSettings } from '../../types/index.ts';
 import { applyCustomCssLazy } from '../../utils/cssSafetyBridge.ts';
 import { applyCustomFont } from '../../utils/fontLoader.ts';
 import { applyPotatoMode } from '../../utils/potatoMode.ts';
 import {
+  applyColorAppearanceCssTokens,
   applyThemeColorMeta,
   applyWallpaperCssTokens,
   computeDotsBottomOffset,
@@ -18,6 +19,7 @@ interface AppliedDomAppearanceCache {
   potatoSig: string | null;
   fontSig: string | null;
   cssSig: string | null;
+  colorSig: string | null;
 }
 
 const appliedCache: AppliedDomAppearanceCache = {
@@ -27,6 +29,7 @@ const appliedCache: AppliedDomAppearanceCache = {
   potatoSig: null,
   fontSig: null,
   cssSig: null,
+  colorSig: null,
 };
 
 export function resetDomAppearanceCache(): void {
@@ -36,6 +39,21 @@ export function resetDomAppearanceCache(): void {
   appliedCache.potatoSig = null;
   appliedCache.fontSig = null;
   appliedCache.cssSig = null;
+  appliedCache.colorSig = null;
+}
+
+function serializeColorSignature(color?: ColorSettings): string {
+  if (!color) return '|||||||';
+  return [
+    color.folderBgColor ?? '',
+    color.folderBgOpacity !== undefined ? String(color.folderBgOpacity) : '',
+    color.textColor ?? '',
+    color.textScale !== undefined ? String(color.textScale) : '',
+    color.folderTextColor ?? '',
+    color.folderTextSize !== undefined ? String(color.folderTextSize) : '',
+    color.searchTextColor ?? '',
+    color.uiTextColor ?? '',
+  ].join('|');
 }
 
 export function computeAppearanceSignature(
@@ -56,6 +74,7 @@ export function computeAppearanceSignature(
     settings.dock.visible ? '1' : '0',
     settings.dock.autoHide ? '1' : '0',
     settings.dock.iconSize,
+    serializeColorSignature(settings.color),
   ].join('|');
 }
 
@@ -144,9 +163,16 @@ export function syncCustomCssEffect(
   });
 }
 
+export function syncColorAppearanceEffect(color?: ColorSettings, force = false): void {
+  const nextSig = serializeColorSignature(color);
+  if (!force && appliedCache.colorSig === nextSig) return;
+  appliedCache.colorSig = nextSig;
+  applyColorAppearanceCssTokens(color);
+}
+
 /**
  * Synchronously apply theme tokens, low-spec `.potato` degradation, custom font,
- * and on-demand sanitized custom CSS to the DOM.
+ * custom color/text appearance tokens, and on-demand sanitized custom CSS to the DOM.
  * Shares a single per-property signature cache with `DomEffectsSync.tsx` so initial mount
  * never double-applies DOM writes and reactive updates stay strictly in sync.
  */
@@ -163,6 +189,7 @@ export function applyAllDomAppearanceEffects(
     force,
   );
   syncThemeEffect(settings.layout.theme, force);
+  syncColorAppearanceEffect(settings.color, force);
   syncPotatoModeEffect(settings.layout.potatoMode, force);
   syncCustomFontEffect(
     settings.layout.customFontFamily,

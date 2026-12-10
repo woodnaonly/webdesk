@@ -27,7 +27,7 @@ import type { UndoSnapshot } from './undoSlice.ts';
 export type ConfigImportMode = 'replace' | 'newPage' | 'themeOnly';
 
 export type PartialUserSettings = {
-  [K in keyof UserSettings]?: Partial<UserSettings[K]>;
+  [K in keyof UserSettings]?: Partial<NonNullable<UserSettings[K]>>;
 };
 
 export interface StashedAuthenticatedRemote {

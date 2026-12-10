@@ -282,6 +282,7 @@ function mergeSettingsThreeWay(
     'clock',
     'wallpaper',
     'layout',
+    'color',
   ];
 
   const mergedSettings = deepClone(remoteSettings);
@@ -319,7 +320,11 @@ function mergeSettingsThreeWay(
     }
 
     if (sectionChanged) {
-      (mergedSettings as unknown as Record<string, unknown>)[sectionKey] = nextSec;
+      if (sectionKey === 'color' && Object.keys(nextSec).length === 0) {
+        delete mergedSettings.color;
+      } else {
+        (mergedSettings as unknown as Record<string, unknown>)[sectionKey] = nextSec;
+      }
     }
   }
 

@@ -8,6 +8,7 @@ import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
 import type { WeatherResponse } from '@/types';
 import { formatClockTime, formatLunarShort, formatMonthDay, formatWeekday } from '@/utils/lunar';
+import { isDarkCssColor, resolveTextScaleFactor } from '@/utils/themeTokens';
 import {
   createFallbackWeather,
   fetchSharedWeather,
@@ -128,6 +129,7 @@ export function computeResponsiveClockFontSize(fontSize: number, showSeconds: bo
 export const ClockWidget: React.FC = () => {
   const { t, locale } = useI18n();
   const clock = useDesktopStore((s) => s.settings.clock);
+  const textScale = useDesktopStore((s) => s.settings.color?.textScale);
   const layoutMode = useDesktopStore((s) => s.settings.layout.mode);
   const toggleLayoutMode = useDesktopStore((s) => s.toggleLayoutMode);
   const weatherCity = useDesktopStore((s) => s.widgetData.weatherCity || '北京');
@@ -383,6 +385,14 @@ export const ClockWidget: React.FC = () => {
     openContextMenu(e.clientX, e.clientY, { type: 'clock' });
   };
 
+  const scaledClockFontSize = Math.max(
+    24,
+    Math.min(180, Math.round(clock.fontSize * resolveTextScaleFactor(textScale))),
+  );
+  const clockTextShadow = isDarkCssColor(clock.color)
+    ? '0 1px 4px rgba(255,255,255,0.42)'
+    : undefined;
+
   return (
     <>
       <div
@@ -404,8 +414,9 @@ export const ClockWidget: React.FC = () => {
           <time
             className="clock-tabular transition-transform duration-200 group-hover:scale-[1.015]"
             style={{
-              fontSize: computeResponsiveClockFontSize(clock.fontSize, clock.showSeconds),
+              fontSize: computeResponsiveClockFontSize(scaledClockFontSize, clock.showSeconds),
               fontWeight: clock.fontWeight || 500,
+              ...(clockTextShadow ? { textShadow: clockTextShadow } : {}),
             }}
           >
             {time}
@@ -414,8 +425,8 @@ export const ClockWidget: React.FC = () => {
             <span
               className="font-medium tracking-wider opacity-85"
               style={{
-                fontSize: `min(${Math.max(14, Math.round(clock.fontSize * 0.28))}px, 4.8vw)`,
-                textShadow: '0 2px 8px rgba(0,0,0,0.28)',
+                fontSize: `min(${Math.max(14, Math.round(scaledClockFontSize * 0.28))}px, 4.8vw)`,
+                textShadow: clockTextShadow ?? '0 2px 8px rgba(0,0,0,0.28)',
               }}
             >
               {period}
@@ -426,7 +437,7 @@ export const ClockWidget: React.FC = () => {
         {dateParts.length > 0 && (
           <div
             className="mt-1 flex flex-wrap items-center justify-center gap-2.5 text-[14px] font-normal tracking-wide opacity-88"
-            style={{ textShadow: '0 1px 6px rgba(0,0,0,0.35)' }}
+            style={{ textShadow: clockTextShadow ?? '0 1px 6px rgba(0,0,0,0.35)' }}
           >
             {dateParts.map((part, idx) => (
               <span key={`${part}-${idx}`}>{part}</span>
@@ -437,7 +448,7 @@ export const ClockWidget: React.FC = () => {
         {(greetingText || naturalWeatherText) && (
           <div
             className="mt-1.5 flex flex-wrap items-center justify-center gap-x-2.5 gap-y-0.5 px-3 py-0.5 rounded-full bg-black/15 backdrop-blur-[2px] text-[12.5px] font-normal tracking-wide opacity-90 transition-opacity group-hover:opacity-100"
-            style={{ textShadow: '0 1px 5px rgba(0,0,0,0.38)' }}
+            style={{ textShadow: clockTextShadow ?? '0 1px 5px rgba(0,0,0,0.38)' }}
           >
             {greetingText && <span>{greetingText}</span>}
             {greetingText && naturalWeatherText && <span className="opacity-55">·</span>}

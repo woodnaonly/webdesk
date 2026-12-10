@@ -4,6 +4,7 @@ import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
 import type { DesktopItem, ItemSize } from '@/types';
 import { getEffectiveRowGap, getTileDimensions, openUrl, parseItemSize } from '@/utils/layout';
+import { isDarkCssColor, resolveTextScaleFactor } from '@/utils/themeTokens';
 import { sanitizeHttpUrl } from '@/utils/urlSafety';
 import { openFolderUrlsInBackground } from './desktopHelpers';
 import { triggerSystemAction } from './TileVisual';
@@ -66,6 +67,7 @@ export const DesktopTile: React.FC<DesktopTileProps> = memo(
     const iconShowName = useDesktopStore((s) => s.settings.icon.showName);
     const iconNameFontSize = useDesktopStore((s) => s.settings.icon.nameFontSize);
     const iconNameColor = useDesktopStore((s) => s.settings.icon.nameColor);
+    const textScale = useDesktopStore((s) => s.settings.color?.textScale);
     const openInNewTab = useDesktopStore((s) => s.settings.openMode.iconOpenInNewTab);
     const isEditMode = useDesktopStore((s) => s.isEditMode);
     const setEditMode = useDesktopStore((s) => s.setEditMode);
@@ -112,7 +114,11 @@ export const DesktopTile: React.FC<DesktopTileProps> = memo(
       }
     }, [isHighlighted]);
 
-    const effectiveGapY = getEffectiveRowGap(iconGapY, iconShowName, iconNameFontSize);
+    const scaledNameFontSize = Math.max(
+      9,
+      Math.min(36, Math.round(iconNameFontSize * resolveTextScaleFactor(textScale))),
+    );
+    const effectiveGapY = getEffectiveRowGap(iconGapY, iconShowName, scaledNameFontSize);
 
     const computeDimsForSize = (size: ItemSize) => {
       const rawDims = getTileDimensions(size, iconSize, iconGapX, effectiveGapY);
@@ -473,8 +479,11 @@ export const DesktopTile: React.FC<DesktopTileProps> = memo(
             className="tile-label-shadow pointer-events-none absolute top-full left-1/2 z-10 mt-1.5 -translate-x-1/2 truncate text-center leading-tight font-normal"
             style={{
               width: labelWidth,
-              fontSize: `${iconNameFontSize}px`,
-              color: iconNameColor || '#ffffff',
+              fontSize: `${scaledNameFontSize}px`,
+              color: iconNameColor || 'var(--desktop-text-color, #ffffff)',
+              ...(isDarkCssColor(iconNameColor)
+                ? { textShadow: '0 1px 2px rgba(255, 255, 255, 0.45)' }
+                : {}),
             }}
           >
             {item.name}

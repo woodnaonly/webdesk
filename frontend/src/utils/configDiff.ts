@@ -162,6 +162,9 @@ export function computeDesktopConfigDiff(
     if (!shallowEqualRecord(base.settings.clock, target.settings.clock)) {
       settingsChanged.push('时钟设置');
     }
+    if (!shallowEqualRecord(base.settings.color, target.settings.color)) {
+      settingsChanged.push('颜色与字号');
+    }
   }
 
   const todosDelta =

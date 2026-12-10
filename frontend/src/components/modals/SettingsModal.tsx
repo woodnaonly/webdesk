@@ -10,6 +10,7 @@ import type { SettingsTabId } from '@/types';
 import { isChromeExtension, resolveAssetUrl } from '@/utils/extensionBridge';
 import { sanitizeHttpUrl } from '@/utils/urlSafety';
 import { MacCloseButton, MacSwitch, ModalShell } from './ModalShell';
+import { ColorSettingsPanel } from './settings/ColorSettingsPanel';
 import { ClockPanel, DockPanel, OpenModePanel, SearchBarPanel } from './settings/GeneralPanels';
 import { IconSettingsPanel, LayoutSettingsPanel } from './settings/IconAndLayoutPanels';
 import { AboutSettingsPanel, ResetSettingsPanel } from './settings/ResetAndAboutPanels';
@@ -33,6 +34,7 @@ const SETTINGS_TAB_I18N_KEY: Record<SettingsTabId, I18nKey> = {
   icon: 'settings.tab.icon',
   clock: 'settings.tab.clock',
   wallpaper: 'settings.tab.wallpaper',
+  color: 'settings.tab.color',
   layout: 'settings.tab.layout',
   backup: 'settings.tab.backup',
   reset: 'settings.tab.reset',
@@ -83,6 +85,26 @@ const SETTINGS_SEARCH_INDEX: Record<SettingsTabId, readonly string[]> = {
     '必应',
     '轮播',
     'wallpaper',
+  ],
+  color: [
+    '颜色',
+    '颜色设置',
+    '文件夹背景',
+    '文件夹',
+    '背景',
+    '文字颜色',
+    '字体颜色',
+    '文字大小',
+    '字体大小',
+    '字号',
+    '缩放',
+    '透明度',
+    '搜索栏文字',
+    '界面文字',
+    'color',
+    'text',
+    'font size',
+    'folder',
   ],
   layout: [
     '布局',
@@ -184,6 +206,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose, ini
         return <ClockPanel />;
       case 'wallpaper':
         return <WallpaperSettingsPanel />;
+      case 'color':
+        return <ColorSettingsPanel />;
       case 'layout':
         return <LayoutSettingsPanel />;
       case 'backup':

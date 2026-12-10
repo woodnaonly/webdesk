@@ -444,7 +444,7 @@ export const SearchBar: React.FC = () => {
           }}
           onKeyDown={handleKeyDown}
           placeholder={translateOpen ? t('search.translatePlaceholder') : resolvedPlaceholder}
-          className="h-full min-w-0 flex-1 bg-transparent px-3.5 text-[15px] text-[var(--search-text-primary)] outline-none placeholder:text-[14px] placeholder:text-[var(--search-text-muted)]"
+          className="h-full min-w-0 flex-1 bg-transparent px-3.5 text-[15px] text-[var(--search-text-primary)] outline-none placeholder:text-[0.93em] placeholder:text-[var(--search-text-muted)]"
           autoComplete="off"
           spellCheck={false}
         />

@@ -190,6 +190,9 @@ export const TopBar: React.FC = () => {
       {isAuthenticated && (
         <button
           type="button"
+          data-desktop-topbar-pill={
+            syncStatus === 'error' || syncStatus === 'offline' ? undefined : '1'
+          }
           onClick={() => void handleManualSync()}
           title={syncTitle}
           aria-label={syncTitle}
@@ -231,6 +234,7 @@ export const TopBar: React.FC = () => {
       {showAdminEntry && (
         <a
           href="/admin"
+          data-desktop-topbar-pill="1"
           title={t('topBar.adminConsoleTitle')}
           aria-label={t('topBar.adminConsoleTitle')}
           className="hidden h-8 items-center gap-1.5 rounded-full border border-white/25 bg-black/22 px-3 text-xs font-medium text-white/95 backdrop-blur-md transition-all duration-150 hover:bg-black/38 active:scale-95 sm:flex"
@@ -244,6 +248,7 @@ export const TopBar: React.FC = () => {
       {showExtensionsButton && (
         <button
           type="button"
+          data-desktop-topbar-pill="1"
           onClick={() => openModal('extensions')}
           title={t('topBar.extensionsTitle')}
           aria-label={t('topBar.extensionsManage')}
@@ -258,6 +263,7 @@ export const TopBar: React.FC = () => {
       {layoutMode === 'widget' && (
         <button
           type="button"
+          data-desktop-topbar-pill="1"
           onClick={handleToggleIconName}
           aria-pressed={showIconName}
           aria-label={showIconName ? t('topBar.hideIconName') : t('topBar.showIconName')}
@@ -280,6 +286,7 @@ export const TopBar: React.FC = () => {
       {/* Layout Mode Toggle (desktop >= 640px; folded into More menu on narrow screens) */}
       <button
         type="button"
+        data-desktop-topbar-pill="1"
         onClick={handleToggleMode}
         aria-label={layoutMode === 'widget' ? t('topBar.minimalMode') : t('topBar.widgetMode')}
         title={layoutMode === 'widget' ? t('topBar.minimalMode') : t('topBar.widgetMode')}
@@ -439,6 +446,7 @@ export const TopBar: React.FC = () => {
       {isAuthenticated && user ? (
         <button
           type="button"
+          data-desktop-topbar-pill="1"
           onClick={() => openModal('auth')}
           title={`${user.nickname || user.username} — ${t('topBar.accountCenter')}`}
           aria-label={`${user.nickname || user.username} — ${t('topBar.accountCenter')}`}

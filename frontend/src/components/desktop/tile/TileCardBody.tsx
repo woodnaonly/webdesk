@@ -101,7 +101,12 @@ export const TileCardBody: React.FC<TileCardBodyProps> = memo(
           }}
         >
           {children.length === 0 ? (
-            <div className="col-span-full row-span-full flex items-center justify-center text-[11px] text-white/65">
+            <div
+              className="col-span-full row-span-full flex items-center justify-center text-[11px]"
+              style={{
+                color: 'color-mix(in srgb, var(--folder-text-color, #ffffff) 72%, transparent)',
+              }}
+            >
               空
             </div>
           ) : (
@@ -166,11 +171,19 @@ export const TileCardBody: React.FC<TileCardBodyProps> = memo(
             borderRadius={Math.max(10, Math.round(iconBorderRadius * 0.75))}
           />
           <div className="min-w-0 flex-1">
-            <div className="tile-label-shadow truncate text-[13px] font-semibold text-white">
+            <div
+              className="tile-label-shadow truncate text-[13px] font-semibold"
+              style={{ color: 'var(--desktop-text-color, #ffffff)' }}
+            >
               {item.name}
             </div>
             {(item.description || item.url) && effectiveSize !== '1x2' && (
-              <div className="mt-0.5 line-clamp-2 text-[11px] leading-snug text-white/75">
+              <div
+                className="mt-0.5 line-clamp-2 text-[11px] leading-snug"
+                style={{
+                  color: 'color-mix(in srgb, var(--desktop-text-color, #ffffff) 75%, transparent)',
+                }}
+              >
                 {item.description || (item.url ? extractDomain(item.url) : '')}
               </div>
             )}

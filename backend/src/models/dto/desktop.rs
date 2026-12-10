@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::{
-    common::{default_true, deserialize_lenient_u32},
+    common::{default_true, deserialize_lenient_u32, deserialize_optional_lenient_u32},
     widgets::WidgetData,
 };
 
@@ -317,6 +317,35 @@ impl Default for LayoutSettings {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ColorSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_bg_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_bg_opacity: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_color: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_lenient_u32"
+    )]
+    pub text_scale: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_text_color: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_lenient_u32"
+    )]
+    pub folder_text_size: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_text_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_text_color: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct UserSettings {
     #[serde(default)]
     pub open_mode: OpenModeSettings,
@@ -332,6 +361,8 @@ pub struct UserSettings {
     pub wallpaper: WallpaperSettings,
     #[serde(default)]
     pub layout: LayoutSettings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<ColorSettings>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
