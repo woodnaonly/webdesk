@@ -35,12 +35,21 @@ function isAutomatedTestRuntime(): boolean {
   } catch {
     // ignore
   }
-  if (typeof process !== 'undefined' && process.env) {
-    if (process.env.VITEST || process.env.NODE_ENV === 'test') {
+  if (typeof process !== 'undefined') {
+    if (process.env?.VITEST || process.env?.NODE_ENV === 'test' || process.env?.NODE_TEST_CONTEXT) {
+      return true;
+    }
+    if (
+      (Array.isArray(process.execArgv) && process.execArgv.includes('--test')) ||
+      (Array.isArray(process.argv) && process.argv.includes('--test'))
+    ) {
       return true;
     }
   }
-  if (typeof navigator !== 'undefined' && /HappyDOM|jsdom/i.test(navigator.userAgent ?? '')) {
+  if (
+    typeof navigator !== 'undefined' &&
+    /HappyDOM|jsdom|Node\.js/i.test(navigator.userAgent ?? '')
+  ) {
     return true;
   }
   return false;

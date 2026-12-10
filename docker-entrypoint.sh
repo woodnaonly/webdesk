@@ -217,6 +217,7 @@ verify_tree_as_webdesk() {
   _dir="$1"
   _label="$2"
   _find_dir="$(safe_find_path "$_dir")"
+  # shellcheck disable=SC2016
   if ! setpriv --reuid=webdesk --regid=webdesk --init-groups --inh-caps=-all -- sh -c '[ -r "$1" ] && [ -w "$1" ] && [ -x "$1" ]' _ "$_dir"; then
     echo "[docker-entrypoint] ERROR: webdesk (1000:1000) 无法读写或进入${_label} ${_dir}（常见原因：宿主机目录权限过严如 0700 或属主仍为 root）。" >&2
     print_permission_remediation
@@ -282,6 +283,7 @@ fix_tree_ownership_root() {
 check_dir_writable_as_webdesk() {
   _dir="$1"
   _label="$2"
+  # shellcheck disable=SC2016
   if ! setpriv --reuid=webdesk --regid=webdesk --init-groups --inh-caps=-all -- sh -c '[ -r "$1" ] && [ -w "$1" ] && [ -x "$1" ]' _ "$_dir"; then
     echo "[docker-entrypoint] ERROR: 降权预检失败：webdesk (1000:1000) 对${_label} ${_dir} 缺少读写执行权限。" >&2
     print_permission_remediation
@@ -331,6 +333,7 @@ if [ "$(id -u)" = "0" ]; then
       fi
       if setpriv --reuid=webdesk --regid=webdesk --init-groups --inh-caps=-all -- test -e "$db_file" && \
          ! setpriv --reuid=webdesk --regid=webdesk --init-groups --inh-caps=-all -- test -L "$db_file"; then
+        # shellcheck disable=SC2016
         if ! setpriv --reuid=webdesk --regid=webdesk --init-groups --inh-caps=-all -- sh -c '[ -r "$1" ] && [ -w "$1" ]' _ "$db_file"; then
           echo "[docker-entrypoint] ERROR: 降权预检失败：webdesk (1000:1000) 对 SQLite 文件 ${db_file} 缺少读写权限。" >&2
           print_permission_remediation

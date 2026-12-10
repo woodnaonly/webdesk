@@ -166,7 +166,7 @@ jobs:
         uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          cargo-lock-path: backend/Cargo.lock
+          working-directory: backend
 
   frontend-and-extension:
     name: Frontend, Shared & MV3 Extension Gate
