@@ -154,7 +154,7 @@ const EditItemModalForm: React.FC<EditItemModalFormProps> = ({
     }
     if (
       isWeatherWidget &&
-      configState.clickAction === 'external' &&
+      configState.clickAction !== 'none' &&
       configState.externalProvider === 'custom' &&
       typeof configState.externalUrl === 'string' &&
       configState.externalUrl.trim()

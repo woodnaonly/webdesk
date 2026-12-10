@@ -148,6 +148,16 @@ describe('Weather rich configuration, helpers, sanitizer, and widget integration
     expect(legacy.forecastMode).toBe('off');
     expect(legacy.unit).toBe('C');
     expect(legacy.windUnit).toBe('kmh');
+    expect(legacy.externalProvider).toBe('bing');
+
+    const defaultBingUrl = buildExternalWeatherUrl(SAMPLE_SHANGHAI_WEATHER, legacy);
+    expect(defaultBingUrl).toBe(`https://cn.bing.com/search?q=${encodeURIComponent('上海天气')}`);
+
+    const baiduUrl = buildExternalWeatherUrl(
+      SAMPLE_SHANGHAI_WEATHER,
+      resolveWeatherConfig({ externalProvider: 'baidu' }),
+    );
+    expect(baiduUrl).toBe(`https://www.baidu.com/s?wd=${encodeURIComponent('上海天气')}`);
 
     expect(formatTemperature(23.6, 'C', false, true)).toBe('24°C');
     expect(formatTemperature(23.6, 'C', true, true)).toBe('23.6°C');
@@ -248,13 +258,28 @@ describe('Weather rich configuration, helpers, sanitizer, and widget integration
     expect(screen.getByText('1015hPa')).toBeTruthy();
     expect(screen.getByText('未来 5 日预报')).toBeTruthy();
 
+    const openSpy = vi.spyOn(window, 'open').mockImplementation(() => null);
+
     // Inline toggle from daily forecast to 24h hourly trend on 4x2 card face
     await user.click(screen.getByRole('button', { name: '逐时' }));
     expect(screen.getByText('未来逐时趋势')).toBeTruthy();
     expect(screen.getByRole('img', { name: '未来逐时温度趋势' })).toBeTruthy();
 
-    // Click card to open WeatherDetailPopover, inspect extended meteorology, then jump to EditItemModal
+    // Split-zone click: clicking city name jumps straight to external weather (using real city name, not alias) without opening popover
+    const cityBtn = document.querySelector('[data-weather-city-link="1"]') as HTMLButtonElement;
+    expect(cityBtn).toBeTruthy();
+    await user.click(cityBtn);
+    expect(openSpy).toHaveBeenCalledTimes(1);
+    expect(openSpy).toHaveBeenCalledWith(
+      `https://cn.bing.com/search?q=${encodeURIComponent('上海天气')}`,
+      '_blank',
+      'noopener,noreferrer',
+    );
+    expect(screen.queryByRole('dialog')).toBeNull();
+
+    // Click card body (non-city area) to open WeatherDetailPopover without triggering window.open
     await user.click(screen.getByText('23.6°C'));
+    expect(openSpy).toHaveBeenCalledTimes(1);
     const dialog = screen.getByRole('dialog');
     expect(within(dialog).getByText('公司 天气详情')).toBeTruthy();
     expect(within(dialog).getByText('(上海)')).toBeTruthy();
@@ -309,6 +334,11 @@ describe('Weather rich configuration, helpers, sanitizer, and widget integration
     await user.click(screen.getByRole('button', { name: '24h 逐时' }));
     await user.click(screen.getByRole('switch', { name: '温度显示一位小数' }));
 
+    // External weather provider selector is always visible in default popover mode
+    const extProviderSelect = screen.getByLabelText('外部天气网站') as HTMLSelectElement;
+    expect(extProviderSelect.value).toBe('bing');
+    await user.selectOptions(extProviderSelect, 'baidu');
+
     // Preview reflects changes immediately before save
     expect(screen.getByText('张江办公室')).toBeTruthy();
     expect(screen.getByText('23.6°C')).toBeTruthy();
@@ -325,6 +355,50 @@ describe('Weather rich configuration, helpers, sanitizer, and widget integration
     expect(saved?.config?.windUnit).toBe('beaufort');
     expect(saved?.config?.forecastMode).toBe('hourly');
     expect(saved?.config?.showDecimalTemp).toBe(true);
+    expect(saved?.config?.externalProvider).toBe('baidu');
+  });
+
+  it('WeatherWidget (1x1 & clickAction=none): supports split-zone city click on 1x1 and disables interaction on none', async () => {
+    const user = userEvent.setup();
+    const openSpy = vi.spyOn(window, 'open').mockImplementation(() => null);
+
+    const miniItem: DesktopItem = {
+      id: 'w-weather-1x1',
+      type: 'widget',
+      widgetType: 'weather',
+      name: '实时天气',
+      size: '1x1',
+      config: {
+        city: '上海',
+        lat: 31.2304,
+        lon: 121.4737,
+        externalProvider: 'baidu',
+      },
+    };
+    setupStoreWithWeather(miniItem);
+
+    const { rerender } = render(<WeatherWidget item={miniItem} width={64} height={64} />);
+    const cityBtn = document.querySelector('[data-weather-city-link="1"]') as HTMLButtonElement;
+    expect(cityBtn).toBeTruthy();
+
+    await user.click(cityBtn);
+    expect(openSpy).toHaveBeenCalledTimes(1);
+    expect(openSpy).toHaveBeenCalledWith(
+      `https://www.baidu.com/s?wd=${encodeURIComponent('上海天气')}`,
+      '_blank',
+      'noopener,noreferrer',
+    );
+    expect(screen.queryByRole('dialog')).toBeNull();
+
+    await user.click(screen.getByText('24°'));
+    expect(screen.getByRole('dialog')).toBeTruthy();
+
+    const staticItem: DesktopItem = {
+      ...miniItem,
+      config: { ...miniItem.config, clickAction: 'none' },
+    };
+    rerender(<WeatherWidget item={staticItem} width={64} height={64} />);
+    expect(document.querySelector('[data-weather-city-link="1"]')).toBeNull();
   });
 
   it('DesktopGrid + ActionPopover: wheel scrolling inside open WeatherDetailPopover does not flip desktop pages', async () => {

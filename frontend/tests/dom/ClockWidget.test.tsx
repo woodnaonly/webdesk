@@ -430,4 +430,81 @@ describe('ClockWidget multi-timezone & multi-region side-by-side cards', () => {
       expect(screen.getByText('多时区与地区')).toBeTruthy();
     });
   });
+
+  it('opens configured external weather site on natural weather brief click without opening calendar or toggling minimal mode', async () => {
+    vi.spyOn(widgetApi, 'getWeather').mockImplementation(async (params) => {
+      if (params?.city === '南宁') return makeMockWeather('南宁', 17, 19);
+      return makeMockWeather(params?.city || '北京', 12, 16);
+    });
+    const openSpy = vi.spyOn(window, 'open').mockImplementation(() => null);
+
+    // 1. Single-zone default (Bing weather)
+    useDesktopStore.setState((prev) => ({
+      settings: {
+        ...prev.settings,
+        clock: {
+          ...prev.settings.clock,
+          showGreeting: true,
+          showNaturalWeather: true,
+          zones: [{ id: 'z-local', timezone: 'local', weatherCity: '南宁' }],
+        },
+      },
+    }));
+
+    const user = userEvent.setup();
+    render(<ClockWidget />);
+
+    const singleWeatherBtn = await waitFor(() => {
+      const btn = document.querySelector(
+        '[data-clock-weather-link="1"]',
+      ) as HTMLButtonElement | null;
+      expect(btn).toBeTruthy();
+      return btn as HTMLButtonElement;
+    });
+
+    await user.click(singleWeatherBtn);
+    expect(openSpy).toHaveBeenCalledTimes(1);
+    expect(openSpy).toHaveBeenCalledWith(
+      `https://cn.bing.com/search?q=${encodeURIComponent('南宁天气')}`,
+      '_blank',
+      'noopener,noreferrer',
+    );
+
+    // Must NOT open calendar popover after single-click distinguish delay
+    await new Promise((r) => window.setTimeout(r, CLOCK_CLICK_DISTINGUISH_MS + 60));
+    expect(screen.queryByRole('dialog')).toBeNull();
+
+    // Double-clicking the weather link must NOT toggle minimal mode
+    await user.dblClick(singleWeatherBtn);
+    expect(useDesktopStore.getState().settings.layout.mode).toBe('widget');
+
+    // 2. Respects clock.weatherExternalProvider (custom template) in multi-zone mode
+    act(() => {
+      useDesktopStore.getState().updateSettings({
+        clock: {
+          weatherExternalProvider: 'custom',
+          weatherExternalUrl: 'https://weather.example.com/{city}?lat={lat}&lon={lon}',
+          zones: [
+            { id: 'z-cn', timezone: 'Asia/Shanghai', label: '办公地', weatherCity: '南宁' },
+            { id: 'z-ny', timezone: 'America/New_York', weatherCity: '北京' },
+          ],
+        },
+      });
+    });
+
+    openSpy.mockClear();
+    const cnCard = screen.getByTestId('clock-zone-card-z-cn');
+    const cnWeatherBtn = await waitFor(() => {
+      const btn = cnCard.querySelector('[data-clock-weather-link="1"]') as HTMLButtonElement | null;
+      expect(btn).toBeTruthy();
+      return btn as HTMLButtonElement;
+    });
+    await user.click(cnWeatherBtn);
+    expect(openSpy).toHaveBeenCalledTimes(1);
+    expect(openSpy).toHaveBeenCalledWith(
+      `https://weather.example.com/${encodeURIComponent('南宁')}?lat=22.8200&lon=108.3700`,
+      '_blank',
+      'noopener,noreferrer',
+    );
+  });
 });

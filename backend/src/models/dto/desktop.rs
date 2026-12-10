@@ -254,6 +254,10 @@ pub struct ClockSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub show_natural_weather: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weather_external_provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weather_external_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zones: Option<Vec<ClockZoneItem>>,
 }
 
@@ -272,6 +276,8 @@ impl Default for ClockSettings {
             show_greeting: None,
             greeting_name: None,
             show_natural_weather: None,
+            weather_external_provider: None,
+            weather_external_url: None,
             zones: None,
         }
     }

@@ -1,11 +1,16 @@
 import type React from 'react';
 import { useEffect, useState } from 'react';
 import { ClockZonesEditor } from '@/components/widgets/clock/ClockZonesEditor';
+import {
+  WEATHER_EXTERNAL_PROVIDER_OPTIONS,
+  isWeatherExternalTemplateValid,
+  normalizeWeatherExternalProvider,
+} from '@/components/widgets/weather/weatherHelpers';
 import { TEXT_COLOR_SWATCHES } from '@/data/constants';
 import { useI18n } from '@/i18n';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
-import { MAX_CLOCK_ZONES, type TranslateEngine } from '@/types';
+import { MAX_CLOCK_ZONES, type TranslateEngine, type WeatherExternalProvider } from '@/types';
 import {
   isChromeExtension,
   readExtensionContextMenuEnabled,
@@ -368,6 +373,17 @@ export const ClockPanel: React.FC = () => {
   const { t } = useI18n();
   const clock = useDesktopStore((s) => s.settings.clock);
   const updateSettings = useDesktopStore((s) => s.updateSettings);
+  const weatherExternalProvider = normalizeWeatherExternalProvider(clock.weatherExternalProvider);
+  const persistedWeatherExternalUrl = clock.weatherExternalUrl ?? '';
+  const [weatherExternalUrlDraft, setWeatherExternalUrlDraft] = useState(
+    persistedWeatherExternalUrl,
+  );
+
+  useEffect(() => {
+    setWeatherExternalUrlDraft(persistedWeatherExternalUrl);
+  }, [persistedWeatherExternalUrl]);
+
+  const weatherExternalUrlValid = isWeatherExternalTemplateValid(weatherExternalUrlDraft);
 
   const pills: Array<{
     label: string;
@@ -492,6 +508,69 @@ export const ClockPanel: React.FC = () => {
             ariaLabel="显示一句话自然语言跨日天气"
           />
         </Row>
+        {clock.showNaturalWeather && (
+          <>
+            <Row
+              label="点击天气跳转网站"
+              desc="点击主时钟下方天气简报时，在新标签页打开所选天气网站"
+            >
+              <select
+                aria-label="时钟天气外部网站"
+                value={weatherExternalProvider}
+                onChange={(e) =>
+                  updateSettings({
+                    clock: {
+                      weatherExternalProvider: e.target.value as WeatherExternalProvider,
+                    },
+                  })
+                }
+                className="w-44 sm:w-52 px-2.5 py-1.5 text-xs rounded-lg bg-white/85 dark:bg-slate-800/90 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--p-c)]/50 cursor-pointer"
+              >
+                {WEATHER_EXTERNAL_PROVIDER_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </Row>
+            {weatherExternalProvider === 'custom' && (
+              <div className="px-4 py-3 space-y-1.5">
+                <label
+                  htmlFor="clock-weather-external-url"
+                  className="block text-[12px] font-medium text-[var(--mac-text-primary)]"
+                >
+                  自定义天气链接模板
+                </label>
+                <input
+                  id="clock-weather-external-url"
+                  type="text"
+                  value={weatherExternalUrlDraft}
+                  onChange={(e) => {
+                    const nextVal = e.target.value;
+                    setWeatherExternalUrlDraft(nextVal);
+                    const trimmed = nextVal.trim();
+                    if (!trimmed) {
+                      updateSettings({ clock: { weatherExternalUrl: undefined } });
+                    } else if (isWeatherExternalTemplateValid(trimmed)) {
+                      updateSettings({ clock: { weatherExternalUrl: trimmed } });
+                    }
+                  }}
+                  placeholder="https://cn.bing.com/search?q={city}天气"
+                  className="w-full px-2.5 py-1.5 rounded-lg text-xs font-mono bg-white/85 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] placeholder:text-[var(--mac-text-secondary)] focus:outline-none focus:ring-2 focus:ring-[var(--p-c)]/50"
+                />
+                <div className="text-[11px] text-[var(--mac-text-secondary)]">
+                  支持占位符 <code>{'{city}'}</code>、<code>{'{lat}'}</code>、<code>{'{lon}'}</code>
+                  （仅支持 http:// 或 https://）
+                </div>
+                {!weatherExternalUrlValid && (
+                  <div className="text-[11px] text-red-600 dark:text-red-300">
+                    请输入合法的 http:// 或 https:// 链接地址
+                  </div>
+                )}
+              </div>
+            )}
+          </>
+        )}
       </CardGroup>
 
       <CardGroup title="字体样式">

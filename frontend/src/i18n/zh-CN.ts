@@ -69,6 +69,10 @@ export const zhCN = {
   'topBar.hideIconName': '隐藏桌面图标名称',
   'topBar.showIconNameShort': '显示图标名称',
   'topBar.hideIconNameShort': '隐藏图标名称',
+  'topBar.freeLockShort': '锁定',
+  'topBar.freeLockedShort': '已锁定',
+  'topBar.lockFreeLayout': '锁定本页自由布局',
+  'topBar.unlockFreeLayout': '解锁本页自由布局',
   'topBar.syncing': '云端同步中...',
   'topBar.syncingShort': '同步中',
   'topBar.synced': '已同步云端',
@@ -84,6 +88,8 @@ export const zhCN = {
   'topBar.toastWidgetMode': '已切换至组件模式',
   'topBar.toastShowIconName': '已显示桌面图标名称',
   'topBar.toastHideIconName': '已隐藏桌面图标名称',
+  'topBar.toastFreeLayoutLocked': '已锁定本页自由布局',
+  'topBar.toastFreeLayoutUnlocked': '已解锁本页自由布局',
 
   // SearchBar
   'search.placeholder': '输入搜索内容，或直接输入网址...',
@@ -375,6 +381,10 @@ export const zhCN = {
   'clock.weather.todayWithCity': '{city} · 当前{cond} {temp}°C，今日最高 {todayMax}°C',
   'clock.weather.fallback': '{city} · 当前{cond} {temp}°C',
   'clock.weather.defaultCond': '晴',
+  'clock.weather.openExternalHint': '点击前往{provider}查看「{city}」天气',
+  'clock.weather.openCustomExternalHint': '点击前往自定义天气网站查看「{city}」天气',
+  'clock.weather.invalidExternalUrl':
+    '时钟自定义外部天气链接未配置或格式无效，请在「设置 → 时钟」中检查',
   'clock.zones.title': '多时区与地区',
   'clock.zones.desc': '支持最多 {max} 个时区并排卡片展示；仅保留 1 个时自动回归经典大时钟',
   'clock.zones.manage': '管理多时区 / 地区',

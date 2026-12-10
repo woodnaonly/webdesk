@@ -274,7 +274,7 @@ function AppContent() {
         </ModalErrorBoundary>
       )}
 
-      {/* Top-Right Controls */}
+      {/* Top-Left & Top-Right Controls */}
       <TopBar />
 
       {/* Unified Cross-Zone Drag-and-Drop Coordinator (skipped in minimal mode) */}

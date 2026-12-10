@@ -1,6 +1,6 @@
 import type React from 'react';
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronLeft, ChevronRight, Globe2, SlidersHorizontal } from 'lucide-react';
+import { ChevronLeft, ChevronRight, ExternalLink, Globe2, SlidersHorizontal } from 'lucide-react';
 import { ModalErrorBoundary, lazyWithRetry } from '@/components/ErrorBoundary';
 import { toast } from '@/components/desktop/ToastContainer';
 import { usePageVisibility } from '@/hooks/usePageVisibility';
@@ -10,6 +10,11 @@ import { useModalStore } from '@/store/useModalStore';
 import type { ClockZoneItem, WeatherCoords, WeatherResponse } from '@/types';
 import { formatLunarShortFromYmd } from '@/utils/lunar';
 import { isDarkCssColor, resolveTextScaleFactor } from '@/utils/themeTokens';
+import {
+  buildExternalWeatherUrl,
+  getWeatherExternalProviderLabel,
+  normalizeWeatherExternalProvider,
+} from './weather/weatherHelpers';
 import {
   createFallbackWeather,
   fetchSharedWeather,
@@ -561,6 +566,7 @@ export const ClockWidget: React.FC = () => {
     };
 
     const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+      if (e.target !== e.currentTarget) return;
       if (e.key === 'Enter' || e.key === ' ') {
         e.preventDefault();
         clearSingleClickTimer();
@@ -645,6 +651,78 @@ export const ClockWidget: React.FC = () => {
     : undefined;
   const showGreeting = clock.showGreeting ?? true;
 
+  const clockExternalProvider = normalizeWeatherExternalProvider(clock.weatherExternalProvider);
+  const clockExternalUrl =
+    typeof clock.weatherExternalUrl === 'string' ? clock.weatherExternalUrl.trim() : '';
+
+  const openClockZoneExternalWeather = (zone: ClockZoneItem, zoneWeather: WeatherResponse) => {
+    const city = (zoneWeather.city || zone.weatherCity || '北京').trim() || '北京';
+    const lat = Number.isFinite(zoneWeather.lat)
+      ? zoneWeather.lat
+      : (zone.weatherCoords?.lat ?? 39.9042);
+    const lon = Number.isFinite(zoneWeather.lon)
+      ? zoneWeather.lon
+      : (zone.weatherCoords?.lon ?? 116.4074);
+    const targetUrl = buildExternalWeatherUrl(
+      { city, lat, lon },
+      {
+        externalProvider: clockExternalProvider,
+        externalUrl: clockExternalUrl,
+      },
+    );
+    if (targetUrl) {
+      window.open(targetUrl, '_blank', 'noopener,noreferrer');
+    } else {
+      toast.error(t('clock.weather.invalidExternalUrl'));
+    }
+  };
+
+  const renderNaturalWeatherTrigger = (
+    zone: ClockZoneItem,
+    zoneWeather: WeatherResponse | null,
+    text: string,
+    extraClassName = '',
+  ) => {
+    if (!text) return null;
+    if (!zoneWeather) {
+      return <span className={extraClassName}>{text}</span>;
+    }
+    const targetCity = (zoneWeather.city || zone.weatherCity || '北京').trim() || '北京';
+    const providerLabel = getWeatherExternalProviderLabel(clockExternalProvider);
+    const hint =
+      clockExternalProvider === 'custom'
+        ? t('clock.weather.openCustomExternalHint', { city: targetCity })
+        : t('clock.weather.openExternalHint', { provider: providerLabel, city: targetCity });
+
+    return (
+      <button
+        type="button"
+        data-clock-weather-link="1"
+        onClick={(e) => {
+          e.stopPropagation();
+          clearSingleClickTimer();
+          lastSingleClickRef.current = null;
+          openClockZoneExternalWeather(zone, zoneWeather);
+        }}
+        onDoubleClick={(e) => {
+          e.stopPropagation();
+          clearSingleClickTimer();
+        }}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.stopPropagation();
+          }
+        }}
+        title={hint}
+        aria-label={hint}
+        className={`group/clock-weather inline-flex items-center justify-center gap-1 rounded px-1 -mx-0.5 cursor-pointer hover:bg-white/12 hover:underline underline-offset-2 transition focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/80 ${extraClassName}`}
+      >
+        <span>{text}</span>
+        <ExternalLink className="w-2.5 h-2.5 shrink-0 opacity-65 group-hover/clock-weather:opacity-100 transition-opacity" />
+      </button>
+    );
+  };
+
   const computeZoneDisplayModel = (zone: ClockZoneItem, shownRegionTitle: string) => {
     const displayLabel = resolveClockZoneDisplayLabel(zone, locale);
     const zoned = resolveZonedTime(now, zone.timezone, clock.format24h, clock.showSeconds, locale);
@@ -682,6 +760,7 @@ export const ClockWidget: React.FC = () => {
       dateParts,
       greetingText,
       naturalWeatherText,
+      zoneWeather,
     };
   };
 
@@ -767,7 +846,8 @@ export const ClockWidget: React.FC = () => {
             {model.greetingText && model.naturalWeatherText && (
               <span className="opacity-55">·</span>
             )}
-            {model.naturalWeatherText && <span>{model.naturalWeatherText}</span>}
+            {model.naturalWeatherText &&
+              renderNaturalWeatherTrigger(zone, model.zoneWeather, model.naturalWeatherText)}
           </div>
         )}
       </div>
@@ -903,7 +983,14 @@ export const ClockWidget: React.FC = () => {
                   >
                     {model.greetingText && <div>{model.greetingText}</div>}
                     {model.naturalWeatherText && (
-                      <div className="opacity-92">{model.naturalWeatherText}</div>
+                      <div className="opacity-92">
+                        {renderNaturalWeatherTrigger(
+                          zone,
+                          model.zoneWeather,
+                          model.naturalWeatherText,
+                          'max-w-full',
+                        )}
+                      </div>
                     )}
                   </div>
                 )}

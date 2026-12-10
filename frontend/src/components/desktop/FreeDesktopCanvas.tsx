@@ -1,6 +1,7 @@
 import type React from 'react';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useDraggable, useDroppable } from '@dnd-kit/core';
+import { useAuthStore } from '@/store/useAuthStore';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import type { DesktopItem } from '@/types';
 import {
@@ -219,6 +220,8 @@ export const FreeDesktopCanvas: React.FC<FreeDesktopCanvasProps> = ({
   const dockAutoHide = useDesktopStore((s) => s.settings.dock.autoHide);
   const dockCount = useDesktopStore((s) => s.dock.length);
   const showPageIndicator = useDesktopStore((s) => s.settings.layout.showPageIndicator);
+  const isPreviewMode = useDesktopStore((s) => s.isPreviewMode);
+  const isAuthenticated = useAuthStore((s) => s.isAuthenticated);
   const iconRadius = iconSettings.borderRadius;
 
   const activeDrag = useActiveDrag();
@@ -253,7 +256,7 @@ export const FreeDesktopCanvas: React.FC<FreeDesktopCanvasProps> = ({
     });
   }, []);
 
-  const systemLayoutSig = `${pageIndex}|${clockVisible ? 1 : 0}|${clockZoneCount}|${searchVisible ? 1 : 0}|${searchHeight}|${dockVisible ? 1 : 0}|${dockAutoHide ? 1 : 0}|${dockCount}|${showPageIndicator ? 1 : 0}`;
+  const systemLayoutSig = `${pageIndex}|${clockVisible ? 1 : 0}|${clockZoneCount}|${searchVisible ? 1 : 0}|${searchHeight}|${dockVisible ? 1 : 0}|${dockAutoHide ? 1 : 0}|${dockCount}|${showPageIndicator ? 1 : 0}|${isPreviewMode ? 1 : 0}|${isAuthenticated ? 1 : 0}`;
 
   useEffect(() => {
     if (typeof window === 'undefined' || !systemLayoutSig) return;

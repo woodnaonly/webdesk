@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { EXTENSION_STORAGE_KEYS } from '@webdesk/shared';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -93,6 +93,149 @@ describe('TopBar A11y, SettingsModal i18n/version, AccountSessionsPanel, and Qui
     fireEvent.keyDown(menu, { key: 'Escape' });
     expect(screen.queryByRole('menu', { name: '更多操作' })).toBeNull();
     expect(document.activeElement).toBe(moreBtn);
+  });
+
+  it('TopBar places account/sync/extensions/admin on top-left, view/free-lock controls on top-right, and hides top-left in preview mode', async () => {
+    const uaSpy = vi
+      .spyOn(navigator, 'userAgent', 'get')
+      .mockReturnValue(
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/135.0.0.0 Safari/537.36',
+      );
+    try {
+      useAuthStore.setState((prev) => ({
+        ...prev,
+        isAuthenticated: true,
+        user: prev.user ? { ...prev.user, role: 'admin' } : null,
+      }));
+      useDesktopStore.setState((prev) => ({
+        ...prev,
+        pages: prev.pages.map((p, idx) => (idx === 0 ? { ...p, layoutMode: 'free' } : p)),
+      }));
+
+      render(<TopBar />);
+
+      const leftBar = screen.getByTestId('topbar-left');
+      const rightBar = screen.getByTestId('topbar-right');
+      expect(leftBar.getAttribute('data-system-keepout')).toBe('topbar-left');
+      expect(rightBar.getAttribute('data-system-keepout')).toBe('topbar-right');
+
+      // Left bar order: [Account/Avatar, Cloud Sync, Extensions, Admin]
+      const leftLabels = Array.from(leftBar.querySelectorAll<HTMLElement>('button, a')).map(
+        (el) => el.getAttribute('aria-label') || el.textContent?.trim(),
+      );
+      expect(leftLabels).toEqual([
+        'Alice — 个人中心',
+        '点击立即同步',
+        '扩展管理',
+        '打开 WebDesk 后台管理控制台',
+      ]);
+
+      // Right bar desktop controls order: [Free Lock, Icon Labels, Minimal Mode, More trigger]
+      const rightLabels = Array.from(rightBar.querySelectorAll<HTMLElement>('button')).map(
+        (el) => el.getAttribute('aria-label') || el.textContent?.trim(),
+      );
+      expect(rightLabels).toEqual([
+        '锁定本页自由布局',
+        '隐藏桌面图标名称',
+        '切换极简模式',
+        '更多操作',
+      ]);
+
+      // In sandbox preview mode, top-left bar is hidden to avoid colliding with PreviewBanner
+      act(() => {
+        useDesktopStore.setState({ isPreviewMode: true });
+      });
+      expect(screen.queryByTestId('topbar-left')).toBeNull();
+      expect(screen.getByTestId('topbar-right')).toBeTruthy();
+
+      // Mobile menu also omits cloud sync / extensions / admin during sandbox preview
+      const user = userEvent.setup();
+      await user.click(screen.getByRole('button', { name: '更多操作' }));
+      const previewMenu = screen.getByRole('menu', { name: '更多操作' });
+      expect(within(previewMenu).queryByRole('menuitem', { name: '云同步' })).toBeNull();
+      expect(within(previewMenu).queryByRole('menuitem', { name: '扩展管理' })).toBeNull();
+      expect(within(previewMenu).queryByRole('menuitem', { name: '管理后台' })).toBeNull();
+      expect(within(previewMenu).getByRole('menuitem', { name: '锁定本页自由布局' })).toBeTruthy();
+    } finally {
+      uaSpy.mockRestore();
+    }
+  });
+
+  it('TopBar free-layout lock toggle appears only on free pages in widget mode, syncs with page.layoutLocked, and folds lock + cloud sync into mobile menu', async () => {
+    const user = userEvent.setup();
+    const originalSyncNow = useDesktopStore.getState().syncNow;
+    const syncNowSpy = vi.fn().mockResolvedValue(undefined);
+    useDesktopStore.setState((prev) => ({
+      ...prev,
+      syncNow: syncNowSpy,
+      pages: [
+        { ...prev.pages[0], layoutMode: undefined, layoutLocked: undefined },
+        { id: 'page-2', name: '第 2 页', items: [] },
+      ],
+      currentPage: 0,
+    }));
+
+    try {
+      render(<TopBar />);
+
+      // Grid page -> lock toggle hidden
+      expect(screen.queryByTestId('topbar-free-lock-toggle')).toBeNull();
+
+      // Switch page 0 to free layout -> lock toggle appears unlocked
+      act(() => {
+        useDesktopStore.getState().setPageLayoutMode(0, 'free');
+      });
+      const lockBtn = screen.getByTestId('topbar-free-lock-toggle');
+      expect(lockBtn.getAttribute('aria-pressed')).toBe('false');
+      expect(lockBtn.getAttribute('data-desktop-topbar-pill')).toBe('1');
+      expect(lockBtn.textContent).toContain('锁定');
+
+      // Click to lock current page
+      await user.click(lockBtn);
+      expect(useDesktopStore.getState().pages[0].layoutLocked).toBe(true);
+      expect(lockBtn.getAttribute('aria-pressed')).toBe('true');
+      expect(lockBtn.textContent).toContain('已锁定');
+
+      // Switch to minimal mode -> lock toggle hidden even while page 0 is free
+      act(() => {
+        useDesktopStore.getState().toggleLayoutMode();
+      });
+      expect(screen.queryByTestId('topbar-free-lock-toggle')).toBeNull();
+
+      // Return to widget mode -> lock toggle reappears still locked
+      act(() => {
+        useDesktopStore.getState().toggleLayoutMode();
+      });
+      expect(screen.getByTestId('topbar-free-lock-toggle').getAttribute('aria-pressed')).toBe(
+        'true',
+      );
+
+      // Narrow-screen More menu exposes both free lock toggle and cloud sync
+      await user.click(screen.getByRole('button', { name: '更多操作' }));
+      const menu = screen.getByRole('menu', { name: '更多操作' });
+      const menuLockItem = within(menu).getByRole('menuitem', { name: '解锁本页自由布局' });
+      const menuSyncItem = within(menu).getByRole('menuitem', { name: '云同步' });
+      expect(menuSyncItem).toBeTruthy();
+
+      await user.click(menuLockItem);
+      expect(useDesktopStore.getState().pages[0].layoutLocked).toBeUndefined();
+
+      await user.click(screen.getByRole('button', { name: '更多操作' }));
+      await user.click(
+        within(screen.getByRole('menu', { name: '更多操作' })).getByRole('menuitem', {
+          name: '云同步',
+        }),
+      );
+      expect(syncNowSpy).toHaveBeenCalledTimes(1);
+
+      // Switching to grid page 2 hides lock toggle again
+      act(() => {
+        useDesktopStore.getState().setCurrentPage(1);
+      });
+      expect(screen.queryByTestId('topbar-free-lock-toggle')).toBeNull();
+    } finally {
+      useDesktopStore.setState({ syncNow: originalSyncNow });
+    }
   });
 
   it('SettingsModal marks active tab with aria-current="page", switches zh-CN/en-US live, exposes tabSwitchEngine toggle, and renders injected app version', async () => {

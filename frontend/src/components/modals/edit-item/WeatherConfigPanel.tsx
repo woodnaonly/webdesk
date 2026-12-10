@@ -29,6 +29,7 @@ import {
   WEATHER_METRIC_OPTIONS,
   WEATHER_METRIC_PRESETS,
   formatCandidateSubtext,
+  isWeatherExternalTemplateValid,
   matchLocalPopularCities,
   resolveWeatherConfig,
 } from '@/components/widgets/weather/weatherHelpers';
@@ -44,7 +45,6 @@ import type {
   WeatherVisualTheme,
   WeatherWindUnit,
 } from '@/types';
-import { sanitizeHttpUrl } from '@/utils/urlSafety';
 
 export interface WeatherConfigPanelProps {
   values: Record<string, unknown>;
@@ -91,16 +91,6 @@ const CLICK_ACTION_OPTIONS: ReadonlyArray<{ value: WeatherClickAction; label: st
   { value: 'external', label: '外部天气' },
   { value: 'none', label: '仅展示' },
 ];
-
-function isExternalTemplateValid(raw: string): boolean {
-  const trimmed = raw.trim();
-  if (!trimmed) return true;
-  const probe = trimmed
-    .replace(/\{city\}/g, 'Shanghai')
-    .replace(/\{lat\}/g, '31.23')
-    .replace(/\{lon\}/g, '121.47');
-  return Boolean(sanitizeHttpUrl(probe, false));
-}
 
 export const WeatherConfigPanel: React.FC<WeatherConfigPanelProps> = ({
   values,
@@ -317,7 +307,7 @@ export const WeatherConfigPanel: React.FC<WeatherConfigPanelProps> = ({
     });
   };
 
-  const externalUrlValid = isExternalTemplateValid(cfg.externalUrl);
+  const externalUrlValid = isWeatherExternalTemplateValid(cfg.externalUrl);
 
   const hasAnyModified =
     cfg.city !== DEFAULT_RESOLVED_WEATHER_CONFIG.city ||
@@ -1010,9 +1000,14 @@ export const WeatherConfigPanel: React.FC<WeatherConfigPanelProps> = ({
                   </button>
                 ))}
               </div>
+              {cfg.clickAction !== 'none' && cfg.clickAction !== 'external' && (
+                <div className="text-[11px] text-[var(--mac-text-secondary)]">
+                  点击卡片上的「城市名」将直接在新标签页打开下方外部天气网站，点击其余区域执行上述行为
+                </div>
+              )}
             </div>
 
-            {cfg.clickAction === 'external' && (
+            {cfg.clickAction !== 'none' && (
               <div className="rounded-lg border border-[var(--mac-card-border)] bg-white/55 dark:bg-white/5 p-2.5 space-y-2">
                 <div className="space-y-1">
                   <label
@@ -1051,7 +1046,7 @@ export const WeatherConfigPanel: React.FC<WeatherConfigPanelProps> = ({
                       type="text"
                       value={cfg.externalUrl}
                       onChange={(e) => onChange({ externalUrl: e.target.value })}
-                      placeholder="https://www.windy.com/{lat}/{lon}"
+                      placeholder="https://cn.bing.com/search?q={city}天气"
                       className="w-full px-2.5 py-1.5 rounded-lg text-xs font-mono bg-white/85 dark:bg-white/10 border border-[var(--mac-card-border)] text-[var(--mac-text-primary)] placeholder:text-[var(--mac-text-secondary)] focus:outline-none focus:ring-2 focus:ring-[var(--p-c)]/50"
                     />
                     <div className="text-[10px] text-[var(--mac-text-secondary)]">

@@ -525,6 +525,31 @@ pub fn validate_desktop_config_with_origins(
         }
     }
 
+    if let Some(ref provider) = config.settings.clock.weather_external_provider {
+        if !matches!(
+            provider.as_str(),
+            "bing" | "baidu" | "cma" | "windy" | "msn" | "accuweather" | "custom"
+        ) {
+            return Err("时钟外部天气网站类型无效".to_string());
+        }
+    }
+
+    if let Some(ref ext_url) = config.settings.clock.weather_external_url {
+        let trimmed = ext_url.trim();
+        if !trimmed.is_empty() {
+            if trimmed.len() > 1024 {
+                return Err("时钟天气自定义外链长度不能超过 1024 个字符".to_string());
+            }
+            let probe = trimmed
+                .replace("{city}", "Shanghai")
+                .replace("{lat}", "31.23")
+                .replace("{lon}", "121.47");
+            if !is_safe_http_or_https_url(&probe) {
+                return Err("时钟天气自定义外链仅支持合法的 http:// 或 https:// 链接".to_string());
+            }
+        }
+    }
+
     if let Some(ref zones) = config.settings.clock.zones {
         if zones.len() > MAX_CLOCK_ZONES {
             return Err(format!("多时区时钟数量不能超过 {} 个", MAX_CLOCK_ZONES));
@@ -1185,6 +1210,40 @@ mod tests {
                 lon: 108.3,
             });
         assert!(bad_coords.validate().is_err());
+    }
+
+    #[test]
+    fn clock_weather_external_provider_and_url_roundtrip_and_validate() {
+        let presets =
+            load_presets_file("../docs/presets.json").expect("docs/presets.json should parse");
+        let base = default_desktop_config_from_presets(&presets);
+        let mut val = serde_json::to_value(&base).expect("serialize base config");
+        val["settings"]["clock"]["showNaturalWeather"] = json!(true);
+        val["settings"]["clock"]["weatherExternalProvider"] = json!("baidu");
+        val["settings"]["clock"]["weatherExternalUrl"] =
+            json!("https://weather.example.com/{city}?lat={lat}&lon={lon}");
+
+        let parsed: DesktopConfig =
+            serde_json::from_value(val).expect("clock external weather config must deserialize");
+        assert!(parsed.validate().is_ok());
+
+        let roundtrip = serde_json::to_value(&parsed).expect("reserialize config");
+        assert_eq!(
+            roundtrip["settings"]["clock"]["weatherExternalProvider"],
+            "baidu"
+        );
+        assert_eq!(
+            roundtrip["settings"]["clock"]["weatherExternalUrl"],
+            "https://weather.example.com/{city}?lat={lat}&lon={lon}"
+        );
+
+        let mut bad_provider = parsed.clone();
+        bad_provider.settings.clock.weather_external_provider = Some("unknown_site".to_string());
+        assert!(bad_provider.validate().is_err());
+
+        let mut bad_url = parsed;
+        bad_url.settings.clock.weather_external_url = Some("javascript:alert(1)".to_string());
+        assert!(bad_url.validate().is_err());
     }
 
     #[test]

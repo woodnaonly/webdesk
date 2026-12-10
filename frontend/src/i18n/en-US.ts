@@ -71,6 +71,10 @@ export const enUS: I18nDictionary = {
   'topBar.hideIconName': 'Hide desktop icon labels',
   'topBar.showIconNameShort': 'Show icon labels',
   'topBar.hideIconNameShort': 'Hide icon labels',
+  'topBar.freeLockShort': 'Lock',
+  'topBar.freeLockedShort': 'Locked',
+  'topBar.lockFreeLayout': 'Lock free layout on this page',
+  'topBar.unlockFreeLayout': 'Unlock free layout on this page',
   'topBar.syncing': 'Syncing...',
   'topBar.syncingShort': 'Syncing',
   'topBar.synced': 'Synced',
@@ -86,6 +90,8 @@ export const enUS: I18nDictionary = {
   'topBar.toastWidgetMode': 'Switched to Widget mode',
   'topBar.toastShowIconName': 'Desktop icon labels shown',
   'topBar.toastHideIconName': 'Desktop icon labels hidden',
+  'topBar.toastFreeLayoutLocked': 'Free layout locked on this page',
+  'topBar.toastFreeLayoutUnlocked': 'Free layout unlocked on this page',
 
   // SearchBar
   'search.placeholder': 'Search the web or enter a URL...',
@@ -396,6 +402,10 @@ export const enUS: I18nDictionary = {
   'clock.weather.todayWithCity': '{city} · Now {cond} {temp}°C, today high {todayMax}°C',
   'clock.weather.fallback': '{city} · Now {cond} {temp}°C',
   'clock.weather.defaultCond': 'Clear',
+  'clock.weather.openExternalHint': 'Open {city} weather on {provider}',
+  'clock.weather.openCustomExternalHint': 'Open {city} weather on custom weather site',
+  'clock.weather.invalidExternalUrl':
+    'Custom clock weather URL is missing or invalid; check Settings → Clock',
   'clock.zones.title': 'Multi-Timezone & Regions',
   'clock.zones.desc':
     'Display up to {max} timezone cards side-by-side; keeps the classic single clock when only 1 is configured',

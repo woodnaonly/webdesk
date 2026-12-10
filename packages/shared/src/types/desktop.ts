@@ -6,7 +6,13 @@ import {
   type WidgetType,
   isWidgetType,
 } from '../constants.ts';
-import type { TranslateEngine, WeatherCoords, WidgetConfigMap, WidgetData } from './widgets.ts';
+import type {
+  TranslateEngine,
+  WeatherCoords,
+  WeatherExternalProvider,
+  WidgetConfigMap,
+  WidgetData,
+} from './widgets.ts';
 
 export const PAGE_LAYOUT_MODES = ['grid', 'free'] as const;
 export type PageLayoutMode = (typeof PAGE_LAYOUT_MODES)[number];
@@ -239,6 +245,10 @@ export interface ClockSettings {
   showGreeting?: boolean;
   greetingName?: string;
   showNaturalWeather?: boolean;
+  /** Preferred external weather website when clicking the clock natural weather brief */
+  weatherExternalProvider?: WeatherExternalProvider;
+  /** Custom URL template when weatherExternalProvider is 'custom' ({city}/{lat}/{lon}) */
+  weatherExternalUrl?: string;
   /** Optional ordered list of multi-timezone / multi-region clock entries (1..8) */
   zones?: ClockZoneItem[];
 }

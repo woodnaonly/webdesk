@@ -1,6 +1,6 @@
 import type React from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Loader2, MapPin, RefreshCw } from 'lucide-react';
+import { ExternalLink, Loader2, MapPin, RefreshCw } from 'lucide-react';
 import { ApiError } from '@/api/client';
 import { toast } from '@/components/desktop/ToastContainer';
 import { usePageVisibility } from '@/hooks/usePageVisibility';
@@ -26,6 +26,7 @@ import {
   evaluateWeatherAlerts,
   formatDayLabel,
   formatTemperature,
+  getWeatherExternalProviderLabel,
   getWeatherVisual,
   resolveIsDaytime,
   resolveWeatherConfig,
@@ -72,6 +73,7 @@ export const WeatherWidget: React.FC<WeatherWidgetProps> = ({ item, previewMode 
   const cardRef = useRef<HTMLDivElement | null>(null);
   const weatherReqSeqRef = useRef(0);
   const pointerStartRef = useRef<{ x: number; y: number } | null>(null);
+  const cityPointerStartRef = useRef<{ x: number; y: number } | null>(null);
 
   useEffect(() => {
     if (cfg.forecastMode === 'daily' || cfg.forecastMode === 'hourly') {
@@ -251,6 +253,26 @@ export const WeatherWidget: React.FC<WeatherWidgetProps> = ({ item, previewMode 
   const fmtForecastT = (c: number) => formatTemperature(c, cfg.unit, false, false);
 
   const isInteractive = !previewMode && cfg.clickAction !== 'none';
+  const externalProviderLabel = getWeatherExternalProviderLabel(cfg.externalProvider);
+  const cityExternalHint =
+    cfg.externalProvider === 'custom'
+      ? `点击前往自定义天气网站查看「${displayCity}」天气`
+      : `点击前往${externalProviderLabel}查看「${displayCity}」天气`;
+
+  const openExternalWeather = useCallback(
+    (fallbackToPopover = false) => {
+      const targetUrl = buildExternalWeatherUrl(data, cfg);
+      if (targetUrl) {
+        window.open(targetUrl, '_blank', 'noopener,noreferrer');
+      } else if (fallbackToPopover) {
+        toast.error('自定义外部天气链接未配置或格式无效，已打开详情弹窗');
+        setPopoverOpen(true);
+      } else {
+        toast.error('自定义外部天气链接未配置或格式无效，请在组件配置中检查');
+      }
+    },
+    [cfg, data],
+  );
 
   const triggerCardAction = () => {
     if (!isInteractive) return;
@@ -260,13 +282,35 @@ export const WeatherWidget: React.FC<WeatherWidgetProps> = ({ item, previewMode 
       triggerManualRefresh();
       toast.info(`正在刷新「${displayCity}」天气`);
     } else if (cfg.clickAction === 'external') {
-      const targetUrl = buildExternalWeatherUrl(data, cfg);
-      if (targetUrl) {
-        window.open(targetUrl, '_blank', 'noopener,noreferrer');
-      } else {
-        toast.error('自定义外部天气链接未配置或格式无效，已打开详情弹窗');
-        setPopoverOpen(true);
-      }
+      openExternalWeather(true);
+    }
+  };
+
+  const handleCityPointerDown = (e: React.PointerEvent) => {
+    if (!isInteractive) return;
+    cityPointerStartRef.current = { x: e.clientX, y: e.clientY };
+  };
+
+  const handleCityExternalClick = (e: React.MouseEvent) => {
+    if (!isInteractive) return;
+    e.stopPropagation();
+    pointerStartRef.current = null;
+    if (useDesktopStore.getState().isEditMode) {
+      cityPointerStartRef.current = null;
+      return;
+    }
+    if (cityPointerStartRef.current) {
+      const dx = Math.abs(e.clientX - cityPointerStartRef.current.x);
+      const dy = Math.abs(e.clientY - cityPointerStartRef.current.y);
+      cityPointerStartRef.current = null;
+      if (dx > 5 || dy > 5) return;
+    }
+    openExternalWeather(cfg.clickAction === 'external');
+  };
+
+  const handleCityKeyDown = (e: React.KeyboardEvent) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.stopPropagation();
     }
   };
 
@@ -277,6 +321,10 @@ export const WeatherWidget: React.FC<WeatherWidgetProps> = ({ item, previewMode 
 
   const handleCardClick = (e: React.MouseEvent) => {
     if (!isInteractive) return;
+    if (useDesktopStore.getState().isEditMode) {
+      pointerStartRef.current = null;
+      return;
+    }
     if (pointerStartRef.current) {
       const dx = Math.abs(e.clientX - pointerStartRef.current.x);
       const dy = Math.abs(e.clientY - pointerStartRef.current.y);
@@ -288,6 +336,7 @@ export const WeatherWidget: React.FC<WeatherWidgetProps> = ({ item, previewMode 
 
   const handleCardKeyDown = (e: React.KeyboardEvent) => {
     if (!isInteractive) return;
+    if (e.target !== e.currentTarget) return;
     if (e.key === 'Enter' || e.key === ' ') {
       e.preventDefault();
       triggerCardAction();
@@ -296,12 +345,53 @@ export const WeatherWidget: React.FC<WeatherWidgetProps> = ({ item, previewMode 
 
   const cardActionHint =
     cfg.clickAction === 'popover'
-      ? '点击展开天气详情与城市切换'
+      ? '点击展开天气详情与城市切换（点击城市名跳转外部天气网站）'
       : cfg.clickAction === 'refresh'
-        ? '点击刷新实时天气'
+        ? '点击刷新实时天气（点击城市名跳转外部天气网站）'
         : cfg.clickAction === 'external'
-          ? '点击跳转外部天气详情'
+          ? cityExternalHint
           : `${displayCity} ${fmtUnitT(data.temperature)} ${data.conditionText}`;
+
+  const renderCityTrigger = (options?: {
+    iconClassName?: string;
+    showPin?: boolean;
+    showExternalCue?: boolean;
+    className?: string;
+    textClassName?: string;
+  }) => {
+    const showPin = options?.showPin ?? true;
+    const showExternalCue = options?.showExternalCue ?? false;
+    const content = (
+      <>
+        {showPin && <MapPin className={options?.iconClassName ?? 'w-3 h-3 shrink-0'} />}
+        <span className={options?.textClassName ?? 'truncate'}>{displayCity}</span>
+        {isInteractive && showExternalCue && (
+          <ExternalLink className="w-2.5 h-2.5 shrink-0 opacity-0 group-hover/city:opacity-85 group-focus-visible/city:opacity-85 transition-opacity" />
+        )}
+      </>
+    );
+
+    if (!isInteractive) {
+      return <span className={options?.className}>{content}</span>;
+    }
+
+    return (
+      <button
+        type="button"
+        data-weather-city-link="1"
+        onPointerDown={handleCityPointerDown}
+        onClick={handleCityExternalClick}
+        onKeyDown={handleCityKeyDown}
+        title={cityExternalHint}
+        aria-label={cityExternalHint}
+        className={`group/city cursor-pointer rounded transition hover:bg-white/15 hover:text-white focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/80 ${
+          options?.className ?? ''
+        }`}
+      >
+        {content}
+      </button>
+    );
+  };
 
   const interactiveProps = isInteractive
     ? {
@@ -389,9 +479,12 @@ export const WeatherWidget: React.FC<WeatherWidgetProps> = ({ item, previewMode 
             <span className="text-sm font-bold leading-tight tabular-nums">
               {fmtT(data.temperature)}
             </span>
-            <span className="text-[9px] text-white/85 truncate max-w-full leading-none">
-              {displayCity}
-            </span>
+            {renderCityTrigger({
+              showPin: false,
+              className:
+                'inline-flex items-center justify-center max-w-full px-1 py-0.5 text-[9px] text-white/90 leading-none hover:underline underline-offset-2',
+              textClassName: 'truncate max-w-full',
+            })}
           </div>
         </div>
         {renderDetailPopover()}
@@ -415,8 +508,12 @@ export const WeatherWidget: React.FC<WeatherWidgetProps> = ({ item, previewMode 
           <WeatherAmbientLayer enabled={cfg.animatedEffects} kind={visual.effectKind} />
           <div className="relative z-10 min-w-0 flex flex-col justify-center">
             <div className="flex items-center gap-1 text-[11px] font-medium text-white/90 w-fit max-w-full">
-              <MapPin className="w-3 h-3 shrink-0" />
-              <span className="truncate">{displayCity}</span>
+              {renderCityTrigger({
+                iconClassName: 'w-3 h-3 shrink-0',
+                showExternalCue: true,
+                className:
+                  'inline-flex items-center gap-1 min-w-0 max-w-full px-1 -mx-1 py-0.5 hover:underline underline-offset-2',
+              })}
               {loading && <Loader2 className="w-2.5 h-2.5 animate-spin shrink-0 opacity-80" />}
               {!loading && primaryAlert && <WeatherAlertPill alert={primaryAlert} compact />}
               {!loading && !primaryAlert && data.isFallback && (
@@ -463,9 +560,12 @@ export const WeatherWidget: React.FC<WeatherWidgetProps> = ({ item, previewMode 
           title={cardActionHint}
         >
           <WeatherAmbientLayer enabled={cfg.animatedEffects} kind={visual.effectKind} />
-          <div className="relative z-10 text-[11px] font-medium flex items-center gap-0.5 max-w-full">
-            <MapPin className="w-2.5 h-2.5 shrink-0" />
-            <span className="truncate">{displayCity}</span>
+          <div className="relative z-10 text-[11px] font-medium flex items-center justify-center max-w-full">
+            {renderCityTrigger({
+              iconClassName: 'w-2.5 h-2.5 shrink-0',
+              className:
+                'inline-flex items-center gap-0.5 min-w-0 max-w-full px-1 py-0.5 hover:underline underline-offset-2',
+            })}
           </div>
 
           <div className="relative z-10 flex flex-col items-center">
@@ -523,8 +623,12 @@ export const WeatherWidget: React.FC<WeatherWidgetProps> = ({ item, previewMode 
           >
             <div className="flex items-center justify-between gap-1">
               <div className="flex items-center gap-1.5 text-xs font-semibold min-w-0">
-                <MapPin className="w-3.5 h-3.5 shrink-0" />
-                <span className="truncate">{displayCity}</span>
+                {renderCityTrigger({
+                  iconClassName: 'w-3.5 h-3.5 shrink-0',
+                  showExternalCue: true,
+                  className:
+                    'inline-flex items-center gap-1.5 min-w-0 max-w-full px-1 -mx-1 py-0.5 hover:underline underline-offset-2',
+                })}
                 {primaryAlert && <WeatherAlertPill alert={primaryAlert} compact />}
               </div>
               {cfg.showRefreshButton && (
@@ -682,8 +786,12 @@ export const WeatherWidget: React.FC<WeatherWidgetProps> = ({ item, previewMode 
         <WeatherAmbientLayer enabled={cfg.animatedEffects} kind={visual.effectKind} />
         <div className="relative z-10 flex items-center justify-between gap-1">
           <div className="flex items-center gap-1 text-xs font-semibold min-w-0">
-            <MapPin className="w-3 h-3 shrink-0" />
-            <span className="truncate">{displayCity}</span>
+            {renderCityTrigger({
+              iconClassName: 'w-3 h-3 shrink-0',
+              showExternalCue: true,
+              className:
+                'inline-flex items-center gap-1 min-w-0 max-w-full px-1 -mx-1 py-0.5 hover:underline underline-offset-2',
+            })}
             {primaryAlert ? (
               <WeatherAlertPill alert={primaryAlert} compact />
             ) : data.isFallback ? (

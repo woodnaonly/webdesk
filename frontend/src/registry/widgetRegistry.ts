@@ -154,7 +154,7 @@ export const WIDGET_REGISTRY: Record<WidgetType, WidgetRegistryEntry> = {
       showRefreshButton: true,
       refreshIntervalMinutes: 30,
       clickAction: 'popover',
-      externalProvider: 'windy',
+      externalProvider: 'bing',
       externalUrl: '',
       alertEnabled: true,
       alertPrecipThreshold: 60,

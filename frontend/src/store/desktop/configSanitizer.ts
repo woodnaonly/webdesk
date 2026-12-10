@@ -295,6 +295,24 @@ const VALID_WEATHER_METRICS = new Set([
   'updatedAt',
 ]);
 
+const VALID_WEATHER_EXTERNAL_PROVIDERS = new Set([
+  'bing',
+  'baidu',
+  'cma',
+  'windy',
+  'msn',
+  'accuweather',
+  'custom',
+]);
+
+function sanitizeWeatherExternalProvider(
+  raw: unknown,
+): UserSettings['clock']['weatherExternalProvider'] {
+  return typeof raw === 'string' && VALID_WEATHER_EXTERNAL_PROVIDERS.has(raw)
+    ? (raw as UserSettings['clock']['weatherExternalProvider'])
+    : undefined;
+}
+
 function sanitizeWeatherExternalUrl(raw: unknown): string | undefined {
   if (typeof raw !== 'string') return undefined;
   const trimmed = raw.trim();
@@ -434,13 +452,7 @@ function sanitizeWeatherWidgetConfig(
     }
   }
   if ('externalProvider' in next) {
-    if (
-      next.externalProvider !== 'windy' &&
-      next.externalProvider !== 'msn' &&
-      next.externalProvider !== 'accuweather' &&
-      next.externalProvider !== 'cma' &&
-      next.externalProvider !== 'custom'
-    ) {
+    if (!sanitizeWeatherExternalProvider(next.externalProvider)) {
       delete next.externalProvider;
     }
   }
@@ -806,6 +818,14 @@ export function sanitizeClockSettings(
   const nextZones = hasZonesKey
     ? sanitizeClockZones(src.zones)
     : sanitizeClockZones(fallback.zones);
+  const hasWeatherProviderKey = Object.hasOwn(src, 'weatherExternalProvider');
+  const nextWeatherProvider = hasWeatherProviderKey
+    ? sanitizeWeatherExternalProvider(src.weatherExternalProvider)
+    : sanitizeWeatherExternalProvider(fallback.weatherExternalProvider);
+  const hasWeatherUrlKey = Object.hasOwn(src, 'weatherExternalUrl');
+  const nextWeatherUrl = hasWeatherUrlKey
+    ? sanitizeWeatherExternalUrl(src.weatherExternalUrl)
+    : sanitizeWeatherExternalUrl(fallback.weatherExternalUrl);
   return {
     visible: toBoolean(src.visible, fallback.visible),
     format24h: toBoolean(src.format24h, fallback.format24h),
@@ -831,6 +851,8 @@ export function sanitizeClockSettings(
       : fallback.showNaturalWeather !== undefined
         ? { showNaturalWeather: fallback.showNaturalWeather }
         : {}),
+    ...(nextWeatherProvider !== undefined ? { weatherExternalProvider: nextWeatherProvider } : {}),
+    ...(nextWeatherUrl !== undefined ? { weatherExternalUrl: nextWeatherUrl } : {}),
     ...(nextZones !== undefined ? { zones: nextZones } : {}),
   };
 }

@@ -18,7 +18,14 @@ export type WeatherVisualTheme = 'dynamic' | 'glass' | 'dark';
 
 export type WeatherClickAction = 'popover' | 'refresh' | 'external' | 'none';
 
-export type WeatherExternalProvider = 'windy' | 'msn' | 'accuweather' | 'cma' | 'custom';
+export type WeatherExternalProvider =
+  | 'bing'
+  | 'baidu'
+  | 'cma'
+  | 'windy'
+  | 'msn'
+  | 'accuweather'
+  | 'custom';
 
 export type WeatherMetricKey =
   | 'feelsLike'

@@ -100,12 +100,45 @@ export const WEATHER_EXTERNAL_PROVIDER_OPTIONS: ReadonlyArray<{
   label: string;
   description: string;
 }> = [
+  { value: 'bing', label: '必应天气', description: '国内外城市均按城市名精准直达' },
+  { value: 'baidu', label: '百度天气', description: '按城市名直达百度天气卡片' },
+  { value: 'cma', label: '中国气象局', description: '中国气象局官方天气频道' },
   { value: 'windy', label: 'Windy 雷达图', description: '按精确经纬度直达实时气象雷达' },
   { value: 'msn', label: 'MSN 天气', description: '微软天气中文门户' },
   { value: 'accuweather', label: 'AccuWeather', description: '按城市检索国际详尽预报' },
-  { value: 'cma', label: '中国气象局', description: '中国气象局官方天气频道' },
   { value: 'custom', label: '自定义链接模板', description: '支持 {city} / {lat} / {lon} 占位符' },
 ];
+
+export function normalizeWeatherExternalProvider(raw: unknown): WeatherExternalProvider {
+  if (
+    raw === 'bing' ||
+    raw === 'baidu' ||
+    raw === 'cma' ||
+    raw === 'windy' ||
+    raw === 'msn' ||
+    raw === 'accuweather' ||
+    raw === 'custom'
+  ) {
+    return raw;
+  }
+  return 'bing';
+}
+
+export function getWeatherExternalProviderLabel(provider: WeatherExternalProvider): string {
+  return (
+    WEATHER_EXTERNAL_PROVIDER_OPTIONS.find((opt) => opt.value === provider)?.label ?? '外部天气网站'
+  );
+}
+
+export function isWeatherExternalTemplateValid(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return true;
+  const probe = trimmed
+    .replace(/\{city\}/g, 'Shanghai')
+    .replace(/\{lat\}/g, '31.23')
+    .replace(/\{lon\}/g, '121.47');
+  return Boolean(sanitizeHttpUrl(probe, false));
+}
 
 export interface ResolvedWeatherConfig {
   city: string;
@@ -152,7 +185,7 @@ export const DEFAULT_RESOLVED_WEATHER_CONFIG: ResolvedWeatherConfig = {
   showRefreshButton: true,
   refreshIntervalMinutes: 30,
   clickAction: 'popover',
-  externalProvider: 'windy',
+  externalProvider: 'bing',
   externalUrl: '',
   alertEnabled: true,
   alertPrecipThreshold: 60,
@@ -241,13 +274,7 @@ export function resolveWeatherConfig(
       ? cfg.clickAction
       : 'popover';
 
-  const externalProvider: WeatherExternalProvider =
-    cfg.externalProvider === 'msn' ||
-    cfg.externalProvider === 'accuweather' ||
-    cfg.externalProvider === 'cma' ||
-    cfg.externalProvider === 'custom'
-      ? cfg.externalProvider
-      : 'windy';
+  const externalProvider = normalizeWeatherExternalProvider(cfg.externalProvider);
   const externalUrl = typeof cfg.externalUrl === 'string' ? cfg.externalUrl.trim() : '';
 
   const alertEnabled = cfg.alertEnabled !== false;
@@ -634,15 +661,23 @@ export function evaluateWeatherAlerts(
 }
 
 export function buildExternalWeatherUrl(
-  data: WeatherResponse,
-  config: ResolvedWeatherConfig,
+  data: Pick<WeatherResponse, 'city' | 'lat' | 'lon'>,
+  config: Pick<ResolvedWeatherConfig, 'externalProvider' | 'externalUrl'>,
 ): string | null {
+  const cityName = (data.city || '北京').trim() || '北京';
   const latStr = Number.isFinite(data.lat) ? data.lat.toFixed(4) : '39.9042';
   const lonStr = Number.isFinite(data.lon) ? data.lon.toFixed(4) : '116.4074';
-  const encodedCity = encodeURIComponent(data.city || '北京');
+  const encodedCity = encodeURIComponent(cityName);
+  const encodedCityWeatherQuery = encodeURIComponent(`${cityName}天气`);
 
   let rawUrl: string;
   switch (config.externalProvider) {
+    case 'baidu':
+      rawUrl = `https://www.baidu.com/s?wd=${encodedCityWeatherQuery}`;
+      break;
+    case 'windy':
+      rawUrl = `https://www.windy.com/${latStr}/${lonStr}?${latStr},${lonStr},10`;
+      break;
     case 'msn':
       rawUrl = 'https://www.msn.com/zh-cn/weather';
       break;
@@ -660,7 +695,7 @@ export function buildExternalWeatherUrl(
         .replace(/\{lon\}/g, lonStr);
       break;
     default:
-      rawUrl = `https://www.windy.com/${latStr}/${lonStr}?${latStr},${lonStr},10`;
+      rawUrl = `https://cn.bing.com/search?q=${encodedCityWeatherQuery}`;
       break;
   }
 
