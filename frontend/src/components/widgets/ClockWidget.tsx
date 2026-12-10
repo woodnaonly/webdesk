@@ -715,7 +715,7 @@ export const ClockWidget: React.FC = () => {
         }}
         title={hint}
         aria-label={hint}
-        className={`group/clock-weather inline-flex items-center justify-center gap-1 rounded px-1 -mx-0.5 cursor-pointer hover:bg-white/12 hover:underline underline-offset-2 transition focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/80 ${extraClassName}`}
+        className={`group/clock-weather inline-flex items-center justify-center gap-1 rounded px-1 cursor-pointer hover:bg-white/12 hover:underline underline-offset-2 transition focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/80 ${extraClassName}`}
       >
         <span>{text}</span>
         <ExternalLink className="w-2.5 h-2.5 shrink-0 opacity-65 group-hover/clock-weather:opacity-100 transition-opacity" />

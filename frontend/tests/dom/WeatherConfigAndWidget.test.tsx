@@ -268,6 +268,8 @@ describe('Weather rich configuration, helpers, sanitizer, and widget integration
     // Split-zone click: clicking city name jumps straight to external weather (using real city name, not alias) without opening popover
     const cityBtn = document.querySelector('[data-weather-city-link="1"]') as HTMLButtonElement;
     expect(cityBtn).toBeTruthy();
+    expect(cityBtn.className).not.toContain('-mx-');
+    expect(cityBtn.querySelectorAll('svg').length).toBe(1);
     await user.click(cityBtn);
     expect(openSpy).toHaveBeenCalledTimes(1);
     expect(openSpy).toHaveBeenCalledWith(

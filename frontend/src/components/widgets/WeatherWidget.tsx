@@ -1,6 +1,6 @@
 import type React from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ExternalLink, Loader2, MapPin, RefreshCw } from 'lucide-react';
+import { Loader2, MapPin, RefreshCw } from 'lucide-react';
 import { ApiError } from '@/api/client';
 import { toast } from '@/components/desktop/ToastContainer';
 import { usePageVisibility } from '@/hooks/usePageVisibility';
@@ -355,19 +355,14 @@ export const WeatherWidget: React.FC<WeatherWidgetProps> = ({ item, previewMode 
   const renderCityTrigger = (options?: {
     iconClassName?: string;
     showPin?: boolean;
-    showExternalCue?: boolean;
     className?: string;
     textClassName?: string;
   }) => {
     const showPin = options?.showPin ?? true;
-    const showExternalCue = options?.showExternalCue ?? false;
     const content = (
       <>
         {showPin && <MapPin className={options?.iconClassName ?? 'w-3 h-3 shrink-0'} />}
         <span className={options?.textClassName ?? 'truncate'}>{displayCity}</span>
-        {isInteractive && showExternalCue && (
-          <ExternalLink className="w-2.5 h-2.5 shrink-0 opacity-0 group-hover/city:opacity-85 group-focus-visible/city:opacity-85 transition-opacity" />
-        )}
       </>
     );
 
@@ -384,7 +379,7 @@ export const WeatherWidget: React.FC<WeatherWidgetProps> = ({ item, previewMode 
         onKeyDown={handleCityKeyDown}
         title={cityExternalHint}
         aria-label={cityExternalHint}
-        className={`group/city cursor-pointer rounded transition hover:bg-white/15 hover:text-white focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/80 ${
+        className={`cursor-pointer rounded transition hover:text-white focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/80 ${
           options?.className ?? ''
         }`}
       >
@@ -482,7 +477,7 @@ export const WeatherWidget: React.FC<WeatherWidgetProps> = ({ item, previewMode 
             {renderCityTrigger({
               showPin: false,
               className:
-                'inline-flex items-center justify-center max-w-full px-1 py-0.5 text-[9px] text-white/90 leading-none hover:underline underline-offset-2',
+                'inline-flex items-center justify-center max-w-full text-[9px] text-white/90 leading-none hover:underline underline-offset-2',
               textClassName: 'truncate max-w-full',
             })}
           </div>
@@ -506,13 +501,12 @@ export const WeatherWidget: React.FC<WeatherWidgetProps> = ({ item, previewMode 
           title={cardActionHint}
         >
           <WeatherAmbientLayer enabled={cfg.animatedEffects} kind={visual.effectKind} />
-          <div className="relative z-10 min-w-0 flex flex-col justify-center">
-            <div className="flex items-center gap-1 text-[11px] font-medium text-white/90 w-fit max-w-full">
+          <div className="relative z-10 flex-1 min-w-0 flex flex-col justify-center">
+            <div className="flex items-center gap-1 text-[11px] font-medium text-white/90 max-w-full min-w-0">
               {renderCityTrigger({
                 iconClassName: 'w-3 h-3 shrink-0',
-                showExternalCue: true,
                 className:
-                  'inline-flex items-center gap-1 min-w-0 max-w-full px-1 -mx-1 py-0.5 hover:underline underline-offset-2',
+                  'inline-flex items-center gap-1 min-w-0 max-w-full hover:underline underline-offset-2',
               })}
               {loading && <Loader2 className="w-2.5 h-2.5 animate-spin shrink-0 opacity-80" />}
               {!loading && primaryAlert && <WeatherAlertPill alert={primaryAlert} compact />}
@@ -564,7 +558,7 @@ export const WeatherWidget: React.FC<WeatherWidgetProps> = ({ item, previewMode 
             {renderCityTrigger({
               iconClassName: 'w-2.5 h-2.5 shrink-0',
               className:
-                'inline-flex items-center gap-0.5 min-w-0 max-w-full px-1 py-0.5 hover:underline underline-offset-2',
+                'inline-flex items-center gap-0.5 min-w-0 max-w-full hover:underline underline-offset-2',
             })}
           </div>
 
@@ -622,12 +616,11 @@ export const WeatherWidget: React.FC<WeatherWidgetProps> = ({ item, previewMode 
             } flex flex-col justify-between min-w-0`}
           >
             <div className="flex items-center justify-between gap-1">
-              <div className="flex items-center gap-1.5 text-xs font-semibold min-w-0">
+              <div className="flex flex-1 items-center gap-1 text-xs font-semibold min-w-0">
                 {renderCityTrigger({
                   iconClassName: 'w-3.5 h-3.5 shrink-0',
-                  showExternalCue: true,
                   className:
-                    'inline-flex items-center gap-1.5 min-w-0 max-w-full px-1 -mx-1 py-0.5 hover:underline underline-offset-2',
+                    'inline-flex items-center gap-1 min-w-0 max-w-full hover:underline underline-offset-2',
                 })}
                 {primaryAlert && <WeatherAlertPill alert={primaryAlert} compact />}
               </div>
@@ -785,12 +778,11 @@ export const WeatherWidget: React.FC<WeatherWidgetProps> = ({ item, previewMode 
       >
         <WeatherAmbientLayer enabled={cfg.animatedEffects} kind={visual.effectKind} />
         <div className="relative z-10 flex items-center justify-between gap-1">
-          <div className="flex items-center gap-1 text-xs font-semibold min-w-0">
+          <div className="flex flex-1 items-center gap-1 text-xs font-semibold min-w-0">
             {renderCityTrigger({
               iconClassName: 'w-3 h-3 shrink-0',
-              showExternalCue: true,
               className:
-                'inline-flex items-center gap-1 min-w-0 max-w-full px-1 -mx-1 py-0.5 hover:underline underline-offset-2',
+                'inline-flex items-center gap-1 min-w-0 max-w-full hover:underline underline-offset-2',
             })}
             {primaryAlert ? (
               <WeatherAlertPill alert={primaryAlert} compact />
