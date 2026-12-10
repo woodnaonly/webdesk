@@ -146,12 +146,10 @@ pub fn sign_jwt_with_session(
         sid: session_id.map(ToString::to_string),
     };
 
-    encode(
-        &Header::new(Algorithm::HS256),
-        &claims,
-        &EncodingKey::from_secret(secret.as_bytes()),
-    )
-    .map_err(|e| AppError::Internal(format!("JWT sign failed: {e}")))
+    let encoding_key = EncodingKey::from_secret(secret.as_bytes())
+        .map_err(|e| AppError::Internal(format!("JWT sign failed: {e}")))?;
+    encode(&Header::new(Algorithm::HS256), &claims, &encoding_key)
+        .map_err(|e| AppError::Internal(format!("JWT sign failed: {e}")))
 }
 
 /// Verify an HS256 JWT and extract its claims.
@@ -159,13 +157,11 @@ pub fn verify_jwt(token: &str, secret: &str) -> AppResult<Claims> {
     let mut validation = Validation::new(Algorithm::HS256);
     validation.validate_exp = true;
     validation.leeway = 0;
-    decode::<Claims>(
-        token,
-        &DecodingKey::from_secret(secret.as_bytes()),
-        &validation,
-    )
-    .map(|data| data.claims)
-    .map_err(|_| AppError::Unauthorized("未登录或登录已过期".to_string()))
+    let decoding_key = DecodingKey::from_secret(secret.as_bytes())
+        .map_err(|_| AppError::Unauthorized("未登录或登录已过期".to_string()))?;
+    decode::<Claims>(token, &decoding_key, &validation)
+        .map(|data| data.claims)
+        .map_err(|_| AppError::Unauthorized("未登录或登录已过期".to_string()))
 }
 
 /// Verify an HS256 JWT against `primary_secret`, falling back to `previous_secret` during key rotation.

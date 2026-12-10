@@ -454,13 +454,13 @@ fn link_row_to_dto(row: DirectoryLinkRow) -> AdminDirectoryLink {
     }
 }
 
-fn push_link_filters<'a>(
-    qb: &mut QueryBuilder<'a, Sqlite>,
-    category_id: &'a Option<String>,
-    q_like: &'a Option<String>,
+fn push_link_filters(
+    qb: &mut QueryBuilder<Sqlite>,
+    category_id: &Option<String>,
+    q_like: &Option<String>,
 ) {
     let mut has_where = false;
-    let mut push_cond = |qb: &mut QueryBuilder<'a, Sqlite>| {
+    let mut push_cond = |qb: &mut QueryBuilder<Sqlite>| {
         if has_where {
             qb.push(" AND ");
         } else {
@@ -506,7 +506,7 @@ pub async fn list_links(
         .filter(|s| !s.is_empty())
         .map(escape_like_pattern);
 
-    let mut count_qb: QueryBuilder<'_, Sqlite> =
+    let mut count_qb: QueryBuilder<Sqlite> =
         QueryBuilder::new("SELECT COUNT(*) FROM directory_links");
     push_link_filters(&mut count_qb, &category_id, &q_like);
     let total: i64 = count_qb
@@ -514,7 +514,7 @@ pub async fn list_links(
         .fetch_one(&state.read_db)
         .await?;
 
-    let mut list_qb: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
+    let mut list_qb: QueryBuilder<Sqlite> = QueryBuilder::new(
         "SELECT id, name, url, description, category_id, role_tag, icon, bg_color, icon_text, sort_order FROM directory_links",
     );
     push_link_filters(&mut list_qb, &category_id, &q_like);
@@ -889,13 +889,13 @@ fn validate_wallpaper_url_by_type(wp_type: &str, raw_url: &str) -> AppResult<Str
     }
 }
 
-fn push_wallpaper_filters<'a>(
-    qb: &mut QueryBuilder<'a, Sqlite>,
-    category: &'a Option<String>,
-    q_like: &'a Option<String>,
+fn push_wallpaper_filters(
+    qb: &mut QueryBuilder<Sqlite>,
+    category: &Option<String>,
+    q_like: &Option<String>,
 ) {
     let mut has_where = false;
-    let mut push_cond = |qb: &mut QueryBuilder<'a, Sqlite>| {
+    let mut push_cond = |qb: &mut QueryBuilder<Sqlite>| {
         if has_where {
             qb.push(" AND ");
         } else {
@@ -941,15 +941,14 @@ pub async fn list_wallpapers(
         .filter(|s| !s.is_empty())
         .map(escape_like_pattern);
 
-    let mut count_qb: QueryBuilder<'_, Sqlite> =
-        QueryBuilder::new("SELECT COUNT(*) FROM wallpapers");
+    let mut count_qb: QueryBuilder<Sqlite> = QueryBuilder::new("SELECT COUNT(*) FROM wallpapers");
     push_wallpaper_filters(&mut count_qb, &category, &q_like);
     let total: i64 = count_qb
         .build_query_scalar()
         .fetch_one(&state.read_db)
         .await?;
 
-    let mut list_qb: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
+    let mut list_qb: QueryBuilder<Sqlite> = QueryBuilder::new(
         "SELECT id, category, type, title, url, thumbnail, fallback_color, copyright, sort_order FROM wallpapers",
     );
     push_wallpaper_filters(&mut list_qb, &category, &q_like);

@@ -119,6 +119,7 @@ CMD []
 FROM debian:bookworm-slim AS runtime
 
 RUN apt-get update \
+    && apt-get upgrade -y \
     && apt-get install -y --no-install-recommends ca-certificates tzdata \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd -g 1000 webdesk \

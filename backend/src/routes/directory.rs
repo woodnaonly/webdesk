@@ -246,11 +246,11 @@ fn escape_like_pattern(raw: &str) -> String {
     escaped
 }
 
-fn append_link_filters<'a>(
-    qb: &mut QueryBuilder<'a, Sqlite>,
-    category: Option<&'a str>,
-    role: Option<&'a str>,
-    keyword: Option<&'a str>,
+fn append_link_filters(
+    qb: &mut QueryBuilder<Sqlite>,
+    category: Option<&str>,
+    role: Option<&str>,
+    keyword: Option<&str>,
 ) {
     if let Some(cat) = category {
         qb.push(" AND category_id = ");

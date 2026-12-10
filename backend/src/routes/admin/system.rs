@@ -400,15 +400,15 @@ pub async fn export_backup(
     Ok(resp)
 }
 
-fn push_audit_filters<'a>(
-    qb: &mut QueryBuilder<'a, Sqlite>,
-    action_like: &'a Option<String>,
-    actor_raw: &'a Option<String>,
-    actor_like: &'a Option<String>,
-    target_type: &'a Option<String>,
+fn push_audit_filters(
+    qb: &mut QueryBuilder<Sqlite>,
+    action_like: &Option<String>,
+    actor_raw: &Option<String>,
+    actor_like: &Option<String>,
+    target_type: &Option<String>,
 ) {
     let mut has_where = false;
-    let mut push_cond = |qb: &mut QueryBuilder<'a, Sqlite>| {
+    let mut push_cond = |qb: &mut QueryBuilder<Sqlite>| {
         if has_where {
             qb.push(" AND ");
         } else {
@@ -474,7 +474,7 @@ pub async fn list_audit_logs(
         .filter(|s| !s.is_empty() && *s != "all")
         .map(ToString::to_string);
 
-    let mut count_qb: QueryBuilder<'_, Sqlite> =
+    let mut count_qb: QueryBuilder<Sqlite> =
         QueryBuilder::new("SELECT COUNT(*) FROM admin_audit_logs");
     push_audit_filters(
         &mut count_qb,
@@ -488,7 +488,7 @@ pub async fn list_audit_logs(
         .fetch_one(&state.read_db)
         .await?;
 
-    let mut list_qb: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
+    let mut list_qb: QueryBuilder<Sqlite> = QueryBuilder::new(
         r#"
         SELECT id, actor_user_id, actor_username, action, target_type, target_id, detail_json, client_ip, request_id, created_at
         FROM admin_audit_logs

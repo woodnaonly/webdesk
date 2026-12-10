@@ -42,14 +42,14 @@ pub struct AdminInvitesQuery {
     q: Option<String>,
 }
 
-fn push_invite_filters<'a>(
-    qb: &mut QueryBuilder<'a, Sqlite>,
-    status: &'a Option<AdminInviteStatus>,
-    q_like: &'a Option<String>,
-    now: &'a str,
+fn push_invite_filters(
+    qb: &mut QueryBuilder<Sqlite>,
+    status: &Option<AdminInviteStatus>,
+    q_like: &Option<String>,
+    now: &str,
 ) {
     let mut has_where = false;
-    let mut push_cond = |qb: &mut QueryBuilder<'a, Sqlite>| {
+    let mut push_cond = |qb: &mut QueryBuilder<Sqlite>| {
         if has_where {
             qb.push(" AND ");
         } else {
@@ -148,15 +148,14 @@ pub async fn list_invites(
     .fetch_one(&state.read_db)
     .await?;
 
-    let mut count_qb: QueryBuilder<'_, Sqlite> =
-        QueryBuilder::new("SELECT COUNT(*) FROM invite_codes");
+    let mut count_qb: QueryBuilder<Sqlite> = QueryBuilder::new("SELECT COUNT(*) FROM invite_codes");
     push_invite_filters(&mut count_qb, &status, &q_like, &now);
     let total: i64 = count_qb
         .build_query_scalar()
         .fetch_one(&state.read_db)
         .await?;
 
-    let mut list_qb: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
+    let mut list_qb: QueryBuilder<Sqlite> = QueryBuilder::new(
         r#"
         SELECT
             id,

@@ -80,13 +80,13 @@ struct AdminShareMetaRow {
 // Uploads Governance
 // ============================================================
 
-fn push_upload_filters<'a>(
-    qb: &mut QueryBuilder<'a, Sqlite>,
-    user_id: &'a Option<String>,
-    q_like: &'a Option<String>,
+fn push_upload_filters(
+    qb: &mut QueryBuilder<Sqlite>,
+    user_id: &Option<String>,
+    q_like: &Option<String>,
 ) {
     let mut has_where = false;
-    let mut push_cond = |qb: &mut QueryBuilder<'a, Sqlite>| {
+    let mut push_cond = |qb: &mut QueryBuilder<Sqlite>| {
         if has_where {
             qb.push(" AND ");
         } else {
@@ -134,7 +134,7 @@ pub async fn list_uploads(
         .filter(|s| !s.is_empty())
         .map(escape_like_pattern);
 
-    let mut count_qb: QueryBuilder<'_, Sqlite> =
+    let mut count_qb: QueryBuilder<Sqlite> =
         QueryBuilder::new("SELECT COUNT(*) FROM uploads up LEFT JOIN users u ON u.id = up.user_id");
     push_upload_filters(&mut count_qb, &user_id, &q_like);
     let total: i64 = count_qb
@@ -142,7 +142,7 @@ pub async fn list_uploads(
         .fetch_one(&state.read_db)
         .await?;
 
-    let mut list_qb: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
+    let mut list_qb: QueryBuilder<Sqlite> = QueryBuilder::new(
         r#"
         SELECT
             up.id,
@@ -310,14 +310,14 @@ pub async fn run_uploads_gc(
 // Shares Governance (metadata-only, never exposes `value_json`)
 // ============================================================
 
-fn push_share_filters<'a>(
-    qb: &mut QueryBuilder<'a, Sqlite>,
-    q_like: &'a Option<String>,
-    status: &'a Option<String>,
-    now: &'a str,
+fn push_share_filters(
+    qb: &mut QueryBuilder<Sqlite>,
+    q_like: &Option<String>,
+    status: &Option<String>,
+    now: &str,
 ) {
     let mut has_where = false;
-    let mut push_cond = |qb: &mut QueryBuilder<'a, Sqlite>| {
+    let mut push_cond = |qb: &mut QueryBuilder<Sqlite>| {
         if has_where {
             qb.push(" AND ");
         } else {
@@ -381,14 +381,14 @@ pub async fn list_shares(
 
     let now = db::utc_now_rfc3339();
 
-    let mut count_qb: QueryBuilder<'_, Sqlite> = QueryBuilder::new("SELECT COUNT(*) FROM shares");
+    let mut count_qb: QueryBuilder<Sqlite> = QueryBuilder::new("SELECT COUNT(*) FROM shares");
     push_share_filters(&mut count_qb, &q_like, &status, &now);
     let total: i64 = count_qb
         .build_query_scalar()
         .fetch_one(&state.read_db)
         .await?;
 
-    let mut list_qb: QueryBuilder<'_, Sqlite> =
+    let mut list_qb: QueryBuilder<Sqlite> =
         QueryBuilder::new("SELECT code, size_bytes, created_at, expires_at FROM shares");
     push_share_filters(&mut list_qb, &q_like, &status, &now);
     list_qb.push(" ORDER BY created_at DESC, rowid DESC LIMIT ");

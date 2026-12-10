@@ -175,15 +175,15 @@ async fn fetch_user_summary(
     Ok(row.map(Into::into))
 }
 
-fn push_user_filters<'a>(
-    qb: &mut QueryBuilder<'a, Sqlite>,
-    q_raw: &'a Option<String>,
-    q_like: &'a Option<String>,
-    role: &'a Option<String>,
-    status: &'a Option<String>,
+fn push_user_filters(
+    qb: &mut QueryBuilder<Sqlite>,
+    q_raw: &Option<String>,
+    q_like: &Option<String>,
+    role: &Option<String>,
+    status: &Option<String>,
 ) {
     let mut has_where = false;
-    let mut push_cond = |qb: &mut QueryBuilder<'a, Sqlite>| {
+    let mut push_cond = |qb: &mut QueryBuilder<Sqlite>| {
         if has_where {
             qb.push(" AND ");
         } else {
@@ -273,7 +273,7 @@ pub async fn list_users(
         }
     };
 
-    let mut count_qb: QueryBuilder<'_, Sqlite> = QueryBuilder::new("SELECT COUNT(*) FROM users u");
+    let mut count_qb: QueryBuilder<Sqlite> = QueryBuilder::new("SELECT COUNT(*) FROM users u");
     push_user_filters(&mut count_qb, &q_raw, &q_like, &role, &status);
     let total: i64 = count_qb
         .build_query_scalar()
@@ -281,7 +281,7 @@ pub async fn list_users(
         .await?;
 
     let now = db::utc_now_rfc3339();
-    let mut list_qb: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
+    let mut list_qb: QueryBuilder<Sqlite> = QueryBuilder::new(
         r#"
         SELECT
             u.id,
@@ -865,15 +865,15 @@ pub async fn delete_user(
     }))
 }
 
-fn push_session_filters<'a>(
-    qb: &mut QueryBuilder<'a, Sqlite>,
-    user_id: &'a Option<String>,
-    q_like: &'a Option<String>,
+fn push_session_filters(
+    qb: &mut QueryBuilder<Sqlite>,
+    user_id: &Option<String>,
+    q_like: &Option<String>,
     include_revoked: bool,
-    now: &'a str,
+    now: &str,
 ) {
     let mut has_where = false;
-    let mut push_cond = |qb: &mut QueryBuilder<'a, Sqlite>| {
+    let mut push_cond = |qb: &mut QueryBuilder<Sqlite>| {
         if has_where {
             qb.push(" AND ");
         } else {
@@ -932,7 +932,7 @@ async fn query_sessions_paginated(
     } = filter;
     let now = db::utc_now_rfc3339();
 
-    let mut count_qb: QueryBuilder<'_, Sqlite> =
+    let mut count_qb: QueryBuilder<Sqlite> =
         QueryBuilder::new("SELECT COUNT(*) FROM user_sessions s JOIN users u ON u.id = s.user_id");
     push_session_filters(&mut count_qb, &user_id, &q_like, include_revoked, &now);
     let total: i64 = count_qb
@@ -940,7 +940,7 @@ async fn query_sessions_paginated(
         .fetch_one(&state.read_db)
         .await?;
 
-    let mut list_qb: QueryBuilder<'_, Sqlite> = QueryBuilder::new(
+    let mut list_qb: QueryBuilder<Sqlite> = QueryBuilder::new(
         r#"
         SELECT
             s.id,
