@@ -1,7 +1,7 @@
 {
   "name": "@webdesk/shared",
   "private": true,
-  "version": "2.1.1",
+  "version": "2.1.2",
   "type": "module",
   "sideEffects": false,
   "description": "WebDesk Monorepo 跨端共享 API 响应信封契约、领域类型 DTO、存储键名规范、小组件类型枚举与限流配额常量",

@@ -1,7 +1,7 @@
 {
   "name": "webdesk-monorepo",
   "private": true,
-  "version": "2.1.1",
+  "version": "2.1.2",
   "description": "WebDesk 云桌面全栈工作区（Rust Backend + React Frontend + Chrome MV3 Extension）",
   "packageManager": "pnpm@10.32.1",
   "engines": {
