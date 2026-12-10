@@ -1,8 +1,10 @@
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { DesktopGrid } from '@/components/desktop/DesktopGrid';
 import { EditItemModal } from '@/components/modals/EditItemModal';
 import { WeatherWidget } from '@/components/widgets/WeatherWidget';
+import { WeatherDetailPopover } from '@/components/widgets/weather/WeatherDetailPopover';
 import { setCachedWeather } from '@/components/widgets/weatherCache';
 import {
   buildExternalWeatherUrl,
@@ -323,5 +325,137 @@ describe('Weather rich configuration, helpers, sanitizer, and widget integration
     expect(saved?.config?.windUnit).toBe('beaufort');
     expect(saved?.config?.forecastMode).toBe('hourly');
     expect(saved?.config?.showDecimalTemp).toBe(true);
+  });
+
+  it('DesktopGrid + ActionPopover: wheel scrolling inside open WeatherDetailPopover does not flip desktop pages', async () => {
+    const user = userEvent.setup();
+    const weatherItem: DesktopItem = {
+      id: 'w-weather-scroll-guard',
+      type: 'widget',
+      widgetType: 'weather',
+      name: '实时天气',
+      size: '2x2',
+      config: {
+        city: '上海',
+        lat: 31.2304,
+        lon: 121.4737,
+      },
+    };
+    const defaults = createDefaultDesktopConfig();
+    useDesktopStore.setState({
+      pages: [
+        { id: 'p-1', name: '第 1 页', items: [weatherItem] },
+        { id: 'p-2', name: '第 2 页', items: [] },
+      ],
+      currentPage: 0,
+      settings: {
+        ...defaults.settings,
+        layout: {
+          ...defaults.settings.layout,
+          mode: 'widget',
+          scrollSwitchPage: true,
+        },
+      },
+      widgetData: {
+        ...defaults.widgetData,
+        weatherCity: '上海',
+      },
+      boundUserId: null,
+      cloudSyncEnabled: false,
+      isPreviewMode: false,
+    });
+    useModalStore.setState({
+      activeModal: null,
+      editingItem: null,
+      openFolderId: null,
+      contextMenu: null,
+    });
+
+    const { container } = render(<DesktopGrid />);
+    const gridSection = container.querySelector('[data-desktop-grid="1"]') as HTMLElement;
+    expect(gridSection).toBeTruthy();
+
+    // Open WeatherDetailPopover from the lazily loaded WeatherWidget
+    const tempText = await screen.findByText('24°C');
+    await user.click(tempText);
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText('上海 天气详情')).toBeTruthy();
+
+    // Wheel inside popover dialog and on its portal backdrop must NOT switch desktop page
+    fireEvent.wheel(dialog, { deltaY: 120 });
+    expect(useDesktopStore.getState().currentPage).toBe(0);
+    expect(screen.getByRole('dialog')).toBeTruthy();
+
+    const backdrop = dialog.parentElement as HTMLElement;
+    fireEvent.wheel(backdrop, { deltaY: 120 });
+    expect(useDesktopStore.getState().currentPage).toBe(0);
+
+    // Close popover, then wheel on desktop grid should still switch page normally
+    await user.click(within(dialog).getByRole('button', { name: '关闭天气详情' }));
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).toBeNull();
+    });
+    fireEvent.wheel(gridSection, { deltaY: 120 });
+    expect(useDesktopStore.getState().currentPage).toBe(1);
+  });
+
+  it('WeatherDetailPopover: converts vertical wheel to horizontal scroll on 24h strip and chains vertically at edges', () => {
+    const anchor = document.createElement('div');
+    document.body.appendChild(anchor);
+    render(
+      <WeatherDetailPopover
+        open
+        anchorEl={anchor}
+        data={SAMPLE_SHANGHAI_WEATHER}
+        activeCity="上海"
+        isInstanceBound
+        unit="C"
+        loading={false}
+        onClose={() => undefined}
+        onRefresh={() => undefined}
+        onSetUnit={() => undefined}
+        onBindCityToCard={() => undefined}
+        onResetToGlobalCity={() => undefined}
+        onWeatherFetched={() => undefined}
+      />,
+    );
+
+    const strip = document.querySelector('[data-weather-hourly-strip="1"]') as HTMLDivElement;
+    expect(strip).toBeTruthy();
+
+    Object.defineProperty(strip, 'scrollWidth', { value: 600, configurable: true });
+    Object.defineProperty(strip, 'clientWidth', { value: 300, configurable: true });
+    strip.scrollLeft = 0;
+
+    // Scrolling up at left edge yields to vertical popover scrolling (not prevented)
+    const upAtLeft = new WheelEvent('wheel', { deltaY: -80, cancelable: true, bubbles: true });
+    strip.dispatchEvent(upAtLeft);
+    expect(upAtLeft.defaultPrevented).toBe(false);
+    expect(strip.scrollLeft).toBe(0);
+
+    // Scrolling down converts to rightward horizontal scroll
+    const downMid = new WheelEvent('wheel', { deltaY: 120, cancelable: true, bubbles: true });
+    strip.dispatchEvent(downMid);
+    expect(downMid.defaultPrevented).toBe(true);
+    expect(strip.scrollLeft).toBe(120);
+
+    // Scrolling further right clamps to maxScrollLeft (300)
+    const downToEnd = new WheelEvent('wheel', { deltaY: 250, cancelable: true, bubbles: true });
+    strip.dispatchEvent(downToEnd);
+    expect(downToEnd.defaultPrevented).toBe(true);
+    expect(strip.scrollLeft).toBe(300);
+
+    // Once at right edge, further downward wheel yields back to outer popover vertical scroll
+    const downAtRight = new WheelEvent('wheel', { deltaY: 80, cancelable: true, bubbles: true });
+    strip.dispatchEvent(downAtRight);
+    expect(downAtRight.defaultPrevented).toBe(false);
+
+    // Scrolling up from right edge moves back left
+    const upFromRight = new WheelEvent('wheel', { deltaY: -100, cancelable: true, bubbles: true });
+    strip.dispatchEvent(upFromRight);
+    expect(upFromRight.defaultPrevented).toBe(true);
+    expect(strip.scrollLeft).toBe(200);
+
+    anchor.remove();
   });
 });

@@ -238,10 +238,25 @@ export const ActionPopover: React.FC<ActionPopoverProps> = ({
   return createPortal(
     // biome-ignore lint/a11y/useKeyWithClickEvents: Backdrop click dismissal; Escape key is handled by popover keydown listener
     <div
-      className={`fixed inset-0 z-50 ${
+      className={`fixed inset-0 z-50 overscroll-none ${
         showBackdrop ? 'bg-black/25 backdrop-blur-[2px]' : 'bg-transparent'
       } transition-opacity duration-150 ${entered ? 'opacity-100' : 'opacity-0'}`}
       onPointerDown={(e) => {
+        e.stopPropagation();
+      }}
+      onWheel={(e) => {
+        e.stopPropagation();
+      }}
+      onTouchStart={(e) => {
+        e.stopPropagation();
+      }}
+      onTouchMove={(e) => {
+        e.stopPropagation();
+      }}
+      onTouchEnd={(e) => {
+        e.stopPropagation();
+      }}
+      onTouchCancel={(e) => {
         e.stopPropagation();
       }}
       onClick={(e) => {

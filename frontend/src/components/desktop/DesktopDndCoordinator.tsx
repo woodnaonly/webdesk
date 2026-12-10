@@ -14,7 +14,7 @@ import { sortableKeyboardCoordinates } from '@dnd-kit/sortable';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
 import { createDesktopCollisionDetection } from './dnd/collisionDetection';
-import { DesktopDragOverlayContent, EditModeFloatingBar } from './dnd/DesktopDragOverlay';
+import { DesktopDragOverlayContent } from './dnd/DesktopDragOverlay';
 import {
   DesktopDndActionsContext,
   DesktopDndActiveContext,
@@ -76,14 +76,10 @@ export const DesktopDndCoordinator: React.FC<{ children: React.ReactNode }> = ({
   const currentItems = useDesktopStore(
     (s) => s.pages[Math.max(0, Math.min(s.currentPage, Math.max(0, s.pages.length - 1)))]?.items,
   );
-  const isEditMode = useDesktopStore((s) => s.isEditMode);
-  const layoutMode = useDesktopStore((s) => s.settings.layout.mode);
   const iconRadius = useDesktopStore((s) => s.settings.icon.borderRadius);
   const dockIconSize = useDesktopStore((s) => s.settings.dock.iconSize);
   const folderTileSize = useDesktopStore((s) => Math.max(56, Math.min(72, s.settings.icon.size)));
 
-  const setEditMode = useDesktopStore((s) => s.setEditMode);
-  const openModal = useModalStore((s) => s.openModal);
   const closeContextMenu = useModalStore((s) => s.closeContextMenu);
 
   const folderPanelElRef = useRef<HTMLElement | null>(null);
@@ -173,13 +169,6 @@ export const DesktopDndCoordinator: React.FC<{ children: React.ReactNode }> = ({
               onDragCancel={resetAllDragTransient}
             >
               {children}
-
-              {isEditMode && layoutMode !== 'minimal' && (
-                <EditModeFloatingBar
-                  onAddIcon={() => openModal('addIcon')}
-                  onFinishEditMode={() => setEditMode(false)}
-                />
-              )}
 
               <DragOverlay
                 zIndex={120}

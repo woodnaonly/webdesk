@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { DesktopDndCoordinator } from '@/components/desktop/DesktopDndCoordinator';
 import { DesktopGrid } from '@/components/desktop/DesktopGrid';
 import { FolderModal } from '@/components/desktop/FolderModal';
 import { SearchBar } from '@/components/desktop/SearchBar';
@@ -226,6 +227,45 @@ describe('WebDesk v2.1.0 DOM interactions (OmniSearch, Multi-Select, Folder, Set
     } finally {
       window.removeEventListener('webdesk:open-note', onOpenNote);
     }
+  });
+
+  it('DesktopGrid + DesktopDndCoordinator edit mode renders a single unified adaptive toolbar without overlapping bars', async () => {
+    const user = userEvent.setup();
+    act(() => {
+      useDesktopStore.getState().setEditMode(true);
+    });
+
+    render(
+      <DesktopDndCoordinator>
+        <DesktopGrid />
+      </DesktopDndCoordinator>,
+    );
+
+    // Strictly one toolbar rendered (no duplicate EditModeFloatingBar overlap)
+    const toolbars = screen.getAllByRole('toolbar');
+    expect(toolbars).toHaveLength(1);
+    expect(screen.getByText('整理模式')).toBeTruthy();
+    expect(screen.getByRole('button', { name: '全选本页' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: '按名称排序' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: '添加' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: '完成整理 (Esc)' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '批量删除' })).toBeNull();
+
+    // Select all on current page -> switches toolbar in-place to batch actions
+    await user.click(screen.getByRole('button', { name: '全选本页' }));
+    const totalOnPage = useDesktopStore.getState().pages[0].items.length;
+    expect(screen.getByText(`已选 ${totalOnPage} 项`)).toBeTruthy();
+    expect(screen.getByRole('button', { name: '移动分页' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: '批量删除' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: '完成整理 (Esc)' })).toBeTruthy();
+
+    // Clear selection -> switches cleanly back to idle organize controls
+    await user.click(screen.getByRole('button', { name: '取消选择' }));
+    expect(screen.getByText('整理模式')).toBeTruthy();
+
+    // Clicking finish exits edit mode in one step
+    await user.click(screen.getByRole('button', { name: '完成整理 (Esc)' }));
+    expect(useDesktopStore.getState().isEditMode).toBe(false);
   });
 
   it('DesktopGrid edit mode supports multi-select checkboxes, batch folder grouping, and batch delete with undo', async () => {

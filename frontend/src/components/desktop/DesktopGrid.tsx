@@ -4,15 +4,21 @@ import { useDroppable } from '@dnd-kit/core';
 import { SortableContext, rectSortingStrategy, useSortable } from '@dnd-kit/sortable';
 import {
   ArrowDownAZ,
+  Check,
+  CheckSquare,
   FolderInput,
   FolderPlus,
   Layers,
   MoveRight,
   Plus,
+  Sparkles,
   Trash2,
   X,
 } from 'lucide-react';
+import { getTopModalLayerId } from '@/components/modals/modalStack';
 import { useProgressiveList } from '@/hooks/useProgressiveList';
+import { useI18n } from '@/i18n';
+import { useAuthStore } from '@/store/useAuthStore';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
 import type { DesktopItem } from '@/types';
@@ -207,6 +213,7 @@ export function resolveSwipePageDelta(input: TouchSwipeInput): -1 | 0 | 1 {
 }
 
 export const DesktopGrid: React.FC = () => {
+  const { t } = useI18n();
   const currentPage = useDesktopStore((s) => s.currentPage);
   const pages = useDesktopStore((s) => s.pages);
   const pagesLength = pages.length;
@@ -220,6 +227,7 @@ export const DesktopGrid: React.FC = () => {
   const textScale = useDesktopStore((s) => s.settings.color?.textScale);
   const layoutMode = useDesktopStore((s) => s.settings.layout.mode);
   const scrollSwitchPage = useDesktopStore((s) => s.settings.layout.scrollSwitchPage);
+  const showPageIndicator = useDesktopStore((s) => s.settings.layout.showPageIndicator);
   const isEditMode = useDesktopStore((s) => s.isEditMode);
   const setEditMode = useDesktopStore((s) => s.setEditMode);
   const setCurrentPage = useDesktopStore((s) => s.setCurrentPage);
@@ -300,6 +308,13 @@ export const DesktopGrid: React.FC = () => {
     setMoveMenuOpen(false);
     setFolderMenuOpen(false);
   }, [safePageIndex]);
+
+  const selectAllOnCurrentPage = useCallback(() => {
+    if (items.length === 0) return;
+    setSelectionState({ pageIndex: safePageIndex, ids: items.map((it) => it.id) });
+    setMoveMenuOpen(false);
+    setFolderMenuOpen(false);
+  }, [items, safePageIndex]);
 
   const selectedIdSet = useMemo(() => {
     if (selectionState.pageIndex !== safePageIndex || selectionState.ids.length === 0) {
@@ -424,9 +439,30 @@ export const DesktopGrid: React.FC = () => {
     [setGridStageDropRef],
   );
 
+  const isGridInteractionBlockedByOverlay = (target: EventTarget | null): boolean => {
+    const gridEl = scrollContainerRef.current;
+    // React synthetic events from portaled overlays (ActionPopover, modals) bubble through the
+    // React tree even when their DOM node lives outside the desktop grid container.
+    if (gridEl && target instanceof Node && !gridEl.contains(target)) {
+      return true;
+    }
+    const modalState = useModalStore.getState();
+    return Boolean(
+      getTopModalLayerId() !== null ||
+        modalState.activeModal ||
+        modalState.openFolderId ||
+        modalState.contextMenu ||
+        modalState.confirmDialog ||
+        modalState.iframePreview ||
+        modalState.rescueModalOpen ||
+        useAuthStore.getState().pendingMerge !== null,
+    );
+  };
+
   // Optional mouse-wheel page switching (respects vertical scroll inside overflowed grid)
   const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
     if (!scrollSwitchPage || pagesLength <= 1) return;
+    if (isGridInteractionBlockedByOverlay(e.target)) return;
     const el = scrollContainerRef.current;
     const isHorizontalGesture = Math.abs(e.deltaX) > Math.abs(e.deltaY) && Math.abs(e.deltaX) > 24;
     const canScrollVertically = el ? el.scrollHeight > el.clientHeight + 6 : false;
@@ -455,7 +491,12 @@ export const DesktopGrid: React.FC = () => {
 
   // Touch swipe pagination (strict horizontal dominance + ignored during drag or edit mode)
   const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
-    if (isEditMode || activeDrag !== null || e.touches.length !== 1) {
+    if (
+      isEditMode ||
+      activeDrag !== null ||
+      e.touches.length !== 1 ||
+      isGridInteractionBlockedByOverlay(e.target)
+    ) {
       touchStartRef.current = null;
       return;
     }
@@ -470,7 +511,15 @@ export const DesktopGrid: React.FC = () => {
   const handleTouchEnd = (e: React.TouchEvent<HTMLDivElement>) => {
     const start = touchStartRef.current;
     touchStartRef.current = null;
-    if (!start || isEditMode || pagesLength <= 1 || activeDrag !== null) return;
+    if (
+      !start ||
+      isEditMode ||
+      pagesLength <= 1 ||
+      activeDrag !== null ||
+      isGridInteractionBlockedByOverlay(e.target)
+    ) {
+      return;
+    }
     const endTouch = e.changedTouches[0];
     if (!endTouch) return;
     const delta = resolveSwipePageDelta({
@@ -615,176 +664,246 @@ export const DesktopGrid: React.FC = () => {
         </div>
       )}
 
-      {/* Floating Edit-Mode Batch & Organization Toolbar */}
+      {/* Unified Floating Edit-Mode & Batch Organization Toolbar */}
       {isEditMode && (
         <div
           data-testid="desktop-batch-toolbar"
+          onPointerDown={(e) => e.stopPropagation()}
+          onWheel={(e) => e.stopPropagation()}
           onClick={(e) => e.stopPropagation()}
           onKeyDown={(e) => e.stopPropagation()}
           role="toolbar"
-          aria-label="桌面编辑批量操作栏"
-          className="animate-modal-in fixed bottom-[max(5.5rem,calc(var(--dots-bottom,5.5rem)+2.5rem))] left-1/2 z-40 flex max-w-[94vw] -translate-x-1/2 flex-wrap items-center justify-center gap-1.5 rounded-2xl border border-white/30 bg-zinc-900/88 px-3 py-2 text-xs text-white shadow-[0_12px_36px_rgba(0,0,0,0.4)] backdrop-blur-xl"
+          aria-label={t('topBar.editModeBarAria')}
+          style={{
+            bottom: showPageIndicator
+              ? 'calc(var(--dots-bottom, 86px) + 40px)'
+              : 'calc(var(--dots-bottom, 86px) + 4px)',
+          }}
+          className="animate-modal-in fixed left-1/2 z-40 flex max-w-[94vw] -translate-x-1/2 flex-wrap items-center justify-center gap-1.5 rounded-2xl border border-white/25 bg-zinc-900/88 px-3 py-1.5 text-xs text-white shadow-[0_12px_36px_rgba(0,0,0,0.42)] backdrop-blur-xl select-none"
         >
-          <span className="px-2 font-semibold text-sky-300">
-            已选 {activeSelectedIds.length} 项
-          </span>
+          {activeSelectedIds.length === 0 ? (
+            <>
+              <span
+                title={t('topBar.editModeHint')}
+                className="inline-flex items-center gap-1.5 px-1.5 font-medium text-white/92"
+              >
+                <Sparkles className="h-3.5 w-3.5 shrink-0 text-sky-300" />
+                <span>整理模式</span>
+              </span>
 
-          <div className="relative">
-            <button
-              type="button"
-              disabled={activeSelectedIds.length === 0}
-              onClick={() => {
-                setFolderMenuOpen(false);
-                setMoveMenuOpen((v) => !v);
-              }}
-              className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-white/12 px-2.5 py-1.5 font-medium transition-colors hover:bg-white/20 disabled:cursor-not-allowed disabled:opacity-40"
-            >
-              <MoveRight className="h-3.5 w-3.5" />
-              <span>移动分页</span>
-            </button>
-            {moveMenuOpen && activeSelectedIds.length > 0 && (
-              <div className="absolute bottom-full left-0 mb-2 min-w-[140px] rounded-xl border border-white/20 bg-zinc-900/95 p-1.5 shadow-xl backdrop-blur-xl">
-                {pages.map((p, pIdx) =>
-                  pIdx === safePageIndex ? null : (
-                    <button
-                      key={p.id}
-                      type="button"
-                      onClick={() => {
-                        const moved = batchMoveItems(activeSelectedIds, pIdx);
-                        clearSelection();
-                        if (moved > 0) toast.success(`已移动 ${moved} 项至「${p.name}」`);
-                      }}
-                      className="flex w-full cursor-pointer items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs text-white/90 hover:bg-white/15"
-                    >
-                      <span className="truncate">{p.name}</span>
-                      <span className="text-[10px] text-white/50">第 {pIdx + 1} 页</span>
-                    </button>
-                  ),
-                )}
+              <span className="mx-0.5 h-4 w-px bg-white/20" />
+
+              <button
+                type="button"
+                disabled={items.length === 0}
+                onClick={selectAllOnCurrentPage}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-white/10 px-2.5 py-1.5 font-medium transition-colors hover:bg-white/20 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                <CheckSquare className="h-3.5 w-3.5" />
+                <span>全选本页</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  sortCurrentPageItems('name');
+                  toast.success('已按名称对本页排序');
+                }}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-white/10 px-2.5 py-1.5 font-medium transition-colors hover:bg-white/20"
+              >
+                <ArrowDownAZ className="h-3.5 w-3.5" />
+                <span>按名称排序</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  sortCurrentPageItems('type');
+                  toast.success('已按类型对本页排序');
+                }}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-white/10 px-2.5 py-1.5 font-medium transition-colors hover:bg-white/20"
+              >
+                <Layers className="h-3.5 w-3.5" />
+                <span>按类型排序</span>
+              </button>
+
+              <span className="mx-0.5 h-4 w-px bg-white/20" />
+
+              <button
+                type="button"
+                onClick={() => openModal('addIcon')}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-white/14 px-2.5 py-1.5 font-medium text-white transition-colors hover:bg-white/24"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>{t('common.add')}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setEditMode(false)}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-xl bg-[var(--p-c)] px-3 py-1.5 font-semibold text-white shadow transition-all hover:brightness-95"
+              >
+                <Check className="h-3.5 w-3.5" />
+                <span>{t('topBar.editModeDone')} (Esc)</span>
+              </button>
+            </>
+          ) : (
+            <>
+              <span className="px-1.5 font-semibold text-sky-300">
+                已选 {activeSelectedIds.length} 项
+              </span>
+
+              {activeSelectedIds.length < items.length && (
+                <button
+                  type="button"
+                  onClick={selectAllOnCurrentPage}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-white/10 px-2 py-1.5 font-medium transition-colors hover:bg-white/20"
+                >
+                  <CheckSquare className="h-3.5 w-3.5" />
+                  <span>全选</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={clearSelection}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-white/10 px-2 py-1.5 font-medium transition-colors hover:bg-white/20"
+              >
+                <X className="h-3.5 w-3.5" />
+                <span>取消选择</span>
+              </button>
+
+              <span className="mx-0.5 h-4 w-px bg-white/20" />
+
+              <div className="relative">
                 <button
                   type="button"
                   onClick={() => {
-                    const newIdx = addPage();
-                    const moved = batchMoveItems(activeSelectedIds, newIdx);
-                    clearSelection();
-                    if (moved > 0) toast.success(`已移动 ${moved} 项至新建的第 ${newIdx + 1} 页`);
+                    setFolderMenuOpen(false);
+                    setMoveMenuOpen((v) => !v);
                   }}
-                  className="mt-0.5 flex w-full cursor-pointer items-center gap-1 rounded-lg border-t border-white/10 px-2.5 py-1.5 text-left text-xs text-sky-300 hover:bg-white/15"
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-white/12 px-2.5 py-1.5 font-medium transition-colors hover:bg-white/20"
                 >
-                  <Plus className="h-3 w-3" />
-                  <span>移动到新分页</span>
+                  <MoveRight className="h-3.5 w-3.5" />
+                  <span>移动分页</span>
                 </button>
-              </div>
-            )}
-          </div>
-
-          <div className="relative">
-            <button
-              type="button"
-              disabled={selectedGroupableCount === 0 || batchTargetFolders.length === 0}
-              onClick={() => {
-                setMoveMenuOpen(false);
-                setFolderMenuOpen((v) => !v);
-              }}
-              className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-white/12 px-2.5 py-1.5 font-medium transition-colors hover:bg-white/20 disabled:cursor-not-allowed disabled:opacity-40"
-            >
-              <FolderInput className="h-3.5 w-3.5" />
-              <span>移入文件夹</span>
-            </button>
-            {folderMenuOpen && selectedGroupableCount > 0 && batchTargetFolders.length > 0 && (
-              <div className="mac-scrollbar absolute bottom-full left-0 mb-2 max-h-[220px] min-w-[168px] overflow-y-auto rounded-xl border border-white/20 bg-zinc-900/95 p-1.5 shadow-xl backdrop-blur-xl">
-                {batchTargetFolders.map((folder) => (
-                  <button
-                    key={folder.id}
-                    type="button"
-                    onClick={() => {
-                      const moved = batchMoveItemsToFolder(activeSelectedIds, folder.id);
-                      if (moved > 0) {
+                {moveMenuOpen && (
+                  <div className="absolute bottom-full left-0 mb-2 min-w-[140px] rounded-xl border border-white/20 bg-zinc-900/95 p-1.5 shadow-xl backdrop-blur-xl">
+                    {pages.map((p, pIdx) =>
+                      pIdx === safePageIndex ? null : (
+                        <button
+                          key={p.id}
+                          type="button"
+                          onClick={() => {
+                            const moved = batchMoveItems(activeSelectedIds, pIdx);
+                            clearSelection();
+                            if (moved > 0) toast.success(`已移动 ${moved} 项至「${p.name}」`);
+                          }}
+                          className="flex w-full cursor-pointer items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs text-white/90 hover:bg-white/15"
+                        >
+                          <span className="truncate">{p.name}</span>
+                          <span className="text-[10px] text-white/50">第 {pIdx + 1} 页</span>
+                        </button>
+                      ),
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const newIdx = addPage();
+                        const moved = batchMoveItems(activeSelectedIds, newIdx);
                         clearSelection();
-                      }
-                    }}
-                    className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-white/90 hover:bg-white/15"
-                  >
-                    <span className="truncate">{folder.name}</span>
-                    <span className="shrink-0 text-[10px] text-white/50">
-                      {folder.pageIndex === safePageIndex ? `${folder.count} 项` : folder.pageName}
-                    </span>
-                  </button>
-                ))}
+                        if (moved > 0)
+                          toast.success(`已移动 ${moved} 项至新建的第 ${newIdx + 1} 页`);
+                      }}
+                      className="mt-0.5 flex w-full cursor-pointer items-center gap-1 rounded-lg border-t border-white/10 px-2.5 py-1.5 text-left text-xs text-sky-300 hover:bg-white/15"
+                    >
+                      <Plus className="h-3 w-3" />
+                      <span>移动到新分页</span>
+                    </button>
+                  </div>
+                )}
               </div>
-            )}
-          </div>
 
-          <button
-            type="button"
-            disabled={selectedGroupableCount < 2}
-            onClick={() => {
-              const created = batchGroupIntoFolder(activeSelectedIds);
-              if (created) {
-                clearSelection();
-              } else {
-                toast.info('请至少选中 2 个非小组件图标');
-              }
-            }}
-            className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-white/12 px-2.5 py-1.5 font-medium transition-colors hover:bg-white/20 disabled:cursor-not-allowed disabled:opacity-40"
-          >
-            <FolderPlus className="h-3.5 w-3.5" />
-            <span>合并文件夹</span>
-          </button>
+              <div className="relative">
+                <button
+                  type="button"
+                  disabled={selectedGroupableCount === 0 || batchTargetFolders.length === 0}
+                  onClick={() => {
+                    setMoveMenuOpen(false);
+                    setFolderMenuOpen((v) => !v);
+                  }}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-white/12 px-2.5 py-1.5 font-medium transition-colors hover:bg-white/20 disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  <FolderInput className="h-3.5 w-3.5" />
+                  <span>移入文件夹</span>
+                </button>
+                {folderMenuOpen && selectedGroupableCount > 0 && batchTargetFolders.length > 0 && (
+                  <div className="mac-scrollbar absolute bottom-full left-0 mb-2 max-h-[220px] min-w-[168px] overflow-y-auto rounded-xl border border-white/20 bg-zinc-900/95 p-1.5 shadow-xl backdrop-blur-xl">
+                    {batchTargetFolders.map((folder) => (
+                      <button
+                        key={folder.id}
+                        type="button"
+                        onClick={() => {
+                          const moved = batchMoveItemsToFolder(activeSelectedIds, folder.id);
+                          if (moved > 0) {
+                            clearSelection();
+                          }
+                        }}
+                        className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-white/90 hover:bg-white/15"
+                      >
+                        <span className="truncate">{folder.name}</span>
+                        <span className="shrink-0 text-[10px] text-white/50">
+                          {folder.pageIndex === safePageIndex
+                            ? `${folder.count} 项`
+                            : folder.pageName}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
 
-          <button
-            type="button"
-            disabled={activeSelectedIds.length === 0}
-            onClick={() => {
-              batchRemoveItems(activeSelectedIds);
-              clearSelection();
-            }}
-            className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-rose-500/80 px-2.5 py-1.5 font-medium text-white transition-colors hover:bg-rose-500 disabled:cursor-not-allowed disabled:opacity-40"
-          >
-            <Trash2 className="h-3.5 w-3.5" />
-            <span>批量删除</span>
-          </button>
+              <button
+                type="button"
+                disabled={selectedGroupableCount < 2}
+                onClick={() => {
+                  const created = batchGroupIntoFolder(activeSelectedIds);
+                  if (created) {
+                    clearSelection();
+                  } else {
+                    toast.info('请至少选中 2 个非小组件图标');
+                  }
+                }}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-white/12 px-2.5 py-1.5 font-medium transition-colors hover:bg-white/20 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                <FolderPlus className="h-3.5 w-3.5" />
+                <span>合并文件夹</span>
+              </button>
 
-          <span className="mx-0.5 h-4 w-px bg-white/20" />
+              <button
+                type="button"
+                onClick={() => {
+                  batchRemoveItems(activeSelectedIds);
+                  clearSelection();
+                }}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-rose-500/80 px-2.5 py-1.5 font-medium text-white transition-colors hover:bg-rose-500"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                <span>批量删除</span>
+              </button>
 
-          <button
-            type="button"
-            onClick={() => {
-              sortCurrentPageItems('name');
-              toast.success('已按名称对本页排序');
-            }}
-            className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-white/10 px-2.5 py-1.5 font-medium transition-colors hover:bg-white/20"
-          >
-            <ArrowDownAZ className="h-3.5 w-3.5" />
-            <span>按名称排序</span>
-          </button>
+              <span className="mx-0.5 h-4 w-px bg-white/20" />
 
-          <button
-            type="button"
-            onClick={() => {
-              sortCurrentPageItems('type');
-              toast.success('已按类型对本页排序');
-            }}
-            className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-white/10 px-2.5 py-1.5 font-medium transition-colors hover:bg-white/20"
-          >
-            <Layers className="h-3.5 w-3.5" />
-            <span>按类型排序</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              if (activeSelectedIds.length > 0) {
-                clearSelection();
-              } else {
-                setEditMode(false);
-              }
-            }}
-            className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-white/18 px-2.5 py-1.5 font-medium transition-colors hover:bg-white/28"
-          >
-            <X className="h-3.5 w-3.5" />
-            <span>{activeSelectedIds.length > 0 ? '退出多选' : '完成编辑'}</span>
-          </button>
+              <button
+                type="button"
+                onClick={() => setEditMode(false)}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-xl bg-[var(--p-c)] px-3 py-1.5 font-semibold text-white shadow transition-all hover:brightness-95"
+              >
+                <Check className="h-3.5 w-3.5" />
+                <span>{t('topBar.editModeDone')} (Esc)</span>
+              </button>
+            </>
+          )}
         </div>
       )}
     </section>

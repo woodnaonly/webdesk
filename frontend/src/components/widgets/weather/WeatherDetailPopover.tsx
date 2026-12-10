@@ -98,10 +98,40 @@ export const WeatherDetailPopover: React.FC<WeatherDetailPopoverProps> = ({
   const [cityError, setCityError] = useState<string | null>(null);
 
   const searchReqSeqRef = useRef(0);
+  const hourlyStripRef = useRef<HTMLDivElement | null>(null);
+  const hourlyCount = Array.isArray(data.hourly) ? Math.min(data.hourly.length, 12) : 0;
 
   const cfg: ResolvedWeatherConfig = resolvedConfig
     ? { ...resolvedConfig, unit }
     : { ...DEFAULT_RESOLVED_WEATHER_CONFIG, unit };
+
+  // Convert vertical mouse wheel into horizontal scroll on the 24h strip,
+  // seamlessly yielding back to vertical popover scrolling once reaching either edge.
+  useEffect(() => {
+    if (!open || hourlyCount === 0) return;
+    const el = hourlyStripRef.current;
+    if (!el) return;
+
+    const handleHourlyWheel = (e: WheelEvent) => {
+      const maxScrollLeft = el.scrollWidth - el.clientWidth;
+      if (maxScrollLeft <= 1) return;
+      if (Math.abs(e.deltaX) > Math.abs(e.deltaY) || e.deltaY === 0) return;
+
+      const atLeft = el.scrollLeft <= 0;
+      const atRight = el.scrollLeft >= maxScrollLeft - 1;
+      if ((e.deltaY < 0 && atLeft) || (e.deltaY > 0 && atRight)) {
+        return;
+      }
+
+      const unitScale = e.deltaMode === 1 ? 24 : e.deltaMode === 2 ? el.clientWidth : 1;
+      const delta = e.deltaY * unitScale;
+      e.preventDefault();
+      el.scrollLeft = Math.max(0, Math.min(maxScrollLeft, el.scrollLeft + delta));
+    };
+
+    el.addEventListener('wheel', handleHourlyWheel, { passive: false });
+    return () => el.removeEventListener('wheel', handleHourlyWheel);
+  }, [open, hourlyCount]);
 
   useEffect(() => {
     if (!open) {
@@ -374,7 +404,7 @@ export const WeatherDetailPopover: React.FC<WeatherDetailPopoverProps> = ({
         </div>
       </div>
 
-      <div className="p-4 space-y-3.5 overflow-y-auto mac-scrollbar">
+      <div className="flex-1 min-h-0 p-4 space-y-3.5 overflow-y-auto overscroll-contain mac-scrollbar">
         {/* Current + Multi-day Forecast Card */}
         <div className={`rounded-2xl bg-gradient-to-br ${gradient} p-3.5 text-white shadow-inner`}>
           <div className="flex items-center justify-between">
@@ -528,7 +558,11 @@ export const WeatherDetailPopover: React.FC<WeatherDetailPopoverProps> = ({
                 </svg>
               )}
 
-              <div className="flex items-center gap-1.5 overflow-x-auto desktop-scrollbar pb-0.5">
+              <div
+                ref={hourlyStripRef}
+                data-weather-hourly-strip="1"
+                className="flex items-center gap-1.5 overflow-x-auto mac-scrollbar pb-1"
+              >
                 {hourlyList.map((hour) => {
                   const HourIcon = getWeatherVisual(hour.weatherCode).Icon;
                   const precip =
