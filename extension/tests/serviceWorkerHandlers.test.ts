@@ -781,6 +781,10 @@ describe('Extension MV3 Service Worker Event Handlers', () => {
             folders: [
               { id: 'f-docs', name: '开发文档' },
               { id: 'f-ai', name: 'AI 工具' },
+              ...Array.from({ length: 10 }, (_, idx) => ({
+                id: `f-extra-${idx + 1}`,
+                name: `扩展分组 ${idx + 1}`,
+              })),
             ],
           },
         ],
@@ -792,9 +796,16 @@ describe('Extension MV3 Service Worker Event Handlers', () => {
     const folderIdx = createdDefs.findIndex(
       (d) => d.id === `${MENU_PREFIX_ADD_PAGE_FOLDER}p-work/f-docs`,
     );
+    const twelfthFolderIdx = createdDefs.findIndex(
+      (d) => d.id === `${MENU_PREFIX_ADD_PAGE_FOLDER}p-work/f-extra-10`,
+    );
     assert.ok(
       subIdx >= 0 && folderIdx > subIdx,
       'Folder menu item must be created after page submenu',
+    );
+    assert.ok(
+      twelfthFolderIdx > folderIdx,
+      'Context menu should support more than 8 folders per page (up to 20)',
     );
 
     // 1. Right-click directly into folder

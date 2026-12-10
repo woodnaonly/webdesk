@@ -278,6 +278,194 @@ function sanitizeHotlistWidgetConfig(
   return next;
 }
 
+const VALID_WEATHER_METRICS = new Set([
+  'feelsLike',
+  'humidity',
+  'wind',
+  'windDirection',
+  'aqi',
+  'uv',
+  'sun',
+  'pressure',
+  'visibility',
+  'precipitation',
+  'tempRange',
+  'updatedAt',
+]);
+
+function sanitizeWeatherExternalUrl(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const probe = trimmed
+    .replace(/\{city\}/g, 'Shanghai')
+    .replace(/\{lat\}/g, '31.23')
+    .replace(/\{lon\}/g, '121.47');
+  if (!sanitizeHttpUrl(probe, false)) {
+    return undefined;
+  }
+  return trimmed.slice(0, 1024);
+}
+
+function sanitizeWeatherWidgetConfig(
+  config: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+  if (!config) return undefined;
+  const next: Record<string, unknown> = { ...config };
+
+  if ('city' in next) {
+    next.city = typeof next.city === 'string' ? next.city.trim().slice(0, 64) : '';
+  }
+  if ('cityAlias' in next) {
+    const alias = typeof next.cityAlias === 'string' ? next.cityAlias.trim().slice(0, 64) : '';
+    if (alias) {
+      next.cityAlias = alias;
+    } else {
+      delete next.cityAlias;
+    }
+  }
+  const hasLat = typeof next.lat === 'number' && Number.isFinite(next.lat);
+  const hasLon = typeof next.lon === 'number' && Number.isFinite(next.lon);
+  if (
+    hasLat &&
+    hasLon &&
+    (next.lat as number) >= -90 &&
+    (next.lat as number) <= 90 &&
+    (next.lon as number) >= -180 &&
+    (next.lon as number) <= 180
+  ) {
+    next.lat = Number((next.lat as number).toFixed(4));
+    next.lon = Number((next.lon as number).toFixed(4));
+  } else {
+    delete next.lat;
+    delete next.lon;
+  }
+
+  if ('unit' in next) {
+    next.unit = next.unit === 'F' ? 'F' : 'C';
+  }
+  if ('windUnit' in next) {
+    if (
+      next.windUnit !== 'kmh' &&
+      next.windUnit !== 'ms' &&
+      next.windUnit !== 'mph' &&
+      next.windUnit !== 'beaufort'
+    ) {
+      delete next.windUnit;
+    }
+  }
+  if ('showDecimalTemp' in next && typeof next.showDecimalTemp !== 'boolean') {
+    delete next.showDecimalTemp;
+  }
+  if ('timeFormat' in next) {
+    if (next.timeFormat !== 'auto' && next.timeFormat !== '24h' && next.timeFormat !== '12h') {
+      delete next.timeFormat;
+    }
+  }
+  if ('forecastMode' in next) {
+    if (
+      next.forecastMode !== 'daily' &&
+      next.forecastMode !== 'hourly' &&
+      next.forecastMode !== 'off'
+    ) {
+      delete next.forecastMode;
+    }
+  }
+  if ('forecastDays' in next) {
+    const days = clampInt(next.forecastDays, 3, 5, 4);
+    next.forecastDays = days;
+  }
+  if ('showPrecipProb' in next && typeof next.showPrecipProb !== 'boolean') {
+    delete next.showPrecipProb;
+  }
+  if ('metrics' in next) {
+    if (Array.isArray(next.metrics)) {
+      const seen = new Set<string>();
+      const cleaned: string[] = [];
+      for (const entry of next.metrics) {
+        if (typeof entry === 'string' && VALID_WEATHER_METRICS.has(entry) && !seen.has(entry)) {
+          seen.add(entry);
+          cleaned.push(entry);
+        }
+      }
+      next.metrics = cleaned;
+    } else {
+      delete next.metrics;
+    }
+  }
+  if ('visualTheme' in next) {
+    if (
+      next.visualTheme !== 'dynamic' &&
+      next.visualTheme !== 'glass' &&
+      next.visualTheme !== 'dark'
+    ) {
+      delete next.visualTheme;
+    }
+  }
+  for (const boolKey of [
+    'dayNightAware',
+    'animatedEffects',
+    'showRefreshButton',
+    'alertEnabled',
+    'showForecast',
+  ] as const) {
+    if (boolKey in next && typeof next[boolKey] !== 'boolean') {
+      delete next[boolKey];
+    }
+  }
+  if ('refreshIntervalMinutes' in next) {
+    const num = Number(next.refreshIntervalMinutes);
+    if (num === 0 || num === 15 || num === 30 || num === 60) {
+      next.refreshIntervalMinutes = num;
+    } else {
+      delete next.refreshIntervalMinutes;
+    }
+  }
+  if ('clickAction' in next) {
+    if (
+      next.clickAction !== 'popover' &&
+      next.clickAction !== 'refresh' &&
+      next.clickAction !== 'external' &&
+      next.clickAction !== 'none'
+    ) {
+      delete next.clickAction;
+    }
+  }
+  if ('externalProvider' in next) {
+    if (
+      next.externalProvider !== 'windy' &&
+      next.externalProvider !== 'msn' &&
+      next.externalProvider !== 'accuweather' &&
+      next.externalProvider !== 'cma' &&
+      next.externalProvider !== 'custom'
+    ) {
+      delete next.externalProvider;
+    }
+  }
+  if ('externalUrl' in next) {
+    const safeExt = sanitizeWeatherExternalUrl(next.externalUrl);
+    if (safeExt) {
+      next.externalUrl = safeExt;
+    } else {
+      delete next.externalUrl;
+    }
+  }
+  if ('alertPrecipThreshold' in next) {
+    next.alertPrecipThreshold = clampInt(next.alertPrecipThreshold, 10, 100, 60);
+  }
+  if ('alertAqiThreshold' in next) {
+    next.alertAqiThreshold = clampInt(next.alertAqiThreshold, 50, 300, 100);
+  }
+  if ('alertHighTemp' in next) {
+    next.alertHighTemp = clampInt(next.alertHighTemp, 20, 50, 35);
+  }
+  if ('alertLowTemp' in next) {
+    next.alertLowTemp = clampInt(next.alertLowTemp, -30, 15, 0);
+  }
+
+  return next;
+}
+
 export function normalizeDesktopItemMetadata(item: DesktopItem): DesktopItem {
   const safeBgColor =
     typeof item.bgColor === 'string' && isSafeColorOrGradient(item.bgColor)
@@ -298,7 +486,9 @@ export function normalizeDesktopItemMetadata(item: DesktopItem): DesktopItem {
   const safeConfig =
     resolvedType === 'widget' && resolvedWidgetType === 'hotlist'
       ? sanitizeHotlistWidgetConfig(baseConfig)
-      : baseConfig;
+      : resolvedType === 'widget' && resolvedWidgetType === 'weather'
+        ? sanitizeWeatherWidgetConfig(baseConfig)
+        : baseConfig;
   const safeDescription =
     typeof item.description === 'string' && item.description.trim()
       ? item.description.trim().slice(0, 160)

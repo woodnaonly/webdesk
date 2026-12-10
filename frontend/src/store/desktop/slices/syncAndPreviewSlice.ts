@@ -562,6 +562,30 @@ export function createSyncAndPreviewSlice(
         if (children.length === 0) return false;
 
         const pages = get().pages;
+        if (entry.targetFolderId) {
+          const targetFolderPageIdx = pages.findIndex((p) =>
+            p.items.some((it) => it.id === entry.targetFolderId && it.type === 'folder'),
+          );
+          if (targetFolderPageIdx !== -1) {
+            set((state) => ({
+              pages: state.pages.map((p, idx) =>
+                idx === targetFolderPageIdx
+                  ? {
+                      ...p,
+                      items: p.items.map((it) =>
+                        it.id === entry.targetFolderId && it.type === 'folder'
+                          ? { ...it, children: [...(it.children ?? []), ...children] }
+                          : it,
+                      ),
+                    }
+                  : p,
+              ),
+            }));
+            persistAndScheduleSync();
+            return flushLocalPersistence();
+          }
+        }
+
         const pageIdx = entry.targetPageId
           ? pages.findIndex((p) => p.id === entry.targetPageId)
           : get().currentPage;
@@ -602,24 +626,56 @@ export function createSyncAndPreviewSlice(
       }
 
       const pages = get().pages;
-      if (entry.targetType === 'folder' && entry.targetFolderId) {
-        const folderPageIdx = pages.findIndex((p) =>
-          p.items.some((it) => it.id === entry.targetFolderId && it.type === 'folder'),
-        );
-        if (folderPageIdx !== -1) {
-          get().addItemToFolder(
-            entry.targetFolderId,
+      if (entry.targetType === 'folder') {
+        if (entry.targetFolderId) {
+          const folderPageIdx = pages.findIndex((p) =>
+            p.items.some((it) => it.id === entry.targetFolderId && it.type === 'folder'),
+          );
+          if (folderPageIdx !== -1) {
+            get().addItemToFolder(
+              entry.targetFolderId,
+              {
+                type: 'link',
+                name,
+                size: '1x1',
+                url,
+                icon,
+                iconText,
+                bgColor,
+                description: safeDescription,
+              },
+              folderPageIdx,
+            );
+            return flushLocalPersistence();
+          }
+        }
+
+        const inlineNewFolderName = entry.newFolderName?.trim().slice(0, 40);
+        if (inlineNewFolderName) {
+          const pageIdx = entry.targetPageId
+            ? pages.findIndex((p) => p.id === entry.targetPageId)
+            : get().currentPage;
+          const resolvedPageIdx = pageIdx >= 0 ? pageIdx : get().currentPage;
+          get().addItemToDesktop(
             {
-              type: 'link',
-              name,
+              type: 'folder',
+              name: inlineNewFolderName,
               size: '1x1',
-              url,
-              icon,
-              iconText,
-              bgColor,
-              description: safeDescription,
+              children: [
+                {
+                  id: createId('link'),
+                  type: 'link',
+                  name,
+                  size: '1x1',
+                  url,
+                  icon,
+                  iconText,
+                  bgColor,
+                  description: safeDescription,
+                },
+              ],
             },
-            folderPageIdx,
+            resolvedPageIdx,
           );
           return flushLocalPersistence();
         }

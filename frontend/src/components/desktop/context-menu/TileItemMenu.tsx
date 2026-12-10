@@ -21,7 +21,13 @@ import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
 import type { DesktopItem } from '@/types';
 import { ITEM_SIZES, openUrl } from '@/utils/layout';
-import { MenuButton, MenuDivider, MoveToPageSubmenu, SizeSelectorSection } from './MenuPrimitives';
+import {
+  MenuButton,
+  MenuDivider,
+  MoveToFolderSubmenu,
+  MoveToPageSubmenu,
+  SizeSelectorSection,
+} from './MenuPrimitives';
 
 export interface TileItemContextMenuProps {
   item: DesktopItem;
@@ -49,6 +55,8 @@ export const TileItemContextMenu: React.FC<TileItemContextMenuProps> = ({
   const removeItemFromFolder = useDesktopStore((s) => s.removeItemFromFolder);
   const dissolveFolder = useDesktopStore((s) => s.dissolveFolder);
   const moveItemToPage = useDesktopStore((s) => s.moveItemToPage);
+  const moveItemToFolder = useDesktopStore((s) => s.moveItemToFolder);
+  const moveItemToNewFolder = useDesktopStore((s) => s.moveItemToNewFolder);
   const duplicateItem = useDesktopStore((s) => s.duplicateItem);
   const addDockItem = useDesktopStore((s) => s.addDockItem);
 
@@ -131,6 +139,16 @@ export const TileItemContextMenu: React.FC<TileItemContextMenuProps> = ({
             closeContextMenu();
           }}
         />
+        <MoveToFolderSubmenu
+          itemId={item.id}
+          currentPageIndex={pageIndex}
+          currentFolderId={folderId}
+          pages={pages}
+          onMoveItemToFolder={moveItemToFolder}
+          onMoveItemToNewFolder={moveItemToNewFolder}
+          onCloseMenu={closeContextMenu}
+          onLayoutChange={onLayoutChange}
+        />
         <MoveToPageSubmenu
           itemId={item.id}
           currentPageIndex={pageIndex}
@@ -181,6 +199,15 @@ export const TileItemContextMenu: React.FC<TileItemContextMenuProps> = ({
           onCloseMenu={closeContextMenu}
         />
         <MenuDivider />
+        <MoveToFolderSubmenu
+          itemId={item.id}
+          currentPageIndex={pageIndex}
+          allowCreateNew={false}
+          pages={pages}
+          onMoveItemToFolder={moveItemToFolder}
+          onCloseMenu={closeContextMenu}
+          onLayoutChange={onLayoutChange}
+        />
         <MoveToPageSubmenu
           itemId={item.id}
           currentPageIndex={pageIndex}
@@ -356,6 +383,15 @@ export const TileItemContextMenu: React.FC<TileItemContextMenuProps> = ({
           toast.success(t('contextMenu.toastPinnedDock', { name: item.name }));
           closeContextMenu();
         }}
+      />
+      <MoveToFolderSubmenu
+        itemId={item.id}
+        currentPageIndex={pageIndex}
+        pages={pages}
+        onMoveItemToFolder={moveItemToFolder}
+        onMoveItemToNewFolder={moveItemToNewFolder}
+        onCloseMenu={closeContextMenu}
+        onLayoutChange={onLayoutChange}
       />
       <MoveToPageSubmenu
         itemId={item.id}

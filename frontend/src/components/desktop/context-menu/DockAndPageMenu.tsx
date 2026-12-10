@@ -21,21 +21,30 @@ import { useModalStore } from '@/store/useModalStore';
 import type { DockItem } from '@/types';
 import { isImeComposing } from '@/utils/keyboard';
 import { normalizeUrl, openUrl } from '@/utils/layout';
-import { MenuButton, MenuDivider, MenuSectionTitle } from './MenuPrimitives';
+import { MenuButton, MenuDivider, MenuSectionTitle, MoveToFolderSubmenu } from './MenuPrimitives';
 
 export interface DockContextMenuProps {
   item: DockItem;
   onEditingChange?: (editing: boolean) => void;
+  onLayoutChange?: () => void;
 }
 
-export const DockContextMenu: React.FC<DockContextMenuProps> = ({ item, onEditingChange }) => {
+export const DockContextMenu: React.FC<DockContextMenuProps> = ({
+  item,
+  onEditingChange,
+  onLayoutChange,
+}) => {
   const { t } = useI18n();
   const closeContextMenu = useModalStore((s) => s.closeContextMenu);
   const openEditItem = useModalStore((s) => s.openEditItem);
   const openIframePreview = useModalStore((s) => s.openIframePreview);
 
+  const pages = useDesktopStore((s) => s.pages);
+  const currentPage = useDesktopStore((s) => s.currentPage);
   const updateDockItem = useDesktopStore((s) => s.updateDockItem);
   const removeDockItem = useDesktopStore((s) => s.removeDockItem);
+  const moveItemToFolder = useDesktopStore((s) => s.moveItemToFolder);
+  const moveItemToNewFolder = useDesktopStore((s) => s.moveItemToNewFolder);
 
   const [isEditing, setIsEditing] = useState(false);
   const [dockName, setDockName] = useState(item.name);
@@ -177,6 +186,16 @@ export const DockContextMenu: React.FC<DockContextMenuProps> = ({ item, onEditin
         icon={<Pencil className="h-4 w-4" />}
         label={t('contextMenu.edit')}
         onClick={handleOpenFullEditor}
+      />
+      <MoveToFolderSubmenu
+        itemId={item.id}
+        currentPageIndex={currentPage}
+        fromDock
+        pages={pages}
+        onMoveItemToFolder={moveItemToFolder}
+        onMoveItemToNewFolder={moveItemToNewFolder}
+        onCloseMenu={closeContextMenu}
+        onLayoutChange={onLayoutChange}
       />
       <MenuDivider />
       <MenuButton

@@ -167,6 +167,7 @@ const ContextMenuOpen: React.FC<{ contextMenu: ContextMenuState }> = ({ contextM
             setInlineEditing(editing);
             notifyLayoutChange();
           }}
+          onLayoutChange={notifyLayoutChange}
         />
       )}
 

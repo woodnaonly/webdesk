@@ -246,6 +246,25 @@ describe('Extension OptionsApp & PopupApp Pure Form Validation', () => {
     });
     assert.equal(missingFolder.ok, false);
 
+    const inlineNewFolder = validatePopupBookmarkForm({
+      title: 'GitHub',
+      url: 'https://github.com',
+      favicon: '',
+      isFaviconManuallyEdited: false,
+      bgColor: '#3B82F6',
+      size: '1x1',
+      targetType: 'folder',
+      targetPageId: 'p1',
+      targetFolderId: '',
+      newFolderName: '  开发收藏  ',
+    });
+    assert.equal(inlineNewFolder.ok, true);
+    if (inlineNewFolder.ok) {
+      assert.equal(inlineNewFolder.targetPageId, 'p1');
+      assert.equal(inlineNewFolder.targetFolderId, undefined);
+      assert.equal(inlineNewFolder.newFolderName, '开发收藏');
+    }
+
     const badCustomSvg = validatePopupBookmarkForm({
       title: 'GitHub',
       url: 'https://github.com',

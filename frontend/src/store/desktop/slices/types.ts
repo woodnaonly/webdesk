@@ -157,6 +157,17 @@ export interface DesktopStoreState {
     item: Omit<DesktopItem, 'id'> & { id?: string },
     pageIndex?: number,
   ) => void;
+  moveItemToFolder: (
+    itemId: string,
+    targetFolderId: string,
+    options?: { fromDock?: boolean },
+  ) => boolean;
+  moveItemToNewFolder: (
+    itemId: string,
+    folderName?: string,
+    targetPageIndex?: number,
+    options?: { fromDock?: boolean },
+  ) => DesktopItem | null;
   removeItemFromFolder: (
     folderId: string,
     childId: string,
@@ -175,6 +186,7 @@ export interface DesktopStoreState {
   renameFolder: (folderId: string, name: string, pageIndex?: number) => void;
   duplicateItem: (itemId: string, pageIndex?: number) => DesktopItem | null;
   batchMoveItems: (itemIds: string[], targetPageIndex: number) => number;
+  batchMoveItemsToFolder: (itemIds: string[], targetFolderId: string) => number;
   batchGroupIntoFolder: (itemIds: string[], folderName?: string) => DesktopItem | null;
   batchRemoveItems: (itemIds: string[]) => number;
   sortCurrentPageItems: (by: 'name' | 'type') => void;

@@ -348,7 +348,12 @@ export const ClockWidget: React.FC = () => {
         e.clientY >= rect.top &&
         e.clientY <= rect.bottom;
 
-      if (elapsed >= 0 && elapsed <= CLOCK_DOUBLE_CLICK_RECOVERY_MS && withinDistance && insideClock) {
+      if (
+        elapsed >= 0 &&
+        elapsed <= CLOCK_DOUBLE_CLICK_RECOVERY_MS &&
+        withinDistance &&
+        insideClock
+      ) {
         switchMinimalMode();
         return;
       }

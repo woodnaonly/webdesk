@@ -101,7 +101,8 @@ export const DesktopDndCoordinator: React.FC<{ children: React.ReactNode }> = ({
   const {
     activeDrag,
     mergeTargetId,
-    centerHoverTargetId,
+    mergeTargetLabel,
+    insertionIndicator,
     hoveredPageDotIndex,
     isDockDropActive,
     isDraggingOutOfFolder,
@@ -141,10 +142,11 @@ export const DesktopDndCoordinator: React.FC<{ children: React.ReactNode }> = ({
   const gridFeedbackValue = useMemo<DesktopDndGridFeedbackValue>(
     () => ({
       mergeTargetId,
-      centerHoverTargetId,
+      mergeTargetLabel,
+      insertionIndicator,
       altBadgesVisible,
     }),
-    [altBadgesVisible, centerHoverTargetId, mergeTargetId],
+    [altBadgesVisible, insertionIndicator, mergeTargetId, mergeTargetLabel],
   );
 
   const overlayTargetsValue = useMemo<DesktopDndOverlayTargetsValue>(
@@ -187,6 +189,7 @@ export const DesktopDndCoordinator: React.FC<{ children: React.ReactNode }> = ({
                   activeDrag={activeDrag}
                   safePageIndex={safePageIndex}
                   isDraggingOutOfFolder={isDraggingOutOfFolder}
+                  isMergingIntoTarget={mergeTargetId !== null}
                   iconRadius={iconRadius}
                   dockIconSize={dockIconSize}
                   folderTileSize={folderTileSize}

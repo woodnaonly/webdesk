@@ -2,8 +2,16 @@ import type React from 'react';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useDroppable } from '@dnd-kit/core';
 import { SortableContext, rectSortingStrategy, useSortable } from '@dnd-kit/sortable';
-import { CSS } from '@dnd-kit/utilities';
-import { ArrowDownAZ, FolderPlus, Layers, MoveRight, Plus, Trash2, X } from 'lucide-react';
+import {
+  ArrowDownAZ,
+  FolderInput,
+  FolderPlus,
+  Layers,
+  MoveRight,
+  Plus,
+  Trash2,
+  X,
+} from 'lucide-react';
 import { useProgressiveList } from '@/hooks/useProgressiveList';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
@@ -17,6 +25,9 @@ interface SortableTileWrapperProps {
   item: DesktopItem;
   pageIndex: number;
   isMergeTarget: boolean;
+  mergeTargetLabel?: string | null;
+  insertSide: 'before' | 'after' | null;
+  insertOffsetPx: number;
   isEditMode: boolean;
   isSelected: boolean;
   onToggleSelect?: (itemId: string) => void;
@@ -29,13 +40,16 @@ const SortableTileWrapper: React.FC<SortableTileWrapperProps> = memo(
     item,
     pageIndex,
     isMergeTarget,
+    mergeTargetLabel,
+    insertSide,
+    insertOffsetPx,
     isEditMode,
     isSelected,
     onToggleSelect,
     shortcutBadge,
     maxCols,
   }) => {
-    const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
+    const { attributes, listeners, setNodeRef, isDragging } = useSortable({
       id: `grid:${item.id}`,
       data: {
         zone: 'grid',
@@ -48,13 +62,13 @@ const SortableTileWrapper: React.FC<SortableTileWrapperProps> = memo(
     const { cols, rows } = parseItemSize(item.size);
     const effectiveCols = Math.max(1, Math.min(cols, maxCols));
 
+    // Static-grid layout during drag: tiles never shift out from under the pointer,
+    // eliminating folder runaway and mixed-size dense-grid coordinate drift.
     const style: React.CSSProperties = {
       gridColumn: `span ${effectiveCols}`,
       gridRow: `span ${rows}`,
       maxWidth: '100%',
-      transform: CSS.Translate.toString(transform),
-      transition: transition ?? 'transform 150ms cubic-bezier(0.4, 0, 0.2, 1)',
-      zIndex: isDragging ? 40 : isMergeTarget ? 25 : undefined,
+      zIndex: isDragging ? 40 : isMergeTarget || insertSide ? 25 : undefined,
     };
 
     const handleWrapperKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
@@ -87,16 +101,34 @@ const SortableTileWrapper: React.FC<SortableTileWrapperProps> = memo(
     const { role: _dndRole, tabIndex: dndTabIndex, ...restSortableAttributes } = attributes;
     const isGroupWrapper = item.type === 'widget' || isEditMode;
     const tileNode = (
-      <DesktopTile
-        item={item}
-        pageIndex={pageIndex}
-        isDragging={isDragging}
-        isMergeTarget={isMergeTarget}
-        isSelected={isSelected}
-        onToggleSelect={onToggleSelect}
-        shortcutBadge={shortcutBadge}
-        maxCols={maxCols}
-      />
+      <>
+        {insertSide && (
+          <div
+            aria-hidden="true"
+            data-testid={`grid-insert-bar-${insertSide}`}
+            className="grid-drop-insert-bar pointer-events-none absolute top-0 bottom-0 z-30 flex w-1 -translate-x-1/2 flex-col items-center justify-between rounded-full"
+            style={
+              insertSide === 'before'
+                ? { left: `-${insertOffsetPx}px` }
+                : { left: `calc(100% + ${insertOffsetPx}px)` }
+            }
+          >
+            <span className="h-2 w-2 -translate-y-0.5 rounded-full bg-white shadow-[0_0_8px_rgba(var(--p-c-rgb),0.95)] ring-2 ring-[var(--p-c)]" />
+            <span className="h-2 w-2 translate-y-0.5 rounded-full bg-white shadow-[0_0_8px_rgba(var(--p-c-rgb),0.95)] ring-2 ring-[var(--p-c)]" />
+          </div>
+        )}
+        <DesktopTile
+          item={item}
+          pageIndex={pageIndex}
+          isDragging={isDragging}
+          isMergeTarget={isMergeTarget}
+          mergeTargetLabel={isMergeTarget ? mergeTargetLabel : null}
+          isSelected={isSelected}
+          onToggleSelect={onToggleSelect}
+          shortcutBadge={shortcutBadge}
+          maxCols={maxCols}
+        />
+      </>
     );
 
     const wrapperClassName = `relative flex items-start justify-center rounded-2xl outline-none focus-visible:ring-2 focus-visible:ring-[var(--p-c)] focus-visible:ring-offset-2 focus-visible:ring-offset-transparent hover:z-30${
@@ -191,6 +223,7 @@ export const DesktopGrid: React.FC = () => {
   const setCurrentPage = useDesktopStore((s) => s.setCurrentPage);
   const addPage = useDesktopStore((s) => s.addPage);
   const batchMoveItems = useDesktopStore((s) => s.batchMoveItems);
+  const batchMoveItemsToFolder = useDesktopStore((s) => s.batchMoveItemsToFolder);
   const batchGroupIntoFolder = useDesktopStore((s) => s.batchGroupIntoFolder);
   const batchRemoveItems = useDesktopStore((s) => s.batchRemoveItems);
   const sortCurrentPageItems = useDesktopStore((s) => s.sortCurrentPageItems);
@@ -200,13 +233,15 @@ export const DesktopGrid: React.FC = () => {
     ids: [],
   });
   const [moveMenuOpen, setMoveMenuOpen] = useState(false);
+  const [folderMenuOpen, setFolderMenuOpen] = useState(false);
 
   const openFolderId = useModalStore((s) => s.openFolderId);
   const highlightedItemId = useModalStore((s) => s.highlightedItemId);
   const openContextMenu = useModalStore((s) => s.openContextMenu);
   const openModal = useModalStore((s) => s.openModal);
 
-  const { mergeTargetId, centerHoverTargetId, altBadgesVisible } = useDesktopGridDnd();
+  const { mergeTargetId, mergeTargetLabel, insertionIndicator, altBadgesVisible } =
+    useDesktopGridDnd();
   const activeDrag = useActiveDrag();
 
   const wheelLockRef = useRef<number>(0);
@@ -254,12 +289,14 @@ export const DesktopGrid: React.FC = () => {
     if (!isEditMode) {
       setSelectionState((prev) => (prev.ids.length === 0 ? prev : { pageIndex: 0, ids: [] }));
       setMoveMenuOpen(false);
+      setFolderMenuOpen(false);
     }
   }, [isEditMode]);
 
   const clearSelection = useCallback(() => {
     setSelectionState({ pageIndex: safePageIndex, ids: [] });
     setMoveMenuOpen(false);
+    setFolderMenuOpen(false);
   }, [safePageIndex]);
 
   const selectedIdSet = useMemo(() => {
@@ -271,10 +308,43 @@ export const DesktopGrid: React.FC = () => {
   }, [items, safePageIndex, selectionState]);
 
   const activeSelectedIds = useMemo(() => Array.from(selectedIdSet), [selectedIdSet]);
-  const selectedGroupableCount = useMemo(
-    () => items.filter((it) => selectedIdSet.has(it.id) && it.type !== 'widget').length,
+  const selectedGroupableItems = useMemo(
+    () => items.filter((it) => selectedIdSet.has(it.id) && it.type !== 'widget'),
     [items, selectedIdSet],
   );
+  const selectedGroupableCount = selectedGroupableItems.length;
+
+  const batchTargetFolders = useMemo(() => {
+    const onlySelectedId =
+      selectedGroupableItems.length === 1 ? selectedGroupableItems[0]?.id : null;
+    const list: Array<{
+      id: string;
+      name: string;
+      count: number;
+      pageIndex: number;
+      pageName: string;
+    }> = [];
+    pages.forEach((p, pIdx) => {
+      const pageName = p.name || `第 ${pIdx + 1} 页`;
+      for (const it of p.items) {
+        if (it.type !== 'folder') continue;
+        if (onlySelectedId && it.id === onlySelectedId) continue;
+        list.push({
+          id: it.id,
+          name: it.name,
+          count: it.children?.length ?? 0,
+          pageIndex: pIdx,
+          pageName,
+        });
+      }
+    });
+    list.sort((a, b) => {
+      const aCur = a.pageIndex === safePageIndex ? 0 : 1;
+      const bCur = b.pageIndex === safePageIndex ? 0 : 1;
+      return aCur - bCur;
+    });
+    return list;
+  }, [pages, safePageIndex, selectedGroupableItems]);
 
   const handleToggleSelect = useCallback(
     (itemId: string) => {
@@ -440,8 +510,8 @@ export const DesktopGrid: React.FC = () => {
     return null;
   }
 
-  const suppressSortTransform = mergeTargetId !== null || centerHoverTargetId !== null;
   const showDockToGridHint = activeDrag?.zone === 'dock' && items.length === 0;
+  const insertOffsetPx = Math.max(4, Math.min(14, Math.round(iconGapX / 2)));
 
   return (
     // biome-ignore lint/a11y/useKeyWithClickEvents: Blank canvas click exits edit mode; keyboard Escape is handled globally
@@ -486,7 +556,6 @@ export const DesktopGrid: React.FC = () => {
           <div
             key={page?.id ?? safePageIndex}
             data-grid-canvas="1"
-            data-suppress-sort={suppressSortTransform ? '1' : undefined}
             className="mx-auto grid max-w-full justify-center transition-opacity duration-300 ease-out"
             style={{
               maxWidth: `${iconMaxWidth}px`,
@@ -503,6 +572,11 @@ export const DesktopGrid: React.FC = () => {
                 item={item}
                 pageIndex={safePageIndex}
                 isMergeTarget={mergeTargetId === item.id}
+                mergeTargetLabel={mergeTargetId === item.id ? mergeTargetLabel : null}
+                insertSide={
+                  insertionIndicator?.targetId === item.id ? insertionIndicator.placement : null
+                }
+                insertOffsetPx={insertOffsetPx}
                 isEditMode={isEditMode}
                 isSelected={selectedIdSet.has(item.id)}
                 onToggleSelect={isEditMode ? handleToggleSelect : undefined}
@@ -544,7 +618,10 @@ export const DesktopGrid: React.FC = () => {
             <button
               type="button"
               disabled={activeSelectedIds.length === 0}
-              onClick={() => setMoveMenuOpen((v) => !v)}
+              onClick={() => {
+                setFolderMenuOpen(false);
+                setMoveMenuOpen((v) => !v);
+              }}
               className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-white/12 px-2.5 py-1.5 font-medium transition-colors hover:bg-white/20 disabled:cursor-not-allowed disabled:opacity-40"
             >
               <MoveRight className="h-3.5 w-3.5" />
@@ -586,6 +663,43 @@ export const DesktopGrid: React.FC = () => {
             )}
           </div>
 
+          <div className="relative">
+            <button
+              type="button"
+              disabled={selectedGroupableCount === 0 || batchTargetFolders.length === 0}
+              onClick={() => {
+                setMoveMenuOpen(false);
+                setFolderMenuOpen((v) => !v);
+              }}
+              className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-white/12 px-2.5 py-1.5 font-medium transition-colors hover:bg-white/20 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              <FolderInput className="h-3.5 w-3.5" />
+              <span>移入文件夹</span>
+            </button>
+            {folderMenuOpen && selectedGroupableCount > 0 && batchTargetFolders.length > 0 && (
+              <div className="mac-scrollbar absolute bottom-full left-0 mb-2 max-h-[220px] min-w-[168px] overflow-y-auto rounded-xl border border-white/20 bg-zinc-900/95 p-1.5 shadow-xl backdrop-blur-xl">
+                {batchTargetFolders.map((folder) => (
+                  <button
+                    key={folder.id}
+                    type="button"
+                    onClick={() => {
+                      const moved = batchMoveItemsToFolder(activeSelectedIds, folder.id);
+                      if (moved > 0) {
+                        clearSelection();
+                      }
+                    }}
+                    className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-white/90 hover:bg-white/15"
+                  >
+                    <span className="truncate">{folder.name}</span>
+                    <span className="shrink-0 text-[10px] text-white/50">
+                      {folder.pageIndex === safePageIndex ? `${folder.count} 项` : folder.pageName}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
           <button
             type="button"
             disabled={selectedGroupableCount < 2}
@@ -593,7 +707,6 @@ export const DesktopGrid: React.FC = () => {
               const created = batchGroupIntoFolder(activeSelectedIds);
               if (created) {
                 clearSelection();
-                toast.success(`已合并 ${selectedGroupableCount} 项到文件夹「${created.name}」`);
               } else {
                 toast.info('请至少选中 2 个非小组件图标');
               }

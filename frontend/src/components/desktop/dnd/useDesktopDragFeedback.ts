@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { DragEndEvent, DragMoveEvent, DragOverEvent, DragStartEvent } from '@dnd-kit/core';
 import { useDesktopStore } from '@/store/useDesktopStore';
 import { useModalStore } from '@/store/useModalStore';
@@ -9,13 +9,14 @@ import { FOLDER_PANEL_OUTSIDE_MARGIN_PX, isPointOutsideBounds } from './collisio
 import {
   PAGE_DOT_HOVER_DELIVER_MS,
   computePointerWithDelta,
-  evaluateGridMergeFeedback,
+  evaluateGridDropIntent,
+  extractGridVisualFeedback,
   isDockCompatibleDesktopItem,
   isDockDropHighlighted,
   parseHoveredPageDotIndex,
   resolveDragEndDecision,
 } from './dragFeedbackLogic';
-import { parseActiveDragData, type ActiveDragMeta } from './types';
+import { parseActiveDragData, type ActiveDragMeta, type GridInsertionIndicator } from './types';
 
 export interface UseDesktopDragFeedbackOptions {
   currentItems: DesktopItem[] | undefined;
@@ -30,6 +31,7 @@ export function useDesktopDragFeedback({
 }: UseDesktopDragFeedbackOptions) {
   const reorderItems = useDesktopStore((s) => s.reorderItems);
   const mergeItemsIntoFolder = useDesktopStore((s) => s.mergeItemsIntoFolder);
+  const moveItemToFolder = useDesktopStore((s) => s.moveItemToFolder);
   const moveItemToPage = useDesktopStore((s) => s.moveItemToPage);
   const reorderFolderChildren = useDesktopStore((s) => s.reorderFolderChildren);
   const moveItemOutOfFolder = useDesktopStore((s) => s.moveItemOutOfFolder);
@@ -38,36 +40,25 @@ export function useDesktopDragFeedback({
 
   const [activeDrag, setActiveDrag] = useState<ActiveDragMeta | null>(null);
   const [mergeTargetId, setMergeTargetId] = useState<string | null>(null);
-  const [centerHoverTargetId, setCenterHoverTargetId] = useState<string | null>(null);
+  const [mergeTargetLabel, setMergeTargetLabel] = useState<string | null>(null);
+  const [insertionIndicator, setInsertionIndicator] = useState<GridInsertionIndicator | null>(null);
   const [hoveredPageDotIndex, setHoveredPageDotIndex] = useState<number | null>(null);
   const [isDockDropActive, setIsDockDropActive] = useState(false);
   const [isDraggingOutOfFolder, setIsDraggingOutOfFolder] = useState(false);
 
   const activeDragRef = useRef<ActiveDragMeta | null>(null);
-  const mergeTargetIdRef = useRef<string | null>(null);
-  mergeTargetIdRef.current = mergeTargetId;
-
   const cachedFolderPanelRectRef = useRef<DOMRect | null>(null);
   const lastFeedbackSigRef = useRef<string>('');
   const pendingFeedbackEventRef = useRef<DragMoveEvent | DragOverEvent | null>(null);
   const feedbackRafRef = useRef<number | null>(null);
 
   const dragOriginPointerRef = useRef<{ x: number; y: number } | null>(null);
-  const hoverMergeCandidateRef = useRef<string | null>(null);
-  const mergeTimerRef = useRef<number | null>(null);
   const hoverPageDotCandidateRef = useRef<number | null>(null);
   const pageDotTimerRef = useRef<number | null>(null);
   const deliveredToPageRef = useRef<number | null>(null);
 
-  const currentItemsById = useMemo(() => {
-    const map = new Map<string, DesktopItem>();
-    for (const it of currentItems ?? []) {
-      map.set(it.id, it);
-    }
-    return map;
-  }, [currentItems]);
-  const currentItemsByIdRef = useRef(currentItemsById);
-  currentItemsByIdRef.current = currentItemsById;
+  const currentItemsRef = useRef<DesktopItem[]>(currentItems ?? []);
+  currentItemsRef.current = currentItems ?? [];
 
   const refreshCachedFolderPanelRect = useCallback(() => {
     cachedFolderPanelRectRef.current = folderPanelElRef.current?.getBoundingClientRect() ?? null;
@@ -98,12 +89,10 @@ export function useDesktopDragFeedback({
     lastFeedbackSigRef.current = '';
   }, []);
 
-  const clearMergeTimer = useCallback(() => {
-    if (mergeTimerRef.current !== null) {
-      window.clearTimeout(mergeTimerRef.current);
-      mergeTimerRef.current = null;
-    }
-    hoverMergeCandidateRef.current = null;
+  const clearGridDropFeedback = useCallback(() => {
+    setMergeTargetId((prev) => (prev !== null ? null : prev));
+    setMergeTargetLabel((prev) => (prev !== null ? null : prev));
+    setInsertionIndicator((prev) => (prev !== null ? null : prev));
   }, []);
 
   const clearPageDotTimer = useCallback(() => {
@@ -117,7 +106,6 @@ export function useDesktopDragFeedback({
 
   const resetAllDragTransient = useCallback(() => {
     cancelPendingFeedbackFrame();
-    clearMergeTimer();
     clearPageDotTimer();
     activeDragRef.current = null;
     cachedFolderPanelRectRef.current = null;
@@ -125,18 +113,18 @@ export function useDesktopDragFeedback({
     deliveredToPageRef.current = null;
     setActiveDrag(null);
     setMergeTargetId(null);
-    setCenterHoverTargetId(null);
+    setMergeTargetLabel(null);
+    setInsertionIndicator(null);
     setIsDockDropActive(false);
     setIsDraggingOutOfFolder(false);
-  }, [cancelPendingFeedbackFrame, clearMergeTimer, clearPageDotTimer]);
+  }, [cancelPendingFeedbackFrame, clearPageDotTimer]);
 
   useEffect(() => {
     return () => {
       cancelPendingFeedbackFrame();
-      clearMergeTimer();
       clearPageDotTimer();
     };
-  }, [cancelPendingFeedbackFrame, clearMergeTimer, clearPageDotTimer]);
+  }, [cancelPendingFeedbackFrame, clearPageDotTimer]);
 
   const handleDragStart = useCallback(
     (event: DragStartEvent) => {
@@ -164,15 +152,14 @@ export function useDesktopDragFeedback({
       activeDragRef.current = nextDrag;
       setActiveDrag(nextDrag);
       setMergeTargetId(null);
-      setCenterHoverTargetId(null);
+      setMergeTargetLabel(null);
+      setInsertionIndicator(null);
       setIsDockDropActive(false);
       setIsDraggingOutOfFolder(false);
-      clearMergeTimer();
       clearPageDotTimer();
     },
     [
       cancelPendingFeedbackFrame,
-      clearMergeTimer,
       clearPageDotTimer,
       onDragStartCleanups,
       refreshCachedFolderPanelRect,
@@ -220,9 +207,7 @@ export function useDesktopDragFeedback({
       );
 
       if (targetPageIdx !== null) {
-        clearMergeTimer();
-        setMergeTargetId((prev) => (prev !== null ? null : prev));
-        setCenterHoverTargetId((prev) => (prev !== null ? null : prev));
+        clearGridDropFeedback();
 
         if (hoverPageDotCandidateRef.current !== targetPageIdx) {
           clearPageDotTimer();
@@ -249,48 +234,40 @@ export function useDesktopDragFeedback({
       }
 
       if (overRawId?.startsWith('pagedot:')) {
-        clearMergeTimer();
-        setMergeTargetId((prev) => (prev !== null ? null : prev));
-        setCenterHoverTargetId((prev) => (prev !== null ? null : prev));
-      } else {
-        clearPageDotTimer();
+        clearGridDropFeedback();
+        return;
       }
+      clearPageDotTimer();
 
-      // 4. Main grid 20% / 60% / 20% edge reorder vs center dwell merge (including folder -> folder)
-      const mergeFeedback = evaluateGridMergeFeedback({
+      // 4. Static-grid zero-dwell merge highlight vs edge/gap vertical insertion bar
+      const intent = evaluateGridDropIntent({
         activeDrag: drag,
         overRawId,
         overRect: over?.rect ?? null,
         activeTranslatedRect: event.active.rect.current.translated,
         currentPointer,
-        currentItemsById: currentItemsByIdRef.current,
+        pageItems: currentItemsRef.current,
       });
 
-      if (mergeFeedback.kind === 'clear') {
-        clearMergeTimer();
-        setMergeTargetId((prev) => (prev !== null ? null : prev));
-        setCenterHoverTargetId((prev) => (prev !== null ? null : prev));
-        return;
-      }
-
-      const { targetId, dwellMs } = mergeFeedback;
-      setCenterHoverTargetId((prev) => (prev !== targetId ? targetId : prev));
-
-      if (hoverMergeCandidateRef.current === targetId) {
-        return;
-      }
-
-      clearMergeTimer();
-      hoverMergeCandidateRef.current = targetId;
-      setMergeTargetId((prev) => (prev !== null ? null : prev));
-
-      mergeTimerRef.current = window.setTimeout(() => {
-        if (hoverMergeCandidateRef.current === targetId) {
-          setMergeTargetId(targetId);
+      const visual = extractGridVisualFeedback(intent);
+      setMergeTargetId((prev) => (prev !== visual.mergeTargetId ? visual.mergeTargetId : prev));
+      setMergeTargetLabel((prev) =>
+        prev !== visual.mergeTargetLabel ? visual.mergeTargetLabel : prev,
+      );
+      setInsertionIndicator((prev) => {
+        if (prev === null && visual.insertionIndicator === null) return prev;
+        if (
+          prev !== null &&
+          visual.insertionIndicator !== null &&
+          prev.targetId === visual.insertionIndicator.targetId &&
+          prev.placement === visual.insertionIndicator.placement
+        ) {
+          return prev;
         }
-      }, dwellMs);
+        return visual.insertionIndicator;
+      });
     },
-    [clearMergeTimer, clearPageDotTimer, getCachedFolderPanelRect],
+    [clearGridDropFeedback, clearPageDotTimer, getCachedFolderPanelRect],
   );
 
   const evaluateDragFeedback = useCallback(
@@ -317,7 +294,6 @@ export function useDesktopDragFeedback({
   const handleDragEnd = useCallback(
     (event: DragEndEvent) => {
       const drag = activeDragRef.current;
-      const confirmedMergeTarget = mergeTargetIdRef.current;
       const finalPointer = computePointerWithDelta(dragOriginPointerRef.current, event.delta);
       const panelRect = cachedFolderPanelRectRef.current ?? getCachedFolderPanelRect();
       const alreadyDeliveredPage = deliveredToPageRef.current;
@@ -327,6 +303,8 @@ export function useDesktopDragFeedback({
       if (!drag) return;
 
       const overRawId = event.over ? String(event.over.id) : null;
+      const overRect = event.over?.rect ?? null;
+      const activeTranslatedRect = event.active.rect.current.translated;
       const stateNow = useDesktopStore.getState();
       const activePageIdx = Math.max(
         0,
@@ -336,7 +314,8 @@ export function useDesktopDragFeedback({
       const decision = resolveDragEndDecision({
         drag,
         overRawId,
-        confirmedMergeTarget,
+        overRect,
+        activeTranslatedRect,
         finalPointer,
         panelRect,
         alreadyDeliveredPage,
@@ -369,6 +348,9 @@ export function useDesktopDragFeedback({
         case 'reorder-dock':
           reorderDockItems(decision.fromIdx, decision.toIdx);
           return;
+        case 'move-dock-to-folder':
+          moveItemToFolder(decision.itemId, decision.targetFolderId, { fromDock: true });
+          return;
         case 'move-dock-to-grid':
           moveItemBetweenGridAndDock(decision.itemId, 'toGrid', decision.gridIndex);
           toast.success(decision.toastMessage);
@@ -380,7 +362,6 @@ export function useDesktopDragFeedback({
             decision.overId,
             '新建文件夹',
           );
-          toast.success(decision.toastMessage);
           return;
         case 'reorder-grid':
           reorderItems(decision.pageIndex, decision.fromIdx, decision.toIdx);
@@ -392,6 +373,7 @@ export function useDesktopDragFeedback({
       mergeItemsIntoFolder,
       moveItemBetweenGridAndDock,
       moveItemOutOfFolder,
+      moveItemToFolder,
       moveItemToPage,
       reorderDockItems,
       reorderFolderChildren,
@@ -403,7 +385,8 @@ export function useDesktopDragFeedback({
   return {
     activeDrag,
     mergeTargetId,
-    centerHoverTargetId,
+    mergeTargetLabel,
+    insertionIndicator,
     hoveredPageDotIndex,
     isDockDropActive,
     isDraggingOutOfFolder,

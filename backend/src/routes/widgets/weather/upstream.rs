@@ -244,7 +244,7 @@ async fn fetch_open_meteo_forecast_body(state: &AppState, lat: f64, lon: f64) ->
     }
 
     let url = format!(
-        "https://api.open-meteo.com/v1/forecast?latitude={lat:.2}&longitude={lon:.2}&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m,uv_index&hourly=temperature_2m,weather_code,precipitation_probability&daily=temperature_2m_max,temperature_2m_min,weather_code,sunrise,sunset,precipitation_probability_max,uv_index_max&timezone=auto&forecast_days=5"
+        "https://api.open-meteo.com/v1/forecast?latitude={lat:.2}&longitude={lon:.2}&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m,wind_direction_10m,pressure_msl,visibility,precipitation,is_day,uv_index&hourly=temperature_2m,weather_code,precipitation_probability&daily=temperature_2m_max,temperature_2m_min,weather_code,sunrise,sunset,precipitation_probability_max,uv_index_max&timezone=auto&forecast_days=5"
     );
 
     let resp = match state
@@ -355,6 +355,28 @@ pub fn parse_open_meteo_forecast_payload(
         .get("wind_speed_10m")
         .and_then(|v| v.as_f64())
         .unwrap_or(0.0);
+    let wind_direction = current
+        .get("wind_direction_10m")
+        .and_then(json_opt_i64)
+        .map(|deg| deg.rem_euclid(360));
+    let pressure = current
+        .get("pressure_msl")
+        .or_else(|| current.get("surface_pressure"))
+        .and_then(json_opt_finite_f64)
+        .filter(|&p| p > 0.0)
+        .map(|p| (p * 10.0).round() / 10.0);
+    let visibility = current
+        .get("visibility")
+        .and_then(json_opt_finite_f64)
+        .filter(|&m| m >= 0.0)
+        .map(|m| ((m / 1000.0) * 10.0).round() / 10.0);
+    let precipitation = current
+        .get("precipitation")
+        .and_then(json_opt_finite_f64)
+        .map(|mm| (mm.max(0.0) * 10.0).round() / 10.0);
+    let is_day = current
+        .get("is_day")
+        .and_then(|v| v.as_bool().or_else(|| json_opt_i64(v).map(|n| n != 0)));
     let weather_code = current
         .get("weather_code")
         .and_then(json_opt_i64)
@@ -488,6 +510,11 @@ pub fn parse_open_meteo_forecast_payload(
         feels_like,
         humidity,
         wind_speed,
+        wind_direction,
+        pressure,
+        visibility,
+        precipitation,
+        is_day,
         weather_code,
         condition_text: condition_text.to_string(),
         icon: icon.to_string(),
@@ -561,6 +588,11 @@ pub(crate) fn build_fallback_weather(
         feels_like: 19.5,
         humidity: 48,
         wind_speed: 8.5,
+        wind_direction: Some(135),
+        pressure: Some(1013.2),
+        visibility: Some(18.0),
+        precipitation: Some(0.0),
+        is_day: Some(true),
         weather_code: 1,
         condition_text: "晴间多云".to_string(),
         icon: "partly-cloudy".to_string(),
@@ -630,5 +662,73 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("T18:15"));
+        assert_eq!(fallback.wind_direction, Some(135));
+        assert_eq!(fallback.pressure, Some(1013.2));
+        assert_eq!(fallback.visibility, Some(18.0));
+        assert_eq!(fallback.precipitation, Some(0.0));
+        assert_eq!(fallback.is_day, Some(true));
+    }
+
+    #[test]
+    fn parse_open_meteo_payload_extracts_extended_meteorology_fields_and_keeps_cache_compat() {
+        let legacy_resp = serde_json::json!({
+            "city": "上海",
+            "country": "中国",
+            "lat": 31.23,
+            "lon": 121.47,
+            "temperature": 22.4,
+            "feelsLike": 21.8,
+            "humidity": 60,
+            "windSpeed": 12.5,
+            "weatherCode": 0,
+            "conditionText": "晴",
+            "icon": "clear",
+            "daily": [],
+            "updatedAt": "2026-12-10T02:00:00Z",
+            "isFallback": false
+        });
+        let cached: WeatherResponse = serde_json::from_value(legacy_resp).unwrap();
+        assert!(cached.wind_direction.is_none());
+        assert!(cached.pressure.is_none());
+        assert!(cached.visibility.is_none());
+        assert!(cached.precipitation.is_none());
+        assert!(cached.is_day.is_none());
+
+        let payload = serde_json::json!({
+            "current": {
+                "time": "2026-12-10T10:00",
+                "temperature_2m": 18.6,
+                "apparent_temperature": 17.9,
+                "relative_humidity_2m": 64,
+                "wind_speed_10m": 14.2,
+                "wind_direction_10m": 405,
+                "pressure_msl": 1016.44,
+                "visibility": 16540.0,
+                "precipitation": 1.26,
+                "is_day": 0,
+                "weather_code": 61,
+                "uv_index": 2.4
+            },
+            "daily": {
+                "time": ["2026-12-10"],
+                "temperature_2m_max": [20.0],
+                "temperature_2m_min": [12.0],
+                "weather_code": [61]
+            }
+        });
+        let parsed = parse_open_meteo_forecast_payload(
+            &payload,
+            "上海",
+            "中国",
+            31.23,
+            121.47,
+            Some((48, "优".to_string())),
+        )
+        .expect("payload should parse");
+        assert_eq!(parsed.wind_direction, Some(45));
+        assert_eq!(parsed.pressure, Some(1016.4));
+        assert_eq!(parsed.visibility, Some(16.5));
+        assert_eq!(parsed.precipitation, Some(1.3));
+        assert_eq!(parsed.is_day, Some(false));
     }
 }

@@ -562,5 +562,154 @@ describe('5. applyImportedConfig (3 modes), configSanitizer v2.1 fields & pendin
         (i) => i.type === 'folder' && i.name === '今日调研标签页',
       );
     assert.ok(createdFolder && createdFolder.children?.length === 2);
+
+    // Append folder_batch directly into an existing folder via targetFolderId
+    const okBatchAppend = store.getState().applyPendingExtensionBookmark({
+      id: 'ext-batch-append-1',
+      title: '今日调研标签页',
+      url: '',
+      targetType: 'folder_batch',
+      targetFolderId: createdFolder.id,
+      batchItems: [{ title: 'TypeScript', url: 'https://www.typescriptlang.org' }],
+      createdAt: Date.now(),
+    });
+    assert.equal(okBatchAppend, true);
+    const updatedFolder = store
+      .getState()
+      .pages[store.getState().currentPage].items.find((i) => i.id === createdFolder.id);
+    assert.equal(updatedFolder?.children?.length, 3);
+
+    // Inline newFolderName creates a brand-new folder containing the bookmarked link
+    const okInlineNewFolder = store.getState().applyPendingExtensionBookmark({
+      id: 'ext-new-folder-1',
+      title: 'MDN',
+      url: 'https://developer.mozilla.org',
+      targetType: 'folder',
+      targetPageId: store.getState().pages[0].id,
+      newFolderName: '前端资料',
+      createdAt: Date.now(),
+    });
+    assert.equal(okInlineNewFolder, true);
+    const inlineCreated = store
+      .getState()
+      .pages[0].items.find((i) => i.type === 'folder' && i.name === '前端资料');
+    assert.ok(inlineCreated && inlineCreated.children?.length === 1);
+    assert.equal(inlineCreated.children[0]?.url, 'https://developer.mozilla.org');
+  });
+
+  it('supports moveItemToFolder, moveItemToNewFolder, batchMoveItemsToFolder, existing-folder preservation in batchGroupIntoFolder, and undo for all folder merges/moves', () => {
+    const cfg = createDefaultDesktopConfig();
+    cfg.pages = [
+      {
+        id: 'home',
+        name: '主页',
+        items: [
+          { id: 'l-1', type: 'link', name: 'GitHub', size: '1x1', url: 'https://github.com' },
+          { id: 'l-2', type: 'link', name: 'MDN', size: '1x1', url: 'https://mdn.dev' },
+          {
+            id: 'f-work',
+            type: 'folder',
+            name: '工作空间',
+            size: '2x2',
+            shell: { glass: false, opacity: 0.85 },
+            children: [
+              { id: 'c-1', type: 'link', name: 'Linear', size: '1x1', url: 'https://linear.app' },
+            ],
+          },
+        ],
+      },
+      {
+        id: 'p-2',
+        name: '归档',
+        items: [{ id: 'f-archive', type: 'folder', name: '归档夹', size: '1x1', children: [] }],
+      },
+    ];
+    cfg.dock = [{ id: 'd-mail', type: 'link', name: 'Mail', url: 'https://mail.example.com' }];
+    const { store } = createIsolatedDesktopStore(cfg);
+
+    // 1. Move desktop link into cross-page folder + undo
+    assert.equal(store.getState().moveItemToFolder('l-1', 'f-archive'), true);
+    assert.equal(
+      store.getState().pages[0].items.some((i) => i.id === 'l-1'),
+      false,
+    );
+    assert.equal(
+      store.getState().pages[1].items.find((i) => i.id === 'f-archive')?.children?.length,
+      1,
+    );
+    assert.ok(store.getState().canUndo);
+    store.getState().undoLastAction();
+    assert.equal(
+      store.getState().pages[0].items.some((i) => i.id === 'l-1'),
+      true,
+    );
+
+    // 2. Move Dock item directly into desktop folder + undo
+    assert.equal(store.getState().moveItemToFolder('d-mail', 'f-work', { fromDock: true }), true);
+    assert.equal(store.getState().dock.length, 0);
+    assert.equal(
+      store.getState().pages[0].items.find((i) => i.id === 'f-work')?.children?.length,
+      2,
+    );
+    store.getState().undoLastAction();
+    assert.equal(store.getState().dock.length, 1);
+
+    // 3. Move child from one folder to another (source folder auto-destroys when emptied)
+    assert.equal(store.getState().moveItemToFolder('c-1', 'f-archive'), true);
+    assert.equal(
+      store.getState().pages[0].items.some((i) => i.id === 'f-work'),
+      false,
+    );
+    assert.equal(
+      store
+        .getState()
+        .pages[1].items.find((i) => i.id === 'f-archive')
+        ?.children?.some((c) => c.id === 'c-1'),
+      true,
+    );
+    store.getState().undoLastAction();
+    assert.equal(
+      store.getState().pages[0].items.some((i) => i.id === 'f-work'),
+      true,
+    );
+
+    // 4. moveItemToNewFolder replaces top-level item in-place with new folder
+    const created = store.getState().moveItemToNewFolder('l-2', '常用文档', 0);
+    assert.ok(created && created.name === '常用文档' && created.children?.length === 1);
+    assert.equal(store.getState().pages[0].items[1]?.id, created.id);
+    store.getState().undoLastAction();
+    assert.equal(store.getState().pages[0].items[1]?.id, 'l-2');
+
+    // 5. batchGroupIntoFolder with an existing folder preserves its id, name, size, and shell
+    const preserved = store.getState().batchGroupIntoFolder(['f-work', 'l-1', 'l-2']);
+    assert.ok(preserved);
+    assert.equal(preserved.id, 'f-work');
+    assert.equal(preserved.name, '工作空间');
+    assert.equal(preserved.size, '2x2');
+    assert.deepEqual(preserved.shell, { glass: false, opacity: 0.85 });
+    assert.equal(preserved.children?.length, 3);
+    store.getState().undoLastAction();
+
+    // 6. batchMoveItemsToFolder moves selected items into target folder with undo
+    const movedCount = store.getState().batchMoveItemsToFolder(['l-1', 'l-2'], 'f-archive');
+    assert.equal(movedCount, 2);
+    assert.equal(
+      store.getState().pages[1].items.find((i) => i.id === 'f-archive')?.children?.length,
+      2,
+    );
+    store.getState().undoLastAction();
+    assert.equal(store.getState().pages[0].items.length, 3);
+
+    // 7. mergeItemsIntoFolder records undo snapshot
+    store.getState().mergeItemsIntoFolder(0, 'l-1', 'f-work');
+    assert.equal(
+      store.getState().pages[0].items.find((i) => i.id === 'f-work')?.children?.length,
+      2,
+    );
+    store.getState().undoLastAction();
+    assert.equal(
+      store.getState().pages[0].items.find((i) => i.id === 'f-work')?.children?.length,
+      1,
+    );
   });
 });

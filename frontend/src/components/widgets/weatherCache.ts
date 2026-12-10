@@ -21,6 +21,11 @@ export function getCachedWeather(city: string, coords?: WeatherCoords): WeatherR
   return entry ? entry.data : null;
 }
 
+export function getCachedWeatherFetchedAt(city: string, coords?: WeatherCoords): number | null {
+  const entry = WEATHER_MEM_CACHE.get(makeWeatherCacheKey(city, coords));
+  return entry ? entry.fetchedAt : null;
+}
+
 export function setCachedWeather(
   city: string,
   coords: WeatherCoords | undefined,
@@ -80,6 +85,11 @@ export function createFallbackWeather(city: string, coords?: WeatherCoords): Wea
     feelsLike: 21,
     humidity: 48,
     windSpeed: 11,
+    windDirection: 135,
+    pressure: 1013.2,
+    visibility: 18.0,
+    precipitation: 0,
+    isDay: true,
     weatherCode: 1,
     conditionText: '晴间多云',
     icon: 'partly-cloudy',
@@ -137,6 +147,15 @@ export function createFallbackWeather(city: string, coords?: WeatherCoords): Wea
         precipProb: 75,
         uvIndexMax: 2,
       },
+      {
+        date: makeDate(4),
+        tempMax: 24,
+        tempMin: 15,
+        weatherCode: 2,
+        conditionText: '多云',
+        precipProb: 20,
+        uvIndexMax: 5,
+      },
     ],
     updatedAt: new Date().toISOString(),
     isFallback: true,
@@ -191,9 +210,15 @@ export function normalizeTempUnit(raw: unknown): TempUnit {
   return 'C';
 }
 
-export function convertTemp(celsius: number, unit: TempUnit): number {
-  if (unit === 'F') {
-    return Math.round((celsius * 9) / 5 + 32);
+export function convertTemp(celsius: number, unit: TempUnit, showDecimal = false): number {
+  const raw = unit === 'F' ? (celsius * 9) / 5 + 32 : celsius;
+  if (showDecimal) {
+    return Math.round(raw * 10) / 10;
   }
-  return Math.round(celsius);
+  return Math.round(raw);
+}
+
+export function formatTempNumber(celsius: number, unit: TempUnit, showDecimal = false): string {
+  const val = convertTemp(celsius, unit, showDecimal);
+  return showDecimal ? val.toFixed(1) : String(Math.round(val));
 }

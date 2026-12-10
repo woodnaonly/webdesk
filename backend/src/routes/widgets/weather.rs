@@ -102,6 +102,16 @@ pub struct WeatherResponse {
     pub feels_like: f64,
     pub humidity: i64,
     pub wind_speed: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wind_direction: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pressure: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visibility: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub precipitation: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_day: Option<bool>,
     pub weather_code: i64,
     pub condition_text: String,
     pub icon: String,

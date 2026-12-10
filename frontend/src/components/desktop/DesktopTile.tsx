@@ -16,6 +16,7 @@ export interface DesktopTileProps {
   pageIndex: number;
   isDragging?: boolean;
   isMergeTarget?: boolean;
+  mergeTargetLabel?: string | null;
   isOverlay?: boolean;
   isSelected?: boolean;
   onToggleSelect?: (itemId: string) => void;
@@ -50,6 +51,7 @@ export const DesktopTile: React.FC<DesktopTileProps> = memo(
     pageIndex,
     isDragging = false,
     isMergeTarget = false,
+    mergeTargetLabel = null,
     isOverlay = false,
     isSelected = false,
     onToggleSelect,
@@ -397,7 +399,7 @@ export const DesktopTile: React.FC<DesktopTileProps> = memo(
         <div
           className={`relative rounded-[inherit] transition-[transform,box-shadow] duration-150 ${
             isMergeTarget
-              ? 'scale-[1.07] ring-[3px] ring-white/95 shadow-[0_0_24px_rgba(255,255,255,0.55)]'
+              ? 'scale-[1.08] ring-[3px] ring-white/95 shadow-[0_0_26px_rgba(var(--p-c-rgb),0.65),0_0_16px_rgba(255,255,255,0.45)]'
               : isSelected && isEditMode && !isOverlay
                 ? 'ring-[3px] ring-[var(--p-c)] shadow-[0_0_18px_rgba(56,189,248,0.5)]'
                 : isHighlighted
@@ -425,9 +427,18 @@ export const DesktopTile: React.FC<DesktopTileProps> = memo(
           />
 
           {isMergeTarget && (
-            <div className="pointer-events-none absolute -top-6 left-1/2 z-20 -translate-x-1/2 rounded-full bg-zinc-900/90 px-2 py-0.5 text-[10px] font-medium whitespace-nowrap text-white shadow">
-              {item.type === 'folder' ? '移入 / 合并文件夹' : '合并文件夹'}
-            </div>
+            <>
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-0 rounded-[inherit] bg-[var(--p-c)]/18"
+              />
+              <div
+                data-testid="tile-merge-badge"
+                className="pointer-events-none absolute -top-7 left-1/2 z-30 max-w-[164px] -translate-x-1/2 truncate rounded-full border border-white/25 bg-zinc-900/92 px-2.5 py-0.5 text-[10px] font-semibold whitespace-nowrap text-white shadow-lg"
+              >
+                {mergeTargetLabel ?? (item.type === 'folder' ? '松手移入文件夹' : '松手新建文件夹')}
+              </div>
+            </>
           )}
 
           {/* Alt + 1~9 Numeric Shortcut Badge */}

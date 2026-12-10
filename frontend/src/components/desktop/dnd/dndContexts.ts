@@ -9,7 +9,8 @@ export const DesktopDndActiveContext = createContext<ActiveDragMeta | null>(null
 
 export const DesktopDndGridFeedbackContext = createContext<DesktopDndGridFeedbackValue>({
   mergeTargetId: null,
-  centerHoverTargetId: null,
+  mergeTargetLabel: null,
+  insertionIndicator: null,
   altBadgesVisible: false,
 });
 

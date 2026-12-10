@@ -6,6 +6,7 @@ import {
 } from '@webdesk/shared/pending-queue';
 import {
   CheckSquare,
+  Folder,
   FolderPlus,
   Globe,
   Layers,
@@ -28,6 +29,7 @@ import {
 } from '../shared/tabFocus.ts';
 import {
   filterSavableWindowTabs,
+  flattenExtensionFolders,
   formatDefaultTabGroupName,
   MAX_ONETAB_BATCH_ITEMS,
   type SelectableWindowTab,
@@ -62,6 +64,7 @@ export function BatchTabsPanel({
 }: BatchTabsPanelProps) {
   const folderNameInputId = useId();
   const batchPageSelectId = useId();
+  const batchFolderSelectId = useId();
   const mountedRef = useRef(true);
 
   const [permissionGranted, setPermissionGranted] = useState<boolean | null>(null);
@@ -69,12 +72,41 @@ export function BatchTabsPanel({
   const [tabs, setTabs] = useState<SelectableWindowTab[]>([]);
   const [selectedKeys, setSelectedKeys] = useState<Set<string>>(new Set());
   const [failedIconKeys, setFailedIconKeys] = useState<Set<string>>(new Set());
+  const [batchTargetMode, setBatchTargetMode] = useState<'new' | 'existing'>('new');
   const [folderName, setFolderName] = useState(() => formatDefaultTabGroupName(new Date(), locale));
   const [selectedPageId, setSelectedPageId] = useState(
     defaultPageId || pages[0]?.id || 'page-home',
   );
+  const [selectedFolderId, setSelectedFolderId] = useState<string>('');
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const allFolders = useMemo(
+    () => flattenExtensionFolders(pages, selectedPageId),
+    [pages, selectedPageId],
+  );
+
+  const orderedPagesWithFolders = useMemo(() => {
+    const withFolders = pages.filter((p) => p.folders.length > 0);
+    return [...withFolders].sort((a, b) => {
+      const aCur = a.id === selectedPageId ? 0 : 1;
+      const bCur = b.id === selectedPageId ? 0 : 1;
+      return aCur - bCur;
+    });
+  }, [pages, selectedPageId]);
+
+  useEffect(() => {
+    if (allFolders.length === 0) {
+      setSelectedFolderId('');
+      if (batchTargetMode === 'existing') {
+        setBatchTargetMode('new');
+      }
+      return;
+    }
+    if (!allFolders.some((f) => f.folderId === selectedFolderId)) {
+      setSelectedFolderId(allFolders[0].folderId);
+    }
+  }, [allFolders, batchTargetMode, selectedFolderId]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -230,10 +262,23 @@ export function BatchTabsPanel({
       return;
     }
 
-    const finalTitle =
-      folderName.trim().slice(0, 60) || formatDefaultTabGroupName(new Date(), locale);
-    const targetPage = pages.find((p) => p.id === selectedPageId) ?? pages[0];
-    const targetPageId = targetPage?.id ?? 'page-home';
+    const chosenExistingFolder =
+      batchTargetMode === 'existing'
+        ? allFolders.find((f) => f.folderId === selectedFolderId)
+        : undefined;
+
+    if (batchTargetMode === 'existing' && !chosenExistingFolder) {
+      setErrorMsg(isEn ? 'Please select a target folder.' : '请选择要追加的目标文件夹');
+      return;
+    }
+
+    const finalTitle = chosenExistingFolder
+      ? chosenExistingFolder.folderName
+      : folderName.trim().slice(0, 60) || formatDefaultTabGroupName(new Date(), locale);
+    const targetPage = chosenExistingFolder
+      ? pages.find((p) => p.id === chosenExistingFolder.pageId)
+      : (pages.find((p) => p.id === selectedPageId) ?? pages[0]);
+    const targetPageId = chosenExistingFolder?.pageId ?? targetPage?.id ?? 'page-home';
 
     const entry: PendingExtensionBookmark = {
       id: createExtensionBookmarkId(),
@@ -241,6 +286,7 @@ export function BatchTabsPanel({
       url: effectiveBatchTabs[0].url,
       targetType: 'folder_batch',
       targetPageId,
+      targetFolderId: chosenExistingFolder?.folderId,
       batchItems: effectiveBatchTabs.map((t) => ({
         title: t.title,
         url: t.url,
@@ -262,7 +308,9 @@ export function BatchTabsPanel({
         : `${effectiveBatchTabs.length} 个标签页`;
       onSaved({
         title: `${finalTitle} (${countLabel})`,
-        targetLabel: pageLabel,
+        targetLabel: chosenExistingFolder
+          ? `${chosenExistingFolder.pageName} / ${chosenExistingFolder.folderName}`
+          : pageLabel,
         liveSynced,
         authState,
       });
@@ -330,45 +378,125 @@ export function BatchTabsPanel({
     );
   }
 
+  const activeExistingFolder =
+    batchTargetMode === 'existing'
+      ? allFolders.find((f) => f.folderId === selectedFolderId)
+      : undefined;
+
   return (
     <form onSubmit={handleBatchSubmit} className="p-3.5 space-y-3">
-      {/* Folder Name & Target Page */}
-      <div className="grid grid-cols-2 gap-2">
-        <div>
-          <label htmlFor={folderNameInputId} className="block text-[11px] ext-text-secondary mb-1">
-            {isEn ? 'Folder Name' : '文件夹名称'}
-          </label>
-          <input
-            id={folderNameInputId}
-            type="text"
-            value={folderName}
-            onChange={(e) => setFolderName(e.target.value)}
-            placeholder={isEn ? 'Tab Group' : '标签组名称'}
-            maxLength={60}
-            className="ext-input w-full h-8 px-2 rounded-lg text-xs"
-          />
+      {/* Mode Switcher: New Folder vs Append to Existing Folder */}
+      {allFolders.length > 0 && (
+        <div
+          role="group"
+          aria-label={isEn ? 'Folder save mode' : '收纳方式'}
+          className="grid grid-cols-2 gap-1 p-1 rounded-xl ext-surface-inset"
+        >
+          <button
+            type="button"
+            aria-pressed={batchTargetMode === 'new'}
+            onClick={() => {
+              setBatchTargetMode('new');
+              setErrorMsg(null);
+            }}
+            className={`h-7 rounded-lg text-[11px] font-medium flex items-center justify-center gap-1 transition-all cursor-pointer ${
+              batchTargetMode === 'new'
+                ? 'bg-gradient-to-r from-blue-500 to-indigo-500 text-white shadow'
+                : 'ext-seg-btn'
+            }`}
+          >
+            <FolderPlus className="w-3.5 h-3.5" />
+            <span>{isEn ? 'New Folder' : '新建文件夹'}</span>
+          </button>
+          <button
+            type="button"
+            aria-pressed={batchTargetMode === 'existing'}
+            onClick={() => {
+              setBatchTargetMode('existing');
+              setErrorMsg(null);
+            }}
+            className={`h-7 rounded-lg text-[11px] font-medium flex items-center justify-center gap-1 transition-all cursor-pointer ${
+              batchTargetMode === 'existing'
+                ? 'bg-gradient-to-r from-blue-500 to-indigo-500 text-white shadow'
+                : 'ext-seg-btn'
+            }`}
+          >
+            <Folder className="w-3.5 h-3.5" />
+            <span>{isEn ? 'Append to Folder' : '追加到已有文件夹'}</span>
+          </button>
         </div>
+      )}
+
+      {/* Folder Name & Target Page (New Mode) OR Cross-Page Folder Picker (Append Mode) */}
+      {batchTargetMode === 'existing' && allFolders.length > 0 ? (
         <div>
-          <label htmlFor={batchPageSelectId} className="block text-[11px] ext-text-secondary mb-1">
-            {isEn ? 'Target Page' : '目标页面'}
+          <label
+            htmlFor={batchFolderSelectId}
+            className="block text-[11px] ext-text-secondary mb-1"
+          >
+            {isEn ? 'Target Folder' : '目标文件夹'}
           </label>
           <select
-            id={batchPageSelectId}
-            value={selectedPageId}
-            onChange={(e) => {
-              userPickedPageRef.current = true;
-              setSelectedPageId(e.target.value);
-            }}
+            id={batchFolderSelectId}
+            value={selectedFolderId}
+            onChange={(e) => setSelectedFolderId(e.target.value)}
             className="ext-select w-full h-8 px-2 rounded-lg text-xs"
           >
-            {pages.map((page) => (
-              <option key={page.id} value={page.id}>
-                {page.name}
-              </option>
+            {orderedPagesWithFolders.map((page) => (
+              <optgroup key={page.id} label={page.name}>
+                {page.folders.map((folder) => (
+                  <option key={folder.id} value={folder.id}>
+                    {folder.name}
+                  </option>
+                ))}
+              </optgroup>
             ))}
           </select>
         </div>
-      </div>
+      ) : (
+        <div className="grid grid-cols-2 gap-2">
+          <div>
+            <label
+              htmlFor={folderNameInputId}
+              className="block text-[11px] ext-text-secondary mb-1"
+            >
+              {isEn ? 'Folder Name' : '文件夹名称'}
+            </label>
+            <input
+              id={folderNameInputId}
+              type="text"
+              value={folderName}
+              onChange={(e) => setFolderName(e.target.value)}
+              placeholder={isEn ? 'Tab Group' : '标签组名称'}
+              maxLength={60}
+              className="ext-input w-full h-8 px-2 rounded-lg text-xs"
+            />
+          </div>
+          <div>
+            <label
+              htmlFor={batchPageSelectId}
+              className="block text-[11px] ext-text-secondary mb-1"
+            >
+              {isEn ? 'Target Page' : '目标页面'}
+            </label>
+            <select
+              id={batchPageSelectId}
+              value={selectedPageId}
+              onChange={(e) => {
+                userPickedPageRef.current = true;
+                setSelectedPageId(e.target.value);
+              }}
+              className="ext-select w-full h-8 px-2 rounded-lg text-xs"
+            >
+              {pages.map((page) => (
+                <option key={page.id} value={page.id}>
+                  {page.name}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+      )}
 
       {/* Selection toolbar */}
       <div className="flex items-center justify-between gap-2 text-[11px]">
@@ -499,11 +627,19 @@ export function BatchTabsPanel({
           </>
         ) : (
           <>
-            <FolderPlus className="w-4 h-4" />
-            <span>
-              {isEn
-                ? `Save ${effectiveBatchTabs.length} Tabs as Folder`
-                : `一键收纳为桌面文件夹 (${effectiveBatchTabs.length})`}
+            {activeExistingFolder ? (
+              <Folder className="w-4 h-4" />
+            ) : (
+              <FolderPlus className="w-4 h-4" />
+            )}
+            <span className="truncate">
+              {activeExistingFolder
+                ? isEn
+                  ? `Append ${effectiveBatchTabs.length} Tabs to "${activeExistingFolder.folderName}"`
+                  : `追加 ${effectiveBatchTabs.length} 个标签页到「${activeExistingFolder.folderName}」`
+                : isEn
+                  ? `Save ${effectiveBatchTabs.length} Tabs as Folder`
+                  : `一键收纳为桌面文件夹 (${effectiveBatchTabs.length})`}
             </span>
           </>
         )}

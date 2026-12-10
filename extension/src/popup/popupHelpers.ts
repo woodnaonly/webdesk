@@ -24,6 +24,7 @@ import {
 } from '../shared/urlUtils.ts';
 
 export const POPUP_LAST_TARGET_STORAGE_KEY = 'webdesk_last_popup_target' as const;
+export const POPUP_NEW_FOLDER_SENTINEL = '__new_folder__' as const;
 export const MAX_ONETAB_BATCH_ITEMS = 50;
 export const SMART_FETCH_TIMEOUT_MS = 6000;
 
@@ -57,6 +58,43 @@ export type PopupSiteMetadataResult =
       reason: 'invalid-url' | 'offline' | 'host-permission-missing' | 'network-error' | 'aborted';
       error: string;
     };
+
+export interface FlattenedExtensionFolder {
+  pageId: string;
+  pageName: string;
+  folderId: string;
+  folderName: string;
+}
+
+/**
+ * Flatten folders across all mirrored desktop pages while keeping page grouping metadata,
+ * optionally prioritizing `preferredPageId` first so current-page folders stay on top.
+ */
+export function flattenExtensionFolders(
+  pages: readonly ExtensionMetaPage[],
+  preferredPageId?: string,
+): FlattenedExtensionFolder[] {
+  const orderedPages = preferredPageId
+    ? [...pages].sort((a, b) => {
+        const aPref = a.id === preferredPageId ? 0 : 1;
+        const bPref = b.id === preferredPageId ? 0 : 1;
+        return aPref - bPref;
+      })
+    : pages;
+
+  const out: FlattenedExtensionFolder[] = [];
+  for (const page of orderedPages) {
+    for (const folder of page.folders ?? []) {
+      out.push({
+        pageId: page.id,
+        pageName: page.name,
+        folderId: folder.id,
+        folderName: folder.name,
+      });
+    }
+  }
+  return out;
+}
 
 export interface SelectableWindowTab {
   tabKey: string;

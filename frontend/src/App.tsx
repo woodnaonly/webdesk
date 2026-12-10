@@ -84,7 +84,15 @@ function AppContent() {
           toast.success(`已添加待办「${text.slice(0, 20)}${text.length > 20 ? '…' : ''}」`);
         } else if (entry.targetType === 'folder_batch') {
           const count = entry.batchItems?.length ?? 0;
-          toast.success(`已收纳 ${count} 个标签页为文件夹「${entry.title || '标签页收纳'}」`);
+          if (entry.targetFolderId) {
+            toast.success(`已追加 ${count} 个标签页到文件夹「${entry.title || '文件夹'}」`);
+          } else {
+            toast.success(`已收纳 ${count} 个标签页为文件夹「${entry.title || '标签页收纳'}」`);
+          }
+        } else if (entry.targetType === 'folder' && entry.newFolderName?.trim()) {
+          toast.success(
+            `已新建文件夹「${entry.newFolderName.trim()}」并收藏「${entry.title || entry.url}」`,
+          );
         } else {
           const dest =
             entry.targetType === 'dock'

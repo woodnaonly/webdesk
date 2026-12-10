@@ -78,9 +78,11 @@ import { BatchTabsPanel } from './BatchTabsPanel.tsx';
 import {
   fetchPopupSiteMetadata,
   findExistingBookmarkLocation,
+  flattenExtensionFolders,
   isPublicFetchableUrl,
   type PersistedPopupTarget,
   POPUP_LAST_TARGET_STORAGE_KEY,
+  POPUP_NEW_FOLDER_SENTINEL,
   resolveRestoredPopupTarget,
 } from './popupHelpers.ts';
 
@@ -121,6 +123,7 @@ export default function PopupApp() {
   const targetTypeLabelId = useId();
   const pageSelectId = useId();
   const folderSelectId = useId();
+  const newFolderInputId = useId();
 
   const mountedRef = useRef(true);
   const pingRequestSeqRef = useRef(0);
@@ -129,6 +132,7 @@ export default function PopupApp() {
   const lastAutoFetchedUrlRef = useRef<string>('');
   const initialTabUrlRef = useRef<string>('');
   const titleManuallyEditedRef = useRef(false);
+  const userPickedNewFolderRef = useRef(false);
   const isEnRef = useRef(isEn);
   isEnRef.current = isEn;
 
@@ -153,6 +157,7 @@ export default function PopupApp() {
   const [targetType, setTargetType] = useState<TargetType>('page');
   const [selectedPageId, setSelectedPageId] = useState<string>('');
   const [selectedFolderId, setSelectedFolderId] = useState<string>('');
+  const [newFolderName, setNewFolderName] = useState<string>('');
 
   const [serverUrl, setServerUrl] = useState<string>(DEFAULT_OFFICIAL_SERVER_URL);
   const [authToken, setAuthToken] = useState<string | null>(null);
@@ -188,7 +193,23 @@ export default function PopupApp() {
     [pages, selectedPageId],
   );
 
-  const foldersInCurrentPage = useMemo(() => currentPage?.folders ?? [], [currentPage]);
+  const allFolders = useMemo(
+    () => flattenExtensionFolders(pages, currentPage?.id),
+    [pages, currentPage?.id],
+  );
+
+  const orderedPagesWithFolders = useMemo(() => {
+    const withFolders = pages.filter((p) => p.folders.length > 0);
+    if (!currentPage?.id) return withFolders;
+    return [...withFolders].sort((a, b) => {
+      const aCur = a.id === currentPage.id ? 0 : 1;
+      const bCur = b.id === currentPage.id ? 0 : 1;
+      return aCur - bCur;
+    });
+  }, [pages, currentPage?.id]);
+
+  const isCreatingNewFolder =
+    targetType === 'folder' && selectedFolderId === POPUP_NEW_FOLDER_SENTINEL;
 
   const pingBackend = useCallback(
     async (targetUrl: string, options?: { forceRefresh?: boolean }) => {
@@ -338,18 +359,28 @@ export default function PopupApp() {
     };
   }, [pingBackend]);
 
-  // Keep selected folder valid when switching pages
+  // Keep selected folder valid across page / metadata updates while honoring explicit inline creation mode
   useEffect(() => {
-    if (!currentPage) return;
-    if (currentPage.folders.length === 0) {
-      setSelectedFolderId('');
+    if (selectedFolderId === POPUP_NEW_FOLDER_SENTINEL && userPickedNewFolderRef.current) {
       return;
     }
-    const stillExists = currentPage.folders.some((f) => f.id === selectedFolderId);
-    if (!stillExists) {
-      setSelectedFolderId(currentPage.folders[0].id);
+    if (allFolders.length === 0) {
+      if (targetType === 'folder') {
+        setSelectedFolderId(POPUP_NEW_FOLDER_SENTINEL);
+      } else if (selectedFolderId !== '') {
+        setSelectedFolderId('');
+      }
+      return;
     }
-  }, [currentPage, selectedFolderId]);
+    const stillExists = allFolders.some((f) => f.folderId === selectedFolderId);
+    if (!stillExists) {
+      const preferred = allFolders.find((f) => f.pageId === currentPage?.id) ?? allFolders[0];
+      setSelectedFolderId(preferred.folderId);
+      if (targetType === 'folder' && preferred.pageId !== currentPage?.id) {
+        setSelectedPageId(preferred.pageId);
+      }
+    }
+  }, [allFolders, currentPage?.id, selectedFolderId, targetType]);
 
   const authState = useMemo(() => inspectAuthTokenState(authToken), [authToken]);
 
@@ -491,6 +522,12 @@ export default function PopupApp() {
     e.preventDefault();
     setErrorMsg(null);
 
+    const selectedExistingFolder =
+      targetType === 'folder' && !isCreatingNewFolder
+        ? allFolders.find((f) => f.folderId === selectedFolderId)
+        : undefined;
+    const resolvedTargetPageId = selectedExistingFolder?.pageId ?? currentPage?.id;
+
     const validated = validatePopupBookmarkForm(
       {
         title,
@@ -500,8 +537,9 @@ export default function PopupApp() {
         bgColor,
         size,
         targetType,
-        targetPageId: currentPage?.id,
-        targetFolderId: selectedFolderId,
+        targetPageId: resolvedTargetPageId,
+        targetFolderId: isCreatingNewFolder ? undefined : selectedFolderId,
+        newFolderName: isCreatingNewFolder ? newFolderName : undefined,
       },
       sanitizePopupFavicon,
       locale,
@@ -522,6 +560,7 @@ export default function PopupApp() {
       targetType: validated.targetType,
       targetPageId: validated.targetPageId,
       targetFolderId: validated.targetFolderId,
+      newFolderName: validated.newFolderName,
       createdAt: Date.now(),
     };
 
@@ -538,28 +577,35 @@ export default function PopupApp() {
       }
 
       await enqueuePendingBookmark(entry, QUOTA_LIMITS.MAX_PENDING_BOOKMARKS);
-      const lastTarget: PersistedPopupTarget = {
-        targetType: validated.targetType,
-        targetPageId: validated.targetPageId ?? currentPage?.id,
-        targetFolderId: validated.targetFolderId,
-      };
+      const lastTarget: PersistedPopupTarget = validated.newFolderName
+        ? {
+            targetType: 'page',
+            targetPageId: validated.targetPageId ?? currentPage?.id,
+          }
+        : {
+            targetType: validated.targetType,
+            targetPageId: validated.targetPageId ?? currentPage?.id,
+            targetFolderId: validated.targetFolderId,
+          };
       await chromeStorageLocalSetAsync({
         [POPUP_LAST_TARGET_STORAGE_KEY]: lastTarget,
       }).catch(() => {});
       const liveSynced = await hasActiveWebDeskNewTab();
       void syncPendingQueueActionBadge();
 
+      const targetPageObj = pages.find((p) => p.id === validated.targetPageId) ?? currentPage;
       const targetLabel =
         targetType === 'dock'
           ? isEn
             ? 'Bottom Dock'
             : '底部 Dock'
           : targetType === 'folder'
-            ? `${currentPage?.name ?? (isEn ? 'Desktop' : '桌面')} / ${
-                foldersInCurrentPage.find((f) => f.id === selectedFolderId)?.name ??
-                (isEn ? 'Folder' : '文件夹')
-              }`
-            : (currentPage?.name ?? (isEn ? 'Desktop Home' : '桌面主页'));
+            ? validated.newFolderName
+              ? `${targetPageObj?.name ?? (isEn ? 'Desktop' : '桌面')} / ${validated.newFolderName} (${isEn ? 'New' : '新建'})`
+              : `${selectedExistingFolder?.pageName ?? targetPageObj?.name ?? (isEn ? 'Desktop' : '桌面')} / ${
+                  selectedExistingFolder?.folderName ?? (isEn ? 'Folder' : '文件夹')
+                }`
+            : (targetPageObj?.name ?? (isEn ? 'Desktop Home' : '桌面主页'));
 
       if (!mountedRef.current) return;
       setAddedInfo({
@@ -1076,6 +1122,20 @@ export default function PopupApp() {
                       onClick={() => {
                         setTargetType(item.id);
                         setErrorMsg(null);
+                        if (item.id === 'folder') {
+                          userPickedNewFolderRef.current = false;
+                          const existing = allFolders.find((f) => f.folderId === selectedFolderId);
+                          if (existing) {
+                            setSelectedPageId(existing.pageId);
+                          } else if (allFolders.length > 0) {
+                            const preferred =
+                              allFolders.find((f) => f.pageId === currentPage?.id) ?? allFolders[0];
+                            setSelectedPageId(preferred.pageId);
+                            setSelectedFolderId(preferred.folderId);
+                          } else {
+                            setSelectedFolderId(POPUP_NEW_FOLDER_SENTINEL);
+                          }
+                        }
                       }}
                       className={`h-7.5 rounded-lg text-[11px] font-medium flex items-center justify-center gap-1 transition-all cursor-pointer ${
                         active
@@ -1093,63 +1153,110 @@ export default function PopupApp() {
 
             {/* Page & Folder Dropdowns */}
             {targetType !== 'dock' && (
-              <div
-                className={`grid gap-2 ${targetType === 'folder' ? 'grid-cols-2' : 'grid-cols-1'}`}
-              >
-                <div>
-                  <label
-                    htmlFor={pageSelectId}
-                    className="block text-[11px] ext-text-secondary mb-1"
-                  >
-                    {isEn ? 'Target Page' : '目标页面'}
-                  </label>
-                  <select
-                    id={pageSelectId}
-                    value={currentPage?.id ?? ''}
-                    onChange={(e) => setSelectedPageId(e.target.value)}
-                    className="ext-select w-full h-8 px-2 rounded-lg text-xs"
-                  >
-                    {pages.map((page) => (
-                      <option key={page.id} value={page.id}>
-                        {page.name}
-                      </option>
-                    ))}
-                  </select>
+              <div className="space-y-2">
+                <div
+                  className={`grid gap-2 ${targetType === 'folder' ? 'grid-cols-2' : 'grid-cols-1'}`}
+                >
+                  <div>
+                    <label
+                      htmlFor={pageSelectId}
+                      className="block text-[11px] ext-text-secondary mb-1"
+                    >
+                      {isEn ? 'Target Page' : '目标页面'}
+                    </label>
+                    <select
+                      id={pageSelectId}
+                      value={currentPage?.id ?? ''}
+                      onChange={(e) => {
+                        const nextPageId = e.target.value;
+                        setSelectedPageId(nextPageId);
+                        setErrorMsg(null);
+                        if (
+                          targetType === 'folder' &&
+                          selectedFolderId !== POPUP_NEW_FOLDER_SENTINEL
+                        ) {
+                          const pageObj = pages.find((p) => p.id === nextPageId);
+                          if (pageObj && pageObj.folders.length > 0) {
+                            userPickedNewFolderRef.current = false;
+                            setSelectedFolderId(pageObj.folders[0].id);
+                          } else {
+                            userPickedNewFolderRef.current = true;
+                            setSelectedFolderId(POPUP_NEW_FOLDER_SENTINEL);
+                          }
+                        }
+                      }}
+                      className="ext-select w-full h-8 px-2 rounded-lg text-xs"
+                    >
+                      {pages.map((page) => (
+                        <option key={page.id} value={page.id}>
+                          {page.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  {targetType === 'folder' && (
+                    <div>
+                      <label
+                        htmlFor={folderSelectId}
+                        className="block text-[11px] ext-text-secondary mb-1"
+                      >
+                        {isEn ? 'Target Folder' : '目标文件夹'}
+                      </label>
+                      <select
+                        id={folderSelectId}
+                        value={selectedFolderId || POPUP_NEW_FOLDER_SENTINEL}
+                        onChange={(e) => {
+                          const nextVal = e.target.value;
+                          userPickedNewFolderRef.current = nextVal === POPUP_NEW_FOLDER_SENTINEL;
+                          setSelectedFolderId(nextVal);
+                          setErrorMsg(null);
+                          if (nextVal !== POPUP_NEW_FOLDER_SENTINEL) {
+                            const matched = allFolders.find((f) => f.folderId === nextVal);
+                            if (matched) {
+                              setSelectedPageId(matched.pageId);
+                            }
+                          }
+                        }}
+                        className="ext-select w-full h-8 px-2 rounded-lg text-xs"
+                      >
+                        {orderedPagesWithFolders.map((page) => (
+                          <optgroup key={page.id} label={page.name}>
+                            {page.folders.map((folder) => (
+                              <option key={folder.id} value={folder.id}>
+                                {folder.name}
+                              </option>
+                            ))}
+                          </optgroup>
+                        ))}
+                        <option value={POPUP_NEW_FOLDER_SENTINEL}>
+                          {isEn ? '+ Create new folder...' : '＋ 新建文件夹...'}
+                        </option>
+                      </select>
+                    </div>
+                  )}
                 </div>
 
-                {targetType === 'folder' && (
+                {isCreatingNewFolder && (
                   <div>
-                    {foldersInCurrentPage.length > 0 ? (
-                      <>
-                        <label
-                          htmlFor={folderSelectId}
-                          className="block text-[11px] ext-text-secondary mb-1"
-                        >
-                          {isEn ? 'Target Folder' : '目标文件夹'}
-                        </label>
-                        <select
-                          id={folderSelectId}
-                          value={selectedFolderId}
-                          onChange={(e) => setSelectedFolderId(e.target.value)}
-                          className="ext-select w-full h-8 px-2 rounded-lg text-xs"
-                        >
-                          {foldersInCurrentPage.map((folder) => (
-                            <option key={folder.id} value={folder.id}>
-                              {folder.name}
-                            </option>
-                          ))}
-                        </select>
-                      </>
-                    ) : (
-                      <>
-                        <span className="block text-[11px] ext-text-secondary mb-1">
-                          {isEn ? 'Target Folder' : '目标文件夹'}
-                        </span>
-                        <div className="h-8 px-2 rounded-lg ext-surface-inset text-[11px] ext-text-muted flex items-center truncate">
-                          {isEn ? 'No folders on page' : '该页暂无文件夹'}
-                        </div>
-                      </>
-                    )}
+                    <label
+                      htmlFor={newFolderInputId}
+                      className="block text-[11px] ext-text-secondary mb-1"
+                    >
+                      {isEn ? 'New Folder Name' : '新文件夹名称'}
+                    </label>
+                    <input
+                      id={newFolderInputId}
+                      type="text"
+                      value={newFolderName}
+                      onChange={(e) => {
+                        setNewFolderName(e.target.value);
+                        setErrorMsg(null);
+                      }}
+                      placeholder={isEn ? 'e.g. Work Tools' : '例如：常用工具'}
+                      maxLength={40}
+                      className="ext-input w-full h-8 px-2.5 rounded-lg text-xs"
+                    />
                   </div>
                 )}
               </div>
@@ -1223,9 +1330,7 @@ export default function PopupApp() {
             {/* Primary Submit CTA */}
             <button
               type="submit"
-              disabled={
-                submitting || (targetType === 'folder' && foldersInCurrentPage.length === 0)
-              }
+              disabled={submitting || (isCreatingNewFolder && !newFolderName.trim())}
               className="w-full h-9.5 rounded-xl bg-gradient-to-r from-blue-500 via-indigo-500 to-violet-500 hover:from-blue-400 hover:via-indigo-400 hover:to-violet-400 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-semibold flex items-center justify-center gap-1.5 shadow-lg shadow-blue-600/25 transition-all cursor-pointer"
             >
               {submitting ? (

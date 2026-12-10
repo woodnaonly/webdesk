@@ -35,7 +35,7 @@ export const MENU_ID_CLIP_TODO = 'webdesk-clip-todo';
 export const CONTEXT_MENU_SIGNATURE_SESSION_KEY = EXTENSION_STORAGE_KEYS.CONTEXT_MENU_SIGNATURE;
 export const CONTEXT_MENU_DISABLED_SIGNATURE = '__disabled__' as const;
 const MAX_CONTEXT_MENU_PAGES = 20;
-export const MAX_CONTEXT_MENU_FOLDERS_PER_PAGE = 8;
+export const MAX_CONTEXT_MENU_FOLDERS_PER_PAGE = 20;
 
 export type ContextMenuContextType = 'page' | 'link' | 'selection';
 
@@ -175,7 +175,7 @@ function parseFolderMenuItemPayload(
  * (parents before children):
  * - 0 or 1 desktop page without folders: flat single-level quick bookmark items (`page` + `link`).
  * - 2+ desktop pages OR any page with folders: structured submenus listing each desktop page
- *   (with nested folder entries up to 8 per page) + bottom Dock.
+ *   (with nested folder entries up to 20 per page) + bottom Dock.
  * - Always registers two `selection` clip items (clip to Note / clip as To-Do).
  */
 export function buildContextMenuDefinitions(

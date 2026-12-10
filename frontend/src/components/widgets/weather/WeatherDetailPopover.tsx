@@ -3,13 +3,17 @@ import { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   CloudRain,
+  Compass,
   Crosshair,
   Droplets,
+  Eye,
+  Gauge,
   Globe2,
   Loader2,
   MapPin,
   RefreshCw,
   Search,
+  Settings,
   Sun,
   Sunrise,
   Sunset,
@@ -23,16 +27,26 @@ import { toast } from '@/components/desktop/ToastContainer';
 import { ActionPopover } from '@/components/widgets/ActionPopover';
 import { convertTemp, setCachedWeather, type TempUnit } from '@/components/widgets/weatherCache';
 import type { WeatherCityCandidate, WeatherCoords, WeatherResponse } from '@/types';
+import { WeatherAlertPill } from './WeatherCardParts';
 import {
+  DEFAULT_RESOLVED_WEATHER_CONFIG,
   POPULAR_CITIES,
+  evaluateWeatherAlerts,
   formatCandidateSubtext,
+  formatClockLabel,
   formatDayLabel,
   formatHourlyTimeLabel,
   formatSunClock,
+  formatTemperature,
+  formatWindDirection,
+  formatWindSpeed,
   getAqiLevelMeta,
   getUvLevelMeta,
   getWeatherVisual,
   matchLocalPopularCities,
+  resolveIsDaytime,
+  type ResolvedWeatherConfig,
+  type WeatherAlertBadge,
 } from './weatherHelpers';
 
 export interface WeatherDetailPopoverProps {
@@ -40,8 +54,12 @@ export interface WeatherDetailPopoverProps {
   anchorEl: HTMLElement | null;
   data: WeatherResponse;
   activeCity: string;
+  displayCity?: string;
   isInstanceBound: boolean;
   unit: TempUnit;
+  resolvedConfig?: ResolvedWeatherConfig;
+  globalFormat24h?: boolean;
+  alerts?: WeatherAlertBadge[];
   loading: boolean;
   onClose: () => void;
   onRefresh: (e: React.MouseEvent) => void;
@@ -49,6 +67,7 @@ export interface WeatherDetailPopoverProps {
   onBindCityToCard: (name: string, coords?: WeatherCoords, alsoSetGlobal?: boolean) => void;
   onResetToGlobalCity: () => void;
   onWeatherFetched: (data: WeatherResponse) => void;
+  onOpenConfig?: () => void;
 }
 
 export const WeatherDetailPopover: React.FC<WeatherDetailPopoverProps> = ({
@@ -56,8 +75,12 @@ export const WeatherDetailPopover: React.FC<WeatherDetailPopoverProps> = ({
   anchorEl,
   data,
   activeCity,
+  displayCity,
   isInstanceBound,
   unit,
+  resolvedConfig,
+  globalFormat24h = true,
+  alerts,
   loading,
   onClose,
   onRefresh,
@@ -65,6 +88,7 @@ export const WeatherDetailPopover: React.FC<WeatherDetailPopoverProps> = ({
   onBindCityToCard,
   onResetToGlobalCity,
   onWeatherFetched,
+  onOpenConfig,
 }) => {
   const [cityInput, setCityInput] = useState('');
   const [searchResults, setSearchResults] = useState<WeatherCityCandidate[]>([]);
@@ -74,6 +98,10 @@ export const WeatherDetailPopover: React.FC<WeatherDetailPopoverProps> = ({
   const [cityError, setCityError] = useState<string | null>(null);
 
   const searchReqSeqRef = useRef(0);
+
+  const cfg: ResolvedWeatherConfig = resolvedConfig
+    ? { ...resolvedConfig, unit }
+    : { ...DEFAULT_RESOLVED_WEATHER_CONFIG, unit };
 
   useEffect(() => {
     if (!open) {
@@ -216,13 +244,29 @@ export const WeatherDetailPopover: React.FC<WeatherDetailPopoverProps> = ({
     );
   };
 
-  const { Icon: WeatherIcon, gradient } = getWeatherVisual(data.weatherCode);
+  const isDay = resolveIsDaytime(data, cfg.dayNightAware);
+  const { Icon: WeatherIcon, gradient } = getWeatherVisual(data.weatherCode, {
+    isDay,
+    visualTheme: 'dynamic',
+  });
   const todayForecast = data.daily[0];
   const hasSearchQuery = cityInput.trim().length > 0;
-  const fmtT = (c: number) => `${convertTemp(c, unit)}°`;
-  const fmtUnitT = (c: number) => `${convertTemp(c, unit)}°${unit}`;
-  const sunriseStr = formatSunClock(todayForecast?.sunrise);
-  const sunsetStr = formatSunClock(todayForecast?.sunset);
+  const fmtT = (c: number) => formatTemperature(c, unit, cfg.showDecimalTemp, false);
+  const fmtUnitT = (c: number) => formatTemperature(c, unit, cfg.showDecimalTemp, true);
+  const fmtForecastT = (c: number) => formatTemperature(c, unit, false, false);
+  const sunriseStr = formatClockLabel(
+    formatSunClock(todayForecast?.sunrise),
+    cfg.timeFormat,
+    globalFormat24h,
+  );
+  const sunsetStr = formatClockLabel(
+    formatSunClock(todayForecast?.sunset),
+    cfg.timeFormat,
+    globalFormat24h,
+  );
+  const windDisplay = formatWindSpeed(data.windSpeed, cfg.windUnit);
+  const windDirLabel = formatWindDirection(data.windDirection);
+  const effectiveAlerts = alerts ?? evaluateWeatherAlerts(data, cfg);
 
   const uvMeta =
     typeof data.uvIndex === 'number' && Number.isFinite(data.uvIndex)
@@ -233,6 +277,15 @@ export const WeatherDetailPopover: React.FC<WeatherDetailPopoverProps> = ({
       ? getAqiLevelMeta(data.aqi, data.aqiLabel)
       : null;
 
+  const hasExtendedDetails =
+    windDirLabel !== null ||
+    (typeof data.pressure === 'number' && Number.isFinite(data.pressure)) ||
+    (typeof data.visibility === 'number' && Number.isFinite(data.visibility)) ||
+    (typeof data.precipitation === 'number' && Number.isFinite(data.precipitation));
+
+  const titleCity = displayCity?.trim() || data.city;
+  const showOriginalCityHint = Boolean(displayCity?.trim() && displayCity.trim() !== data.city);
+
   const hourlyList = Array.isArray(data.hourly) ? data.hourly.slice(0, 12) : [];
   const hourlyChart = (() => {
     if (hourlyList.length < 2) return null;
@@ -240,7 +293,7 @@ export const WeatherDetailPopover: React.FC<WeatherDetailPopoverProps> = ({
     const height = 56;
     const padX = 14;
     const padY = 12;
-    const temps = hourlyList.map((h) => convertTemp(h.temperature, unit));
+    const temps = hourlyList.map((h) => convertTemp(h.temperature, unit, cfg.showDecimalTemp));
     const minT = Math.min(...temps);
     const maxT = Math.max(...temps);
     const span = Math.max(1, maxT - minT);
@@ -254,12 +307,18 @@ export const WeatherDetailPopover: React.FC<WeatherDetailPopoverProps> = ({
     return { width, height, points, polylinePoints, areaPoints };
   })();
 
+  const dailyList = data.daily.slice(0, 5);
+  const dailyGridClass = dailyList.length >= 5 ? 'grid-cols-5' : 'grid-cols-4';
+
   return (
-    <ActionPopover open={open} onClose={onClose} anchorEl={anchorEl} width={430} maxHeight={600}>
+    <ActionPopover open={open} onClose={onClose} anchorEl={anchorEl} width={440} maxHeight={620}>
       <div className="flex items-center justify-between px-4 py-3 border-b border-white/12 shrink-0">
         <div className="flex items-center gap-1.5 text-sm font-semibold min-w-0">
           <MapPin className="w-4 h-4 text-sky-400 shrink-0" />
-          <span className="truncate">{data.city} 天气详情</span>
+          <span className="truncate">{titleCity} 天气详情</span>
+          {showOriginalCityHint && (
+            <span className="text-[11px] font-normal text-white/60 truncate">({data.city})</span>
+          )}
           {isInstanceBound && (
             <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-sky-500/20 text-sky-200 border border-sky-400/25 shrink-0">
               独立城市卡
@@ -284,11 +343,23 @@ export const WeatherDetailPopover: React.FC<WeatherDetailPopoverProps> = ({
               </button>
             ))}
           </div>
+          {onOpenConfig && (
+            <button
+              type="button"
+              onClick={onOpenConfig}
+              className="p-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white/80 hover:text-white transition cursor-pointer"
+              title="打开天气小组件完整配置"
+              aria-label="打开天气小组件完整配置"
+            >
+              <Settings className="w-3.5 h-3.5" />
+            </button>
+          )}
           <button
             type="button"
             onClick={onRefresh}
             className="p-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white/80 hover:text-white transition cursor-pointer"
             title="强制刷新天气"
+            aria-label="强制刷新天气"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
           </button>
@@ -315,7 +386,7 @@ export const WeatherDetailPopover: React.FC<WeatherDetailPopoverProps> = ({
                 <span>{data.conditionText}</span>
                 {todayForecast && (
                   <span className="text-white/75 tabular-nums">
-                    {fmtT(todayForecast.tempMin)} ~ {fmtT(todayForecast.tempMax)}
+                    {fmtForecastT(todayForecast.tempMin)} ~ {fmtForecastT(todayForecast.tempMax)}
                   </span>
                 )}
               </div>
@@ -334,7 +405,7 @@ export const WeatherDetailPopover: React.FC<WeatherDetailPopoverProps> = ({
             </span>
             <span className="flex items-center gap-1">
               <Wind className="w-3.5 h-3.5" />
-              {Math.round(data.windSpeed)} km/h
+              {windDisplay}
             </span>
             {(sunriseStr || sunsetStr) && (
               <span className="flex items-center gap-1.5 text-amber-100">
@@ -354,9 +425,48 @@ export const WeatherDetailPopover: React.FC<WeatherDetailPopoverProps> = ({
             )}
           </div>
 
-          {/* UV & AQI Badges */}
-          {(uvMeta || aqiMeta) && (
+          {/* Extended Meteorology Strip (Wind Direction / Pressure / Visibility / Precipitation) */}
+          {hasExtendedDetails && (
+            <div className="mt-2 pt-2 border-t border-white/10 grid grid-cols-2 sm:grid-cols-4 gap-1.5 text-[10px] text-white/85">
+              {windDirLabel && (
+                <div className="flex items-center gap-1 rounded-lg bg-black/15 px-2 py-1">
+                  <Compass className="w-3 h-3 text-sky-200 shrink-0" />
+                  <span className="truncate">{windDirLabel}</span>
+                </div>
+              )}
+              {typeof data.pressure === 'number' && Number.isFinite(data.pressure) && (
+                <div className="flex items-center gap-1 rounded-lg bg-black/15 px-2 py-1 tabular-nums">
+                  <Gauge className="w-3 h-3 text-sky-200 shrink-0" />
+                  <span className="truncate">{Math.round(data.pressure)} hPa</span>
+                </div>
+              )}
+              {typeof data.visibility === 'number' && Number.isFinite(data.visibility) && (
+                <div className="flex items-center gap-1 rounded-lg bg-black/15 px-2 py-1 tabular-nums">
+                  <Eye className="w-3 h-3 text-sky-200 shrink-0" />
+                  <span className="truncate">
+                    能见度{' '}
+                    {data.visibility >= 10
+                      ? Math.round(data.visibility)
+                      : data.visibility.toFixed(1)}
+                    km
+                  </span>
+                </div>
+              )}
+              {typeof data.precipitation === 'number' && Number.isFinite(data.precipitation) && (
+                <div className="flex items-center gap-1 rounded-lg bg-black/15 px-2 py-1 tabular-nums">
+                  <CloudRain className="w-3 h-3 text-sky-200 shrink-0" />
+                  <span className="truncate">降水 {data.precipitation.toFixed(1)}mm</span>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* UV, AQI & Active Weather Alert Badges */}
+          {(uvMeta || aqiMeta || effectiveAlerts.length > 0) && (
             <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+              {effectiveAlerts.map((alert) => (
+                <WeatherAlertPill key={alert.key} alert={alert} />
+              ))}
               {uvMeta && typeof data.uvIndex === 'number' && (
                 <span
                   className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[10px] font-medium ${uvMeta.badgeClass}`}
@@ -425,17 +535,23 @@ export const WeatherDetailPopover: React.FC<WeatherDetailPopoverProps> = ({
                     typeof hour.precipProb === 'number' && Number.isFinite(hour.precipProb)
                       ? Math.round(hour.precipProb)
                       : null;
+                  const hourClock =
+                    formatClockLabel(
+                      formatHourlyTimeLabel(hour.time),
+                      cfg.timeFormat,
+                      globalFormat24h,
+                    ) ?? formatHourlyTimeLabel(hour.time);
                   return (
                     <div
                       key={hour.time}
                       className="shrink-0 min-w-[46px] flex flex-col items-center rounded-lg bg-white/10 px-1.5 py-1 gap-0.5"
                     >
-                      <span className="text-[9px] text-white/75 tabular-nums">
-                        {formatHourlyTimeLabel(hour.time)}
+                      <span className="text-[9px] text-white/75 tabular-nums whitespace-nowrap">
+                        {hourClock}
                       </span>
                       <HourIcon className="w-3.5 h-3.5" />
                       <span className="text-[10px] font-semibold tabular-nums">
-                        {fmtT(hour.temperature)}
+                        {fmtForecastT(hour.temperature)}
                       </span>
                       {precip !== null && (
                         <span className="inline-flex items-center gap-0.5 text-[9px] text-sky-200 tabular-nums">
@@ -450,9 +566,9 @@ export const WeatherDetailPopover: React.FC<WeatherDetailPopoverProps> = ({
             </div>
           )}
 
-          {data.daily.length > 0 && (
-            <div className="mt-3 grid grid-cols-4 gap-1.5">
-              {data.daily.slice(0, 4).map((day, idx) => {
+          {dailyList.length > 0 && (
+            <div className={`mt-3 grid ${dailyGridClass} gap-1.5`}>
+              {dailyList.map((day, idx) => {
                 const DayIcon = getWeatherVisual(day.weatherCode).Icon;
                 const precip =
                   typeof day.precipProb === 'number' && Number.isFinite(day.precipProb)
@@ -473,10 +589,10 @@ export const WeatherDetailPopover: React.FC<WeatherDetailPopoverProps> = ({
                     </span>
                     <DayIcon className="w-4 h-4 my-0.5" />
                     <span className="text-[10px] font-semibold tabular-nums">
-                      {fmtT(day.tempMax)}
+                      {fmtForecastT(day.tempMax)}
                     </span>
                     <span className="text-[9px] text-white/70 tabular-nums">
-                      {fmtT(day.tempMin)}
+                      {fmtForecastT(day.tempMin)}
                     </span>
                     {precip !== null && (
                       <span className="inline-flex items-center gap-0.5 text-[9px] text-sky-200 tabular-nums">

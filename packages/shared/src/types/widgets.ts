@@ -8,12 +8,59 @@ export type HotSourceId = HotlistSource;
 
 export type NoteThemeId = 'amber' | 'sky' | 'emerald' | 'rose' | 'slate';
 
+export type WeatherWindUnit = 'kmh' | 'ms' | 'mph' | 'beaufort';
+
+export type WeatherTimeFormat = 'auto' | '24h' | '12h';
+
+export type WeatherForecastMode = 'daily' | 'hourly' | 'off';
+
+export type WeatherVisualTheme = 'dynamic' | 'glass' | 'dark';
+
+export type WeatherClickAction = 'popover' | 'refresh' | 'external' | 'none';
+
+export type WeatherExternalProvider = 'windy' | 'msn' | 'accuweather' | 'cma' | 'custom';
+
+export type WeatherMetricKey =
+  | 'feelsLike'
+  | 'humidity'
+  | 'wind'
+  | 'windDirection'
+  | 'aqi'
+  | 'uv'
+  | 'sun'
+  | 'pressure'
+  | 'visibility'
+  | 'precipitation'
+  | 'tempRange'
+  | 'updatedAt';
+
 export interface WeatherWidgetConfig {
   city?: string;
+  cityAlias?: string;
   lat?: number;
   lon?: number;
   unit?: 'C' | 'F';
+  windUnit?: WeatherWindUnit;
+  showDecimalTemp?: boolean;
+  timeFormat?: WeatherTimeFormat;
   showForecast?: boolean;
+  forecastMode?: WeatherForecastMode;
+  forecastDays?: 3 | 4 | 5;
+  showPrecipProb?: boolean;
+  metrics?: WeatherMetricKey[];
+  visualTheme?: WeatherVisualTheme;
+  dayNightAware?: boolean;
+  animatedEffects?: boolean;
+  showRefreshButton?: boolean;
+  refreshIntervalMinutes?: 0 | 15 | 30 | 60;
+  clickAction?: WeatherClickAction;
+  externalProvider?: WeatherExternalProvider;
+  externalUrl?: string;
+  alertEnabled?: boolean;
+  alertPrecipThreshold?: number;
+  alertAqiThreshold?: number;
+  alertHighTemp?: number;
+  alertLowTemp?: number;
 }
 
 export interface TodoWidgetConfig {
@@ -178,6 +225,11 @@ export interface WeatherResponse {
   feelsLike: number;
   humidity: number;
   windSpeed: number;
+  windDirection?: number;
+  pressure?: number;
+  visibility?: number;
+  precipitation?: number;
+  isDay?: boolean;
   weatherCode: number;
   conditionText: string;
   icon: string;

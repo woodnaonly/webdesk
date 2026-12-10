@@ -13,9 +13,15 @@ export interface ActiveDragMeta {
   canMoveToDock: boolean;
 }
 
+export interface GridInsertionIndicator {
+  targetId: string;
+  placement: 'before' | 'after';
+}
+
 export interface DesktopDndGridFeedbackValue {
   mergeTargetId: string | null;
-  centerHoverTargetId: string | null;
+  mergeTargetLabel: string | null;
+  insertionIndicator: GridInsertionIndicator | null;
   altBadgesVisible: boolean;
 }
 

@@ -75,6 +75,8 @@ export interface PendingExtensionBookmark {
   targetType: PendingBookmarkTargetType;
   targetPageId?: string;
   targetFolderId?: string;
+  /** Optional inline folder name to create when saving to a new folder from extension popup */
+  newFolderName?: string;
   /** Clipped text body for `note` / `todo` targets */
   content?: string;
   /** Batch tab URLs for `folder_batch` (OneTab) targets (capped at 50) */
@@ -188,6 +190,9 @@ export function isValidPendingExtensionBookmark(entry: unknown): entry is Pendin
     return false;
   }
   if (candidate.targetFolderId !== undefined && typeof candidate.targetFolderId !== 'string') {
+    return false;
+  }
+  if (candidate.newFolderName !== undefined && typeof candidate.newFolderName !== 'string') {
     return false;
   }
 

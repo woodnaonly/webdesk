@@ -1274,20 +1274,20 @@ describe('Extension MV3 Core Reliability, Security Filtering & Protocol Parity',
         MENU_ID_CLIP_TODO,
       ]);
 
-      // Pages with folders -> nested folder submenu (capped at 8 folders per page)
+      // Pages with folders -> nested folder submenu (capped at 20 folders per page)
       const withFolders = extractValidMetaPages({
         pages: [
           {
             id: 'p-dev',
             name: '开发工具',
-            folders: Array.from({ length: 10 }, (_, idx) => ({
+            folders: Array.from({ length: 24 }, (_, idx) => ({
               id: `f-${idx + 1}`,
               name: `目录 ${idx + 1}`,
             })),
           },
         ],
       });
-      assert.equal(withFolders[0]?.folders?.length, 8);
+      assert.equal(withFolders[0]?.folders?.length, 20);
       const folderDefs = buildContextMenuDefinitions(withFolders);
       const pageFolderItems = folderDefs.filter((d) =>
         d.id.startsWith(MENU_PREFIX_ADD_PAGE_FOLDER),
@@ -1295,8 +1295,8 @@ describe('Extension MV3 Core Reliability, Security Filtering & Protocol Parity',
       const linkFolderItems = folderDefs.filter((d) =>
         d.id.startsWith(MENU_PREFIX_ADD_LINK_FOLDER),
       );
-      assert.equal(pageFolderItems.length, 8);
-      assert.equal(linkFolderItems.length, 8);
+      assert.equal(pageFolderItems.length, 20);
+      assert.equal(linkFolderItems.length, 20);
       assert.equal(pageFolderItems[0]?.parentId, `${MENU_PREFIX_ADD_PAGE_SUBMENU}p-dev`);
 
       // Parse click targets accurately (page, folder, dock, selection note & todo)

@@ -15,7 +15,9 @@ import {
 } from '../src/components/desktop/dnd/collisionDetection.ts';
 import {
   canDesktopItemsMerge,
-  evaluateGridMergeFeedback,
+  computeReorderTargetIndex,
+  evaluateGridDropIntent,
+  extractGridVisualFeedback,
   isDockCompatibleDesktopItem,
   isDockDropHighlighted,
   isInCenterMergeCore,
@@ -973,7 +975,7 @@ describe('4. DesktopDnd collision detection, drag feedback logic & overlay rende
     assert.ok(seenBuckets.length >= 4);
   });
 
-  it('evaluates 20%/60%/20% merge core feedback and drag-end decisions across zones', () => {
+  it('evaluates static-grid zero-dwell merge cores, insertion-bar reorder indices, and drag-end decisions across zones', () => {
     assert.equal(isDockCompatibleDesktopItem(linkItemA), true);
     assert.equal(isDockCompatibleDesktopItem(folderItem), false);
     assert.equal(isDockCompatibleDesktopItem(widgetItem), false);
@@ -984,52 +986,118 @@ describe('4. DesktopDnd collision detection, drag feedback logic & overlay rende
     assert.equal(canDesktopItemsMerge(linkItemA, linkItemA), false);
 
     const overRect = { left: 100, top: 100, width: 100, height: 100 };
-    // Center point (150, 150) is inside inner 60% core
-    assert.equal(isInCenterMergeCore({ x: 150, y: 150 }, null, overRect), true);
-    // Outer 20% edge (105, 150) triggers reorder instead of merge
-    assert.equal(isInCenterMergeCore({ x: 105, y: 150 }, null, overRect), false);
+    // Regular icon target uses 68% core ([116, 184]):
+    assert.equal(isInCenterMergeCore({ x: 150, y: 150 }, null, overRect, 'link'), true);
+    assert.equal(isInCenterMergeCore({ x: 112, y: 150 }, null, overRect, 'link'), false);
+    // Existing folder target uses generous 82% core ([109, 191]):
+    assert.equal(isInCenterMergeCore({ x: 112, y: 150 }, null, overRect, 'folder'), true);
+    assert.equal(isInCenterMergeCore({ x: 105, y: 150 }, null, overRect, 'folder'), false);
+    // Point outside tile rect (in inter-tile gap) never triggers merge
+    assert.equal(isInCenterMergeCore({ x: 88, y: 150 }, null, overRect, 'folder'), false);
 
-    const itemsById = new Map<string, DesktopItem>([
-      [linkItemA.id, linkItemA],
-      [linkItemB.id, linkItemB],
-      [folderItem.id, folderItem],
-      [widgetItem.id, widgetItem],
-    ]);
+    // Reorder target index computation across all relative slots
+    assert.equal(computeReorderTargetIndex(0, 1, 'before'), null); // adjacent no-op
+    assert.equal(computeReorderTargetIndex(0, 1, 'after'), 1);
+    assert.equal(computeReorderTargetIndex(0, 2, 'before'), 1);
+    assert.equal(computeReorderTargetIndex(0, 3, 'after'), 3);
+    assert.equal(computeReorderTargetIndex(3, 2, 'after'), null); // adjacent no-op
+    assert.equal(computeReorderTargetIndex(3, 2, 'before'), 2);
+    assert.equal(computeReorderTargetIndex(3, 0, 'before'), 0);
+    assert.equal(computeReorderTargetIndex(2, 0, 'after'), 1);
 
+    const pageItems: DesktopItem[] = [linkItemA, linkItemB, folderItem, widgetItem];
+
+    // Zero-dwell instant merge on link center -> create new folder
+    const linkMergeIntent = evaluateGridDropIntent({
+      activeDrag: { zone: 'grid', itemId: linkItemA.id, item: linkItemA },
+      overRawId: `grid:${linkItemB.id}`,
+      overRect,
+      activeTranslatedRect: null,
+      currentPointer: { x: 150, y: 150 },
+      pageItems,
+    });
+    assert.deepEqual(linkMergeIntent, {
+      kind: 'merge',
+      targetId: linkItemB.id,
+      label: '松手新建文件夹',
+    });
+    assert.deepEqual(extractGridVisualFeedback(linkMergeIntent), {
+      mergeTargetId: linkItemB.id,
+      mergeTargetLabel: '松手新建文件夹',
+      insertionIndicator: null,
+    });
+
+    // Zero-dwell instant merge on folder center -> drop into existing folder
     assert.deepEqual(
-      evaluateGridMergeFeedback({
-        activeDrag: { zone: 'grid', itemId: linkItemA.id, item: linkItemA },
-        overRawId: `grid:${linkItemB.id}`,
-        overRect,
-        activeTranslatedRect: null,
-        currentPointer: { x: 150, y: 150 },
-        currentItemsById: itemsById,
-      }),
-      { kind: 'dwell', targetId: linkItemB.id, dwellMs: 420 },
-    );
-
-    assert.deepEqual(
-      evaluateGridMergeFeedback({
+      evaluateGridDropIntent({
         activeDrag: { zone: 'grid', itemId: linkItemA.id, item: linkItemA },
         overRawId: `grid:${folderItem.id}`,
         overRect,
         activeTranslatedRect: null,
-        currentPointer: { x: 150, y: 150 },
-        currentItemsById: itemsById,
+        currentPointer: { x: 112, y: 150 },
+        pageItems,
       }),
-      { kind: 'dwell', targetId: folderItem.id, dwellMs: 210 },
+      { kind: 'merge', targetId: folderItem.id, label: '松手移入「开发工具」' },
     );
 
+    // Outer edge of folder -> reorder insertion indicator (before folderItem at idx 2 -> toIdx 1)
+    const edgeReorderIntent = evaluateGridDropIntent({
+      activeDrag: { zone: 'grid', itemId: linkItemA.id, item: linkItemA },
+      overRawId: `grid:${folderItem.id}`,
+      overRect,
+      activeTranslatedRect: null,
+      currentPointer: { x: 104, y: 150 },
+      pageItems,
+    });
+    assert.deepEqual(edgeReorderIntent, {
+      kind: 'reorder',
+      targetId: folderItem.id,
+      placement: 'before',
+      toIdx: 1,
+    });
+    assert.deepEqual(extractGridVisualFeedback(edgeReorderIntent), {
+      mergeTargetId: null,
+      mergeTargetLabel: null,
+      insertionIndicator: { targetId: folderItem.id, placement: 'before' },
+    });
+
+    // Adjacent left edge of linkItemB (index 1) while dragging linkItemA (index 0) is a no-op
     assert.deepEqual(
-      evaluateGridMergeFeedback({
+      evaluateGridDropIntent({
         activeDrag: { zone: 'grid', itemId: linkItemA.id, item: linkItemA },
         overRawId: `grid:${linkItemB.id}`,
         overRect,
         activeTranslatedRect: null,
         currentPointer: { x: 104, y: 150 },
-        currentItemsById: itemsById,
+        pageItems,
       }),
-      { kind: 'clear' },
+      { kind: 'none' },
+    );
+
+    // Widget never triggers merge even at dead center; resolves to reorder instead
+    assert.deepEqual(
+      evaluateGridDropIntent({
+        activeDrag: { zone: 'grid', itemId: linkItemA.id, item: linkItemA },
+        overRawId: `grid:${widgetItem.id}`,
+        overRect,
+        activeTranslatedRect: null,
+        currentPointer: { x: 155, y: 150 },
+        pageItems,
+      }),
+      { kind: 'reorder', targetId: widgetItem.id, placement: 'after', toIdx: 3 },
+    );
+
+    // Dock icon hovering over folder center -> dock-to-folder
+    assert.deepEqual(
+      evaluateGridDropIntent({
+        activeDrag: { zone: 'dock', itemId: dockItem.id, dockItem },
+        overRawId: `grid:${folderItem.id}`,
+        overRect,
+        activeTranslatedRect: null,
+        currentPointer: { x: 150, y: 150 },
+        pageItems,
+      }),
+      { kind: 'dock-to-folder', targetId: folderItem.id, label: '松手移入「开发工具」' },
     );
 
     assert.equal(isDockDropHighlighted('dock:dock-1', true, 'grid'), true);
@@ -1043,7 +1111,7 @@ describe('4. DesktopDnd collision detection, drag feedback logic & overlay rende
       { name: '娱乐', items: [] },
     ];
 
-    // Confirmed merge into folder
+    // Instant zero-dwell drop onto folder center -> merge-grid-items
     const gridDrag: ActiveDragMeta = {
       dndId: 'grid:link-a',
       zone: 'grid',
@@ -1055,8 +1123,8 @@ describe('4. DesktopDnd collision detection, drag feedback logic & overlay rende
       resolveDragEndDecision({
         drag: gridDrag,
         overRawId: 'grid:folder-1',
-        confirmedMergeTarget: 'folder-1',
-        finalPointer: null,
+        overRect,
+        finalPointer: { x: 150, y: 150 },
         panelRect: null,
         alreadyDeliveredPage: null,
         activePageIdx: 0,
@@ -1068,17 +1136,16 @@ describe('4. DesktopDnd collision detection, drag feedback logic & overlay rende
         pageIndex: 0,
         activeId: 'link-a',
         overId: 'folder-1',
-        toastMessage: '已移入「开发工具」',
       },
     );
 
-    // Unconfirmed target falls back to grid reorder
+    // Drop on right outer edge of linkItemB -> reorder-grid
     assert.deepEqual(
       resolveDragEndDecision({
         drag: gridDrag,
         overRawId: 'grid:link-b',
-        confirmedMergeTarget: null,
-        finalPointer: null,
+        overRect,
+        finalPointer: { x: 196, y: 150 },
         panelRect: null,
         alreadyDeliveredPage: null,
         activePageIdx: 0,
@@ -1101,7 +1168,6 @@ describe('4. DesktopDnd collision detection, drag feedback logic & overlay rende
       resolveDragEndDecision({
         drag: folderDrag,
         overRawId: null,
-        confirmedMergeTarget: null,
         finalPointer: { x: 600, y: 600 },
         panelRect: { left: 100, right: 400, top: 100, bottom: 400 },
         alreadyDeliveredPage: null,
@@ -1118,7 +1184,7 @@ describe('4. DesktopDnd collision detection, drag feedback logic & overlay rende
       },
     );
 
-    // Dock item dropped onto grid moves back to desktop
+    // Dock item dropped onto folder center moves directly into folder
     const dockDrag: ActiveDragMeta = {
       dndId: 'dock:dock-1',
       zone: 'dock',
@@ -1129,9 +1195,29 @@ describe('4. DesktopDnd collision detection, drag feedback logic & overlay rende
     assert.deepEqual(
       resolveDragEndDecision({
         drag: dockDrag,
+        overRawId: 'grid:folder-1',
+        overRect,
+        finalPointer: { x: 150, y: 150 },
+        panelRect: null,
+        alreadyDeliveredPage: null,
+        activePageIdx: 0,
+        pages,
+        dock: [dockItem],
+      }),
+      {
+        type: 'move-dock-to-folder',
+        itemId: 'dock-1',
+        targetFolderId: 'folder-1',
+      },
+    );
+
+    // Dock item dropped onto regular grid tile edge moves back to desktop at exact slot
+    assert.deepEqual(
+      resolveDragEndDecision({
+        drag: dockDrag,
         overRawId: 'grid:link-b',
-        confirmedMergeTarget: null,
-        finalPointer: null,
+        overRect,
+        finalPointer: { x: 120, y: 150 },
         panelRect: null,
         alreadyDeliveredPage: null,
         activePageIdx: 0,

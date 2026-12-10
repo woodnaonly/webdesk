@@ -250,6 +250,15 @@ describe('@webdesk/shared P0: pendingQueue self-healing, error propagation & run
     assert.equal(isValidPendingExtensionBookmark({ ...valid, bgColor: true }), false);
     assert.equal(isValidPendingExtensionBookmark({ ...valid, targetPageId: 1 }), false);
     assert.equal(isValidPendingExtensionBookmark({ ...valid, targetFolderId: {} }), false);
+    assert.equal(
+      isValidPendingExtensionBookmark({
+        ...valid,
+        targetFolderId: undefined,
+        newFolderName: '工作工具',
+      }),
+      true,
+    );
+    assert.equal(isValidPendingExtensionBookmark({ ...valid, newFolderName: 123 }), false);
   });
 });
 

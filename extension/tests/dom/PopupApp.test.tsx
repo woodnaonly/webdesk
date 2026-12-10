@@ -524,4 +524,84 @@ describe('Extension PopupApp DOM interactions & regressions', () => {
     expect(saved.batchItems).toHaveLength(1);
     expect(saved.batchItems?.[0]?.url).toBe('https://github.com/rust-lang/rust');
   });
+
+  it('allows cross-page folder picking and inline new folder creation in PopupApp, and appending tabs to an existing folder in BatchTabsPanel', async () => {
+    const { localStore } = installChromeMock({
+      localInitial: {
+        [EXTENSION_STORAGE_KEYS.SERVER_URL]: DEFAULT_OFFICIAL_SERVER_URL,
+        [EXTENSION_STORAGE_KEYS.META]: {
+          pages: [
+            { id: 'page-home', name: '常用主页', folders: [] },
+            {
+              id: 'page-dev',
+              name: '研发工具',
+              folders: [{ id: 'folder-docs', name: '技术文档' }],
+            },
+          ],
+          user: null,
+          updatedAt: Date.now(),
+        },
+      },
+      activeTab: {
+        title: 'TypeScript Docs',
+        url: 'https://www.typescriptlang.org/docs/',
+      },
+      windowTabs: [
+        { id: 1, title: 'TypeScript', url: 'https://www.typescriptlang.org/docs/' },
+        { id: 2, title: 'Vitest', url: 'https://vitest.dev/' },
+      ],
+      hasHostPermission: true,
+      hasTabsPermission: true,
+    });
+
+    render(<PopupApp />);
+    await screen.findByDisplayValue('https://www.typescriptlang.org/docs/');
+
+    // 1. Switch destination to "文件夹" from page-home (0 folders) -> auto-locates page-dev / folder-docs!
+    fireEvent.click(screen.getByRole('button', { name: '文件夹' }));
+    await waitFor(() => {
+      expect((screen.getByLabelText('目标页面') as HTMLSelectElement).value).toBe('page-dev');
+      expect((screen.getByLabelText('目标文件夹') as HTMLSelectElement).value).toBe('folder-docs');
+    });
+
+    // 2. Choose inline "+ 新建文件夹..." option and submit with custom folder name
+    fireEvent.change(screen.getByLabelText('目标文件夹'), {
+      target: { value: '__new_folder__' },
+    });
+    const newFolderInput = await screen.findByLabelText('新文件夹名称');
+    fireEvent.change(newFolderInput, { target: { value: 'TS 学习' } });
+    fireEvent.click(screen.getByRole('button', { name: /添加到云桌面/ }));
+    await screen.findByText('已添加到云桌面');
+
+    const keysAfterBookmark = Array.from(localStore.keys()).filter((k) =>
+      k.startsWith(EXTENSION_STORAGE_KEYS.PENDING_ADD_PREFIX),
+    );
+    expect(keysAfterBookmark).toHaveLength(1);
+    const savedBookmark = localStore.get(keysAfterBookmark[0]) as Record<string, unknown>;
+    expect(savedBookmark.targetType).toBe('folder');
+    expect(savedBookmark.targetFolderId).toBeUndefined();
+    expect(savedBookmark.newFolderName).toBe('TS 学习');
+
+    // 3. Click "继续收藏", switch to "收纳本窗标签页", choose "追加到已有文件夹" and submit
+    fireEvent.click(screen.getByRole('button', { name: '继续收藏' }));
+    fireEvent.click(screen.getByRole('tab', { name: /收纳本窗标签页/ }));
+    await screen.findByText('Vitest');
+
+    fireEvent.click(screen.getByRole('button', { name: '追加到已有文件夹' }));
+    expect((screen.getByLabelText('目标文件夹') as HTMLSelectElement).value).toBe('folder-docs');
+
+    fireEvent.click(screen.getByRole('button', { name: /追加 2 个标签页到「技术文档」/ }));
+    await screen.findByText('已添加到云桌面');
+
+    const keysAfterBatch = Array.from(localStore.keys()).filter((k) =>
+      k.startsWith(EXTENSION_STORAGE_KEYS.PENDING_ADD_PREFIX),
+    );
+    expect(keysAfterBatch).toHaveLength(2);
+    const batchKey = keysAfterBatch.find((k) => k !== keysAfterBookmark[0]);
+    expect(batchKey).toBeTruthy();
+    const savedBatch = localStore.get(batchKey as string) as Record<string, unknown>;
+    expect(savedBatch.targetType).toBe('folder_batch');
+    expect(savedBatch.targetPageId).toBe('page-dev');
+    expect(savedBatch.targetFolderId).toBe('folder-docs');
+  });
 });

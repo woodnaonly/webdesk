@@ -17,11 +17,14 @@ import {
   ShellOverrideSection,
   WidgetOrFolderPreviewCard,
 } from './edit-item/EditItemPreviewCards';
+import { WeatherConfigPanel } from './edit-item/WeatherConfigPanel';
+import { WeatherLivePreviewCard } from './edit-item/WeatherLivePreviewCard';
 import {
   buildTileShellPatch,
   findLatestItem,
   shellToFormValues,
 } from './edit-item/editItemHelpers';
+import { sanitizeHttpUrl } from '@/utils/urlSafety';
 import {
   extractIconifyMeta,
   stripIconifyMetaFromConfig,
@@ -63,6 +66,7 @@ const EditItemModalForm: React.FC<EditItemModalFormProps> = ({
   const { t, locale } = useI18n();
   const isFolder = item.type === 'folder';
   const isWidget = item.type === 'widget';
+  const isWeatherWidget = isWidget && item.widgetType === 'weather';
   const isLink = item.type === 'link';
   const isSystemOrTool = item.type === 'system' || item.type === 'tool';
   const widgetNameInputId = useId();
@@ -148,8 +152,34 @@ const EditItemModalForm: React.FC<EditItemModalFormProps> = ({
       appearance.setNotice({ type: 'err', text: '网站链接不能为空' });
       return;
     }
+    if (
+      isWeatherWidget &&
+      configState.clickAction === 'external' &&
+      configState.externalProvider === 'custom' &&
+      typeof configState.externalUrl === 'string' &&
+      configState.externalUrl.trim()
+    ) {
+      const probe = configState.externalUrl
+        .trim()
+        .replace(/\{city\}/g, 'Shanghai')
+        .replace(/\{lat\}/g, '31.23')
+        .replace(/\{lon\}/g, '121.47');
+      if (!sanitizeHttpUrl(probe, false)) {
+        appearance.setNotice({
+          type: 'err',
+          text: '天气自定义外链仅支持合法的 http:// 或 https:// 链接',
+        });
+        return;
+      }
+    }
 
-    const cleanedConfig = Object.keys(configState).length > 0 ? configState : undefined;
+    const prunedConfig: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(configState)) {
+      if (v !== undefined) {
+        prunedConfig[k] = v;
+      }
+    }
+    const cleanedConfig = Object.keys(prunedConfig).length > 0 ? prunedConfig : undefined;
     const cleanedShell = buildTileShellPatch(shellEnabled, shellValues);
 
     if (isWidget) {
@@ -259,6 +289,7 @@ const EditItemModalForm: React.FC<EditItemModalFormProps> = ({
       </header>
 
       <form
+        noValidate
         onSubmit={handleSubmit}
         onKeyDown={(e) => {
           if (e.key === 'Enter' && isImeComposing(e)) {
@@ -270,7 +301,19 @@ const EditItemModalForm: React.FC<EditItemModalFormProps> = ({
         <div className="flex-1 min-h-0 grid grid-cols-1 md:grid-cols-12 divide-y md:divide-y-0 md:divide-x divide-[var(--mac-divider)] overflow-y-auto md:overflow-hidden mac-scrollbar">
           {/* LEFT PANE */}
           <div className="md:col-span-6 p-5 space-y-4 overflow-y-auto mac-scrollbar">
-            {isWidget || isFolder ? (
+            {isWeatherWidget ? (
+              <WeatherLivePreviewCard
+                item={item}
+                displayName={appearance.name.trim()}
+                size={appearance.size}
+                configState={configState}
+                shellRadius={previewShellRadius}
+                shellOpacity={previewShellOpacity}
+                shellFrameless={previewShellFrameless}
+                shellGlass={previewShellGlass}
+                shellTint={previewShellTint}
+              />
+            ) : isWidget || isFolder ? (
               <WidgetOrFolderPreviewCard
                 isFolder={isFolder}
                 item={item}
@@ -370,7 +413,14 @@ const EditItemModalForm: React.FC<EditItemModalFormProps> = ({
 
           {/* RIGHT PANE */}
           <div className="md:col-span-6 p-5 space-y-4 overflow-y-auto mac-scrollbar bg-black/[0.015] dark:bg-white/[0.015]">
-            {isWidget ? (
+            {isWeatherWidget ? (
+              <WeatherConfigPanel
+                values={configState}
+                onChange={(patch) => setConfigState((prev) => ({ ...prev, ...patch }))}
+                onResetDefaults={() => setConfigState({ ...(widgetEntry?.defaultConfig ?? {}) })}
+                shellOverridesBackground={previewShellFrameless || Boolean(previewShellTint)}
+              />
+            ) : isWidget ? (
               <SchemaConfigForm
                 title={`${widgetEntry?.name ?? '组件'}实例专属配置`}
                 schema={widgetEntry ? getWidgetConfigSchema(widgetEntry.type) : []}

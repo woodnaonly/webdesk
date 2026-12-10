@@ -144,6 +144,40 @@ fn validate_desktop_item_tree(
                     return Err("RSS 订阅标题长度不能超过 120 个字符".to_string());
                 }
             }
+            if item.widget_type.as_deref() == Some("weather") {
+                if let Some(city_alias) = cfg_obj.get("cityAlias").and_then(|v| v.as_str()) {
+                    if city_alias.chars().count() > 64 {
+                        return Err("天气卡片自定义显示别名长度不能超过 64 个字符".to_string());
+                    }
+                }
+                if let Some(lat) = cfg_obj.get("lat").and_then(|v| v.as_f64()) {
+                    if !lat.is_finite() || !(-90.0..=90.0).contains(&lat) {
+                        return Err("天气卡片纬度必须在 -90 到 90 之间".to_string());
+                    }
+                }
+                if let Some(lon) = cfg_obj.get("lon").and_then(|v| v.as_f64()) {
+                    if !lon.is_finite() || !(-180.0..=180.0).contains(&lon) {
+                        return Err("天气卡片经度必须在 -180 到 180 之间".to_string());
+                    }
+                }
+                if let Some(ext_url) = cfg_obj.get("externalUrl").and_then(|v| v.as_str()) {
+                    let trimmed = ext_url.trim();
+                    if !trimmed.is_empty() {
+                        if trimmed.len() > 1024 {
+                            return Err("天气自定义外链长度不能超过 1024 个字符".to_string());
+                        }
+                        let probe = trimmed
+                            .replace("{city}", "Shanghai")
+                            .replace("{lat}", "31.23")
+                            .replace("{lon}", "121.47");
+                        if !is_safe_http_or_https_url(&probe) {
+                            return Err(
+                                "天气自定义外链仅支持合法的 http:// 或 https:// 链接".to_string()
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
     if let Some(ref shell_val) = item.shell {
@@ -867,5 +901,59 @@ mod tests {
         let sample_page = too_many_pages.pages[0].clone();
         too_many_pages.pages = vec![sample_page; MAX_DESKTOP_PAGES + 1];
         assert!(too_many_pages.validate().is_err());
+    }
+
+    #[test]
+    fn weather_widget_config_validates_alias_coords_and_external_url() {
+        let presets =
+            load_presets_file("../docs/presets.json").expect("docs/presets.json should parse");
+        let base = default_desktop_config_from_presets(&presets);
+
+        let make_cfg = |weather_cfg: Value| {
+            let mut cfg = base.clone();
+            cfg.pages[0].items.push(crate::models::dto::DesktopItem {
+                id: "w-weather-custom".to_string(),
+                item_type: "widget".to_string(),
+                name: "上海天气".to_string(),
+                size: "4x2".to_string(),
+                url: None,
+                icon: None,
+                icon_text: None,
+                description: None,
+                widget_type: Some("weather".to_string()),
+                action: None,
+                bg_color: None,
+                config: Some(weather_cfg),
+                shell: None,
+                children: None,
+            });
+            cfg
+        };
+
+        // Valid template URL with {city}/{lat}/{lon} placeholders & valid coords/alias
+        let ok_cfg = make_cfg(json!({
+            "city": "上海",
+            "cityAlias": "公司",
+            "lat": 31.2304,
+            "lon": 121.4737,
+            "externalUrl": "https://www.windy.com/{lat}/{lon}?{city}"
+        }));
+        assert!(ok_cfg.validate().is_ok());
+
+        // Reject dangerous URL scheme
+        let bad_url = make_cfg(json!({
+            "externalUrl": "javascript:alert(1)"
+        }));
+        assert!(bad_url.validate().is_err());
+
+        // Reject out-of-range latitude/longitude
+        let bad_lat = make_cfg(json!({ "lat": 95.0, "lon": 121.0 }));
+        assert!(bad_lat.validate().is_err());
+        let bad_lon = make_cfg(json!({ "lat": 31.0, "lon": 181.0 }));
+        assert!(bad_lon.validate().is_err());
+
+        // Reject overly long cityAlias
+        let bad_alias = make_cfg(json!({ "cityAlias": "a".repeat(65) }));
+        assert!(bad_alias.validate().is_err());
     }
 }

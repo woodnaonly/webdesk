@@ -224,4 +224,79 @@ describe('ContextMenu real DOM rendering, viewport clamping, and keyboard/pointe
     expect(useDesktopStore.getState().activeEngineId).toBe(secondEngine.id);
     expect(useModalStore.getState().contextMenu).toBeNull();
   });
+
+  it('supports right-click "移入文件夹" submenu for desktop icons, folder children, and Dock items', async () => {
+    const user = userEvent.setup();
+    useDesktopStore.setState({
+      pages: [
+        {
+          id: 'page-1',
+          name: '首页',
+          items: [
+            { id: 'tile-gh', type: 'link', name: 'GitHub', url: 'https://github.com', size: '1x1' },
+            {
+              id: 'folder-dev',
+              type: 'folder',
+              name: '开发工具',
+              size: '1x1',
+              children: [
+                { id: 'child-mdn', type: 'link', name: 'MDN', url: 'https://mdn.dev', size: '1x1' },
+              ],
+            },
+          ],
+        },
+        {
+          id: 'page-2',
+          name: '工作',
+          items: [
+            { id: 'folder-work', type: 'folder', name: '项目文档', size: '1x1', children: [] },
+          ],
+        },
+      ],
+      dock: [{ id: 'dock-mail', type: 'link', name: 'Mail', url: 'https://mail.example.com' }],
+    });
+
+    const { rerender } = render(<ContextMenu />);
+
+    // 1. Desktop icon -> existing cross-page folder
+    act(() => {
+      useModalStore.getState().openContextMenu(120, 140, {
+        type: 'item',
+        item: useDesktopStore.getState().pages[0].items[0],
+        pageIndex: 0,
+      });
+    });
+    rerender(<ContextMenu />);
+
+    await user.click(screen.getByRole('menuitem', { name: '移入文件夹' }));
+    await user.click(screen.getByRole('menuitem', { name: /项目文档/ }));
+
+    expect(useDesktopStore.getState().pages[0].items.some((i) => i.id === 'tile-gh')).toBe(false);
+    expect(
+      useDesktopStore
+        .getState()
+        .pages[1].items.find((i) => i.id === 'folder-work')
+        ?.children?.some((c) => c.id === 'tile-gh'),
+    ).toBe(true);
+
+    // 2. Dock item -> existing folder
+    act(() => {
+      useModalStore.getState().openContextMenu(120, 140, {
+        type: 'dock',
+        item: useDesktopStore.getState().dock[0],
+      });
+    });
+    rerender(<ContextMenu />);
+
+    await user.click(screen.getByRole('menuitem', { name: '移入文件夹' }));
+    await user.click(screen.getByRole('menuitem', { name: /开发工具/ }));
+
+    expect(useDesktopStore.getState().dock).toHaveLength(0);
+    expect(
+      useDesktopStore
+        .getState()
+        .pages[0].items.find((i) => i.id === 'folder-dev')
+        ?.children?.some((c) => c.id === 'dock-mail'),
+    ).toBe(true);
+  });
 });

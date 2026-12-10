@@ -25,6 +25,7 @@ export interface PopupBookmarkFormInput {
   targetType: PopupTargetType;
   targetPageId?: string;
   targetFolderId?: string;
+  newFolderName?: string;
 }
 
 export type PopupBookmarkFormValidationResult =
@@ -37,6 +38,7 @@ export type PopupBookmarkFormValidationResult =
       targetType: PopupTargetType;
       targetPageId?: string;
       targetFolderId?: string;
+      newFolderName?: string;
     }
   | {
       ok: false;
@@ -65,12 +67,15 @@ export function validatePopupBookmarkForm(
     };
   }
 
-  if (input.targetType === 'folder' && !input.targetFolderId?.trim()) {
+  const cleanFolderId = input.targetFolderId?.trim() ?? '';
+  const cleanNewFolderName = input.newFolderName?.trim().slice(0, 40) ?? '';
+
+  if (input.targetType === 'folder' && !cleanFolderId && !cleanNewFolderName) {
     return {
       ok: false,
       error: isEn
-        ? 'No folders on this page yet. Switch pages or choose "Desktop Page".'
-        : '当前页面暂无文件夹，请切换页面或改选「桌面页面」',
+        ? 'Select a target folder or enter a new folder name.'
+        : '请选择目标文件夹，或输入要新建的文件夹名称',
     };
   }
 
@@ -97,6 +102,10 @@ export function validatePopupBookmarkForm(
     targetType: input.targetType,
     targetPageId:
       input.targetType === 'page' || input.targetType === 'folder' ? input.targetPageId : undefined,
-    targetFolderId: input.targetType === 'folder' ? input.targetFolderId : undefined,
+    targetFolderId: input.targetType === 'folder' && cleanFolderId ? cleanFolderId : undefined,
+    newFolderName:
+      input.targetType === 'folder' && !cleanFolderId && cleanNewFolderName
+        ? cleanNewFolderName
+        : undefined,
   };
 }

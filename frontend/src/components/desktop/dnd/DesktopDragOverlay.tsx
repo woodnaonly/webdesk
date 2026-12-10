@@ -10,6 +10,7 @@ export interface DesktopDragOverlayContentProps {
   activeDrag: ActiveDragMeta | null;
   safePageIndex: number;
   isDraggingOutOfFolder: boolean;
+  isMergingIntoTarget?: boolean;
   iconRadius: number;
   dockIconSize: number;
   folderTileSize: number;
@@ -19,6 +20,7 @@ export const DesktopDragOverlayContent: React.FC<DesktopDragOverlayContentProps>
   activeDrag,
   safePageIndex,
   isDraggingOutOfFolder,
+  isMergingIntoTarget = false,
   iconRadius,
   dockIconSize,
   folderTileSize,
@@ -36,7 +38,11 @@ export const DesktopDragOverlayContent: React.FC<DesktopDragOverlayContentProps>
       );
     }
     return (
-      <div className="pointer-events-none scale-105 opacity-95 drop-shadow-2xl">
+      <div
+        className={`pointer-events-none transition-transform duration-150 drop-shadow-2xl ${
+          isMergingIntoTarget ? 'scale-90 opacity-85' : 'scale-105 opacity-95'
+        }`}
+      >
         <DesktopTile item={activeDrag.item} pageIndex={safePageIndex} isOverlay />
       </div>
     );
@@ -76,7 +82,11 @@ export const DesktopDragOverlayContent: React.FC<DesktopDragOverlayContentProps>
   if (activeDrag.zone === 'dock' && activeDrag.dockItem) {
     const d = activeDrag.dockItem;
     return (
-      <div className="pointer-events-none flex scale-110 flex-col items-center opacity-95 drop-shadow-2xl">
+      <div
+        className={`pointer-events-none flex flex-col items-center transition-transform duration-150 drop-shadow-2xl ${
+          isMergingIntoTarget ? 'scale-90 opacity-85' : 'scale-110 opacity-95'
+        }`}
+      >
         <TileIconVisual
           id={d.id}
           type={d.type}
