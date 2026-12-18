@@ -2,7 +2,7 @@ use std::{sync::Arc, time::Duration};
 
 use axum::{
     extract::{FromRef, FromRequestParts},
-    http::{header, request::Parts, HeaderValue, Method},
+    http::{header, header::HeaderName, request::Parts, HeaderMap, HeaderValue, Method},
 };
 use axum_extra::extract::CookieJar;
 
@@ -15,6 +15,9 @@ use crate::{
 };
 
 pub const AUTH_COOKIE_NAME: &str = "webdesk_token";
+pub const SESSION_EXPIRES_AT_HEADER: HeaderName = HeaderName::from_static("x-session-expires-at");
+pub const SESSION_REFRESH_RECOMMENDED_HEADER: HeaderName =
+    HeaderName::from_static("x-session-refresh");
 const ADMIN_READ_RATE_LIMIT_PER_MIN: usize = 180;
 const ADMIN_WRITE_RATE_LIMIT_PER_MIN: usize = 60;
 
@@ -25,6 +28,9 @@ pub struct AuthUser {
     pub role: String,
     pub token_version: i64,
     pub session_id: Option<String>,
+    pub token_iat: u64,
+    pub token_exp: u64,
+    pub used_previous_secret: bool,
 }
 
 /// Strict administrator extractor for `/api/v1/admin/*`:
@@ -39,6 +45,9 @@ pub struct AdminUser {
     pub username: String,
     pub token_version: i64,
     pub session_id: Option<String>,
+    pub token_iat: u64,
+    pub token_exp: u64,
+    pub used_previous_secret: bool,
     pub request_id: String,
 }
 
@@ -343,7 +352,7 @@ async fn verify_session_if_present(
 }
 
 async fn verify_token_and_version(token: &str, app_state: &AppState) -> Result<AuthUser, AppError> {
-    let claims = crypto::verify_jwt_with_fallback(
+    let (claims, used_previous_secret) = crypto::verify_jwt_with_fallback_meta(
         token,
         app_state.config.jwt_secret.as_str(),
         app_state
@@ -373,6 +382,9 @@ async fn verify_token_and_version(token: &str, app_state: &AppState) -> Result<A
                 role,
                 token_version: claims.ver,
                 session_id: claims.sid,
+                token_iat: claims.iat,
+                token_exp: claims.exp,
+                used_previous_secret,
             });
         }
         AuthCacheLookup::Disabled(_) => {
@@ -424,6 +436,9 @@ async fn verify_token_and_version(token: &str, app_state: &AppState) -> Result<A
         role,
         token_version: claims.ver,
         session_id: claims.sid,
+        token_iat: claims.iat,
+        token_exp: claims.exp,
+        used_previous_secret,
     })
 }
 
@@ -550,6 +565,9 @@ where
             username: auth.username,
             token_version: auth.token_version,
             session_id: auth.session_id,
+            token_iat: auth.token_iat,
+            token_exp: auth.token_exp,
+            used_previous_secret: auth.used_previous_secret,
             request_id,
         })
     }
@@ -628,6 +646,38 @@ where
             Err(_) => None,
         };
         Ok(LogoutAuthUser(user))
+    }
+}
+
+/// Attach non-sensitive sliding session lifecycle hint headers (`X-Session-Expires-At` and
+/// optional `X-Session-Refresh: 1`) so Cookie-based Web clients and Extension clients can
+/// trigger `POST /api/v1/auth/refresh` seamlessly without guessing cookie expiration.
+pub fn append_session_hint_headers(
+    headers: &mut HeaderMap,
+    token_iat: u64,
+    token_exp: u64,
+    has_session_id: bool,
+    used_previous_secret: bool,
+    config: &AppConfig,
+) {
+    if token_exp > 0 {
+        if let Ok(val) = HeaderValue::from_str(&token_exp.to_string()) {
+            headers.insert(SESSION_EXPIRES_AT_HEADER, val);
+        }
+    }
+    let now_secs = chrono::Utc::now().timestamp().max(0) as u64;
+    if crypto::should_refresh_jwt_claims(
+        token_iat,
+        token_exp,
+        now_secs,
+        config.jwt_max_age_secs(),
+        has_session_id,
+        used_previous_secret,
+    ) {
+        headers.insert(
+            SESSION_REFRESH_RECOMMENDED_HEADER,
+            HeaderValue::from_static("1"),
+        );
     }
 }
 

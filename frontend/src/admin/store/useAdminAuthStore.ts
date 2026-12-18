@@ -93,8 +93,15 @@ export const useAdminAuthStore = create<AdminAuthState>((set) => ({
         errorCode: null,
       }));
       isSilentCheck = true;
+      let shouldRefreshSession = false;
       try {
-        const res = await adminApi.getMe();
+        const res = await adminApi.getMe(undefined, {
+          onResponseHeaders: (headers) => {
+            if (headers.get('x-session-refresh') === '1') {
+              shouldRefreshSession = true;
+            }
+          },
+        });
         set({
           status: 'authenticated',
           user: res.user,
@@ -102,6 +109,11 @@ export const useAdminAuthStore = create<AdminAuthState>((set) => ({
           error: null,
           errorCode: null,
         });
+        if (shouldRefreshSession) {
+          void authApi.refresh().catch(() => {
+            // Best-effort sliding session refresh; ignore transient/legacy errors
+          });
+        }
       } catch (err) {
         if (err instanceof ApiError) {
           if (err.status === 401) {

@@ -294,7 +294,11 @@ fn build_cors_layer(config: &AppConfig) -> CorsLayer {
             HeaderName::from_static("x-requested-with"),
             REQUEST_ID_HEADER.clone(),
         ])
-        .expose_headers([REQUEST_ID_HEADER.clone()])
+        .expose_headers([
+            REQUEST_ID_HEADER.clone(),
+            middleware::auth::SESSION_EXPIRES_AT_HEADER,
+            middleware::auth::SESSION_REFRESH_RECOMMENDED_HEADER,
+        ])
         .allow_credentials(true)
 }
 

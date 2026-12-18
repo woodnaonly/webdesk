@@ -139,6 +139,66 @@ export function decodeJwtExp(token: string | undefined | null): number | null {
 }
 
 /**
+ * Extract the numeric `iat` (issued-at Unix timestamp in seconds, per RFC 7519) from a JWT.
+ * Returns `null` if the token is invalid or lacks a finite numeric `iat` claim.
+ */
+export function decodeJwtIat(token: string | undefined | null): number | null {
+  const payload = decodeJwtPayload(token);
+  if (!payload) return null;
+  return typeof payload.iat === 'number' && Number.isFinite(payload.iat) ? payload.iat : null;
+}
+
+/**
+ * Determine whether an active session window `[iatSec, expSec]` has crossed the sliding
+ * renewal threshold (half of its lifetime elapsed, or <= 24h remaining for multi-day sessions).
+ * Returns `false` if already expired (callers should let auth verification handle expiration).
+ */
+export function shouldRefreshSessionWindow(
+  iatSec: number | null | undefined,
+  expSec: number | null | undefined,
+  nowMs: number = Date.now(),
+): boolean {
+  if (typeof expSec !== 'number' || !Number.isFinite(expSec)) {
+    return false;
+  }
+  const nowSec = nowMs / 1000;
+  const remaining = expSec - nowSec;
+  if (remaining <= 0) {
+    return false;
+  }
+  if (typeof iatSec === 'number' && Number.isFinite(iatSec) && expSec > iatSec) {
+    const ttl = expSec - iatSec;
+    return remaining <= ttl / 2 || (ttl > 86_400 && remaining <= 86_400);
+  }
+  return remaining <= 86_400;
+}
+
+/**
+ * Determine whether a local JWT should be silently refreshed via `POST /api/v1/auth/refresh`.
+ * Mirrors the backend sliding-session policy:
+ * - Returns `false` if missing, malformed, or already expired.
+ * - Returns `true` for legacy tokens lacking a `sid` claim so they upgrade to tracked sessions.
+ * - Returns `true` once half the token lifetime has elapsed (or <= 24h remaining on multi-day tokens).
+ */
+export function shouldRefreshJwt(
+  token: string | undefined | null,
+  nowMs: number = Date.now(),
+): boolean {
+  const payload = decodeJwtPayload(token);
+  if (!payload) return false;
+  const exp = typeof payload.exp === 'number' && Number.isFinite(payload.exp) ? payload.exp : null;
+  if (exp === null) return false;
+  const nowSec = nowMs / 1000;
+  if (exp <= nowSec) return false;
+
+  const sid = typeof payload.sid === 'string' ? payload.sid.trim() : '';
+  if (!sid) return true;
+
+  const iat = typeof payload.iat === 'number' && Number.isFinite(payload.iat) ? payload.iat : null;
+  return shouldRefreshSessionWindow(iat, exp, nowMs);
+}
+
+/**
  * Determine whether a JWT is expired (or within `skewSeconds` of expiring) for client-side preflight checks.
  * Fails closed (`true`) when the token is empty, malformed, or missing a valid `exp` claim.
  */

@@ -21,7 +21,10 @@ use crate::{
     crypto, db,
     error::{reason_codes, AppError, AppJson, AppResult},
     middleware::{
-        auth::{build_auth_cookie_header, build_logout_cookie_header, AuthUser, LogoutAuthUser},
+        auth::{
+            append_session_hint_headers, build_auth_cookie_header, build_logout_cookie_header,
+            AuthUser, LogoutAuthUser, SESSION_EXPIRES_AT_HEADER,
+        },
         ClientIp,
     },
     models::{
@@ -39,6 +42,7 @@ pub use crate::infra::rate_limit::AUTH_LOGIN_SUCCESS_RATE_LIMIT_PER_MIN;
 const PROFILE_WRITE_RATE_LIMIT_PER_MIN: usize = 60;
 const LOGOUT_WRITE_RATE_LIMIT_PER_MIN: usize = 60;
 const SESSION_WRITE_RATE_LIMIT_PER_MIN: usize = 60;
+const SESSION_REFRESH_RATE_LIMIT_PER_MIN: usize = 30;
 const MAX_USER_AGENT_CHARS: usize = 256;
 
 pub fn router() -> Router<Arc<AppState>> {
@@ -46,6 +50,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/auth/policy", get(get_auth_policy))
         .route("/auth/register", post(register))
         .route("/auth/login", post(login))
+        .route("/auth/refresh", post(refresh_session))
         .route("/auth/logout", post(logout))
         .route("/auth/sessions", get(list_sessions))
         .route("/auth/sessions/revoke-others", post(revoke_other_sessions))
@@ -771,6 +776,169 @@ async fn login(
     ))
 }
 
+async fn refresh_session(
+    State(state): State<Arc<AppState>>,
+    client_ip: ClientIp,
+    req_headers: HeaderMap,
+    auth: AuthUser,
+) -> AppResult<(HeaderMap, Json<ApiResponse<AuthResponse>>)> {
+    if !state.write_rate_limiter.check_and_record(
+        &format!("session_refresh:user:{}", auth.user_id),
+        Duration::from_secs(60),
+        SESSION_REFRESH_RATE_LIMIT_PER_MIN,
+    ) {
+        tracing::warn!(
+            event = "auth.refresh.rate_limited",
+            user_id = %auth.user_id,
+            username = %auth.username,
+            client_ip = %client_ip.raw,
+            "Session refresh rate limit exceeded (429)"
+        );
+        return Err(AppError::TooManyRequests(
+            "会话续期过于频繁，请稍后再试".to_string(),
+        ));
+    }
+
+    let now_dt = Utc::now();
+    let now = db::format_utc_rfc3339(now_dt);
+    let new_expires_dt = now_dt + ChronoDuration::seconds(state.config.jwt_max_age_secs());
+    let new_expires_at = db::format_utc_rfc3339(new_expires_dt);
+    let user_agent = extract_user_agent(&req_headers);
+    let device_label = if user_agent.is_empty() {
+        String::new()
+    } else {
+        derive_device_label(&user_agent)
+    };
+    let ip_prefix = format_ip_prefix(&client_ip.raw);
+
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+
+    let Some(user): Option<UserRow> = sqlx::query_as(
+        r#"
+        SELECT id, username, email, password_hash, nickname, avatar, token_version, role, disabled_at, disabled_reason, created_at, updated_at
+        FROM users
+        WHERE id = ?1
+        LIMIT 1
+        "#,
+    )
+    .bind(&auth.user_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    else {
+        let _ = tx.rollback().await;
+        return Err(AppError::Unauthorized("用户不存在或登录已过期".to_string()));
+    };
+
+    if user.disabled_at.is_some() {
+        let _ = tx.rollback().await;
+        state
+            .invalidate_auth_cache_disabled(&user.id, user.token_version)
+            .await;
+        return Err(AppError::account_disabled("账号已被禁用，请联系管理员"));
+    }
+
+    if user.token_version != auth.token_version {
+        let _ = tx.rollback().await;
+        state
+            .invalidate_auth_cache_with_version(&user.id, user.token_version)
+            .await;
+        return Err(AppError::session_revoked("登录状态已失效，请重新登录"));
+    }
+
+    let mut evicted_session_ids = Vec::new();
+    let effective_session_id = if let Some(ref sid) = auth.session_id {
+        let updated = db::refresh_user_session_tx(
+            &mut tx,
+            sid,
+            &user.id,
+            &device_label,
+            &user_agent,
+            &ip_prefix,
+            &now,
+            &new_expires_at,
+        )
+        .await?;
+        if !updated {
+            let _ = tx.rollback().await;
+            state.invalidate_session_cache(sid).await;
+            return Err(AppError::session_revoked("当前会话已失效，请重新登录"));
+        }
+        sid.clone()
+    } else {
+        // Seamlessly upgrade legacy JWTs without `sid` into tracked device sessions.
+        let new_sid = Uuid::new_v4().to_string();
+        let fallback_label = if device_label.is_empty() {
+            derive_device_label(&user_agent)
+        } else {
+            device_label.clone()
+        };
+        evicted_session_ids = db::create_user_session_tx(
+            &mut tx,
+            &db::NewUserSession {
+                id: &new_sid,
+                user_id: &user.id,
+                device_label: &fallback_label,
+                user_agent: &user_agent,
+                ip_prefix: &ip_prefix,
+                now: &now,
+                expires_at: &new_expires_at,
+            },
+            MAX_ACTIVE_SESSIONS_PER_USER,
+        )
+        .await?;
+        new_sid
+    };
+
+    tx.commit().await?;
+
+    for evicted_sid in &evicted_session_ids {
+        state.invalidate_session_cache(evicted_sid).await;
+    }
+    let _ = state
+        .set_cached_session(
+            effective_session_id.clone(),
+            user.id.clone(),
+            new_expires_dt,
+            true,
+        )
+        .await;
+
+    let token = crypto::sign_jwt_with_session(
+        &user.id,
+        &user.username,
+        user.token_version,
+        Some(&effective_session_id),
+        state.config.jwt_secret.as_str(),
+        state.config.jwt_expires_days,
+    )?;
+
+    tracing::info!(
+        event = "auth.refresh.success",
+        user_id = %user.id,
+        username = %user.username,
+        session_id = %effective_session_id,
+        upgraded_legacy = auth.session_id.is_none(),
+        rotated_secret = auth.used_previous_secret,
+        client_ip = %client_ip.raw,
+        "Sliding session refreshed successfully"
+    );
+
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(SET_COOKIE, build_auth_cookie_header(&token, &state.config));
+    if let Ok(exp_val) = HeaderValue::from_str(&new_expires_dt.timestamp().max(0).to_string()) {
+        headers.insert(SESSION_EXPIRES_AT_HEADER, exp_val);
+    }
+
+    Ok((
+        headers,
+        ApiResponse::ok(AuthResponse {
+            token,
+            user: user.into(),
+        }),
+    ))
+}
+
 async fn logout(
     State(state): State<Arc<AppState>>,
     client_ip: ClientIp,
@@ -1019,7 +1187,7 @@ async fn revoke_other_sessions(
 async fn get_me(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
-) -> AppResult<Json<ApiResponse<UserProfile>>> {
+) -> AppResult<(HeaderMap, Json<ApiResponse<UserProfile>>)> {
     let user: Option<UserRow> = sqlx::query_as(
         r#"
         SELECT id, username, email, password_hash, nickname, avatar, token_version, role, disabled_at, disabled_reason, created_at, updated_at
@@ -1033,7 +1201,17 @@ async fn get_me(
     .await?;
 
     let user = user.ok_or_else(|| AppError::Unauthorized("用户不存在或登录已过期".to_string()))?;
-    Ok(ApiResponse::ok(user.into()))
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    append_session_hint_headers(
+        &mut headers,
+        auth.token_iat,
+        auth.token_exp,
+        auth.session_id.is_some(),
+        auth.used_previous_secret,
+        &state.config,
+    );
+    Ok((headers, ApiResponse::ok(user.into())))
 }
 
 async fn delete_me(

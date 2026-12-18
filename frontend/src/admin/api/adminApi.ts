@@ -113,10 +113,11 @@ export interface BackupDownloadResult {
 
 export const adminApi = {
   // Identity & Overview
-  getMe: (signal?: AbortSignal) =>
+  getMe: (signal?: AbortSignal, options?: { onResponseHeaders?: (headers: Headers) => void }) =>
     apiRequest<AdminMeResponse>('/admin/me', {
       signal,
       retryOnNetworkError: false,
+      onResponseHeaders: options?.onResponseHeaders,
     }),
 
   getOverview: (signal?: AbortSignal) =>

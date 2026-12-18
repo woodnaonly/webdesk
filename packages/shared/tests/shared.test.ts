@@ -19,6 +19,7 @@ import {
   DEFAULT_OFFICIAL_SERVER_URL,
   DIRECTORY_FALLBACK_COLORS,
   decodeJwtExp,
+  decodeJwtIat,
   decodeJwtPayload,
   deriveFaviconFromUrl,
   EXTENSION_STORAGE_KEYS,
@@ -49,6 +50,8 @@ import {
   recordActionFeedbackBadgeTimestamp,
   resolveHostPermissionTarget,
   SESSION_PRIVACY_PREFIXES,
+  shouldRefreshJwt,
+  shouldRefreshSessionWindow,
   SYSTEM_ACTIONS,
   sanitizeBookmarkFaviconUrl,
   sanitizeHttpUrl,
@@ -900,5 +903,52 @@ describe('@webdesk/shared P3: lock ordering, dedup counting, getByPrefix fallbac
       }),
       false,
     );
+  });
+
+  it('evaluates sliding JWT & session renewal thresholds accurately', () => {
+    const nowSec = 1_770_000_000;
+    const nowMs = nowSec * 1000;
+    const day = 86_400;
+
+    // Fresh 7-day token with sid -> no refresh needed
+    const freshJwt = makeFakeJwt({
+      sub: 'u1',
+      sid: 'sid-1',
+      iat: nowSec - day,
+      exp: nowSec + 6 * day,
+    });
+    assert.equal(decodeJwtIat(freshJwt), nowSec - day);
+    assert.equal(shouldRefreshJwt(freshJwt, nowMs), false);
+
+    // Past half lifetime (4 days elapsed, 3 days left) -> refresh needed
+    const halfElapsedJwt = makeFakeJwt({
+      sub: 'u1',
+      sid: 'sid-1',
+      iat: nowSec - 4 * day,
+      exp: nowSec + 3 * day,
+    });
+    assert.equal(shouldRefreshJwt(halfElapsedJwt, nowMs), true);
+
+    // Already expired -> false (handled by normal 401 expiry flow)
+    const expiredJwt = makeFakeJwt({
+      sub: 'u1',
+      sid: 'sid-1',
+      iat: nowSec - 8 * day,
+      exp: nowSec - 10,
+    });
+    assert.equal(shouldRefreshJwt(expiredJwt, nowMs), false);
+
+    // Legacy token missing `sid` -> refresh recommended to upgrade
+    const legacyJwt = makeFakeJwt({
+      sub: 'u1',
+      iat: nowSec - 60,
+      exp: nowSec + 7 * day,
+    });
+    assert.equal(shouldRefreshJwt(legacyJwt, nowMs), true);
+
+    // Web cookie window helper without iat falls back to <= 24h remaining
+    assert.equal(shouldRefreshSessionWindow(null, nowSec + 2 * day, nowMs), false);
+    assert.equal(shouldRefreshSessionWindow(null, nowSec + 12 * 3600, nowMs), true);
+    assert.equal(shouldRefreshSessionWindow(nowSec - 13 * 3600, nowSec + 11 * 3600, nowMs), true);
   });
 });

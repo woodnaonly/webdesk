@@ -18,6 +18,7 @@ pub const DEFAULT_REGISTRATION_MODE: RegistrationMode = RegistrationMode::Open;
 pub const DEFAULT_SHARE_REQUIRE_AUTH: bool = false;
 pub const DEFAULT_DIRECTORY_PROXY_REQUIRE_AUTH: bool = false;
 pub const MIN_JWT_EXPIRES_DAYS: i64 = 1;
+pub const DEFAULT_JWT_EXPIRES_DAYS: i64 = 30;
 pub const MAX_JWT_EXPIRES_DAYS: i64 = 365;
 pub const MIN_METRICS_TOKEN_BYTES: usize = 32;
 
@@ -402,11 +403,15 @@ impl AppConfig {
                     ));
                 }
                 _ => {
-                    tracing::warn!(value = %raw, "Invalid JWT_EXPIRES_DAYS env value, falling back to 7");
-                    7
+                    tracing::warn!(
+                        value = %raw,
+                        default = DEFAULT_JWT_EXPIRES_DAYS,
+                        "Invalid JWT_EXPIRES_DAYS env value, falling back to default"
+                    );
+                    DEFAULT_JWT_EXPIRES_DAYS
                 }
             },
-            _ => 7,
+            _ => DEFAULT_JWT_EXPIRES_DAYS,
         };
 
         let cookie_secure = parse_bool_strict(&get_var, "COOKIE_SECURE", false, strict_env)?;
@@ -863,7 +868,7 @@ impl Default for AppConfig {
             presets_path: resolve_default_path("../docs/presets.json", "docs/presets.json"),
             jwt_secret: Zeroizing::new(DEFAULT_DEV_JWT_SECRET.to_string()),
             jwt_secret_previous: None,
-            jwt_expires_days: 7,
+            jwt_expires_days: DEFAULT_JWT_EXPIRES_DAYS,
             cookie_secure: false,
             cors_origins: vec![
                 "http://localhost:5173".to_string(),
@@ -901,6 +906,8 @@ mod tests {
         assert!(!cfg.trust_proxy_headers);
         assert_eq!(cfg.trusted_proxies, default_trusted_proxies());
         assert_eq!(cfg.max_upload_quota_mb, 100);
+        assert_eq!(cfg.jwt_expires_days, DEFAULT_JWT_EXPIRES_DAYS);
+        assert_eq!(cfg.jwt_expires_days, 30);
         assert_eq!(cfg.allowed_extension_ids, vec![DEFAULT_EXTENSION_ID]);
         // Loopback + non-production env passes validation for local dev ergonomics
         assert!(cfg.validate_security(false).is_ok());
@@ -937,7 +944,7 @@ mod tests {
         assert!(cfg.validate_security(false).is_err());
         cfg.jwt_expires_days = 0;
         assert!(cfg.validate_security(false).is_err());
-        cfg.jwt_expires_days = 7;
+        cfg.jwt_expires_days = DEFAULT_JWT_EXPIRES_DAYS;
 
         // Short METRICS_TOKEN (< 32 bytes) in strict mode -> fail
         cfg.metrics_token = Some(Zeroizing::new("short-metrics-token".to_string()));

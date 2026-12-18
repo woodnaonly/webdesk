@@ -46,6 +46,15 @@ interface AuthBroadcastPayload {
   boundUserId: BoundUserId | null;
 }
 
+interface SessionRefreshedBroadcastPayload {
+  type: 'session-refreshed';
+  userId: string;
+  iat: number | null;
+  exp: number;
+}
+
+type AuthChannelMessage = AuthBroadcastPayload | SessionRefreshedBroadcastPayload;
+
 type MergeDesktopConfigsCoreFn =
   typeof import('../../../utils/configMergeCore.ts').mergeDesktopConfigsCore;
 
@@ -159,20 +168,46 @@ function applyMergedCrossTabDraft(params: {
  */
 export function broadcastAuthAccountChange(boundUserId: BoundUserId | null): void {
   const normalized = normalizeBoundUserId(boundUserId);
+  const payload: AuthBroadcastPayload = {
+    type: 'bound-user-change',
+    boundUserId: normalized,
+  };
   try {
     if (cloudSyncRuntime.authBroadcastChannel) {
-      cloudSyncRuntime.authBroadcastChannel.postMessage({
-        type: 'bound-user-change',
-        boundUserId: normalized,
-      } satisfies AuthBroadcastPayload);
+      cloudSyncRuntime.authBroadcastChannel.postMessage(payload);
       return;
     }
     if (typeof BroadcastChannel !== 'undefined') {
       const ch = new BroadcastChannel(AUTH_SYNC_BROADCAST_CHANNEL);
-      ch.postMessage({
-        type: 'bound-user-change',
-        boundUserId: normalized,
-      } satisfies AuthBroadcastPayload);
+      ch.postMessage(payload);
+      ch.close();
+    }
+  } catch {
+    // Ignore environments without BroadcastChannel or closed channel errors
+  }
+}
+
+/**
+ * Broadcast a silent sliding-session refresh (`iat`/`exp`) to sibling same-origin Web tabs so
+ * they update their local expiry tracking without issuing duplicate `POST /auth/refresh` requests
+ * and drop any stale in-memory Bearer token in favor of the newly refreshed HttpOnly cookie.
+ */
+export function broadcastSessionRefreshed(userId: string, iat: number | null, exp: number): void {
+  if (!userId || !Number.isFinite(exp)) return;
+  const payload: SessionRefreshedBroadcastPayload = {
+    type: 'session-refreshed',
+    userId: String(userId),
+    iat: typeof iat === 'number' && Number.isFinite(iat) ? iat : null,
+    exp,
+  };
+  try {
+    if (cloudSyncRuntime.authBroadcastChannel) {
+      cloudSyncRuntime.authBroadcastChannel.postMessage(payload);
+      return;
+    }
+    if (typeof BroadcastChannel !== 'undefined') {
+      const ch = new BroadcastChannel(AUTH_SYNC_BROADCAST_CHANNEL);
+      ch.postMessage(payload);
       ch.close();
     }
   } catch {
@@ -257,11 +292,29 @@ export function bindAuthBroadcastChannel(): void {
       maybeNodeChannel.unref();
     }
     channel.onmessage = (event: MessageEvent<unknown>) => {
-      const payload = event.data as Partial<AuthBroadcastPayload> | null;
-      if (!payload || typeof payload !== 'object' || payload.type !== 'bound-user-change') {
+      const payload = event.data as Partial<AuthChannelMessage> | null;
+      if (!payload || typeof payload !== 'object') {
         return;
       }
-      handleCrossTabBoundUserChange(normalizeBoundUserId(payload.boundUserId ?? null));
+      if (payload.type === 'bound-user-change') {
+        handleCrossTabBoundUserChange(normalizeBoundUserId(payload.boundUserId ?? null));
+        return;
+      }
+      if (
+        payload.type === 'session-refreshed' &&
+        typeof payload.userId === 'string' &&
+        payload.userId.trim() &&
+        typeof payload.exp === 'number' &&
+        Number.isFinite(payload.exp)
+      ) {
+        const iat =
+          typeof payload.iat === 'number' && Number.isFinite(payload.iat) ? payload.iat : null;
+        cloudSyncRuntime.crossTabSessionRefreshedHandler?.({
+          userId: payload.userId.trim(),
+          iat,
+          exp: payload.exp,
+        });
+      }
     };
     cloudSyncRuntime.authBroadcastChannel = channel;
   } catch {

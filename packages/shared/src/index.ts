@@ -123,9 +123,12 @@ export {
 export { detectDirectUrl } from './directUrl.ts';
 export {
   decodeJwtExp,
+  decodeJwtIat,
   decodeJwtPayload,
   isJwtExpired,
   type JwtPayloadClaims,
+  shouldRefreshJwt,
+  shouldRefreshSessionWindow,
 } from './jwt.ts';
 export {
   DIRECTORY_FALLBACK_COLORS,

@@ -2,6 +2,7 @@ use std::sync::{atomic::Ordering, Arc};
 
 use axum::{
     extract::State,
+    http::{header, HeaderMap, HeaderValue},
     routing::{delete, get, patch, post, put},
     Json, Router,
 };
@@ -221,7 +222,7 @@ pub(super) async fn record_audit<D: Serialize>(
 async fn get_admin_me(
     State(state): State<Arc<AppState>>,
     admin: AdminUser,
-) -> AppResult<Json<ApiResponse<AdminMeResponse>>> {
+) -> AppResult<(HeaderMap, Json<ApiResponse<AdminMeResponse>>)> {
     let user: UserRow = sqlx::query_as(
         r#"
         SELECT id, username, email, password_hash, nickname, avatar, token_version, role, disabled_at, disabled_reason, created_at, updated_at
@@ -235,10 +236,24 @@ async fn get_admin_me(
     .await?
     .ok_or_else(|| AppError::Unauthorized("用户不存在或登录已过期".to_string()))?;
 
-    Ok(ApiResponse::ok(AdminMeResponse {
-        user: user.into(),
-        server_version: env!("CARGO_PKG_VERSION"),
-    }))
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    crate::middleware::auth::append_session_hint_headers(
+        &mut headers,
+        admin.token_iat,
+        admin.token_exp,
+        admin.session_id.is_some(),
+        admin.used_previous_secret,
+        &state.config,
+    );
+
+    Ok((
+        headers,
+        ApiResponse::ok(AdminMeResponse {
+            user: user.into(),
+            server_version: env!("CARGO_PKG_VERSION"),
+        }),
+    ))
 }
 
 async fn get_overview(

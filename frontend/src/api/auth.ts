@@ -1,5 +1,13 @@
-import type { RevokeOtherSessionsResponse, UserSessionsResponse } from '../types/index.ts';
+import type {
+  AuthResponse,
+  RevokeOtherSessionsResponse,
+  UserSessionsResponse,
+} from '../types/index.ts';
 import { type ApiCallOptions, authApi } from './endpoints.ts';
+
+export function refreshSession(options?: ApiCallOptions): Promise<AuthResponse> {
+  return authApi.refresh(options);
+}
 
 export function getSessions(options?: ApiCallOptions): Promise<UserSessionsResponse> {
   return authApi.getSessions(options);

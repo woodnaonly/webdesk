@@ -139,6 +139,8 @@ export interface RequestOptions extends Omit<RequestInit, 'body'> {
   retryDelayMs?: number;
   /** Deduplicate concurrent identical in-flight GET requests (default: false). */
   dedupe?: boolean;
+  /** Optional observer invoked with the HTTP response headers on successful responses. */
+  onResponseHeaders?: (headers: Headers) => void;
 }
 
 export interface UploadRequestOptions {
@@ -162,6 +164,7 @@ export interface ExecuteFetchOptions {
   invalidJsonMessage?: string;
   invalidEnvelopeMessage?: string;
   sessionExpiredFallbackMessage?: string;
+  onResponseHeaders?: (headers: Headers) => void;
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -405,6 +408,7 @@ export async function executeFetch<T>(options: ExecuteFetchOptions): Promise<T> 
     sessionExpiredFallbackMessage = isEn
       ? 'Your session has expired. Please sign in again.'
       : '登录已过期，请重新登录',
+    onResponseHeaders,
   } = options;
 
   if (externalSignal?.aborted) {
@@ -437,6 +441,7 @@ export async function executeFetch<T>(options: ExecuteFetchOptions): Promise<T> 
     }
 
     if (allowEmptySuccess && (response.status === 204 || response.status === 205)) {
+      onResponseHeaders?.(response.headers);
       return undefined as T;
     }
 
@@ -489,6 +494,7 @@ export async function executeFetch<T>(options: ExecuteFetchOptions): Promise<T> 
       throw new ApiError(errMsg, response.status, errCode, errorCode);
     }
 
+    onResponseHeaders?.(response.headers);
     return payload.data;
   } finally {
     abortControl.cleanup();
@@ -505,6 +511,7 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
     retryOnNetworkError = true,
     retryDelayMs = DEFAULT_GET_RETRY_DELAY_MS,
     dedupe = false,
+    onResponseHeaders,
     ...rest
   } = options;
 
@@ -526,6 +533,7 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
         signal: attemptSignal,
         timeoutMs,
         allowEmptySuccess: true,
+        onResponseHeaders,
         fetchInit: {
           ...rest,
           body: body !== undefined ? JSON.stringify(body) : undefined,
@@ -550,6 +558,7 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
         signal: attemptSignal,
         timeoutMs,
         allowEmptySuccess: true,
+        onResponseHeaders,
         fetchInit: {
           ...rest,
           body: body !== undefined ? JSON.stringify(body) : undefined,

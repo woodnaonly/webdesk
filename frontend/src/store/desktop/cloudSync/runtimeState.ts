@@ -48,6 +48,14 @@ export type CrossTabBoundUserChangeHandler = (
   prevBoundUserId: BoundUserId | null,
 ) => void;
 
+export interface CrossTabSessionRefreshedPayload {
+  userId: string;
+  iat: number | null;
+  exp: number;
+}
+
+export type CrossTabSessionRefreshedHandler = (payload: CrossTabSessionRefreshedPayload) => void;
+
 export interface CloudSyncStoreSlice {
   boundUserId: BoundUserId | null;
   cloudSyncEnabled: boolean;
@@ -80,6 +88,7 @@ export interface CloudSyncStoreBridge {
 export const cloudSyncRuntime = {
   configConflictHandler: null as ConfigConflictHandler | null,
   crossTabBoundUserChangeHandler: null as CrossTabBoundUserChangeHandler | null,
+  crossTabSessionRefreshedHandler: null as CrossTabSessionRefreshedHandler | null,
   authStatusGetter: (() => false) as () => boolean,
   initialHydrationHandler: null as InitialHydrationRecoveryHandler | null,
   syncNotifier: null as CloudSyncNotifier | null,
@@ -154,6 +163,12 @@ export function registerCrossTabBoundUserChangeHandler(
   handler: CrossTabBoundUserChangeHandler | null,
 ): void {
   cloudSyncRuntime.crossTabBoundUserChangeHandler = handler;
+}
+
+export function registerCrossTabSessionRefreshedHandler(
+  handler: CrossTabSessionRefreshedHandler | null,
+): void {
+  cloudSyncRuntime.crossTabSessionRefreshedHandler = handler;
 }
 
 export function registerAuthStatusGetter(getter: (() => boolean) | null): void {

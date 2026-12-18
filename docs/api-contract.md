@@ -95,7 +95,7 @@ JWT 使用 **HS256** 签名，Payload 结构包含与 `users.token_version` 绑�
 | `JWT_SECRET` | 开发默认值（生产强制校验） | HS256 JWT 签名密钥；非回环 `HOST`、生产模式或 `TRUST_PROXY_HEADERS=true` 时必须为非默认值且长度 **>= 32 字节**（亦支持通过 `JWT_SECRET_FILE` 从 Docker Secrets 文件读取） |
 | `JWT_SECRET_FILE` | 空 | 可选 Docker Secrets 密钥文件路径；当 `JWT_SECRET` 未直接设置时自动读取并修剪首尾空白 |
 | `JWT_SECRET_PREVIOUS` | 空 | 可选上一代 JWT 密钥（亦支持 `JWT_SECRET_PREVIOUS_FILE`），用于密钥无停机轮换期间继续验签旧会话 Token |
-| `JWT_EXPIRES_DAYS` | `7` | Token 有效天数（合法范围 `1..=365`） |
+| `JWT_EXPIRES_DAYS` | `30` | Token 有效天数（合法范围 `1..=365`） |
 | `COOKIE_SECURE` | `false` | HTTPS 部署时设为 `true`（Docker Compose 默认 `true`；本机或局域网纯 HTTP 测试 Compose 时需设为 `false`） |
 | `CORS_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173` | 允许跨域访问的 Web 来源白名单，同时用于 Cookie 状态变更 CSRF 校验（英文逗号分隔，严禁包含 `*`；严格同源请求会自动放行） |
 | `ALLOWED_EXTENSION_IDS` | `gcjapfhfjkajhphodmbapdfgafoodajg` | 生产模式下允许跨域访问的 `chrome-extension://` / `moz-extension://` 扩展 ID 白名单（英文逗号分隔） |

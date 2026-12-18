@@ -1,4 +1,11 @@
-import { isJwtExpired } from '@webdesk/shared';
+import {
+  decodeJwtExp,
+  decodeJwtIat,
+  decodeJwtPayload,
+  isJwtExpired,
+  shouldRefreshJwt,
+  shouldRefreshSessionWindow,
+} from '@webdesk/shared';
 import { create } from 'zustand';
 import {
   ApiError,
@@ -29,8 +36,10 @@ import type {
   PendingConfigMerge,
 } from './auth/authUserActions.ts';
 import {
+  broadcastSessionRefreshed,
   isBrowserOffline,
   registerCrossTabBoundUserChangeHandler,
+  registerCrossTabSessionRefreshedHandler,
   registerInitialHydrationHandler,
   setPendingInitialHydrationState,
   type InitialHydrationResult,
@@ -64,6 +73,7 @@ export interface AuthStoreState {
 
   initAuth: () => Promise<void>;
   refreshAuth: () => Promise<void>;
+  ensureSessionFresh: (options?: { force?: boolean }) => Promise<boolean>;
   login: (req: LoginRequest) => Promise<UserProfile>;
   register: (req: RegisterRequest) => Promise<UserProfile>;
   logout: () => Promise<void>;
@@ -73,18 +83,36 @@ export interface AuthStoreState {
   clearError: () => void;
 }
 
+const SESSION_KEEP_ALIVE_INTERVAL_MS = 30 * 60 * 1000;
+const SESSION_REFRESH_RETRY_COOLDOWN_MS = 5 * 60 * 1000;
+const SESSION_EXPIRES_AT_HEADER = 'x-session-expires-at';
+const SESSION_REFRESH_HEADER = 'x-session-refresh';
+
+function parseUnixSecondsHeader(raw: string | null): number | null {
+  if (!raw) return null;
+  const parsed = Number(raw.trim());
+  return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : null;
+}
+
 interface AuthRuntimeCoordinator {
   pendingHydrationContext: PendingHydrationContext | null;
   extensionStorageSubscribed: boolean;
   isSilentAuthCheckInProgress: boolean;
   lastSessionExpiredToastAt: number;
   inFlightRefreshAuth: Promise<void> | null;
+  inFlightSessionRefresh: Promise<boolean> | null;
   inFlightCrossTabTargetUserId: BoundUserId | null;
   pendingCrossTabTargetUserId: BoundUserId | null;
   pendingCrossTabRefresh: boolean;
   inFlightInitAuth: Promise<void> | null;
   authRecoveryCleanup: (() => void) | null;
+  sessionKeepAliveCleanup: (() => void) | null;
+  sessionIatSec: number | null;
+  sessionExpSec: number | null;
+  lastSessionRefreshAttemptAt: number;
   clearAuthRecoveryListeners: () => void;
+  clearSessionKeepAliveListeners: () => void;
+  clearSessionTracking: () => void;
   clearInitialHydrationTracking: () => void;
   reset: () => void;
 }
@@ -96,17 +124,37 @@ function createAuthRuntimeCoordinator(): AuthRuntimeCoordinator {
     isSilentAuthCheckInProgress: false,
     lastSessionExpiredToastAt: 0,
     inFlightRefreshAuth: null,
+    inFlightSessionRefresh: null,
     inFlightCrossTabTargetUserId: null,
     pendingCrossTabTargetUserId: null,
     pendingCrossTabRefresh: false,
     inFlightInitAuth: null,
     authRecoveryCleanup: null,
+    sessionKeepAliveCleanup: null,
+    sessionIatSec: null,
+    sessionExpSec: null,
+    lastSessionRefreshAttemptAt: 0,
 
     clearAuthRecoveryListeners() {
       if (coordinator.authRecoveryCleanup) {
         coordinator.authRecoveryCleanup();
         coordinator.authRecoveryCleanup = null;
       }
+    },
+
+    clearSessionKeepAliveListeners() {
+      if (coordinator.sessionKeepAliveCleanup) {
+        coordinator.sessionKeepAliveCleanup();
+        coordinator.sessionKeepAliveCleanup = null;
+      }
+    },
+
+    clearSessionTracking() {
+      coordinator.clearSessionKeepAliveListeners();
+      coordinator.sessionIatSec = null;
+      coordinator.sessionExpSec = null;
+      coordinator.lastSessionRefreshAttemptAt = 0;
+      coordinator.inFlightSessionRefresh = null;
     },
 
     clearInitialHydrationTracking() {
@@ -116,6 +164,7 @@ function createAuthRuntimeCoordinator(): AuthRuntimeCoordinator {
 
     reset() {
       coordinator.clearAuthRecoveryListeners();
+      coordinator.clearSessionTracking();
       coordinator.clearInitialHydrationTracking();
       coordinator.inFlightRefreshAuth = null;
       coordinator.inFlightCrossTabTargetUserId = null;
@@ -293,6 +342,64 @@ function registerAuthRecoveryListeners(): void {
   };
 }
 
+function recordSessionTimingFromToken(token: string | null | undefined): {
+  iat: number | null;
+  exp: number | null;
+} {
+  const iat = decodeJwtIat(token);
+  const exp = decodeJwtExp(token);
+  if (exp !== null) {
+    authCoordinator.sessionIatSec = iat;
+    authCoordinator.sessionExpSec = exp;
+  }
+  return { iat, exp };
+}
+
+function registerSessionKeepAliveListeners(): void {
+  if (authCoordinator.sessionKeepAliveCleanup || typeof window === 'undefined') return;
+
+  const triggerKeepAlive = () => {
+    if (isBrowserOffline()) return;
+    const state = useAuthStore.getState();
+    if (!state.isAuthenticated) {
+      authCoordinator.clearSessionKeepAliveListeners();
+      return;
+    }
+    void state.ensureSessionFresh();
+  };
+
+  const onVisibilityChange = () => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+      triggerKeepAlive();
+    }
+  };
+  const onFocus = () => {
+    triggerKeepAlive();
+  };
+  const onOnline = () => {
+    triggerKeepAlive();
+  };
+
+  const win = window;
+  const doc = typeof document !== 'undefined' ? document : null;
+  win.addEventListener?.('focus', onFocus);
+  win.addEventListener?.('online', onOnline);
+  doc?.addEventListener?.('visibilitychange', onVisibilityChange);
+
+  const timer = setInterval(triggerKeepAlive, SESSION_KEEP_ALIVE_INTERVAL_MS);
+  const maybeNodeTimer = timer as unknown as { unref?: () => void };
+  if (typeof maybeNodeTimer.unref === 'function') {
+    maybeNodeTimer.unref();
+  }
+
+  authCoordinator.sessionKeepAliveCleanup = () => {
+    clearInterval(timer);
+    win.removeEventListener?.('focus', onFocus);
+    win.removeEventListener?.('online', onOnline);
+    doc?.removeEventListener?.('visibilitychange', onVisibilityChange);
+  };
+}
+
 export function resetAuthStoreInternalsForTests(): void {
   authCoordinator.reset();
 }
@@ -303,6 +410,14 @@ export const useAuthStore = create<AuthStoreState>((set, get) => {
     setState: set,
     clearAuthRecoveryListeners: authCoordinator.clearAuthRecoveryListeners,
     clearInitialHydrationTracking: authCoordinator.clearInitialHydrationTracking,
+    onSessionEstablished: (token: string) => {
+      recordSessionTimingFromToken(token);
+      authCoordinator.lastSessionRefreshAttemptAt = Date.now();
+      registerSessionKeepAliveListeners();
+    },
+    onSessionCleared: () => {
+      authCoordinator.clearSessionTracking();
+    },
     syncDesktopAfterAuth,
   });
 
@@ -334,6 +449,7 @@ export const useAuthStore = create<AuthStoreState>((set, get) => {
           bumpApiSessionEpoch();
           authCoordinator.clearInitialHydrationTracking();
           authCoordinator.clearAuthRecoveryListeners();
+          authCoordinator.clearSessionTracking();
           const outgoingBound = useDesktopStore.getState().boundUserId;
           if (outgoingBound !== null) {
             useDesktopStore.getState().resetAfterLogout();
@@ -360,12 +476,29 @@ export const useAuthStore = create<AuthStoreState>((set, get) => {
           useDesktopStore.getState().boundUserId !== null;
 
         authCoordinator.isSilentAuthCheckInProgress = true;
+        let headerExpiresAtSec: number | null = null;
+        let serverRecommendedRefresh = false;
         try {
-          const user = await authApi.me();
+          const user = await authApi.me({
+            onResponseHeaders: (headers) => {
+              headerExpiresAtSec = parseUnixSecondsHeader(headers.get(SESSION_EXPIRES_AT_HEADER));
+              if (headers.get(SESSION_REFRESH_HEADER)?.trim() === '1') {
+                serverRecommendedRefresh = true;
+              }
+            },
+          });
           authCoordinator.isSilentAuthCheckInProgress = false;
           authCoordinator.clearAuthRecoveryListeners();
           if (String(get().user?.id ?? '') !== String(user.id)) {
             bumpApiSessionEpoch();
+          }
+          if (tokenBeforeCheck) {
+            recordSessionTimingFromToken(tokenBeforeCheck);
+          } else if (headerExpiresAtSec !== null) {
+            if (authCoordinator.sessionExpSec !== headerExpiresAtSec) {
+              authCoordinator.sessionIatSec = null;
+            }
+            authCoordinator.sessionExpSec = headerExpiresAtSec;
           }
           set({
             user,
@@ -375,17 +508,22 @@ export const useAuthStore = create<AuthStoreState>((set, get) => {
             pendingAuthRecovery: false,
             error: null,
           });
+          registerSessionKeepAliveListeners();
           await syncDesktopAfterAuth(
             user,
             (pending) => set({ pendingMerge: pending }),
             (pendingHydration) => set({ pendingInitialHydration: pendingHydration }),
           );
           syncExtensionMetadata(useDesktopStore.getState().pages, user);
+          if (serverRecommendedRefresh) {
+            void get().ensureSessionFresh({ force: true });
+          }
         } catch (err) {
           authCoordinator.isSilentAuthCheckInProgress = false;
           authCoordinator.clearInitialHydrationTracking();
           if (err instanceof ApiError && err.status === 401) {
             authCoordinator.clearAuthRecoveryListeners();
+            authCoordinator.clearSessionTracking();
             setAuthToken(null);
             bumpApiSessionEpoch();
             if (hadPriorSession) {
@@ -438,6 +576,7 @@ export const useAuthStore = create<AuthStoreState>((set, get) => {
           }
 
           authCoordinator.clearAuthRecoveryListeners();
+          authCoordinator.clearSessionTracking();
           syncExtensionMetadata(useDesktopStore.getState().pages, null);
           useDesktopStore.getState().setCloudSyncEnabled(false);
           set({
@@ -468,6 +607,84 @@ export const useAuthStore = create<AuthStoreState>((set, get) => {
       return task;
     },
 
+    ensureSessionFresh: async (options) => {
+      const state = get();
+      if (!state.isAuthenticated || !state.user || isBrowserOffline()) {
+        return false;
+      }
+      if (authCoordinator.inFlightSessionRefresh) {
+        return authCoordinator.inFlightSessionRefresh;
+      }
+
+      const force = Boolean(options?.force);
+      const nowMs = Date.now();
+      if (!force) {
+        if (
+          nowMs - authCoordinator.lastSessionRefreshAttemptAt <
+          SESSION_REFRESH_RETRY_COOLDOWN_MS
+        ) {
+          return false;
+        }
+        const currentToken = getAuthToken();
+        const needsRefresh = currentToken
+          ? shouldRefreshJwt(currentToken, nowMs)
+          : shouldRefreshSessionWindow(
+              authCoordinator.sessionIatSec,
+              authCoordinator.sessionExpSec,
+              nowMs,
+            );
+        if (!needsRefresh) {
+          return false;
+        }
+      }
+
+      const expectedUserId = String(state.user.id);
+      const hadMemoryTokenBefore = Boolean(getAuthToken());
+      authCoordinator.lastSessionRefreshAttemptAt = nowMs;
+
+      const task = (async (): Promise<boolean> => {
+        try {
+          const res = await authApi.refresh();
+          const latest = get();
+          if (!latest.isAuthenticated || String(latest.user?.id ?? '') !== expectedUserId) {
+            return false;
+          }
+          if (String(res.user.id) !== expectedUserId) {
+            return false;
+          }
+
+          const { iat, exp } = recordSessionTimingFromToken(res.token);
+          if (isChromeExtension()) {
+            setAuthToken(res.token);
+          } else {
+            // Keep cookie-only Web tabs free of stale in-memory Bearer tokens; only update
+            // tabs that already held an in-memory token from initial login.
+            if (hadMemoryTokenBefore || getAuthToken()) {
+              setAuthToken(res.token);
+            }
+            if (exp !== null) {
+              broadcastSessionRefreshed(res.user.id, iat, exp);
+            }
+          }
+
+          set({ user: res.user });
+          syncExtensionMetadata(useDesktopStore.getState().pages, res.user);
+          return true;
+        } catch {
+          // 401 is handled globally by client.ts (`notifySessionExpired`);
+          // 404/405 (legacy server) and transient 429/5xx/network errors fail silently.
+          return false;
+        }
+      })().finally(() => {
+        if (authCoordinator.inFlightSessionRefresh === task) {
+          authCoordinator.inFlightSessionRefresh = null;
+        }
+      });
+
+      authCoordinator.inFlightSessionRefresh = task;
+      return task;
+    },
+
     initAuth: async () => {
       if (get().isInitialized) return;
       if (authCoordinator.inFlightInitAuth) {
@@ -484,6 +701,7 @@ export const useAuthStore = create<AuthStoreState>((set, get) => {
               if (!token && (get().isAuthenticated || get().pendingAuthRecovery)) {
                 authCoordinator.clearInitialHydrationTracking();
                 authCoordinator.clearAuthRecoveryListeners();
+                authCoordinator.clearSessionTracking();
                 useDesktopStore.getState().resetAfterLogout();
                 syncExtensionMetadata(useDesktopStore.getState().pages, null);
                 set({
@@ -495,6 +713,17 @@ export const useAuthStore = create<AuthStoreState>((set, get) => {
                 });
               } else if (token && !get().isAuthenticated) {
                 void get().refreshAuth();
+              } else if (token && get().isAuthenticated) {
+                const payload = decodeJwtPayload(token);
+                const sub =
+                  typeof payload?.sub === 'string'
+                    ? payload.sub.trim()
+                    : typeof payload?.sub === 'number' && Number.isFinite(payload.sub)
+                      ? String(payload.sub)
+                      : null;
+                if (!sub || sub === String(get().user?.id ?? '')) {
+                  recordSessionTimingFromToken(token);
+                }
               }
             },
             onAuthStorageModeChange: (mode) => {
@@ -506,6 +735,7 @@ export const useAuthStore = create<AuthStoreState>((set, get) => {
                 if (hasBoundSession) {
                   authCoordinator.clearInitialHydrationTracking();
                   authCoordinator.clearAuthRecoveryListeners();
+                  authCoordinator.clearSessionTracking();
                   useDesktopStore.getState().resetAfterLogout({ purgeAccountData: true });
                   syncExtensionMetadata(useDesktopStore.getState().pages, null);
                   set({
@@ -575,6 +805,7 @@ registerAuthStatusGetter(() => useAuthStore.getState().isAuthenticated);
 registerCrossTabBoundUserChangeHandler((nextBoundUserId) => {
   authCoordinator.clearInitialHydrationTracking();
   authCoordinator.clearAuthRecoveryListeners();
+  authCoordinator.clearSessionTracking();
   bumpApiSessionEpoch();
 
   if (nextBoundUserId === null) {
@@ -617,6 +848,23 @@ registerCrossTabBoundUserChangeHandler((nextBoundUserId) => {
   }
 });
 
+registerCrossTabSessionRefreshedHandler((payload) => {
+  const authState = useAuthStore.getState();
+  if (!authState.isAuthenticated || String(authState.user?.id ?? '') !== String(payload.userId)) {
+    return;
+  }
+  if (authCoordinator.sessionExpSec === null || payload.exp >= authCoordinator.sessionExpSec) {
+    authCoordinator.sessionIatSec = payload.iat;
+    authCoordinator.sessionExpSec = payload.exp;
+    authCoordinator.lastSessionRefreshAttemptAt = Date.now();
+  }
+  // In Web mode, drop any stale in-memory Bearer token held from an earlier login so subsequent
+  // requests use the newly refreshed shared HttpOnly cookie instead of an older Bearer token.
+  if (!isChromeExtension() && getAuthToken()) {
+    setAuthToken(null);
+  }
+});
+
 registerInitialHydrationHandler(async () => {
   const authState = useAuthStore.getState();
   if (!authState.isAuthenticated || !authState.user) {
@@ -647,6 +895,7 @@ registerSessionExpiredHandler((message) => {
 
   authCoordinator.clearInitialHydrationTracking();
   authCoordinator.clearAuthRecoveryListeners();
+  authCoordinator.clearSessionTracking();
   setAuthToken(null);
   if (hasBoundSession) {
     useDesktopStore.getState().resetAfterLogout({ preserveCloudDirty: true });

@@ -165,21 +165,56 @@ pub fn verify_jwt(token: &str, secret: &str) -> AppResult<Claims> {
 }
 
 /// Verify an HS256 JWT against `primary_secret`, falling back to `previous_secret` during key rotation.
-pub fn verify_jwt_with_fallback(
+/// Returns `(claims, used_previous_secret)` so callers can proactively re-sign rotated tokens.
+pub fn verify_jwt_with_fallback_meta(
     token: &str,
     primary_secret: &str,
     previous_secret: Option<&str>,
-) -> AppResult<Claims> {
+) -> AppResult<(Claims, bool)> {
     match verify_jwt(token, primary_secret) {
-        Ok(claims) => Ok(claims),
+        Ok(claims) => Ok((claims, false)),
         Err(primary_err) => {
             if let Some(prev) = previous_secret.filter(|p| !p.is_empty() && *p != primary_secret) {
-                verify_jwt(token, prev).or(Err(primary_err))
+                verify_jwt(token, prev)
+                    .map(|claims| (claims, true))
+                    .or(Err(primary_err))
             } else {
                 Err(primary_err)
             }
         }
     }
+}
+
+/// Verify an HS256 JWT against `primary_secret`, falling back to `previous_secret` during key rotation.
+pub fn verify_jwt_with_fallback(
+    token: &str,
+    primary_secret: &str,
+    previous_secret: Option<&str>,
+) -> AppResult<Claims> {
+    verify_jwt_with_fallback_meta(token, primary_secret, previous_secret).map(|(claims, _)| claims)
+}
+
+/// Determine whether a validated JWT should be silently refreshed via `POST /api/v1/auth/refresh`:
+/// - Always recommend refresh when signed with `JWT_SECRET_PREVIOUS` (completes secret rotation)
+///   or when missing a modern `sid` session claim (upgrades legacy tokens).
+/// - Otherwise recommend refresh once the token has passed half its lifetime (`remaining <= ttl / 2`)
+///   or is within 24 hours of expiring (for multi-day tokens).
+pub fn should_refresh_jwt_claims(
+    iat: u64,
+    exp: u64,
+    now_secs: u64,
+    max_age_secs: i64,
+    has_session_id: bool,
+    used_previous_secret: bool,
+) -> bool {
+    if used_previous_secret || !has_session_id {
+        return true;
+    }
+    let remaining = exp.saturating_sub(now_secs);
+    let configured_ttl = max_age_secs.max(1) as u64;
+    let token_ttl = if exp > iat { exp - iat } else { configured_ttl };
+    let effective_ttl = token_ttl.min(configured_ttl).max(1);
+    remaining <= effective_ttl / 2 || (effective_ttl > 86_400 && remaining <= 86_400)
 }
 
 #[cfg(test)]

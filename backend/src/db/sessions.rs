@@ -143,6 +143,43 @@ pub async fn is_session_active_tx(
     Ok(exists != 0)
 }
 
+/// Extend an active, non-revoked session's sliding `expires_at` and refresh its metadata
+/// (`last_seen_at`, `ip_prefix`, `device_label`, `user_agent`) inside a `BEGIN IMMEDIATE` transaction.
+/// Returns `true` if the session was active and updated, or `false` if already revoked/expired/missing.
+#[allow(clippy::too_many_arguments)]
+pub async fn refresh_user_session_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    session_id: &str,
+    user_id: &str,
+    device_label: &str,
+    user_agent: &str,
+    ip_prefix: &str,
+    now_str: &str,
+    new_expires_at: &str,
+) -> Result<bool, sqlx::Error> {
+    let res = sqlx::query(
+        r#"
+        UPDATE user_sessions
+        SET expires_at = CASE WHEN expires_at < ?1 THEN ?1 ELSE expires_at END,
+            last_seen_at = CASE WHEN last_seen_at < ?2 THEN ?2 ELSE last_seen_at END,
+            ip_prefix = ?3,
+            device_label = CASE WHEN ?4 != '' THEN ?4 ELSE device_label END,
+            user_agent = CASE WHEN ?5 != '' THEN ?5 ELSE user_agent END
+        WHERE id = ?6 AND user_id = ?7 AND revoked_at IS NULL AND expires_at > ?2
+        "#,
+    )
+    .bind(new_expires_at)
+    .bind(now_str)
+    .bind(ip_prefix)
+    .bind(device_label)
+    .bind(user_agent)
+    .bind(session_id)
+    .bind(user_id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(res.rows_affected() == 1)
+}
+
 /// Flush a coalesced batch of `(session_id, last_seen_rfc3339)` updates in a single `BEGIN IMMEDIATE`
 /// transaction so read-only GET requests never contend on the single-writer SQLite pool.
 pub async fn batch_update_session_last_seen(

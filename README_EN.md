@@ -142,7 +142,7 @@ Ready-to-use production operations templates:
 | `PRESETS_PATH` | `../docs/presets.json` (optional) | No | Optional external presets JSON override; falls back to compile-time embedded `docs/presets.json` |
 | `JWT_SECRET` | *(empty)* | **Yes** | HS256 JWT signing secret (>= 32 bytes; also supports `JWT_SECRET_FILE`) |
 | `JWT_SECRET_FILE` / `JWT_SECRET_PREVIOUS` | *(empty)* | No | Docker Secrets file path (`*_FILE`) and previous key (`*_PREVIOUS` / `*_PREVIOUS_FILE`) for zero-downtime key rotation |
-| `JWT_EXPIRES_DAYS` | `7` | No | JWT session lifetime in days (`1..=365`) |
+| `JWT_EXPIRES_DAYS` | `30` | No | JWT session lifetime in days (`1..=365`) |
 | `COOKIE_SECURE` | `true` | Rec. | Keep `true` under HTTPS; set `false` for plain HTTP local testing |
 | `CORS_ORIGINS` | `http://localhost:3000,http://127.0.0.1:3000` | Rec. | Allowed Web origins for CORS & Cookie CSRF (wildcard `*` forbidden; strict same-origin is allowed automatically) |
 | `ALLOWED_EXTENSION_IDS` | `gcjapfhfjkajhphodmbapdfgafoodajg` | No | Comma-separated allowed browser extension IDs |

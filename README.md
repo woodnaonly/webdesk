@@ -148,7 +148,7 @@ DOCKER_TARGET=runtime-rootless docker compose -f docker-compose.yml -f docker-co
 | `PRESETS_PATH` | `../docs/presets.json`（可选覆盖） | 否 | 可选预置数据 JSON 覆盖路径；未设置或文件不存在时使用编译期内嵌的 `docs/presets.json` |
 | `JWT_SECRET` | 无 | **是** | HS256 JWT 签名密钥（>= 32 字节；也支持 `JWT_SECRET_FILE`） |
 | `JWT_SECRET_FILE` / `JWT_SECRET_PREVIOUS` | 空 | 否 | Docker Secrets 密钥文件路径（`*_FILE`）与上一代轮换密钥（`*_PREVIOUS` / `*_PREVIOUS_FILE`） |
-| `JWT_EXPIRES_DAYS` | `7` | 否 | JWT 会话有效天数（`1..=365`） |
+| `JWT_EXPIRES_DAYS` | `30` | 否 | JWT 会话有效天数（`1..=365`） |
 | `COOKIE_SECURE` | `true`（Compose） | 推荐 | HTTPS 公网部署保持 `true`；纯 HTTP 调试需设为 `false` |
 | `CORS_ORIGINS` | `http://localhost:3000,http://127.0.0.1:3000` | 推荐 | 允许跨域与 Cookie CSRF 校验的 Web 来源白名单（逗号分隔，禁止 `*`；严格同源自动放行） |
 | `ALLOWED_EXTENSION_IDS` | `gcjapfhfjkajhphodmbapdfgafoodajg` | 否 | 允许跨域访问的浏览器扩展 ID 白名单（英文逗号分隔） |

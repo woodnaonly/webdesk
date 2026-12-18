@@ -1051,3 +1051,215 @@ fn v21_dto_validators_enforce_due_date_bang_description_profiles_and_rss_url() {
     }));
     assert!(rss_bad.validate().is_err());
 }
+
+#[tokio::test]
+async fn auth_sliding_session_refresh_extends_expiry_preserves_sid_and_rejects_revoked() {
+    let server = TestServer::spawn_default().await;
+    let client = reqwest::Client::new();
+
+    // 1. Register user -> creates tracked session with `sid`
+    let (token, _cookie_pair, user_id) = register_user(
+        &client,
+        &server.base_url,
+        "slider_alice",
+        "slider_alice@example.com",
+    )
+    .await;
+    let initial_claims =
+        webdesk_backend::crypto::verify_jwt(&token, server.state.config.jwt_secret.as_str())
+            .expect("verify initial JWT");
+    let sid = initial_claims
+        .sid
+        .clone()
+        .expect("new session token must carry sid");
+
+    // Fresh token (< half lifetime) should expose X-Session-Expires-At without X-Session-Refresh
+    let fresh_me = client
+        .get(format!("{}/api/v1/user/me", server.base_url))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fresh_me.status(), 200);
+    assert!(fresh_me.headers().get("x-session-expires-at").is_some());
+    assert!(fresh_me.headers().get("x-session-refresh").is_none());
+
+    // 2. Simulate an aging token (> half of 7-day lifetime elapsed) with the same `sid`
+    let now = Utc::now();
+    let aging_iat = (now - ChronoDuration::days(5)).timestamp().max(0) as u64;
+    let aging_exp = (now + ChronoDuration::days(2)).timestamp().max(0) as u64;
+    let old_db_expires_at = format_utc_rfc3339(now + ChronoDuration::days(2));
+    sqlx::query("UPDATE user_sessions SET expires_at = ?1 WHERE id = ?2")
+        .bind(&old_db_expires_at)
+        .bind(&sid)
+        .execute(&server.state.db)
+        .await
+        .unwrap();
+    server.state.invalidate_session_cache(&sid).await;
+    // Clear revocation tombstone planted by invalidate_session_cache for test setup
+    server.state.session_cache.write().await.remove(&sid);
+
+    let aging_claims = webdesk_backend::crypto::Claims {
+        sub: user_id.clone(),
+        username: "slider_alice".to_string(),
+        iat: aging_iat,
+        exp: aging_exp,
+        ver: initial_claims.ver,
+        sid: Some(sid.clone()),
+    };
+    let aging_token = jsonwebtoken::encode(
+        &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+        &aging_claims,
+        &jsonwebtoken::EncodingKey::from_secret(server.state.config.jwt_secret.as_bytes()).unwrap(),
+    )
+    .unwrap();
+
+    let aging_me = client
+        .get(format!("{}/api/v1/user/me", server.base_url))
+        .bearer_auth(&aging_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(aging_me.status(), 200);
+    assert_eq!(
+        aging_me
+            .headers()
+            .get("x-session-refresh")
+            .and_then(|v| v.to_str().ok()),
+        Some("1")
+    );
+
+    // 3. Refresh via Bearer token -> reuses same `sid`, extends DB expires_at & JWT exp, sets cookie
+    let refresh_res = client
+        .post(format!("{}/api/v1/auth/refresh", server.base_url))
+        .bearer_auth(&aging_token)
+        .header("user-agent", "Mozilla/5.0 Chrome/130.0.0.0 Windows")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refresh_res.status(), 200);
+    assert_eq!(
+        refresh_res
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let set_cookie = refresh_res
+        .headers()
+        .get("set-cookie")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(set_cookie.contains("webdesk_token="));
+
+    let refresh_body: Value = refresh_res.json().await.unwrap();
+    let refreshed_token = refresh_body["data"]["token"]
+        .as_str()
+        .expect("refreshed token")
+        .to_string();
+    let refreshed_claims = webdesk_backend::crypto::verify_jwt(
+        &refreshed_token,
+        server.state.config.jwt_secret.as_str(),
+    )
+    .expect("verify refreshed JWT");
+    assert_eq!(
+        refreshed_claims.sid.as_deref(),
+        Some(sid.as_str()),
+        "sliding refresh must preserve existing session ID"
+    );
+    assert!(
+        refreshed_claims.exp > aging_exp + 25 * 86_400,
+        "refreshed JWT exp must extend close to full default 30-day window"
+    );
+
+    let (session_count, db_expires_after): (i64, String) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM user_sessions WHERE user_id = ?1 AND revoked_at IS NULL), expires_at FROM user_sessions WHERE id = ?2",
+    )
+    .bind(&user_id)
+    .bind(&sid)
+    .fetch_one(&server.state.db)
+    .await
+    .unwrap();
+    assert_eq!(session_count, 1, "must not duplicate device session rows");
+    assert!(
+        db_expires_after > old_db_expires_at,
+        "DB session expires_at must be extended"
+    );
+
+    // 4. Cookie-based refresh enforces CSRF origin check (fail-closed without Origin/Referer)
+    let cookie_header = format!("webdesk_token={refreshed_token}");
+    let csrf_rejected = client
+        .post(format!("{}/api/v1/auth/refresh", server.base_url))
+        .header("cookie", &cookie_header)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(csrf_rejected.status(), 403);
+
+    let cookie_ok = client
+        .post(format!("{}/api/v1/auth/refresh", server.base_url))
+        .header("cookie", &cookie_header)
+        .header("origin", &server.base_url)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cookie_ok.status(), 200);
+
+    // 5. Legacy JWT without `sid` is recommended for refresh and seamlessly upgraded to a tracked session
+    let legacy_token = webdesk_backend::crypto::sign_jwt_with_version(
+        &user_id,
+        "slider_alice",
+        initial_claims.ver,
+        server.state.config.jwt_secret.as_str(),
+        server.state.config.jwt_expires_days,
+    )
+    .unwrap();
+    let legacy_me = client
+        .get(format!("{}/api/v1/user/me", server.base_url))
+        .bearer_auth(&legacy_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(legacy_me.status(), 200);
+    assert_eq!(
+        legacy_me
+            .headers()
+            .get("x-session-refresh")
+            .and_then(|v| v.to_str().ok()),
+        Some("1")
+    );
+    let upgraded_res = client
+        .post(format!("{}/api/v1/auth/refresh", server.base_url))
+        .bearer_auth(&legacy_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(upgraded_res.status(), 200);
+    let upgraded_body: Value = upgraded_res.json().await.unwrap();
+    let upgraded_claims = webdesk_backend::crypto::verify_jwt(
+        upgraded_body["data"]["token"].as_str().unwrap(),
+        server.state.config.jwt_secret.as_str(),
+    )
+    .unwrap();
+    assert!(
+        upgraded_claims.sid.is_some(),
+        "legacy token refresh must upgrade to a tracked sid"
+    );
+
+    // 6. Revoked session MUST be rejected on /auth/refresh
+    let logout_res = client
+        .post(format!("{}/api/v1/auth/logout", server.base_url))
+        .bearer_auth(&refreshed_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logout_res.status(), 200);
+
+    let revoked_refresh = client
+        .post(format!("{}/api/v1/auth/refresh", server.base_url))
+        .bearer_auth(&refreshed_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoked_refresh.status(), 401);
+}

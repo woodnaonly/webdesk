@@ -49,6 +49,7 @@ import {
 } from '../src/utils/accountStorage.ts';
 import {
   EXT_STORAGE_KEYS,
+  getAuthToken,
   setAuthToken,
   type PendingExtensionBookmark,
 } from '../src/utils/extensionBridge.ts';
@@ -971,5 +972,148 @@ describe('7. applyPendingExtensionBookmark sync persistence & strict security va
       'https://docs.example.com/favicon.ico',
     );
     assert.equal(getFaviconUrl('javascript:alert(1)'), '');
+  });
+});
+
+describe('5. Sliding session auto-refresh across Web Cookie & Extension Bearer modes', () => {
+  it('silently refreshes Web cookie session when /user/me returns X-Session-Refresh: 1 without leaking memory token', async () => {
+    installMockBrowserEnv();
+    delete globalRecord.chrome;
+    setMockNavigatorOnline(true);
+
+    const mockUser: UserProfile = {
+      id: 'u-web-refresh',
+      username: 'webuser',
+      email: null,
+      nickname: 'Web User',
+      avatar: null,
+      createdAt: '2026-01-01T00:00:00Z',
+    };
+    const refreshedJwt = createUnsignedJwt(7 * 86_400);
+    let refreshCalls = 0;
+
+    globalThis.fetch = async (input, init) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.endsWith('/api/v1/user/me')) {
+        return new Response(JSON.stringify({ code: 0, data: mockUser, message: 'ok' }), {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Session-Expires-At': String(Math.floor(Date.now() / 1000) + 2 * 86_400),
+            'X-Session-Refresh': '1',
+          },
+        });
+      }
+      if (url.endsWith('/api/v1/config')) {
+        return jsonResponse(200, {
+          code: 0,
+          data: {
+            config: createDefaultDesktopConfig(),
+            version: 1,
+            isDefault: true,
+            updatedAt: '2026-12-08T00:00:00Z',
+          },
+          message: 'ok',
+        });
+      }
+      if (method === 'POST' && url.endsWith('/api/v1/auth/refresh')) {
+        refreshCalls += 1;
+        return jsonResponse(200, {
+          code: 0,
+          data: { token: refreshedJwt, user: { ...mockUser, nickname: 'Web User Fresh' } },
+          message: 'ok',
+        });
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    };
+
+    await useAuthStore.getState().initAuth();
+    await new Promise((r) => setTimeout(r, 30));
+
+    assert.equal(refreshCalls, 1, 'must silently call POST /api/v1/auth/refresh');
+    assert.equal(useAuthStore.getState().isAuthenticated, true);
+    assert.equal(useAuthStore.getState().user?.nickname, 'Web User Fresh');
+    assert.equal(
+      getAuthToken(),
+      null,
+      'cookie-only Web tab must remain free of in-memory Bearer token after silent refresh',
+    );
+  });
+
+  it('silently refreshes Extension Bearer token into chrome.storage.local and ignores legacy 404 safely', async () => {
+    installMockBrowserEnv();
+    const agingToken = createUnsignedJwt(2 * 86_400);
+    const freshToken = createUnsignedJwt(7 * 86_400);
+    const { localMap } = installMockChromeExtension({
+      [EXT_STORAGE_KEYS.SERVER_URL]: 'https://webdesk.dyos.top',
+      [EXT_STORAGE_KEYS.AUTH_TOKEN]: agingToken,
+    });
+    setMockNavigatorOnline(true);
+
+    const mockUser: UserProfile = {
+      id: 'u-ext-refresh',
+      username: 'extuser',
+      email: null,
+      nickname: 'Ext User',
+      avatar: null,
+      createdAt: '2026-01-01T00:00:00Z',
+    };
+
+    let refreshMode: 'ok' | 'legacy404' = 'ok';
+    let refreshCalls = 0;
+
+    globalThis.fetch = async (input, init) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.endsWith('/api/v1/user/me')) {
+        return new Response(JSON.stringify({ code: 0, data: mockUser, message: 'ok' }), {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Session-Expires-At': String(Math.floor(Date.now() / 1000) + 2 * 86_400),
+            'X-Session-Refresh': '1',
+          },
+        });
+      }
+      if (url.endsWith('/api/v1/config')) {
+        return jsonResponse(200, {
+          code: 0,
+          data: {
+            config: createDefaultDesktopConfig(),
+            version: 1,
+            isDefault: true,
+            updatedAt: '2026-12-08T00:00:00Z',
+          },
+          message: 'ok',
+        });
+      }
+      if (method === 'POST' && url.endsWith('/api/v1/auth/refresh')) {
+        refreshCalls += 1;
+        if (refreshMode === 'legacy404') {
+          return jsonResponse(404, { code: 404, message: 'Not Found' });
+        }
+        return jsonResponse(200, {
+          code: 0,
+          data: { token: freshToken, user: mockUser },
+          message: 'ok',
+        });
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    };
+
+    await useAuthStore.getState().initAuth();
+    await new Promise((r) => setTimeout(r, 30));
+
+    assert.equal(refreshCalls, 1);
+    assert.equal(getAuthToken(), freshToken);
+    assert.equal(localMap.get(EXT_STORAGE_KEYS.AUTH_TOKEN), freshToken);
+
+    // Forced refresh against a legacy server returning 404 must NOT log out the user
+    refreshMode = 'legacy404';
+    const refreshed = await useAuthStore.getState().ensureSessionFresh({ force: true });
+    assert.equal(refreshed, false);
+    assert.equal(useAuthStore.getState().isAuthenticated, true);
+    assert.equal(getAuthToken(), freshToken);
   });
 });

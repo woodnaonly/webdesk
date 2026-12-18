@@ -41,6 +41,8 @@ export interface AuthActionContext {
   }) => void;
   clearAuthRecoveryListeners: () => void;
   clearInitialHydrationTracking: () => void;
+  onSessionEstablished: (token: string) => void;
+  onSessionCleared: () => void;
   syncDesktopAfterAuth: (
     user: UserProfile,
     setPendingMerge: (pending: PendingConfigMerge | null) => void,
@@ -57,6 +59,7 @@ export async function runLoginAction(
     const res = await authApi.login(req);
     ctx.clearAuthRecoveryListeners();
     setAuthToken(res.token);
+    ctx.onSessionEstablished(res.token);
     bumpApiSessionEpoch();
     ctx.setState({
       user: res.user,
@@ -90,6 +93,7 @@ export async function runRegisterAction(
     const res = await authApi.register(req);
     ctx.clearAuthRecoveryListeners();
     setAuthToken(res.token);
+    ctx.onSessionEstablished(res.token);
     bumpApiSessionEpoch();
     ctx.setState({
       user: res.user,
@@ -122,6 +126,7 @@ export async function runLogoutAction(ctx: AuthActionContext): Promise<void> {
   }
   ctx.clearInitialHydrationTracking();
   ctx.clearAuthRecoveryListeners();
+  ctx.onSessionCleared();
   const outgoingUserId = ctx.getState().user?.id ?? useDesktopStore.getState().boundUserId;
   setAuthToken(null);
   bumpApiSessionEpoch();
@@ -148,6 +153,7 @@ export async function runDeleteAccountAction(
     await authApi.deleteAccount(currentPassword);
     ctx.clearInitialHydrationTracking();
     ctx.clearAuthRecoveryListeners();
+    ctx.onSessionCleared();
     const outgoingUserId = ctx.getState().user?.id ?? useDesktopStore.getState().boundUserId;
     setAuthToken(null);
     bumpApiSessionEpoch();

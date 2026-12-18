@@ -53,6 +53,7 @@ export interface ApiCallOptions {
   signal?: AbortSignal;
   timeoutMs?: number;
   dedupe?: boolean;
+  onResponseHeaders?: (headers: Headers) => void;
 }
 
 // ============================================================================
@@ -82,11 +83,19 @@ export const authApi = {
     apiRequest<AuthResponse>('/auth/register', { method: 'POST', body: req }),
   login: (req: LoginRequest) =>
     apiRequest<AuthResponse>('/auth/login', { method: 'POST', body: req }),
+  refresh: (options?: ApiCallOptions) =>
+    apiRequest<AuthResponse>('/auth/refresh', {
+      method: 'POST',
+      signal: options?.signal,
+      timeoutMs: options?.timeoutMs,
+      onResponseHeaders: options?.onResponseHeaders,
+    }),
   logout: () => apiRequest<{ loggedOut: boolean }>('/auth/logout', { method: 'POST' }),
   me: (options?: ApiCallOptions) =>
     apiRequest<UserProfile>('/user/me', {
       signal: options?.signal,
       timeoutMs: options?.timeoutMs,
+      onResponseHeaders: options?.onResponseHeaders,
     }),
   updateProfile: (req: UpdateProfileRequest) =>
     apiRequest<UserProfile>('/user/profile', { method: 'PUT', body: req }),
