@@ -6,7 +6,7 @@ description = "WebDesk Cloud Desktop backend (Axum + Tokio + SQLx + SQLite)"
 
 [dependencies]
 axum = { version = "0.8", features = ["multipart"] }
-axum-extra = { version = "0.10", features = ["cookie"] }
+axum-extra = { version = "0.12", features = ["cookie"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "fs", "io-util", "signal"] }
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "chrono", "uuid", "macros"] }
 serde = { version = "1", features = ["derive"] }
