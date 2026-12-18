@@ -20,7 +20,7 @@ catalog:
   '@types/react-dom': '^19.1.5'
   '@vitejs/plugin-react': '^4.5.0'
   clsx: '^2.1.1'
-  happy-dom: '^17.6.3'
+  happy-dom: '^21.0.4'
   lucide-react: '^0.511.0'
   qrcode: '^1.5.4'
   react: '^19.1.0'
