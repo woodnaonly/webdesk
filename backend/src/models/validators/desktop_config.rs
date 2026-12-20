@@ -735,6 +735,7 @@ mod tests {
                     "scrollSwitchPage": true,
                     "showPageIndicator": true,
                     "showAdvancedSettings": true,
+                    "freeSnapToGrid": false,
                     "potatoMode": "auto",
                     "customFontFamily": "LXGW WenKai",
                     "customFontUrl": "https://cdn.example.com/lxgw.woff2",
@@ -785,6 +786,7 @@ mod tests {
             roundtrip["settings"]["layout"]["showAdvancedSettings"],
             true
         );
+        assert_eq!(roundtrip["settings"]["layout"]["freeSnapToGrid"], false);
         assert_eq!(roundtrip["settings"]["layout"]["potatoMode"], "auto");
         assert_eq!(
             roundtrip["settings"]["layout"]["customFontFamily"],

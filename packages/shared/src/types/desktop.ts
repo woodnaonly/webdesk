@@ -277,6 +277,8 @@ export interface LayoutSettings {
   scrollSwitchPage: boolean;
   showPageIndicator: boolean;
   showAdvancedSettings?: boolean;
+  /** Snap free-layout cards to full/half desktop grid cells (defaults to true) */
+  freeSnapToGrid?: boolean;
   potatoMode?: PotatoModePref;
   customFontFamily?: string;
   customFontUrl?: string;

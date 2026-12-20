@@ -939,6 +939,7 @@ export function sanitizeLayoutSettings(
     ...(typeof src.showAdvancedSettings === 'boolean'
       ? { showAdvancedSettings: src.showAdvancedSettings }
       : {}),
+    ...(typeof src.freeSnapToGrid === 'boolean' ? { freeSnapToGrid: src.freeSnapToGrid } : {}),
     ...(potatoMode !== undefined ? { potatoMode } : {}),
     ...(customFontFamily !== undefined ? { customFontFamily } : {}),
     ...(customFontUrl !== undefined ? { customFontUrl } : {}),

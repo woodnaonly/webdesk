@@ -3,6 +3,7 @@ import type { FreePosition, PageLayoutMode } from '@/types';
 import {
   FREE_NARROW_BREAKPOINT_PX,
   captureCurrentGridDomFreePositions,
+  computeAlignedFreeGridPositions,
   computeSimulatedGridPositions,
   measureSystemKeepoutObstacles,
 } from '@/utils/freeLayout';
@@ -88,4 +89,49 @@ export function resetPageFreeLayoutToGrid(pageIndex: number): boolean {
 
   state.resetPageFreeLayout(pageIndex, nextPositions);
   return true;
+}
+
+/**
+ * Snap every item on a free-layout page in-place to the nearest full/half grid coordinate
+ * without resetting cards back into a centered layout. Returns the number of cards moved.
+ */
+export function alignPageFreeLayoutToGrid(pageIndex: number): number {
+  const state = useDesktopStore.getState();
+  const page = state.pages[pageIndex];
+  if (!page || page.items.length === 0) return 0;
+
+  const viewport = getCurrentViewport();
+  const systemObstacles = measureSystemKeepoutObstacles();
+  const nextPositions = computeAlignedFreeGridPositions({
+    items: page.items,
+    viewport,
+    iconSettings: state.settings.icon,
+    textScale: state.settings.color?.textScale,
+    systemObstacles,
+  });
+
+  let changedCount = 0;
+  for (const item of page.items) {
+    const nextPos = nextPositions[item.id];
+    if (!nextPos) continue;
+    if (
+      !item.freePos ||
+      item.freePos.anchor !== nextPos.anchor ||
+      item.freePos.x !== nextPos.x ||
+      item.freePos.y !== nextPos.y
+    ) {
+      changedCount += 1;
+    }
+  }
+
+  if (changedCount === 0) {
+    return 0;
+  }
+
+  const pageLabel = page.name || `第 ${pageIndex + 1} 页`;
+  state.updatePageItemsFreePositions(pageIndex, nextPositions, {
+    undoLabel: `对齐「${pageLabel}」卡片到网格`,
+  });
+  state.notifyUndoableAction(`已将 ${changedCount} 张卡片对齐到网格`);
+  return changedCount;
 }

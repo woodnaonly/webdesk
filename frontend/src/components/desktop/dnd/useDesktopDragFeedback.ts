@@ -6,6 +6,7 @@ import type { DesktopItem, FreePosition } from '@/types';
 import {
   type ResolvedFreeCardPlacement,
   type SnapObstacle,
+  computeFreeGridMetrics,
   computeMagneticSnap,
   computeTileBoxMetrics,
   measureSystemKeepoutObstacles,
@@ -204,6 +205,16 @@ export function useDesktopDragFeedback({
       const iconSettings = desktopState.settings.icon;
       const textScale = desktopState.settings.color?.textScale;
       const snapEnabled = !altSnapBypassRef.current;
+      const freeSnapToGrid = desktopState.settings.layout.freeSnapToGrid !== false;
+      const gridMetrics =
+        snapEnabled && freeSnapToGrid
+          ? computeFreeGridMetrics({
+              viewport,
+              iconSettings,
+              textScale,
+              systemObstacles: cachedSystemObstaclesRef.current,
+            })
+          : undefined;
 
       const selectedGroupIds =
         drag.selectedIds && drag.selectedIds.length > 1 ? drag.selectedIds : [drag.itemId];
@@ -263,6 +274,7 @@ export function useDesktopDragFeedback({
             gapY: iconSettings.gapY,
             effectiveGapY,
             snapEnabled,
+            gridMetrics,
           });
 
           const snappedDeltaX = snap.left - minLeft;
@@ -274,6 +286,7 @@ export function useDesktopDragFeedback({
             deltaY: snappedDeltaY,
             viewport,
             staticObstacles,
+            gridMetrics,
           });
 
           let resMinLeft = Number.POSITIVE_INFINITY;
@@ -367,6 +380,7 @@ export function useDesktopDragFeedback({
         gapY: iconSettings.gapY,
         effectiveGapY: fallbackMetrics.effectiveGapY,
         snapEnabled,
+        gridMetrics,
       });
 
       const resolved = resolveNonOverlappingPosition({
@@ -376,6 +390,7 @@ export function useDesktopDragFeedback({
         totalHeight,
         viewport,
         obstacles: staticObstacles,
+        gridMetrics,
       });
 
       const nextPos = viewportToFreePosition(
@@ -416,6 +431,17 @@ export function useDesktopDragFeedback({
       const desktopState = useDesktopStore.getState();
       const iconSettings = desktopState.settings.icon;
       const textScale = desktopState.settings.color?.textScale;
+      const snapEnabled = !altSnapBypassRef.current;
+      const freeSnapToGrid = desktopState.settings.layout.freeSnapToGrid !== false;
+      const gridMetrics =
+        snapEnabled && freeSnapToGrid
+          ? computeFreeGridMetrics({
+              viewport,
+              iconSettings,
+              textScale,
+              systemObstacles: cachedSystemObstaclesRef.current,
+            })
+          : undefined;
       const metrics = computeTileBoxMetrics(itemLike, iconSettings, textScale);
       const obstacles = buildFreeObstaclesExcluding(new Set<string>());
 
@@ -431,7 +457,8 @@ export function useDesktopDragFeedback({
         gapX: iconSettings.gapX,
         gapY: iconSettings.gapY,
         effectiveGapY: metrics.effectiveGapY,
-        snapEnabled: !altSnapBypassRef.current,
+        snapEnabled,
+        gridMetrics,
       });
 
       const resolved = resolveNonOverlappingPosition({
@@ -441,6 +468,7 @@ export function useDesktopDragFeedback({
         totalHeight: metrics.totalHeight,
         viewport,
         obstacles,
+        gridMetrics,
       });
 
       return viewportToFreePosition(resolved.left, resolved.top, metrics, viewport, {
@@ -510,7 +538,11 @@ export function useDesktopDragFeedback({
       setInsertionIndicator(null);
       setIsDockDropActive(false);
       setIsDraggingOutOfFolder(false);
-      setFreeDragPreview(EMPTY_FREE_DRAG_PREVIEW);
+      setFreeDragPreview(
+        (zone === 'free' || isFreeActive) && altSnapBypassRef.current
+          ? { ...EMPTY_FREE_DRAG_PREVIEW, activeItemId: itemId, snapBypassed: true }
+          : EMPTY_FREE_DRAG_PREVIEW,
+      );
       clearPageDotTimer();
     },
     [
@@ -656,13 +688,24 @@ export function useDesktopDragFeedback({
     ],
   );
 
-  // Track Alt key during free-canvas drags so user can temporarily toggle magnetic snapping live
+  // Track Alt key during free-canvas drags (and dock/folder drops onto a free canvas)
+  // so user can temporarily toggle grid & magnetic snapping live
   useEffect(() => {
-    if (activeDrag?.zone !== 'free' || typeof window === 'undefined') return;
+    const isFreeStage = Boolean(freeStageProviderRef.current?.isFreeLayoutActive());
+    const tracksAlt =
+      activeDrag !== null &&
+      (activeDrag.zone === 'free' ||
+        (isFreeStage && (activeDrag.zone === 'dock' || activeDrag.zone === 'folder-item')));
+    if (!tracksAlt || typeof window === 'undefined') return;
     const syncAlt = (pressed: boolean) => {
       if (altSnapBypassRef.current === pressed) return;
       altSnapBypassRef.current = pressed;
       lastFeedbackSigRef.current = '';
+      if (activeDrag?.zone !== 'free') {
+        setFreeDragPreview((prev) =>
+          prev.snapBypassed === pressed ? prev : { ...prev, snapBypassed: pressed },
+        );
+      }
       if (lastMoveEventRef.current) {
         runDragFeedbackEvaluation(lastMoveEventRef.current);
       }
@@ -682,7 +725,7 @@ export function useDesktopDragFeedback({
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', onBlur);
     };
-  }, [activeDrag?.zone, runDragFeedbackEvaluation]);
+  }, [activeDrag, freeStageProviderRef, runDragFeedbackEvaluation]);
 
   const evaluateDragFeedback = useCallback(
     (event: DragMoveEvent | DragOverEvent) => {

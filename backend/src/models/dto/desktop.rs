@@ -325,6 +325,8 @@ pub struct LayoutSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub show_advanced_settings: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free_snap_to_grid: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub potato_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_font_family: Option<String>,
@@ -343,6 +345,7 @@ impl Default for LayoutSettings {
             scroll_switch_page: true,
             show_page_indicator: true,
             show_advanced_settings: None,
+            free_snap_to_grid: None,
             potato_mode: None,
             custom_font_family: None,
             custom_font_url: None,

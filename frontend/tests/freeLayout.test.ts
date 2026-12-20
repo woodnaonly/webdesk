@@ -11,6 +11,7 @@ import { createMinimalDefaultDesktopConfig } from '../src/data/minimalDefaults.t
 import {
   normalizeDesktopItemMetadata,
   normalizeDesktopPages,
+  sanitizeLayoutSettings,
 } from '../src/store/desktop/configSanitizer.ts';
 import { computeMergedFolderPageItems } from '../src/store/desktop/itemTreeHelpers.ts';
 import type { DesktopConfig, DesktopItem, IconSettings } from '../src/types/index.ts';
@@ -18,6 +19,9 @@ import { mergeDesktopConfigsCore } from '../src/utils/configMergeCore.ts';
 import {
   FREE_VIEWPORT_MARGIN_PX,
   type SnapObstacle,
+  computeAlignedFreeGridPositions,
+  computeFreeGridLines,
+  computeFreeGridMetrics,
   computeMagneticSnap,
   computeSimulatedGridPositions,
   computeTileBoxMetrics,
@@ -27,6 +31,7 @@ import {
   resolveNonOverlappingPosition,
   resolvePageFreeDisplayPlacements,
   sanitizeFreePosition,
+  snapRectToGrid,
   viewportToFreePosition,
 } from '../src/utils/freeLayout.ts';
 
@@ -349,6 +354,215 @@ describe('Free Layout geometry engine: smart anchors, snapping, anti-overlap & g
     assert.ok(simulated.w1.x > simulated.f1.x);
     assert.ok(simulated.l1.x > simulated.w1.x);
   });
+
+  it('snaps free drags to centered full/half grid across viewport while letting 8px magnetic targets win', () => {
+    const viewport = { width: 1440, height: 900 };
+    const grid = computeFreeGridMetrics({
+      viewport,
+      iconSettings: DEFAULT_ICON_SETTINGS,
+    });
+    // Full step = 68 + 24 = 92; half step = 46
+    assert.equal(grid.trackStepX, 92);
+    assert.equal(grid.halfStepX, 46);
+    assert.equal(grid.originX > 0, true);
+
+    // 1. Far from any obstacle/edge -> forced snap onto nearest full/half grid line (top half)
+    const freeTopSnap = computeMagneticSnap({
+      left: grid.originX + 46 + 17, // closer to +1 half-step (46) than 0 or 92
+      top: grid.topOriginY + 20, // closer to row 0 than +halfStepY
+      width: 68,
+      bodyHeight: 68,
+      totalHeight: 92,
+      hasExternalLabel: true,
+      viewport,
+      obstacles: [],
+      gapX: DEFAULT_ICON_SETTINGS.gapX,
+      gapY: DEFAULT_ICON_SETTINGS.gapY,
+      effectiveGapY: grid.effectiveGapY,
+      snapEnabled: true,
+      gridMetrics: grid,
+    });
+    assert.equal(freeTopSnap.left, grid.originX + 46);
+    assert.equal(freeTopSnap.top, grid.topOriginY);
+
+    // 2. Bottom half anchors upward from viewport bottom margin (12px)
+    const bottomSnapped = snapRectToGrid(
+      grid.originX + 92 + 12,
+      viewport.height - 68 - 30,
+      160,
+      68,
+      grid,
+    );
+    assert.equal(bottomSnapped.vertHalf, 'bottom');
+    assert.equal(bottomSnapped.left, grid.originX + 92);
+    assert.equal(bottomSnapped.top + 68, viewport.height - FREE_VIEWPORT_MARGIN_PX);
+
+    // 3. Within 8px of a system keepout control -> prefers magnetic alignment over grid line
+    const systemBar: SnapObstacle = {
+      id: 'system:search',
+      left: 500,
+      top: 170,
+      width: 440,
+      height: 46,
+      bodyHeight: 46,
+      hasExternalLabel: false,
+      kind: 'system',
+    };
+    const magneticPriority = computeMagneticSnap({
+      left: 504, // 4px from systemBar.left (500)
+      top: 228, // 4px from systemBar bottom + 8px padding (224)
+      width: 160,
+      bodyHeight: 68,
+      totalHeight: 68,
+      hasExternalLabel: false,
+      viewport,
+      obstacles: [systemBar],
+      gapX: DEFAULT_ICON_SETTINGS.gapX,
+      gapY: DEFAULT_ICON_SETTINGS.gapY,
+      effectiveGapY: grid.effectiveGapY,
+      snapEnabled: true,
+      gridMetrics: grid,
+    });
+    assert.equal(magneticPriority.left, 500);
+    assert.equal(magneticPriority.top, 224);
+    assert.equal(magneticPriority.guides.length, 2);
+
+    // 4. Holding Alt bypasses both grid and magnetic snap
+    const bypassed = computeMagneticSnap({
+      left: grid.originX + 19,
+      top: grid.topOriginY + 19,
+      width: 68,
+      bodyHeight: 68,
+      totalHeight: 92,
+      hasExternalLabel: true,
+      viewport,
+      obstacles: [systemBar],
+      gapX: DEFAULT_ICON_SETTINGS.gapX,
+      gapY: DEFAULT_ICON_SETTINGS.gapY,
+      effectiveGapY: grid.effectiveGapY,
+      snapEnabled: false,
+      gridMetrics: grid,
+    });
+    assert.equal(bypassed.left, grid.originX + 19);
+    assert.equal(bypassed.top, grid.topOriginY + 19);
+
+    // 5. Reference grid lines include full & half tiers for both top and bottom bands
+    const lines = computeFreeGridLines(grid);
+    assert.ok(lines.some((l) => l.axis === 'x' && l.tier === 'full'));
+    assert.ok(lines.some((l) => l.axis === 'x' && l.tier === 'half'));
+    assert.ok(lines.some((l) => l.axis === 'y' && l.band === 'top' && l.tier === 'full'));
+    assert.ok(lines.some((l) => l.axis === 'y' && l.band === 'bottom' && l.tier === 'full'));
+  });
+
+  it('nudges overlapping single and grouped drops onto valid full/half grid cells', () => {
+    const viewport = { width: 1440, height: 900 };
+    const grid = computeFreeGridMetrics({
+      viewport,
+      iconSettings: DEFAULT_ICON_SETTINGS,
+    });
+    const blocker: SnapObstacle = {
+      id: 'blocker',
+      left: grid.originX,
+      top: grid.topOriginY,
+      width: 160,
+      height: 68,
+      bodyHeight: 68,
+      hasExternalLabel: false,
+      anchor: 'tl',
+      kind: 'card',
+    };
+
+    const single = resolveNonOverlappingPosition({
+      left: grid.originX + 20,
+      top: grid.topOriginY + 4,
+      width: 160,
+      totalHeight: 68,
+      viewport,
+      obstacles: [blocker],
+      gridMetrics: grid,
+    });
+    assert.equal(single.nudged, true);
+    assert.equal(
+      rectsIntersect({ left: single.left, top: single.top, width: 160, height: 68 }, blocker, 4),
+      false,
+    );
+    // Resulting coordinate aligns cleanly to halfStepX relative to originX
+    const remX = Math.abs((single.left - grid.originX) % grid.halfStepX);
+    assert.ok(remX <= 1 || Math.abs(remX - grid.halfStepX) <= 1);
+
+    const groupResolved = resolveGroupNonOverlappingPositions({
+      movingCards: [
+        {
+          id: 'g1',
+          startLeft: grid.originX,
+          startTop: grid.topOriginY,
+          width: 68,
+          totalHeight: 68,
+        },
+        {
+          id: 'g2',
+          startLeft: grid.originX + 92,
+          startTop: grid.topOriginY,
+          width: 68,
+          totalHeight: 68,
+        },
+      ],
+      deltaX: 0,
+      deltaY: 0,
+      viewport,
+      staticObstacles: [blocker],
+      gridMetrics: grid,
+    });
+    const p1 = groupResolved.get('g1');
+    const p2 = groupResolved.get('g2');
+    assert.ok(p1 && p2);
+    assert.equal(p2.left - p1.left, 92);
+    assert.equal(p1.top, p2.top);
+    assert.equal(
+      rectsIntersect({ left: p1.left, top: p1.top, width: 68, height: 68 }, blocker, 4),
+      false,
+    );
+  });
+
+  it('aligns existing free-layout cards in-place to nearest grid without resetting bottom cards to center', () => {
+    const viewport = { width: 1440, height: 900 };
+    const grid = computeFreeGridMetrics({
+      viewport,
+      iconSettings: DEFAULT_ICON_SETTINGS,
+    });
+    const items: DesktopItem[] = [
+      {
+        id: 'w-left',
+        type: 'widget',
+        widgetType: 'weather',
+        name: '上海天气',
+        size: '2x1',
+        freePos: { anchor: 'bl', x: grid.originX + 18, y: 27 },
+      },
+      {
+        id: 'w-right',
+        type: 'widget',
+        widgetType: 'weather',
+        name: '北京天气',
+        size: '2x1',
+        freePos: { anchor: 'bl', x: grid.originX + 18 + 168, y: 31 },
+      },
+    ];
+
+    const aligned = computeAlignedFreeGridPositions({
+      items,
+      viewport,
+      iconSettings: DEFAULT_ICON_SETTINGS,
+    });
+    assert.equal(aligned['w-left'].anchor, 'bl');
+    assert.equal(aligned['w-right'].anchor, 'bl');
+    // Both cards stay flush to the bottom baseline grid and align to horizontal half/full tracks
+    assert.equal(aligned['w-left'].y, FREE_VIEWPORT_MARGIN_PX);
+    assert.equal(aligned['w-right'].y, FREE_VIEWPORT_MARGIN_PX);
+    assert.ok(aligned['w-right'].x >= aligned['w-left'].x + 160 + 4);
+    const leftRem = Math.abs((aligned['w-left'].x - grid.originX) % grid.halfStepX);
+    assert.ok(leftRem <= 1 || Math.abs(leftRem - grid.halfStepX) <= 1);
+  });
 });
 
 describe('Free Layout sanitizer, folder merge, 3-way cloud merge, and DnD routing', () => {
@@ -391,6 +605,11 @@ describe('Free Layout sanitizer, folder merge, 3-way cloud merge, and DnD routin
     assert.equal(pages[0].layoutLocked, true);
     assert.equal(pages[1].layoutMode, undefined);
     assert.equal(pages[1].layoutLocked, undefined);
+
+    const defaults = createMinimalDefaultDesktopConfig().settings.layout;
+    assert.equal(sanitizeLayoutSettings({ freeSnapToGrid: false }, defaults).freeSnapToGrid, false);
+    assert.equal(sanitizeLayoutSettings({ freeSnapToGrid: true }, defaults).freeSnapToGrid, true);
+    assert.equal(sanitizeLayoutSettings({}, defaults).freeSnapToGrid, undefined);
   });
 
   it('inherits target freePos when merging two icons into a folder and clears freePos on children', () => {

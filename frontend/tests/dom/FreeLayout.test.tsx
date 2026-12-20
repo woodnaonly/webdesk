@@ -267,4 +267,50 @@ describe('Per-page Free Layout DOM interactions, locking, reset/undo, and narrow
     await user.click(screen.getByTestId('settings-page-layout-grid'));
     expect(useDesktopStore.getState().pages[0].layoutMode).toBeUndefined();
   });
+
+  it('toggles global freeSnapToGrid preference and aligns misplaced cards in-place with undo', async () => {
+    const user = userEvent.setup();
+    render(
+      <DesktopDndCoordinator>
+        <DesktopGrid />
+        <LayoutSettingsPanel />
+      </DesktopDndCoordinator>,
+    );
+
+    // Global switch persists even before switching current page to free mode
+    const snapSwitch = screen.getByRole('switch', { name: '自由布局吸附网格' });
+    expect(snapSwitch.getAttribute('aria-checked')).toBe('true');
+    await user.click(snapSwitch);
+    expect(useDesktopStore.getState().settings.layout.freeSnapToGrid).toBe(false);
+    await user.click(snapSwitch);
+    expect(useDesktopStore.getState().settings.layout.freeSnapToGrid).toBe(true);
+
+    // Place cards off-grid in bottom-left region and enter edit mode
+    act(() => {
+      useDesktopStore.getState().setPageLayoutMode(0, 'free', {
+        'w-hefei': { anchor: 'bl', x: 185, y: 27 },
+        'link-gh': { anchor: 'bl', x: 375, y: 31 },
+      });
+      useDesktopStore.getState().setEditMode(true);
+    });
+
+    // Align via edit toolbar -> stays bottom-anchored (not reset to 'tc') and undoable
+    await user.click(screen.getByTestId('toolbar-align-free-grid'));
+    expect(useDesktopStore.getState().pages[0].items[0].freePos?.anchor).toBe('bl');
+    expect(useDesktopStore.getState().pages[0].items[0].freePos?.y).toBe(12);
+
+    act(() => {
+      useDesktopStore.getState().undoLastAction();
+    });
+    expect(useDesktopStore.getState().pages[0].items[0].freePos).toEqual({
+      anchor: 'bl',
+      x: 185,
+      y: 27,
+    });
+
+    // Align via Settings panel button works identically
+    await user.click(screen.getByTestId('settings-page-free-align'));
+    expect(useDesktopStore.getState().pages[0].items[0].freePos?.anchor).toBe('bl');
+    expect(useDesktopStore.getState().pages[0].items[0].freePos?.y).toBe(12);
+  });
 });

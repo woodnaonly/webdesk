@@ -179,6 +179,13 @@ export const zhCN = {
   'settings.layout.pageModeFree': '自由布局',
   'settings.layout.pageFreeLock': '锁定当前页自由布局',
   'settings.layout.pageFreeLockDesc': '开启后禁止直接拖拽挪动卡片位置，避免日常误触',
+  'settings.layout.freeSnapToGrid': '自由布局吸附网格',
+  'settings.layout.freeSnapToGridDesc':
+    '拖拽时自动对齐到整格或半格网格（按住 Alt 临时微调）；关闭后恢复旧版自由磁吸',
+  'settings.layout.pageFreeAlign': '一键对齐网格',
+  'settings.layout.pageFreeAlignDesc':
+    '保留各卡片大体位置，就近吸附到最近整格或半格并防重叠（支持 Ctrl+Z 撤销）',
+  'settings.layout.pageFreeAlignBtn': '立即对齐',
   'settings.layout.pageFreeReset': '按网格重新整理',
   'settings.layout.pageFreeResetDesc': '将当前页所有卡片重新对齐回标准网格位置（支持 Ctrl+Z 撤销）',
   'settings.layout.pageFreeResetBtn': '立即归位',

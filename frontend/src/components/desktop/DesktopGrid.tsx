@@ -11,6 +11,7 @@ import {
   Layers,
   LayoutGrid,
   Lock,
+  Magnet,
   Move,
   MoveRight,
   Plus,
@@ -33,7 +34,11 @@ import { resolveTextScaleFactor } from '@/utils/themeTokens';
 import { useActiveDrag, useDesktopGridDnd } from './dnd/dndContexts';
 import { DesktopTile, isInteractiveKeyboardTarget } from './DesktopTile';
 import { FreeDesktopCanvas } from './FreeDesktopCanvas';
-import { resetPageFreeLayoutToGrid, switchPageLayoutMode } from './freeLayoutActions';
+import {
+  alignPageFreeLayoutToGrid,
+  resetPageFreeLayoutToGrid,
+  switchPageLayoutMode,
+} from './freeLayoutActions';
 import { toast } from './ToastContainer';
 
 interface SortableTileWrapperProps {
@@ -822,6 +827,22 @@ export const DesktopGrid: React.FC = () => {
                       <Unlock className="h-3.5 w-3.5" />
                     )}
                     <span>{isPageLayoutLocked ? '已锁定位置' : '锁定位置'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    data-testid="toolbar-align-free-grid"
+                    disabled={items.length === 0}
+                    onClick={() => {
+                      const moved = alignPageFreeLayoutToGrid(safePageIndex);
+                      if (moved === 0) {
+                        toast.info('当前页卡片已全部对齐网格');
+                      }
+                    }}
+                    className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-white/10 px-2.5 py-1.5 font-medium transition-colors hover:bg-white/20 disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    <Magnet className="h-3.5 w-3.5" />
+                    <span>对齐网格</span>
                   </button>
 
                   <button

@@ -186,6 +186,13 @@ export const enUS: I18nDictionary = {
   'settings.layout.pageFreeLock': 'Lock free-layout positions',
   'settings.layout.pageFreeLockDesc':
     'Prevent accidental dragging of cards on the current free-layout page',
+  'settings.layout.freeSnapToGrid': 'Snap free layout to grid',
+  'settings.layout.freeSnapToGridDesc':
+    'Snap dragged cards to full or half grid cells (hold Alt to fine-tune); turn off for legacy magnetic snap',
+  'settings.layout.pageFreeAlign': 'Align to nearest grid',
+  'settings.layout.pageFreeAlignDesc':
+    'Keep each card roughly in place while snapping it to the nearest full/half grid cell without overlap (undoable via Ctrl+Z)',
+  'settings.layout.pageFreeAlignBtn': 'Align now',
   'settings.layout.pageFreeReset': 'Reset to grid layout',
   'settings.layout.pageFreeResetDesc':
     'Re-align all cards on the current page into a neat grid (undoable via Ctrl+Z)',

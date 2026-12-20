@@ -1,6 +1,7 @@
 import type React from 'react';
-import { CheckCircle2, Globe, LayoutGrid, Move, RotateCcw } from 'lucide-react';
+import { CheckCircle2, Globe, LayoutGrid, Magnet, Move, RotateCcw } from 'lucide-react';
 import {
+  alignPageFreeLayoutToGrid,
   resetPageFreeLayoutToGrid,
   switchPageLayoutMode,
 } from '@/components/desktop/freeLayoutActions';
@@ -24,6 +25,7 @@ export const LayoutSettingsPanel: React.FC = () => {
   const activePageName = activePage?.name || `第 ${safePageIndex + 1} 页`;
   const isPageFree = activePage?.layoutMode === 'free';
   const isPageLocked = Boolean(activePage?.layoutLocked);
+  const freeSnapToGrid = layout.freeSnapToGrid !== false;
 
   const handleSelectLocale = (nextLocale: AppLocale) => {
     setLocale(nextLocale);
@@ -184,6 +186,24 @@ export const LayoutSettingsPanel: React.FC = () => {
             </div>
           </Row>
 
+          <Row
+            label={t('settings.layout.freeSnapToGrid')}
+            desc={t('settings.layout.freeSnapToGridDesc')}
+          >
+            <MacSwitch
+              checked={freeSnapToGrid}
+              onChange={(val) => {
+                updateSettings({ layout: { freeSnapToGrid: val } });
+                toast.info(
+                  val
+                    ? '已开启自由布局网格吸附（按住 Alt 可临时微调）'
+                    : '已关闭网格吸附，恢复旧版自由磁吸',
+                );
+              }}
+              ariaLabel={t('settings.layout.freeSnapToGrid')}
+            />
+          </Row>
+
           {isPageFree && (
             <>
               <Row
@@ -198,6 +218,27 @@ export const LayoutSettingsPanel: React.FC = () => {
                   }}
                   ariaLabel={t('settings.layout.pageFreeLock')}
                 />
+              </Row>
+
+              <Row
+                label={t('settings.layout.pageFreeAlign')}
+                desc={t('settings.layout.pageFreeAlignDesc')}
+              >
+                <button
+                  type="button"
+                  data-testid="settings-page-free-align"
+                  disabled={activePage.items.length === 0}
+                  onClick={() => {
+                    const moved = alignPageFreeLayoutToGrid(safePageIndex);
+                    if (moved === 0) {
+                      toast.info('当前页卡片已全部对齐网格');
+                    }
+                  }}
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-black/12 bg-black/5 px-3 py-1.5 text-xs font-medium text-[var(--mac-text-primary)] transition hover:bg-black/10 disabled:cursor-not-allowed disabled:opacity-45 dark:border-white/15 dark:bg-white/10 dark:hover:bg-white/18"
+                >
+                  <Magnet className="h-3.5 w-3.5" />
+                  <span>{t('settings.layout.pageFreeAlignBtn')}</span>
+                </button>
               </Row>
 
               <Row

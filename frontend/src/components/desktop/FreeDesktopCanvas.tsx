@@ -7,6 +7,8 @@ import type { DesktopItem } from '@/types';
 import {
   type ResolvedFreeCardPlacement,
   type SnapObstacle,
+  computeFreeGridLines,
+  computeFreeGridMetrics,
   measureSystemKeepoutObstacles,
   resolvePageFreeDisplayPlacements,
 } from '@/utils/freeLayout';
@@ -220,6 +222,7 @@ export const FreeDesktopCanvas: React.FC<FreeDesktopCanvasProps> = ({
   const dockAutoHide = useDesktopStore((s) => s.settings.dock.autoHide);
   const dockCount = useDesktopStore((s) => s.dock.length);
   const showPageIndicator = useDesktopStore((s) => s.settings.layout.showPageIndicator);
+  const freeSnapToGrid = useDesktopStore((s) => s.settings.layout.freeSnapToGrid !== false);
   const isPreviewMode = useDesktopStore((s) => s.isPreviewMode);
   const isAuthenticated = useAuthStore((s) => s.isAuthenticated);
   const iconRadius = iconSettings.borderRadius;
@@ -343,6 +346,23 @@ export const FreeDesktopCanvas: React.FC<FreeDesktopCanvasProps> = ({
     return null;
   }, [activeDrag]);
 
+  const showFreeGridOverlay =
+    freeSnapToGrid &&
+    !freeDragPreview.snapBypassed &&
+    activeDrag !== null &&
+    (activeDrag.zone === 'free' || activeDrag.zone === 'dock' || activeDrag.zone === 'folder-item');
+
+  const freeGridLines = useMemo(() => {
+    if (!showFreeGridOverlay) return [];
+    const metrics = computeFreeGridMetrics({
+      viewport,
+      iconSettings,
+      textScale,
+      systemObstacles,
+    });
+    return computeFreeGridLines(metrics);
+  }, [iconSettings, showFreeGridOverlay, systemObstacles, textScale, viewport]);
+
   const previewRadius = Math.min(iconRadius, 22);
 
   return (
@@ -352,6 +372,53 @@ export const FreeDesktopCanvas: React.FC<FreeDesktopCanvasProps> = ({
       data-desktop-free-canvas="1"
       className="pointer-events-none fixed inset-0 z-[15] overflow-hidden transition-[opacity,filter] duration-200"
     >
+      {/* Subtle full-viewport full/half grid guide overlay during active free drag */}
+      {freeGridLines.length > 0 && (
+        <div
+          aria-hidden="true"
+          data-testid="free-snap-grid-overlay"
+          className="pointer-events-none absolute inset-0 z-10"
+        >
+          {freeGridLines.map((line, idx) => {
+            const isFull = line.tier === 'full';
+            if (line.axis === 'x') {
+              return (
+                <div
+                  key={`grid-x-${line.pos}-${idx}`}
+                  data-grid-tier={line.tier}
+                  className={
+                    isFull
+                      ? 'absolute w-px bg-white/24 shadow-[0_0_1px_rgba(0,0,0,0.3)]'
+                      : 'absolute w-px border-l border-dashed border-white/12'
+                  }
+                  style={{
+                    left: `${line.pos}px`,
+                    top: `${line.start}px`,
+                    height: `${Math.max(0, line.end - line.start)}px`,
+                  }}
+                />
+              );
+            }
+            return (
+              <div
+                key={`grid-y-${line.band ?? 'all'}-${line.pos}-${idx}`}
+                data-grid-tier={line.tier}
+                data-grid-band={line.band}
+                className={
+                  isFull
+                    ? 'absolute h-px bg-white/24 shadow-[0_0_1px_rgba(0,0,0,0.3)]'
+                    : 'absolute h-px border-t border-dashed border-white/12'
+                }
+                style={{
+                  top: `${line.pos}px`,
+                  left: `${line.start}px`,
+                  width: `${Math.max(0, line.end - line.start)}px`,
+                }}
+              />
+            );
+          })}
+        </div>
+      )}
       {/* Magnetic alignment guide lines during active free drag */}
       {freeDragPreview.guides.length > 0 && (
         <div
@@ -449,7 +516,9 @@ export const FreeDesktopCanvas: React.FC<FreeDesktopCanvasProps> = ({
           aria-hidden="true"
           className="animate-modal-in pointer-events-none fixed top-3 left-1/2 z-40 -translate-x-1/2 rounded-full border border-white/25 bg-zinc-900/88 px-3 py-1 text-[11px] font-medium text-white/95 shadow-lg backdrop-blur-md"
         >
-          已临时关闭磁吸对齐（松开 Alt 恢复）
+          {freeSnapToGrid
+            ? '已临时关闭网格与磁吸对齐（松开 Alt 恢复）'
+            : '已临时关闭磁吸对齐（松开 Alt 恢复）'}
         </div>
       )}
 
