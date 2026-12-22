@@ -53,6 +53,6 @@
     "check": "pnpm check:presets && pnpm check:constants && pnpm fmt:backend && pnpm format:check && pnpm lint && pnpm typecheck && pnpm test && pnpm build && pnpm audit:extension && pnpm build:firefox && pnpm audit:firefox"
   },
   "devDependencies": {
-    "@biomejs/biome": "2.6.10"
+    "@biomejs/biome": "2.6.11"
   }
 }
